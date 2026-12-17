@@ -203,6 +203,7 @@ class SplitKDenseGemmPubKernel(SplitKDenseGemmKernel):
             cute.make_layout(1),
             alignment=_TMEM_POINTER_BYTES,
         ).iterator
+        bar_a, bar_tsg = self.tsg_barriers(bar_full, stages)
 
         if cutlass.const_expr(self.split_k > 1):
             mailbox = cute_ext.allocate(
@@ -225,11 +226,18 @@ class SplitKDenseGemmPubKernel(SplitKDenseGemmKernel):
         if warp_idx == 0:
             with cute.arch.elect_one():
                 for i in range(stages):
-                    cute.arch.mbarrier_init(bar_full + i, 2)
+                    if cutlass.const_expr(self.tsg_mode != ""):
+                        cute.arch.mbarrier_init(bar_full + i, 1)
+                        cute.arch.mbarrier_init(bar_a + i, 1)
+                    else:
+                        cute.arch.mbarrier_init(bar_full + i, 2)
                     cute.arch.mbarrier_init(bar_empty + i, 1)
                 cute.arch.mbarrier_init(bar_tma_epilog, 32)
                 cute.arch.mbarrier_init(bar_mma_epilog, 1)
                 cute.arch.mbarrier_init(bar_tmem_alloc, 160)
+                if cutlass.const_expr(self.tsg_mode != ""):
+                    cute.arch.mbarrier_init(bar_tsg, 32)
+                    cute.arch.mbarrier_init(bar_tsg + 1, self.epilog_threads)
 
                 if cutlass.const_expr(self.split_k > 1):
                     # Owner arrival plus peer transaction-byte credits.
@@ -252,7 +260,7 @@ class SplitKDenseGemmPubKernel(SplitKDenseGemmKernel):
         # Warp 3 is idle; warps 4-7 run the epilogue.
         if warp_idx == 0:
             self.dma_warp(
-                bar_full,
+                bar_a,
                 bar_empty,
                 bar_tma_epilog,
                 cute.local_tile(mA, (self.cta_m, self.cta_k), (bidx, None, l_idx)),
@@ -275,20 +283,26 @@ class SplitKDenseGemmPubKernel(SplitKDenseGemmKernel):
                 False,
             )
         elif warp_idx == 2:
-            self.mma_warp(
-                bar_full,
-                bar_empty,
-                bar_mma_epilog,
-                bar_tmem_alloc,
-                tiled_mma,
-                sA,
-                sB,
-                tmem_base_ptr,
-                acc_layout,
-                self.cta_k // cute.size(tiled_mma.shape_mnk, mode=[2]),
-                k_tile_count,
-            )
+            if cutlass.const_expr(self.tsg_mode != ""):
+                self.mma_warp_tsg(bar_full, bar_a, bar_tsg, bar_empty, bar_mma_epilog, bar_tmem_alloc, sA, sB,
+                                  tmem_base_ptr, k_tile_count)
+            else:
+                self.mma_warp(
+                    bar_full,
+                    bar_empty,
+                    bar_mma_epilog,
+                    bar_tmem_alloc,
+                    tiled_mma,
+                    sA,
+                    sB,
+                    tmem_base_ptr,
+                    acc_layout,
+                    self.cta_k // cute.size(tiled_mma.shape_mnk, mode=[2]),
+                    k_tile_count,
+                )
         elif warp_idx >= 4:
+            if cutlass.const_expr(self.tsg_mode == "ts"):
+                self.tsg_fill(sA, bar_a, bar_tsg, tmem_base_ptr, cute.arch.thread_idx()[0] - 128)
             self.epilog_warp_pub(
                 bar_tma_epilog,
                 bar_mma_epilog,
@@ -534,6 +548,7 @@ def _get_compiled_pub(
     early_trigger: int = False,
     fuse: bool = False,
     rank: int = 0,
+    tsg: tuple = (0, 0, ""),
 ):
     import torch
 
@@ -543,7 +558,8 @@ def _get_compiled_pub(
         return cute_ext.compile(
             _bmm_no_bias_pub,
             SplitKDenseGemmPubKernel(
-                tactic=tactic, use_pdl=use_pdl, has_bias=False, early_trigger=early_trigger, fuse=fuse, rank=rank
+                tactic=tactic, use_pdl=use_pdl, has_bias=False, early_trigger=early_trigger, fuse=fuse, rank=rank,
+                tsg=tsg[0], tsg_lo=tsg[1], tsg_mode=tsg[2],
             ),
             a,
             b,
@@ -562,11 +578,18 @@ def _trigger_mode():
     return 2 if os.environ.get("SGLANG_PDLR1_TAW", "0") == "1" else _base.splitk_early_trigger()
 
 
+def _tsg_kw(a, b, tactic, leading_dims):
+    """HCX2 TSG plan (read per call; compile-cache key only when on, so the default key is unchanged)."""
+    tsg = _base.tsg_plan(tactic, b.shape[1], a.shape[1], a.dtype, leading_dims)
+    return {"tsg": tsg} if tsg[2] else {}
+
+
 def compile_pub(a, b, out, pdl: bool, tactic: SplitKTactic, fuse: bool = False, rank: int = 0):
     """Compile (outside graph capture) the publish (or, with `fuse`, the AR1 F) variant for run_splitk_dense_pub."""
     tensors = _base._to_cute_swap(a, b, out, None)
     return _get_compiled_pub(
-        a.get_device(), a.dtype, tactic, pdl, tensors[4], _trigger_mode(), bool(fuse), int(rank)
+        a.get_device(), a.dtype, tactic, pdl, tensors[4], _trigger_mode(), bool(fuse), int(rank),
+        **_tsg_kw(a, b, tactic, tensors[4]),
     )
 
 
@@ -587,7 +610,7 @@ def run_splitk_dense_pub(a, b, out, pdl: bool, tactic: SplitKTactic, peers, own=
         tensors = _base._to_cute_swap(a, b, out, None)
         compiled = _get_compiled_pub(
             a.get_device(), a.dtype, tactic, pdl, tensors[4], _trigger_mode(), own is not None,
-            int(rank) if own is not None else 0,
+            int(rank) if own is not None else 0, **_tsg_kw(a, b, tactic, tensors[4]),
         )
         pts = [_base._from_dlpack_dynamic(_swap_c(p), tensors[4][2]) for p in (views if own is not None else
                                                                                  views + views)]

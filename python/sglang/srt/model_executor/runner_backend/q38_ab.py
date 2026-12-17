@@ -236,6 +236,15 @@ KEYS = {
     "SGLANG_HCX1_PADK": [],
     # HCX1 TS: up' weights to TMEM before the grid wait, A-from-TMEM MMAs (hcpf_splitk, read per call); bitwise
     "SGLANG_HCX1_TS": [],
+    # HCX2 TSD / TSG: down' (hcpf_splitk) / dense split-K + pub weights to TMEM before the grid wait (read per call,
+    # compile-cache key); bitwise
+    "SGLANG_HCX2_TSD": [],
+    "SGLANG_HCX2_TSD_N": [],
+    "SGLANG_HCX2_TSD_POS": [],
+    "SGLANG_HCX2_TSG": [],
+    "SGLANG_HCX2_TSG_N": [],
+    "SGLANG_HCX2_TSG_POS": [],
+    "SGLANG_HCX2_TSG_NK": [],
     # DRAFTS1: the MTP layer's HC fold (B+C), its first read (A), the target's terminal-mix fold (read per call)
     "SGLANG_Q38_DRAFT_HCPF": [],
     "SGLANG_Q38_DRAFT_HCPF_A": [],

@@ -23,7 +23,7 @@ import cutlass
 import cutlass.cute as cute
 import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
-from cutlass import Int32
+from cutlass import Int32, Int64
 from cutlass._mlir.dialects import llvm
 from cutlass.cute import experimental as cute_ext
 from cutlass.cute.nvgpu import tcgen05
@@ -368,6 +368,46 @@ def _tcgen05_fence(*, before: bool, loc=None, ip=None) -> None:
     )
 
 
+def _tsg_asm(res, args, asm, cons, loc, ip):
+    return llvm.inline_asm(res, args, asm, cons, has_side_effects=True, is_align_stack=False,
+                           asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
+
+
+@dsl_user_op
+def _tsg_mma(d: Int32, a, bdesc: Int64, idesc: Int32, acc: Int32, ts: bool, *, loc=None, ip=None) -> None:
+    """HCX2 TSG: tcgen05.mma kind::f16 with B from smem and A from TMEM (ts) or smem (descriptor)."""
+    _tsg_asm(None, [x.ir_value(loc=loc, ip=ip) for x in (d, a, bdesc, idesc, acc)],
+             "{\n.reg .pred p;\nsetp.ne.b32 p, $4, 0;\ntcgen05.mma.cta_group::1.kind::f16 [$0], "
+             + ("[$1]" if ts else "$1") + ", $2, $3, p;\n}",
+             "r," + ("r" if ts else "l") + ",l,r,r", loc, ip)
+
+
+@dsl_user_op
+def _tsg_ld_shared_v4(addr: Int32, *, loc=None, ip=None):
+    res = _tsg_asm(llvm.StructType.get_literal([T.i32()] * 4), [addr.ir_value(loc=loc, ip=ip)],
+                   "ld.shared.v4.b32 {$0, $1, $2, $3}, [$4];", "=r,=r,=r,=r,r", loc, ip)
+    return tuple(Int32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(4))
+
+
+@dsl_user_op
+def _tsg_st8(taddr: Int32, r0: Int32, r1: Int32, r2: Int32, r3: Int32, r4: Int32, r5: Int32, r6: Int32, r7: Int32,
+             *, loc=None, ip=None) -> None:
+    """HCX2 TSG: this warp's 32 TMEM lanes x 8 columns from registers (one K16 slice row per lane)."""
+    _tsg_asm(None, [x.ir_value(loc=loc, ip=ip) for x in (taddr, r0, r1, r2, r3, r4, r5, r6, r7)],
+             "tcgen05.st.sync.aligned.32x32b.x8.b32 [$0], {$1, $2, $3, $4, $5, $6, $7, $8};", "r,r,r,r,r,r,r,r,r",
+             loc, ip)
+
+
+@dsl_user_op
+def _tsg_wait_st(*, loc=None, ip=None) -> None:
+    _tsg_asm(None, [], "tcgen05.wait::st.sync.aligned;", "", loc, ip)
+
+
+#: HCX2 TSG: TMEM column of the first A slice (D = M64 x N8 fp32 in columns 0..7, layout F lanes 0-15 of each
+#: subpartition); at most 31 K16 slices fill columns 8..255 of the 256-column allocation.
+_TSG_A_COL = 8
+_TSG_MAX = 31
+
 #: Rank that gathers partials and stores the output.
 OWNER_RANK = 0
 
@@ -382,9 +422,24 @@ class SplitKDenseGemmKernel:
         use_pdl: bool,
         has_bias: bool,
         early_trigger: bool = False,
+        tsg: int = 0,
+        tsg_lo: int = 0,
+        tsg_mode: str = "",
     ) -> None:
         self.acc_dtype = cutlass.Float32
         self.early_trigger = early_trigger
+        # HCX2 TSG (M64 N8 bf16, K-major): before the grid wait the epilogue warps copy A (weight) K16 slices
+        # tsg_lo .. tsg_lo + tsg - 1 (all in k-tiles resident before the wait) smem -> TMEM; those MMAs read A from
+        # TMEM, the rest from smem, into the same accumulator (bitwise: tsm64 MIX64). A lands on its own barriers
+        # (bar_a); bar_full counts B only. tsg_mode "ts" = that; "ss" = the same hand-built MMA loop, all SS
+        # (control); "ko" = no MMAs (timing bound, wrong output).
+        self.tsg = tsg
+        self.tsg_lo = tsg_lo
+        self.tsg_mode = tsg_mode
+        if tsg_mode and not (tactic.mma_m == 64 and tactic.mma_n == 8 and tsg_mode in ("ts", "ss", "ko")
+                             and (tsg_mode != "ts" or (0 < tsg <= _TSG_MAX and 0 <= tsg_lo
+                                                       and (tsg_lo + tsg - 1) // 8 < tactic.ab_stages))):
+            raise ValueError("HCX2 tsg needs mma 64 x 8 and 1..31 slices in k-tiles resident before the wait")
         self.cta_m = tactic.mma_m
         self.cta_n = tactic.mma_n
         self.cta_k = _CTA_K
@@ -519,6 +574,7 @@ class SplitKDenseGemmKernel:
             cute.make_layout(1),
             alignment=_TMEM_POINTER_BYTES,
         ).iterator
+        bar_a, bar_tsg = self.tsg_barriers(bar_full, stages)
 
         if cutlass.const_expr(self.split_k > 1):
             mailbox = cute_ext.allocate(
@@ -541,11 +597,18 @@ class SplitKDenseGemmKernel:
         if warp_idx == 0:
             with cute.arch.elect_one():
                 for i in range(stages):
-                    cute.arch.mbarrier_init(bar_full + i, 2)
+                    if cutlass.const_expr(self.tsg_mode != ""):
+                        cute.arch.mbarrier_init(bar_full + i, 1)
+                        cute.arch.mbarrier_init(bar_a + i, 1)
+                    else:
+                        cute.arch.mbarrier_init(bar_full + i, 2)
                     cute.arch.mbarrier_init(bar_empty + i, 1)
                 cute.arch.mbarrier_init(bar_tma_epilog, 32)
                 cute.arch.mbarrier_init(bar_mma_epilog, 1)
                 cute.arch.mbarrier_init(bar_tmem_alloc, 160)
+                if cutlass.const_expr(self.tsg_mode != ""):
+                    cute.arch.mbarrier_init(bar_tsg, 32)
+                    cute.arch.mbarrier_init(bar_tsg + 1, self.epilog_threads)
 
                 if cutlass.const_expr(self.split_k > 1):
                     # Owner arrival plus peer transaction-byte credits.
@@ -568,7 +631,7 @@ class SplitKDenseGemmKernel:
         # Warp 3 is idle; warps 4-7 run the epilogue.
         if warp_idx == 0:
             self.dma_warp(
-                bar_full,
+                bar_a,
                 bar_empty,
                 bar_tma_epilog,
                 cute.local_tile(mA, (self.cta_m, self.cta_k), (bidx, None, l_idx)),
@@ -591,20 +654,26 @@ class SplitKDenseGemmKernel:
                 False,
             )
         elif warp_idx == 2:
-            self.mma_warp(
-                bar_full,
-                bar_empty,
-                bar_mma_epilog,
-                bar_tmem_alloc,
-                tiled_mma,
-                sA,
-                sB,
-                tmem_base_ptr,
-                acc_layout,
-                self.cta_k // cute.size(tiled_mma.shape_mnk, mode=[2]),
-                k_tile_count,
-            )
+            if cutlass.const_expr(self.tsg_mode != ""):
+                self.mma_warp_tsg(bar_full, bar_a, bar_tsg, bar_empty, bar_mma_epilog, bar_tmem_alloc, sA, sB,
+                                  tmem_base_ptr, k_tile_count)
+            else:
+                self.mma_warp(
+                    bar_full,
+                    bar_empty,
+                    bar_mma_epilog,
+                    bar_tmem_alloc,
+                    tiled_mma,
+                    sA,
+                    sB,
+                    tmem_base_ptr,
+                    acc_layout,
+                    self.cta_k // cute.size(tiled_mma.shape_mnk, mode=[2]),
+                    k_tile_count,
+                )
         elif warp_idx >= 4:
+            if cutlass.const_expr(self.tsg_mode == "ts"):
+                self.tsg_fill(sA, bar_a, bar_tsg, tmem_base_ptr, cute.arch.thread_idx()[0] - 128)
             self.epilog_warp(
                 bar_tma_epilog,
                 bar_mma_epilog,
@@ -620,6 +689,112 @@ class SplitKDenseGemmKernel:
                 bar_reduce,
                 split_rank,
             )
+
+    def tsg_barriers(self, bar_full, stages):
+        """HCX2 TSG: per-stage A barriers and [TMEM base published (MMA warp), A slices in TMEM (epilogue warps)]."""
+        if self.tsg_mode == "":
+            return bar_full, bar_full
+        bar_a = cute_ext.allocate(
+            cutlass.Int64, cute.AddressSpace.smem, cute.make_layout(stages), alignment=_MBARRIER_BYTES
+        ).iterator
+        bar_tsg = cute_ext.allocate(
+            cutlass.Int64, cute.AddressSpace.smem, cute.make_layout(2), alignment=_MBARRIER_BYTES
+        ).iterator
+        return bar_a, bar_tsg
+
+    @cute.experimental.jit
+    def tsg_fill(self, sA, bar_a, bar_tsg, tmem_base_ptr, epi_tid: cutlass.Int32):
+        """HCX2 TSG, epilogue warps before the grid wait: A slices tsg_lo.. smem -> TMEM. Thread (subpartition sp,
+        lane l) writes TMEM lane 32 sp + l with row 16 sp + l % 16 (layout F, lane alignment 0; lanes 16-31 get a
+        copy the M64 MMA never reads). Row m of a stage: 8 KB atom (kb // 4), 8-row group m // 8 at 1024 B, row
+        m % 8 at 128 B, 16 B chunks XOR-swizzled by m % 8 (SW128 K-major)."""
+        cute.arch.mbarrier_wait(bar_tsg, 0)
+        _tcgen05_fence(before=False)
+        f_tb = cute.arch.retrieve_tmem_ptr(self.acc_dtype, 16, tmem_base_ptr).toint()
+        f_sp = epi_tid // 32
+        f_m = f_sp * 16 + epi_tid % 16
+        f_row = sA.iterator.toint() + (f_m // 8) * Int32(1024) + (f_m % 8) * Int32(128)
+        f_sw = f_m % 8
+        f_ta = f_tb + ((f_sp * Int32(32)) << Int32(16)) + Int32(_TSG_A_COL)
+        for i in cutlass.range_constexpr(self.tsg):
+            s = self.tsg_lo + i  # slice of this CTA's K: k-tile (= stage) s // 8, K16 step s % 8
+            if cutlass.const_expr(i == 0 or s % 8 == 0):
+                cute.arch.mbarrier_wait(bar_a + (s // 8), 0)
+            f_base = f_row + Int32((s // 8) * 16384 + ((s % 8) // 4) * 8192)
+            f_ch = Int32((s % 4) * 2)
+            v0 = _tsg_ld_shared_v4(f_base + ((f_ch ^ f_sw) * Int32(16)))
+            v1 = _tsg_ld_shared_v4(f_base + (((f_ch + Int32(1)) ^ f_sw) * Int32(16)))
+            _tsg_st8(f_ta + Int32(8 * i), v0[0], v0[1], v0[2], v0[3], v1[0], v1[1], v1[2], v1[3])
+        _tsg_wait_st()
+        _tcgen05_fence(before=True)
+        cute.arch.mbarrier_arrive(bar_tsg + 1)
+
+    @cute.experimental.jit
+    def mma_warp_tsg(
+        self,
+        bar_full,
+        bar_a,
+        bar_tsg,
+        bar_empty,
+        bar_mma_epilog,
+        bar_tmem_alloc,
+        sA: cute.Tensor,
+        sB: cute.Tensor,
+        tmem_base_ptr,
+        k_tile_count: cutlass.Int32,
+    ):
+        """mma_warp with hand-built SW128 K-major descriptors (A stage 16 KB = two 8 KB atoms of 64 rows x 128 B,
+        B stage 2 KB) and the HCX2 TSG A-from-TMEM slices; same MMA order and accumulate flags as mma_warp."""
+        num_tmem_cols = 256
+        cute.arch.alloc_tmem(num_tmem_cols, tmem_base_ptr, is_two_cta=False)
+        _tcgen05_fence(before=True)
+        cute.arch.mbarrier_arrive(bar_tmem_alloc)
+        cute.arch.mbarrier_arrive(bar_tsg)
+        cute.arch.relinquish_tmem_alloc_permit(is_two_cta=False)
+
+        tmem_ptr = cute.arch.retrieve_tmem_ptr(self.acc_dtype, 16, tmem_base_ptr)
+        tb = tmem_ptr.toint()
+        a_lo = ((sA.iterator.toint() >> 4) & Int32(0x3FFF)) | Int32(0x10000)
+        b_lo = ((sB.iterator.toint() >> 4) & Int32(0x3FFF)) | Int32(0x10000)
+        a_hi = Int64(0x40004040) << Int64(32)
+        b_hi = Int64(0x40004000) << Int64(32)
+        idesc = Int32((1 << 4) | (1 << 7) | (1 << 10) | ((self.cta_n >> 3) << 17) | ((self.cta_m >> 4) << 24))
+        if cutlass.const_expr(self.tsg_mode == "ts"):
+            cute.arch.mbarrier_wait(bar_tsg + 1, 0)
+            _tcgen05_fence(before=False)
+        full_phase = cutlass.Int32(0)
+        for k_tile in cutlass.range(k_tile_count, unroll=1):
+            stage = k_tile % self.num_ab_stage
+            cute.arch.mbarrier_wait(bar_full + stage, full_phase)
+            cute.arch.mbarrier_wait(bar_a + stage, full_phase)
+            _tcgen05_fence(before=False)
+            if cutlass.const_expr(self.tsg_mode != "ko"):
+                with cute.arch.elect_one():
+                    for kb in cutlass.range_constexpr(self.cta_k // 16):
+                        bd = b_hi | Int64(b_lo + stage * Int32(128) + Int32((kb // 4) * 64 + (kb % 4) * 2))
+                        acc = Int32(1) if kb > 0 else cutlass.select_(k_tile != 0, Int32(1), Int32(0))
+                        ad = a_hi | Int64(a_lo + stage * Int32(1024) + Int32((kb // 4) * 512 + (kb % 4) * 2))
+                        if cutlass.const_expr(self.tsg_mode == "ts"):
+                            sl = k_tile * Int32(self.cta_k // 16) + Int32(kb)
+                            if sl >= Int32(self.tsg_lo) and sl < Int32(self.tsg_lo + self.tsg):
+                                _tsg_mma(tb, tb + Int32(_TSG_A_COL) + (sl - Int32(self.tsg_lo)) * Int32(8), bd,
+                                         idesc, acc, True)
+                            else:
+                                _tsg_mma(tb, ad, bd, idesc, acc, False)
+                        else:
+                            _tsg_mma(tb, ad, bd, idesc, acc, False)
+            with cute.arch.elect_one():
+                tcgen05.commit(bar_empty + stage, None, self.cta_group)
+            if stage == self.num_ab_stage - 1:
+                full_phase = full_phase ^ 1
+
+        with cute.arch.elect_one():
+            tcgen05.commit(bar_mma_epilog, None, self.cta_group)
+        cute.arch.mbarrier_wait(bar_tmem_alloc, 0)
+        cute.arch.mbarrier_arrive(bar_tmem_alloc)
+        cute.arch.mbarrier_wait(bar_tmem_alloc, 1)
+        _tcgen05_fence(before=False)
+        cute.arch.dealloc_tmem(tmem_ptr, num_tmem_cols, is_two_cta=False)
 
     @cute.experimental.jit
     def dma_warp(
@@ -1006,6 +1181,24 @@ def _to_cute_swap(a, b, out, bias):
     )
 
 
+def tsg_plan(tactic: SplitKTactic, n: int, k: int, dtype, leading_dims) -> tuple[int, int, str]:
+    """HCX2 TSG, read per call (q38_ab keys; part of the compile-cache key): SGLANG_HCX2_TSG = 1 (A slices to TMEM
+    before the grid wait), ss (hand-built all-SS control) or ko (no MMAs, timing bound); SGLANG_HCX2_TSG_N slices
+    (default 31), SGLANG_HCX2_TSG_POS last (default: the last resident ones) or first, SGLANG_HCX2_TSG_NK optional
+    "n,k;n,k" public-shape filter. Only M64 N8 bf16 tiles with both operands K-major qualify."""
+    mode = {"1": "ts", "ss": "ss", "ko": "ko"}.get(os.environ.get("SGLANG_HCX2_TSG", "0"), "")
+    nk = os.environ.get("SGLANG_HCX2_TSG_NK", "")
+    if (not mode or tactic.mma_m != 64 or tactic.mma_n != 8 or dtype != _torch.bfloat16
+            or tuple(leading_dims[:2]) != (2, 1) or (nk and f"{n},{k}" not in nk.split(";"))):
+        return 0, 0, ""
+    if mode != "ts":
+        return 0, 0, mode
+    resident = min(tactic.ab_stages, k // _CTA_K // tactic.split_k) * (_CTA_K // 16)
+    cnt = min(int(os.environ.get("SGLANG_HCX2_TSG_N", str(_TSG_MAX))), _TSG_MAX, resident)
+    lo = 0 if os.environ.get("SGLANG_HCX2_TSG_POS", "last") == "first" else resident - cnt
+    return cnt, lo, mode
+
+
 def splitk_early_trigger() -> bool:
     # SKEW1 SGLANG_Q38_SPLITK_EARLY_TRIGGER, read per call (q38_ab key); part of the compile-cache key.
     return os.environ.get("SGLANG_Q38_SPLITK_EARLY_TRIGGER", "0") == "1"
@@ -1020,6 +1213,7 @@ def _get_compiled_splitk_kernel(
     has_bias: bool,
     leading_dims: tuple[int, int, int],
     early_trigger: bool = False,
+    tsg: tuple[int, int, str] = (0, 0, ""),
 ):
     if dtype not in _SUPPORTED_TORCH_DTYPES:
         raise ValueError(
@@ -1031,7 +1225,8 @@ def _get_compiled_splitk_kernel(
         return cute_ext.compile(
             _bmm_bias if has_bias else _bmm_no_bias,
             SplitKDenseGemmKernel(
-                tactic=tactic, use_pdl=use_pdl, has_bias=has_bias, early_trigger=early_trigger
+                tactic=tactic, use_pdl=use_pdl, has_bias=has_bias, early_trigger=early_trigger,
+                tsg=tsg[0], tsg_lo=tsg[1], tsg_mode=tsg[2],
             ),
             *(compile_tensors if has_bias else compile_tensors[:3]),
             _cuda.CUstream(_torch.cuda.current_stream().cuda_stream),
@@ -1088,10 +1283,12 @@ def run_splitk_dense(
     tactic: SplitKTactic,
 ):
     """Run ``A[M,K] @ B[K,N]`` with the ``mm_bf16`` layouts."""
-    validate_tactic(tactic, *_validate_runtime_tensors(a, b, bias, out))
+    m, n, k = _validate_runtime_tensors(a, b, bias, out)
+    validate_tactic(tactic, m, n, k)
     has_bias = bias is not None
     with _torch.cuda.device(a.device):
         tensors = _to_cute_swap(a, b, out, bias)
+        tsg = tsg_plan(tactic, n, k, a.dtype, tensors[4])
         compiled = _get_compiled_splitk_kernel(
             device_index=a.get_device(),
             dtype=a.dtype,
@@ -1100,6 +1297,7 @@ def run_splitk_dense(
             has_bias=has_bias,
             leading_dims=tensors[4],
             early_trigger=splitk_early_trigger(),
+            **({"tsg": tsg} if tsg[2] else {}),
         )
         compiled(
             *(tensors[:4] if has_bias else tensors[:3]),

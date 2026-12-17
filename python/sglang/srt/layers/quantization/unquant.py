@@ -494,6 +494,7 @@ def _tep_pub_peers(x_2d, weight, bias, out, tactic, key):
     if bias is not None or key[1] != 2560 or key[0] > 16 or mode not in ("1", "2"):
         return None
     rkey = key + (mode, tactic, os.environ.get("SGLANG_PDLR1_TAW", "0"))  # PDLR1: TAW compiles its own variant
+    rkey += tuple(os.environ.get(f"SGLANG_HCX2_TSG{x}", "") for x in ("", "_N", "_POS", "_NK"))  # HCX2 TSG too
     if not torch.cuda.is_current_stream_capturing():
         if rkey not in _TEP_PUB_READY:
             from sglang.kernels.ops.gemm.dense_bf16_gemm_sm100_splitk_pub import compile_pub
