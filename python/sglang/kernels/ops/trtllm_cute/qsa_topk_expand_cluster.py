@@ -18,6 +18,8 @@ from __future__ import annotations
 import cutlass
 import cutlass.cute as cute
 import torch
+
+from sglang.srt.q38 import kaud1_stamp as _ka1
 from cutlass import const_expr
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.runtime import from_dlpack
@@ -128,6 +130,7 @@ class _TopkExpandClusterKernel:
     ):
         #: Row class split: 0 = every row; 1 = only rows with n <= lim; 2 = only rows with n > lim (others return at once).
         self.cls, self.lim = int(cls), int(lim)
+        self.ka = None  # KAUD1 stamp site, set by launch()
         self.width, self.key_stride, self.k, self.cr, self.token_topk, self.pdl = (
             width,
             key_stride,
@@ -356,6 +359,9 @@ class _TopkExpandClusterKernel:
         rank = cute.arch.block_idx_in_cluster()
         C: cutlass.Constexpr = self.C
         G: cutlass.Constexpr = self.groups
+        if const_expr(self.ka is not None):
+            self._ka_t0 = _ka1.gt()
+            self._ka_s = _ka1.take(self.ka, bidx, 0, tidx)
         smem = cutlass.utils.SmemAllocator()
         local = smem.allocate_tensor(
             cutlass.Int32, cute.make_layout((_HIST,), stride=(1,)), byte_alignment=128
@@ -411,6 +417,8 @@ class _TopkExpandClusterKernel:
                 self._select_row(args, bufs, tidx, warp, lane, rank, row, False)
             if role == 1:
                 self._select_row(args, bufs, tidx, warp, lane, rank, row, True)
+        if const_expr(self.ka is not None):
+            _ka1.put(self.ka, bidx, self._ka_s, {0: self._ka_t0, 1: _ka1.gth(), 3: _ka1.gt(), 4: _ka1.smid()}, tidx)
 
     @cute.jit
     def _row_map(self, mEnd, scratch, tidx, bidx, rank):
@@ -513,6 +521,8 @@ class _TopkExpandClusterKernel:
             cute.arch.cluster_arrive()
         if const_expr(self.pdl):
             cute.arch.griddepcontrol_wait()
+            if const_expr(self.ka is not None):
+                _ka1.put(self.ka, cute.arch.block_idx()[0], self._ka_s, {2: _ka1.gt()}, tidx)
             cute.arch.griddepcontrol_launch_dependents()
 
         # 1. This CTA's slice of the window: groups [g_lo, g_hi) of `KPT` consecutive keys,
@@ -805,6 +815,8 @@ def launch(
             cls=int(cls),
             lim=int(lim),
         )
+        if _ka1.ON:
+            kernel.ka = _ka1.site(f"topk_c{cluster}_cls{int(cls)}_w{width}", _ka1.CTAS)
         fn = _COMPILED[key] = cute.compile(
             kernel,
             from_dlpack(keys, assumed_align=16).mark_layout_dynamic(leading_dim=1),

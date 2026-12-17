@@ -277,6 +277,10 @@ def _compile_mma(tokens, eps_e, eps_h, use_pdl):
     import cutlass.cute as cute
 
     kernel = _kernel_type_mma()(tokens, eps_e, eps_h, use_pdl)
+    from sglang.srt.q38 import kaud1_stamp as _ka1
+
+    if _ka1.ON and use_pdl:  # KAUD1 stamps: one site per token count
+        kernel.ka = _ka1.site(f"mtpin_t{tokens}", H // 16)
     bf = cutlass.BFloat16
 
     def row(shape):
@@ -307,6 +311,7 @@ def _kernel_type_mma():
     identically for A and B: logical (k-step s, 2c + i) / (s, 2c + 8 + i) -> physical 8c + 4s + i / 8c + 4s + 2 + i.
     B = normalized input rows from shared memory (column g = row g; e: token t; h: token t, branch r -> 4t + r).
     Partials reduce over the 16 warps in fixed order through shared memory."""
+    from sglang.srt.q38 import kaud1_stamp as _ka1
     import cutlass
     import cutlass.cute as cute
     from cutlass import BFloat16, Float32, Uint32
@@ -333,6 +338,7 @@ def _kernel_type_mma():
             self.eps_e = eps_e
             self.eps_h = eps_h
             self.use_pdl = use_pdl
+            self.ka = None  # KAUD1 stamp site, set by _compile_mma
 
         @cute.jit
         def __call__(self, mE, mHd, mWne, mWnh, mWe, mWh, mOut, stream):
@@ -354,6 +360,10 @@ def _kernel_type_mma():
             g = lane // 4
             c = lane % 4
             n0 = bidx * 16
+            if cutlass.const_expr(self.ka is not None):
+                ka_t0 = _ka1.gt()
+                ka_tw = ka_t0
+                ka_s = _ka1.take(self.ka, bidx, 0, tidx)
             atom = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), BFloat16, num_bits_per_copy=128)
             thr_cp = cute.make_tiled_copy(
                 atom, cute.make_layout(((_SLICES, 1), (_VEC, 1)), stride=((_VEC, 1), (1, H))), (1, H)
@@ -393,6 +403,8 @@ def _kernel_type_mma():
 
             if cutlass.const_expr(self.use_pdl):
                 cute.arch.griddepcontrol_wait()
+                if cutlass.const_expr(self.ka is not None):
+                    ka_tw = _ka1.gt()
 
             # 2. raw K slices to shared memory + row sums of squares (threads < 320), as the warp impl
             if tidx < _SLICES:
@@ -509,5 +521,7 @@ def _kernel_type_mma():
                 p[0] = p[0] + p[1]
                 pb.store(p.load().to(BFloat16))
                 mOut[ot, orr * H + n0 + on] = pb[0]
+            if cutlass.const_expr(self.ka is not None):
+                _ka1.put(self.ka, bidx, ka_s, {0: ka_t0, 1: _ka1.gth(), 2: ka_tw, 3: _ka1.gt(), 4: _ka1.smid()}, tidx)
 
     return FusedMtpInputMma

@@ -95,6 +95,7 @@ from sglang.srt.model_executor.runner.flashinfer_autotune import (
 from sglang.srt.model_executor.runner.metadata_glue_graph import MetadataGlueGraph
 from sglang.srt.model_executor.runner.shape_key import ShapeKey
 from sglang.srt.model_executor.runner_backend import ab_variants, q38_ab
+from sglang.srt.q38 import kaud1_stamp as _kaud1_stamp
 from sglang.srt.model_executor.runner_backend.breakable_cuda_graph_backend import (
     BreakableCudaGraphBackend,
 )
@@ -1296,6 +1297,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             self._capture()
 
     def _capture(self) -> None:
+        if _kaud1_stamp.ON:
+            _kaud1_stamp.alloc()
         # Warm up + autotune kernels once before capture (run-once across the
         # decode + prefill runners; see BaseRunner.warmup).
         self.warmup()
@@ -1682,6 +1685,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             )
             if q38_ab.ACTIVE and self.capture_forward_mode.is_target_verify():
                 q38_ab.tick(bs)
+            if _kaud1_stamp.ON and self.capture_forward_mode.is_target_verify():
+                _kaud1_stamp.tick()
 
         attention_variant = self._resolve_attention_variant(forward_batch, bs)
         glue_key = self._glue_key(

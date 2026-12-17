@@ -27,6 +27,7 @@ from cutlass import Int32
 from cutlass._mlir.dialects import llvm
 from cutlass.cute import experimental as cute_ext
 from cutlass.cute.nvgpu import tcgen05
+from sglang.srt.q38 import kaud1_stamp as _ka1
 from cutlass.cute.runtime import from_dlpack
 from cutlass.cutlass_dsl import T, dsl_user_op
 
@@ -382,9 +383,11 @@ class SplitKDenseGemmKernel:
         use_pdl: bool,
         has_bias: bool,
         early_trigger: bool = False,
+        ka=None,
     ) -> None:
         self.acc_dtype = cutlass.Float32
         self.early_trigger = early_trigger
+        self.ka = ka  # KAUD1 stamp site (id, ring, ctr) or None
         self.cta_m = tactic.mma_m
         self.cta_n = tactic.mma_n
         self.cta_k = _CTA_K
@@ -464,6 +467,8 @@ class SplitKDenseGemmKernel:
         n_idx = block_idx[1] // self.split_k
         l_idx = block_idx[2]
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+        if cutlass.const_expr(self.ka is not None):
+            ka_t0 = _ka1.gt()
 
         sA = cute_ext.allocate(
             ab_dtype,
@@ -620,6 +625,19 @@ class SplitKDenseGemmKernel:
                 bar_reduce,
                 split_rank,
             )
+        if cutlass.const_expr(self.ka is not None):
+            if warp_idx == 3:
+                self._ka_entry(ka_t0)
+
+    def _ka_cta(self):
+        """KAUD1 stamps: each role takes its own ring slot in its own warp (atomic issued early, stored late): role 0
+        warp 3 (idle; entry time read at kernel start), role 1 B producer (after the PDL wait), role 2 epilogue end."""
+        return cute.arch.block_idx()[0] + cute.arch.block_idx()[1] * cute.arch.grid_dim()[0]
+
+    def _ka_entry(self, t0):
+        tid = cute.arch.thread_idx()[0] - Int32(96)
+        s0 = _ka1.take(self.ka, self._ka_cta(), 0, tid)
+        _ka1.put(self.ka, self._ka_cta(), s0, {0: t0, 1: _ka1.gth(), 4: _ka1.smid()}, tid)
 
     @cute.experimental.jit
     def dma_warp(
@@ -635,8 +653,14 @@ class SplitKDenseGemmKernel:
         is_a: cutlass.Constexpr,
     ):
         stages = self.num_ab_stage
+        ka_on = self.ka is not None and not is_a and self.use_pdl
+        if cutlass.const_expr(ka_on):
+            ka_lane = cute.arch.thread_idx()[0] - Int32(32)
+            ka_s = _ka1.take(self.ka, self._ka_cta(), 1, ka_lane)
         if cutlass.const_expr(not is_a and self.use_pdl):
             cute.arch.griddepcontrol_wait()
+        if cutlass.const_expr(ka_on):
+            ka_tw = _ka1.gt()
         # SKEW1: release dependents before the weight loop, which blocks on bar_empty once k tiles exceed the stages
         # (i.e. on the activations). Scheduling only: dependents still griddepcontrol.wait for this grid's completion.
         if cutlass.const_expr(is_a and self.use_pdl and self.early_trigger):
@@ -669,6 +693,8 @@ class SplitKDenseGemmKernel:
             cute.arch.griddepcontrol_launch_dependents()
         if cutlass.const_expr(not is_a and self.has_bias):
             cute.arch.mbarrier_arrive(bar_tma_epilog)
+        if cutlass.const_expr(ka_on):
+            _ka1.put(self.ka, self._ka_cta(), ka_s, {2: ka_tw}, ka_lane)
         self._drain_producer(bar_empty, empty_phase, k_tile_count)
 
     @cute.experimental.jit
@@ -758,6 +784,8 @@ class SplitKDenseGemmKernel:
         bar_reduce,
         split_rank: cutlass.Int32,
     ):
+        if cutlass.const_expr(self.ka is not None):
+            ka_s = _ka1.take(self.ka, self._ka_cta(), 2, epi_tid)
         # Wait until MMA publishes the TMEM base pointer.
         cute.arch.mbarrier_arrive(bar_tmem_alloc)
         cute.arch.mbarrier_wait(bar_tmem_alloc, 0)
@@ -879,6 +907,8 @@ class SplitKDenseGemmKernel:
             rD.store(rAcc.load().to(c_dtype))
             # Preserve TMEM coordinates; the copy predicates output tails.
             cute_ext.partition_and_copy(thr_t2r, rD, gD_epi[None, None, 0, 0])
+        if cutlass.const_expr(self.ka is not None):
+            _ka1.put(self.ka, self._ka_cta(), ka_s, {3: _ka1.gt()}, epi_tid)
 
         # The reduction mbarrier covers remote stores; no cluster barrier needed.
 
@@ -1016,6 +1046,8 @@ def _get_compiled_splitk_kernel(
     has_bias: bool,
     leading_dims: tuple[int, int, int],
     early_trigger: bool = False,
+    ka_name: str = "",
+    ka_ctas: int = 0,
 ):
     if dtype not in _SUPPORTED_TORCH_DTYPES:
         raise ValueError(
@@ -1027,7 +1059,8 @@ def _get_compiled_splitk_kernel(
         return cute_ext.compile(
             _bmm_bias if has_bias else _bmm_no_bias,
             SplitKDenseGemmKernel(
-                tactic=tactic, use_pdl=use_pdl, has_bias=has_bias, early_trigger=early_trigger
+                tactic=tactic, use_pdl=use_pdl, has_bias=has_bias, early_trigger=early_trigger,
+                ka=_ka1.site(ka_name, ka_ctas) if ka_name else None,
             ),
             *(compile_tensors if has_bias else compile_tensors[:3]),
             _cuda.CUstream(_torch.cuda.current_stream().cuda_stream),
@@ -1075,6 +1108,16 @@ def _validate_runtime_tensors(a, b, bias, out) -> tuple[int, int, int]:
     return m, n, k
 
 
+def _ka_args(a, b, tactic) -> dict:
+    """KAUD1 (SGLANG_KAUD1_STAMP): a stamped instance per (n, k, tactic) at rows 4 only."""
+    if not _ka1.ON or a.shape[0] != 4:
+        return {}
+    n, k = b.shape[1], a.shape[1]
+    t = tactic
+    return {"ka_name": f"sk_{n}x{k}_{t.mma_m},{t.mma_n},{t.split_k},{t.ab_stages}",
+            "ka_ctas": -(-n // t.mma_m) * t.split_k}
+
+
 def run_splitk_dense(
     a,
     b,
@@ -1096,6 +1139,7 @@ def run_splitk_dense(
             has_bias=has_bias,
             leading_dims=tensors[4],
             early_trigger=splitk_early_trigger(),
+            **_ka_args(a, b, tactic),
         )
         compiled(
             *(tensors[:4] if has_bias else tensors[:3]),

@@ -28,6 +28,8 @@ import cuda.bindings.driver as cuda_drv
 import cutlass
 import cutlass.cute as cute
 import torch
+
+from sglang.srt.q38 import kaud1_stamp as _ka1
 from cutlass import const_expr
 from cutlass._mlir.dialects import llvm
 from cutlass.cute import experimental as cute_ext
@@ -268,6 +270,7 @@ class _SplitKKernel:
         # is prefetched to L2 (row ids and lengths are batch metadata, not the grid ahead's output; a stale value
         # only wastes the hint), so the token -> slot lookups after the wait hit L2.
         self.map_pf = map_pf
+        self.ka = None  # KAUD1 stamp site, set by _compiled_splitk
         assert self.smem_bytes() <= _SMEM_TWO_PER_SM, "two CTAs an SM"
 
     def smem_bytes(self) -> int:
@@ -462,6 +465,10 @@ class _SplitKKernel:
         split = bidx % splits
         t0 = split * tps
         n_t = cutlass.min(tps, n_tiles - t0)
+        if const_expr(self.ka is not None):
+            ka_t0 = _ka1.gt()
+            ka_tw = ka_t0
+            ka_s = _ka1.take(self.ka, bidx, 0, tidx)
 
         smem = cutlass.utils.SmemAllocator()
         sK = smem.allocate_tensor(
@@ -498,6 +505,8 @@ class _SplitKKernel:
         if const_expr(self.pdl and self.q_post):
             cute.arch.griddepcontrol_launch_dependents()
             cute.arch.griddepcontrol_wait()
+            if const_expr(self.ka is not None):
+                ka_tw = _ka1.gt()
         # 1. Before the wait: the KV head's query heads (complete before the grid ahead of
         # this one released it) into shared memory, then the release.
         cpr: cutlass.Constexpr = dim // 8  # 16-byte pieces a row: one a lane
@@ -521,6 +530,8 @@ class _SplitKKernel:
             # that the grid ahead of this one writes.
             cute.arch.griddepcontrol_launch_dependents()
             cute.arch.griddepcontrol_wait()
+            if const_expr(self.ka is not None):
+                ka_tw = _ka1.gt()
 
         # 2. The split's tokens, resolved once from the row's block indices (block -> `ratio`
         # positions, then the uncompressed tail up to the row's query position) through
@@ -696,6 +707,8 @@ class _SplitKKernel:
             if fden > 0.0:
                 lse = fmx + cute.math.log2(fden)
             mLse[split, row, kvh * group + tidx] = lse
+        if const_expr(self.ka is not None):
+            _ka1.put(self.ka, bidx, ka_s, {0: ka_t0, 1: _ka1.gth(), 2: ka_tw, 3: _ka1.gt(), 4: _ka1.smid()}, tidx)
 
 
 
@@ -706,6 +719,7 @@ class _MergeKernel:
         self.chunks = dim // CHUNK
         self.warps = min(8, splits)
         self.spw = -(-splits // self.warps)  # splits a warp, rounded up
+        self.ka = None  # KAUD1 stamp site, set by _compiled_merge
 
     @cute.jit
     def __call__(self, mPart, mLse, mGate, mOut, stream: cuda_drv.CUstream):
@@ -730,6 +744,10 @@ class _MergeKernel:
         row = bidx // per_row
         head = (bidx % per_row) // self.chunks
         c0 = (bidx % self.chunks) * CHUNK
+        if const_expr(self.ka is not None):
+            ka_t0 = _ka1.gt()
+            ka_tw = ka_t0
+            ka_s = _ka1.take(self.ka, bidx, 0, tidx)
         red = cutlass.utils.SmemAllocator().allocate_tensor(
             cutlass.Float32,
             cute.make_layout((self.warps, CHUNK), stride=(CHUNK, 1)),
@@ -744,6 +762,8 @@ class _MergeKernel:
             # The output projection after this reads only its weight before its own wait.
             cute.arch.griddepcontrol_launch_dependents()
             cute.arch.griddepcontrol_wait()
+            if const_expr(self.ka is not None):
+                ka_tw = _ka1.gt()
 
         # 1. The split weights, in every warp: exp2(lse - max), and their sum.
         neg_inf = cutlass.Float32(-math.inf)
@@ -795,6 +815,8 @@ class _MergeKernel:
                 att = merged.to(cutlass.BFloat16).to(cutlass.Float32)
                 merged = att * (1.0 / (1.0 + cute.math.exp(-g)))
             mOut[row, head, c0 + tidx] = merged.to(mOut.element_type)
+        if const_expr(self.ka is not None):
+            _ka1.put(self.ka, bidx, ka_s, {0: ka_t0, 1: _ka1.gth(), 2: ka_tw, 3: _ka1.gt(), 4: _ka1.smid()}, tidx)
 
 
 
@@ -837,6 +859,9 @@ def _compiled_splitk(rows, q_shape, q_stride, group, width, n_splits, tps, scale
                          ratio=ratio, map_width=map_shape[1], num_slots=num_slots,
                          k_strides=k_strides, v_strides=v_strides, pdl=pdl,
                          tail=0 if lookup is None else lookup[0], tok_in=tok_in, q_post=q_post, map_pf=map_pf)
+    if _ka1.ON and rows == 4 and pdl:
+        kern.ka = _ka1.site(f"poolsk_r{rows}_s{n_splits}_{'lk' if lookup else 'bi'}",
+                            rows * (q_shape[1] // group) * n_splits)
     dev = "cuda"
     heads = q_shape[1]
     q = torch.empty_strided(q_shape, q_stride, dtype=torch.bfloat16, device=dev)
@@ -865,6 +890,8 @@ def _compiled_splitk(rows, q_shape, q_stride, group, width, n_splits, tps, scale
 @functools.lru_cache(maxsize=None)
 def _compiled_merge(rows, heads, dim, n_splits, gate_stride, dtype, pdl):
     kern = _MergeKernel(heads=heads, dim=dim, splits=n_splits, gated=gate_stride is not None, pdl=pdl)
+    if _ka1.ON and rows == 4 and pdl:
+        kern.ka = _ka1.site(f"merge_r{rows}_s{n_splits}", rows * heads * (dim // CHUNK))
     dev = "cuda"
     part = torch.empty(n_splits, rows, heads, dim, dtype=torch.float32, device=dev)
     lse = torch.empty(n_splits, rows, heads, dtype=torch.float32, device=dev)

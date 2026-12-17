@@ -147,6 +147,8 @@ class SplitKDenseGemmPubKernel(SplitKDenseGemmKernel):
         n_idx = block_idx[1] // self.split_k
         l_idx = block_idx[2]
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+        if cutlass.const_expr(self.ka is not None):
+            ka_t0 = _base._ka1.gt()
 
         sA = cute_ext.allocate(
             ab_dtype,
@@ -313,6 +315,9 @@ class SplitKDenseGemmPubKernel(SplitKDenseGemmKernel):
                 mL1.iterator.toint(),
                 mL2.iterator.toint(),
             )
+        if cutlass.const_expr(self.ka is not None):
+            if warp_idx == 3:
+                self._ka_entry(ka_t0)
 
     @cute.experimental.jit
     def epilog_warp_pub(
@@ -341,6 +346,8 @@ class SplitKDenseGemmPubKernel(SplitKDenseGemmKernel):
         own1: cutlass.Int64,
         own2: cutlass.Int64,
     ):
+        if cutlass.const_expr(self.ka is not None):
+            ka_s = _base._ka1.take(self.ka, self._ka_cta(), 2, epi_tid)
         # Wait until MMA publishes the TMEM base pointer.
         cute.arch.mbarrier_arrive(bar_tmem_alloc)
         cute.arch.mbarrier_wait(bar_tmem_alloc, 0)
@@ -483,6 +490,8 @@ class SplitKDenseGemmPubKernel(SplitKDenseGemmKernel):
                     col = bidx * Int32(self.cta_m) + (epi_tid % Int32(vecs_row)) * Int32(8)
                     if row < rows:
                         self.fused_reduce(row, col, out_base, (own0, own1, own2))
+        if cutlass.const_expr(self.ka is not None):
+            _base._ka1.put(self.ka, self._ka_cta(), ka_s, {3: _base._ka1.gt()}, epi_tid)
 
         # The reduction mbarrier covers remote stores; no cluster barrier needed.
 
@@ -533,6 +542,8 @@ def _get_compiled_pub(
     early_trigger: bool = False,
     fuse: bool = False,
     rank: int = 0,
+    ka_name: str = "",
+    ka_ctas: int = 0,
 ):
     import torch
 
@@ -542,7 +553,8 @@ def _get_compiled_pub(
         return cute_ext.compile(
             _bmm_no_bias_pub,
             SplitKDenseGemmPubKernel(
-                tactic=tactic, use_pdl=use_pdl, has_bias=False, early_trigger=early_trigger, fuse=fuse, rank=rank
+                tactic=tactic, use_pdl=use_pdl, has_bias=False, early_trigger=early_trigger, fuse=fuse, rank=rank,
+                ka=_base._ka1.site(ka_name, ka_ctas) if ka_name else None,
             ),
             a,
             b,
@@ -550,6 +562,12 @@ def _get_compiled_pub(
             *ps,
             _cuda.CUstream(torch.cuda.current_stream().cuda_stream),
         )
+
+
+def _ka_pub(a, b, tactic) -> dict:
+    """KAUD1: the publish GEMM's own stamped instance per (n, k, tactic) at rows 4."""
+    d = _base._ka_args(a, b, tactic)
+    return {"ka_name": "pub_" + d["ka_name"], "ka_ctas": d["ka_ctas"]} if d else {}
 
 
 def _swap_c(t):
@@ -560,7 +578,8 @@ def compile_pub(a, b, out, pdl: bool, tactic: SplitKTactic, fuse: bool = False, 
     """Compile (outside graph capture) the publish (or, with `fuse`, the AR1 F) variant for run_splitk_dense_pub."""
     tensors = _base._to_cute_swap(a, b, out, None)
     return _get_compiled_pub(
-        a.get_device(), a.dtype, tactic, pdl, tensors[4], _base.splitk_early_trigger(), bool(fuse), int(rank)
+        a.get_device(), a.dtype, tactic, pdl, tensors[4], _base.splitk_early_trigger(), bool(fuse), int(rank),
+        **_ka_pub(a, b, tactic)
     )
 
 
@@ -581,7 +600,7 @@ def run_splitk_dense_pub(a, b, out, pdl: bool, tactic: SplitKTactic, peers, own=
         tensors = _base._to_cute_swap(a, b, out, None)
         compiled = _get_compiled_pub(
             a.get_device(), a.dtype, tactic, pdl, tensors[4], _base.splitk_early_trigger(), own is not None,
-            int(rank) if own is not None else 0,
+            int(rank) if own is not None else 0, **_ka_pub(a, b, tactic)
         )
         pts = [_base._from_dlpack_dynamic(_swap_c(p), tensors[4][2]) for p in (views if own is not None else
                                                                                  views + views)]
