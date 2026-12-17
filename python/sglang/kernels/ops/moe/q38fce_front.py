@@ -159,7 +159,7 @@ class FceFront(fe.FceTep):
         L = self.L
         if self.bal:
             L.bar2 = d3._round_up(L.smem, 8)
-            L.jm = L.bar2 + NBAL * 8
+            L.jm = d3._round_up(L.bar2 + NBAL * 8, 16)     # st.shared.v4 target
             L.smem = d3._round_up(L.jm + self.nbw * 4, 16)
             assert L.smem <= 232448, L.smem
         assert self.L.a2 - self.L.a1 == 4 * fe.A1_STAGE + 4 * SFA_STAGE and self.L.b2 - self.L.a1 == UNION
