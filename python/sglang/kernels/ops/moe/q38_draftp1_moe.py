@@ -26,7 +26,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 H, I, E, LE, TOPK, G1 = 2560, 640, 512, 128, 10, 8
-MAX_T = 4
+MAX_T = 6  # MTP extend at k3/k4/k5 = 4/5/6 rows; the kernels are row-generic (grids scale with T)
 K2_ROWS = 32  # FC2 output rows per K2 CTA
 FLT_MIN = 1.1754943508222875e-38
 
@@ -306,16 +306,19 @@ K2_SMEM = 2048
 
 
 class K1:
-    def __init__(self, tokens, fast, v2=False):
+    def __init__(self, tokens, fast, v2=False, v3=False):
         self.T = tokens
         self.fast = fast
         self.v2 = v2  # x quant by warps 1-5 beside warp 0's top-10 (v1: after it)
+        # v3: no PDL launch (no CTAs resident while the router GEMM runs) and K2 triggered at the end (no K2 CTAs
+        # spinning beside the side-stream shared expert, whose down GEMM needs whole SMs)
+        self.v3 = v3
 
     @cute.jit
     def __call__(self, pL: Int64, pX: Int64, pW: Int64, pS: Int64, pEid: Int64, pWt: Int64, pWb: Int64,
                  pIdx: Int64, pWs: Int64, pCnt: Int64, pIq: Int64, pIs: Int64, loff: Int32, stream: cuda.CUstream):
         self.kernel(pL, pX, pW, pS, pEid, pWt, pWb, pIdx, pWs, pCnt, pIq, pIs, loff).launch(
-            grid=[self.T * TOPK * 5 * G1, 1, 1], block=[256, 1, 1], smem=K1_SMEM, stream=stream, use_pdl=True)
+            grid=[self.T * TOPK * 5 * G1, 1, 1], block=[256, 1, 1], smem=K1_SMEM, stream=stream, use_pdl=not self.v3)
 
     @cute.kernel
     def kernel(self, pL: Int64, pX: Int64, pW: Int64, pS: Int64, pEid: Int64, pWt: Int64, pWb: Int64,
@@ -338,7 +341,8 @@ class K1:
         aq = smem.allocate_tensor(Int32, cute.make_layout(H // 4), 16)  # quantized x, 4 codes a word
         sa = smem.allocate_tensor(Float32, cute.make_layout(H // 128), 16)
         cute.arch.griddepcontrol_wait()
-        cute.arch.griddepcontrol_launch_dependents()
+        if cutlass.const_expr(not self.v3):
+            cute.arch.griddepcontrol_launch_dependents()
         if warp == 0:
             tops = top10(pL, t, lane)
             mine = Int32(0)
@@ -448,6 +452,8 @@ class K1:
                     if tid == 0:
                         stg_f32(pIs + Int64((slot * 5 + j) * 4), so)
                         stg_b32(pCnt + Int64(u * 4), Int32(0))
+        if cutlass.const_expr(self.v3):
+            cute.arch.griddepcontrol_launch_dependents()
 
 
 class K2:
@@ -561,7 +567,7 @@ class K2:
 
 
 class DraftP1Moe:
-    """Workspace + compiled kernels for one device; T <= 4 rows. The finalized call returns out [T, 2560] bf16; the
+    """Workspace + compiled kernels for one device; T <= 6 rows. The finalized call returns out [T, 2560] bf16; the
     deferred call returns (gemm2_out [T * 10, 2560] bf16, expert_weights [T, 10] bf16, idx [T * 10] int32)."""
 
     def __init__(self, device, fast=1):
@@ -580,8 +586,8 @@ class DraftP1Moe:
         self.g2 = z((MAX_T * TOPK, H), torch.bfloat16)
         self.fn = {}
 
-    def ready(self, tokens, deferred, v2=False):
-        return ("k1", tokens, v2) in self.fn and ("k2", tokens, bool(deferred), v2) in self.fn
+    def ready(self, tokens, deferred, ver=1):
+        return ("k1", tokens, ver) in self.fn and ("k2", tokens, bool(deferred), ver == 2) in self.fn
 
     def _compiled(self, key, make):
         if key not in self.fn:
@@ -591,19 +597,22 @@ class DraftP1Moe:
             self.fn[key] = cute.compile(kern, *([z] * n64 + [Int32(0)] * n32), st)
         return self.fn[key]
 
-    def kernels(self, T_, deferred, v2):
-        k1 = self._compiled(("k1", T_, v2), lambda: (K1(T_, self.fast, v2), 12, 1))
-        k2 = self._compiled(("k2", T_, deferred, v2), lambda: (K2(T_, deferred, v2, self.fast), 8, 1))
+    def kernels(self, T_, deferred, ver):
+        """ver 1: as built; 2: x quant beside the top-10, K2 routes and prefetches before its wait; 3: ver 1 with K1
+        launched without PDL and triggering K2 at its end."""
+        k1 = self._compiled(("k1", T_, ver), lambda: (K1(T_, self.fast, ver == 2, ver == 3), 12, 1))
+        k2 = self._compiled(("k2", T_, deferred, ver == 2), lambda: (K2(T_, deferred, ver == 2, self.fast), 8, 1))
         return k1, k2
 
-    def __call__(self, logits, x, w13, s13, w2, s2, local_offset, out=None, deferred=False, v2=False):
+    def __call__(self, logits, x, w13, s13, w2, s2, local_offset, out=None, deferred=False, ver=1):
         T_ = x.shape[0]
         deferred = bool(deferred)
         assert 1 <= T_ <= MAX_T and logits.dtype == torch.bfloat16 and x.dtype == torch.bfloat16
         assert logits.is_contiguous() and x.is_contiguous() and tuple(logits.shape) == (T_, E)
-        if not torch.cuda.is_current_stream_capturing():  # both variants, so a q38_ab arm can switch at capture
-            self.kernels(T_, deferred, not v2)
-        k1, k2 = self.kernels(T_, deferred, v2)
+        if not torch.cuda.is_current_stream_capturing():  # every version, so a q38_ab arm can switch at capture
+            for v in (1, 2, 3):
+                self.kernels(T_, deferred, v)
+        k1, k2 = self.kernels(T_, deferred, ver)
         st = cuda.CUstream(torch.cuda.current_stream(self.dev).cuda_stream)
         P = lambda t: Int64(t.data_ptr())  # noqa: E731
         lo = Int32(local_offset)
@@ -629,9 +638,9 @@ def runner(device, fast=1):
 
 
 def q38_preflight():
-    """bin/ovlpre.py hook: compile K1 / K2 at the served shapes (rows 1 and 4, finalized and deferred, v1 and v2)."""
+    """bin/ovlpre.py hook: compile K1 / K2 at the served shapes (rows 1 and 4-6, finalized and deferred, ver 1-3)."""
     r = runner(torch.cuda.current_device())
-    for t in (1, 4):
+    for t in (1, 4, 5, 6):
         for d in (False, True):
-            for v2 in (False, True):
-                r.kernels(t, d, v2)
+            for v in (1, 2, 3):
+                r.kernels(t, d, v)
