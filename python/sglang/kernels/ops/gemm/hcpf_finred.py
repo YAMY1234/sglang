@@ -59,12 +59,12 @@ struct FinRedParams {
   FinRedFold hc;
 };
 
-// SKEW2 probe (kStamp, finred_w only): one record of kFrRec u64 per call in ring[seq % n]. Header: [0] entry, [1] PDL
-// wait return (block (0, 0)), [2] rows | slot << 8, [3] seq, [4] clock64 at entry; [8, 28) the top-k ids (int32
-// [4][10]); per (row < 4, group g): 24 words at 28 + (row * 10 + g) * 24: [k] poll round in which lane 0 first saw
-// source k complete (k < 10 routed slot, 10 + w shared partial of rank w), [14 + w] warp w poll exit, [18] all sources
-// (after __syncthreads), [19] warp 0 poll start (thread 0), [20] the seq the block read, [21] block entry. Times are
-// %globaltimer.
+// SKEW2 probe (kStamp, finred_w only): one record of kFrRec u64 per call in ring[seq % n]. Header (block (0, 0),
+// written when its poll ends, then the counter +1): [0] entry, [2] rows | slot << 8, [3] seq, [4] clock64 at entry;
+// [8, 28) the top-k ids (int32 [4][10]); per (row < 4, group g): 24 words at 28 + (row * 10 + g) * 24: [10 + w] poll
+// round in which lane 0 of warp w first saw one of rank w's sources complete, [14 + w] warp w poll exit (= rank w's last
+// source + < 1 round), [18] all sources (after __syncthreads), [19] warp 0 poll start (thread 0), [20] the seq the
+// block read, [21] block entry. Times are %globaltimer. v4: no per-slot stamps (an 11-entry live array cost 1.1 us).
 struct FinRedStampP {
   uint64_t* ring;
   uint32_t* ctr;  // [0] call seq
@@ -370,11 +370,9 @@ __global__ __launch_bounds__(128) void hcpf_finred_w_kernel(const __grid_constan
   uint4 vs;
   const uint64_t t0 = fr_gtimer();
   uint32_t spins = 0;
-  uint32_t st_rdy[kTopK + 1];  // 1 + ns after t0 of the first round that saw the source (0: not yet); u32 = fewer regs
-#pragma unroll
-  for (uint32_t k = 0; k <= kTopK; ++k) st_rdy[k] = 0;
+  uint32_t st_first = 0;  // 1 + ns after t0 of the first round that saw one of this warp's sources (0: none yet)
   while (true) {
-    uint32_t bad = 0;
+    uint32_t bad = 0, st_got = 0;
     uint32_t st_tn = 0;
     if constexpr (kP) st_tn = static_cast<uint32_t>(fr_gtimer() - t0) + 1u;  // this round's loads issue now
 #pragma unroll
@@ -383,17 +381,27 @@ __global__ __launch_bounds__(128) void hcpf_finred_w_kernel(const __grid_constan
         v[k] = fr_ld_volatile(base + k * kSrcStride);
         const uint32_t m = fr_has_marker(v[k]);
         bad |= m;
-        if constexpr (kP) {
-          if (!m && st_rdy[k] == 0) st_rdy[k] = st_tn;
-        }
+        if constexpr (kP) st_got |= m ^ 1u;
       }
     }
     vs = fr_ld_volatile(base + (kTopK + w) * kSrcStride);
     {
       const uint32_t m = fr_has_marker(vs);
       bad |= m;
-      if constexpr (kP) {
-        if (!m && st_rdy[kTopK] == 0) st_rdy[kTopK] = st_tn;
+      if constexpr (kP) st_got |= m ^ 1u;
+    }
+    if constexpr (kP) {
+      if (st_first == 0 && st_got) st_first = st_tn;
+    }
+    if constexpr (kT) {
+      if (!bad && threadIdx.x == 0 && row == 0 && g == 0) {  // header + counter here, off the kernel tail
+        st_rec[0] = st_entry;
+        st_rec[2] = p.num_tokens | (p.slot << 8);
+        st_rec[3] = st_seq;
+        st_rec[4] = st_c0;
+        // the next call's records go to the next slot (fire-and-forget; a block of this call that reads the counter
+        // after this add tags its entry with the next seq, which the reader drops)
+        asm volatile("red.relaxed.gpu.global.add.u32 [%0], 1;" :: "l"(sp_.ctr) : "memory");
       }
     }
     if (!bad) break;
@@ -428,11 +436,7 @@ __global__ __launch_bounds__(128) void hcpf_finred_w_kernel(const __grid_constan
     const uint64_t tx = fr_gtimer();
     if (lane == 0 && row < 4) {
       uint64_t* b = st_rec + 28 + (row * 10 + g) * 24;
-#pragma unroll
-      for (uint32_t k = 0; k < kTopK; ++k) {
-        if ((mine >> k) & 1u) b[k] = t0 + st_rdy[k] - 1u;
-      }
-      b[kTopK + w] = t0 + st_rdy[kTopK] - 1u;
+      b[kTopK + w] = t0 + st_first - 1u;
       b[14 + w] = tx;
     }
   }
@@ -469,8 +473,6 @@ __global__ __launch_bounds__(128) void hcpf_finred_w_kernel(const __grid_constan
   const float sq = warp::reduce_sum(a2);
 
   if constexpr (kWait) PDLWaitPrimary<kUsePDL>();  // the FC engine's buffers may alias ours until it completes
-  uint64_t st_wait = 0;
-  if constexpr (kT) st_wait = fr_gtimer();
   if constexpr (kTrigLate) PDLTriggerSecondary<kUsePDL>();
   if (w == 0) red.store(p.out + static_cast<int64_t>(row) * kHiddenDim, hvec);
   comb.store(p.hc.combined + (static_cast<int64_t>(row) * kHc + w) * kHiddenDim, hvec);
@@ -482,18 +484,6 @@ __global__ __launch_bounds__(128) void hcpf_finred_w_kernel(const __grid_constan
     if ((mine >> k) & 1u) fr_st_volatile(const_cast<bf16_t*>(base + k * kSrcStride), mk);
   }
   fr_st_volatile(const_cast<bf16_t*>(base + (kTopK + w) * kSrcStride), mk);
-  if constexpr (kT) {
-    if (threadIdx.x == 0 && row == 0 && g == 0) {
-      st_rec[0] = st_entry;
-      st_rec[1] = st_wait;
-      st_rec[2] = p.num_tokens | (p.slot << 8);
-      st_rec[3] = st_seq;
-      st_rec[4] = st_c0;
-      // the next call's records go to the next slot (fire-and-forget; a block of this call that read the counter
-      // after this add would tag its entry with the next seq, which the reader drops)
-      asm volatile("red.relaxed.gpu.global.add.u32 [%0], 1;" :: "l"(sp_.ctr) : "memory");
-    }
-  }
 }
 
 template <uint32_t kNpin, bool kUsePDL, bool kWait, bool kTrigLate, uint32_t kStamp>
@@ -670,8 +660,16 @@ STAMP = None
 STAMP_REC = 992
 
 
+SK_CNT = 0  # stamp-eligible finred_w calls so far (capture time); SGLANG_SKEW2_EVERY=k stamps every k-th one
+
+
 def stamp_on() -> bool:
-    return STAMP is not None and os.environ.get("SGLANG_SKEW2_ON", "0") == "1"
+    global SK_CNT
+    if STAMP is None or os.environ.get("SGLANG_SKEW2_ON", "0") != "1":
+        return False
+    k = int(os.environ.get("SGLANG_SKEW2_EVERY", "1") or 1)
+    SK_CNT += 1
+    return (SK_CNT - 1) % k == 0
 
 
 def finred(ring, slot, tids, weights, gate, res, part, normw, wait=True, sleep_ns=0, probe4=False, trig_late=False,
