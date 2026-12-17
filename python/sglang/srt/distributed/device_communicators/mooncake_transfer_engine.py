@@ -308,6 +308,38 @@ class MooncakeTransferEngine(KVTransferEngine):
             )
         return ret
 
+    @property
+    def supports_scatter_write(self) -> bool:
+        # The classic engine since Mooncake 0.3.14.
+        return hasattr(self.engine, "submit_scatter_write")
+
+    def submit_scatter_write(
+        self,
+        session_id: str,
+        local_bases: List[int],
+        local_capacities: List[int],
+        remote_bases: List[int],
+        remote_capacities: List[int],
+        local_offsets: List[List[int]],
+        remote_offsets: List[List[int]],
+        lengths: List[List[int]],
+    ):
+        """Start writing, for each range i, the fragments local_bases[i] +
+        local_offsets[i] to remote_bases[i] + remote_offsets[i]; return the
+        ScatterTransferTicket. Drop a ticket only after drain() reported it
+        COMPLETED or FAILED_DRAINED: its destructor waits for the DMA with the
+        GIL held."""
+        return self.engine.submit_scatter_write(
+            session_id,
+            local_bases,
+            local_capacities,
+            remote_bases,
+            remote_capacities,
+            local_offsets,
+            remote_offsets,
+            lengths,
+        )
+
     def get_session_id(self):
         return self.session_id
 

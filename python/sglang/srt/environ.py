@@ -1060,6 +1060,9 @@ class Envs:
     ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE = EnvBool(False)
     ASCEND_NPU_PHY_ID = EnvInt(-1)
     SGLANG_MOONCAKE_SEND_AUX_TCP = EnvBool(False)
+    # Send PD KV with Mooncake's submit_scatter_write and settle a failed send
+    # by its ticket's drained state instead of a transfer timeout.
+    SGLANG_MOONCAKE_SEND_TICKET = EnvBool(False)
     # "te" (classic mooncake.engine) or "tent" (native `tent` module).
     SGLANG_MOONCAKE_TRANSFER_ENGINE = EnvStr("te")
     # JSON object deep-merged into the generated TENT config, e.g.
