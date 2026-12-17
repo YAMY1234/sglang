@@ -205,32 +205,6 @@ def _stream_k(items, num_ctas, share, item_overhead, piece_overhead, min_piece):
     return per_cta, loads, pieces, num_slots
 
 
-def _guided(items, num_ctas, item_overhead, min_piece, min_tail):
-    """Dynamic-fetch unit list from items longest first (see the module docstring)."""
-    rem = sum(it[3] + item_overhead for it in items)
-    units = []
-    pieces = {}
-    num_slots = 0
-    for idx, (b, m, hg, t_end, fm) in enumerate(items):
-        w = t_end + item_overhead
-        size = max(rem / num_ctas, min_tail)
-        k = 1
-        if rem <= num_ctas * w and t_end > size:
-            k = min(int(math.ceil(t_end / size)), fm // min_piece)
-        if k <= 1:
-            units.append((b, m, hg, 0, t_end, 0, 0))
-        else:
-            # k <= fm // min_piece and t_end - fm <= 3 keep every cut before fm, min_piece apart.
-            cuts = [0] + [int(round(j * t_end / k)) for j in range(1, k)] + [t_end]
-            slots = list(range(num_slots, num_slots + k))
-            num_slots += k
-            pieces[idx] = slots
-            for a, e, sl in zip(cuts[:-1], cuts[1:], slots):
-                units.append((b, m, hg, a, e, 1, sl))
-        rem -= w
-    return units, pieces, num_slots
-
-
 def plan_context_fmha(
     q_lens: Sequence[int],
     kv_lens: Sequence[int],
@@ -253,12 +227,14 @@ def plan_context_fmha(
     host wait when ``device`` is a CUDA device (the copy is ordered on the current stream, so a
     kernel launched after this call on that stream reads it), synchronously otherwise.
     """
+    if dynamic:
+        return _plan_dynamic(
+            q_lens, kv_lens, num_heads, num_ctas, item_overhead, min_piece, num_inst, tile_n, device
+        )
     items = _items(q_lens, kv_lens, num_heads, num_kv_heads, num_inst, tile_n)
     items.sort(key=lambda it: -it[3])
     total = sum(it[3] + item_overhead for it in items)
     ideal = total / max(num_ctas, 1)
-    if dynamic:
-        return _plan_dynamic(items, num_ctas, item_overhead, min_piece, ideal, num_inst, tile_n, device)
     per_cta, loads, pieces, num_slots = _lpt(items, num_ctas, item_overhead)
     if split and items:
         # A cut turns one whole item into two pieces; a stream-K split makes at most
@@ -341,43 +317,87 @@ def _upload(arrays, device):
     return [buf[st : st + n] for st, n in zip(starts, lengths)]
 
 
-def _plan_dynamic(items, num_ctas, item_overhead, min_piece, ideal, num_inst, tile_n, device):
+def _items_np(q_lens, kv_lens, num_heads, num_inst, tile_n):
+    """``_items`` sorted longest first as arrays over (request, 128-row block) rows; every row
+    stands for ``num_heads // num_inst`` items (head groups innermost), as the stable sort of
+    ``_items`` orders them."""
+    q = np.asarray(q_lens, dtype=np.int64).reshape(-1)
+    k = np.asarray(kv_lens, dtype=np.int64).reshape(-1)
+    ok = (q > 0) & (k > 0)
+    bs = np.nonzero(ok)[0]
+    nm = (q[ok] + M_TILE - 1) // M_TILE
+    b = np.repeat(bs, nm)
+    m = np.arange(b.size, dtype=np.int64) - np.repeat(np.cumsum(nm) - nm, nm)
+    off = (k - q)[b]
+    t_end = np.minimum((k[b] - 1) // tile_n, (off + m * M_TILE + M_TILE - 1) // tile_n) + 1
+    fm = np.minimum((off + m * M_TILE + 1) // tile_n, t_end)
+    order = np.argsort(-t_end, kind="stable")
+    return b[order], m[order], t_end[order], fm[order]
+
+
+def _plan_dynamic(q_lens, kv_lens, num_heads, num_ctas, item_overhead, min_piece, num_inst, tile_n, device):
+    """``_guided`` over the items longest first, vectorised (same units, slots and merges)."""
+    groups = num_heads // num_inst
+    rb, rm, rt, rf = _items_np(q_lens, kv_lens, num_heads, num_inst, tile_n)
+    ib, im, t_end, fm = (np.repeat(x, groups) for x in (rb, rm, rt, rf))
+    ihg = np.tile(np.arange(groups, dtype=np.int64), rb.size)
+    w = t_end + float(item_overhead)
+    total = float(w.sum())
+    ideal = total / max(num_ctas, 1)
+    rem = total - (np.cumsum(w) - w)  # remaining cost before each item (integer valued, exact)
     # The last units are at most ~1/256 of a CTA's share; the piece count (workspace slots) is
     # capped at max_slots(num_ctas, True) by doubling that floor.
     min_tail = max(64.0, ideal / 256.0)
     cap = max_slots(num_ctas, True)
     while True:
-        units, pieces, num_slots = _guided(items, num_ctas, item_overhead, min_piece, min_tail)
+        size = np.maximum(rem / num_ctas, min_tail)
+        cut = (rem <= num_ctas * w) & (t_end > size)
+        kk = np.where(cut, np.minimum(np.ceil(t_end / size).astype(np.int64), fm // min_piece), 1)
+        split = kk > 1
+        num_slots = int(kk[split].sum())
         if num_slots <= cap:
             break
         min_tail *= 2.0
-    num_units = len(units)
+    cnt = np.where(split, kk, 1)
+    num_units = int(cnt.sum())
+    it = np.repeat(np.arange(t_end.size), cnt)
+    j = np.arange(num_units, dtype=np.int64) - np.repeat(np.cumsum(cnt) - cnt, cnt)
+    ks, te, sp = kk[it], t_end[it], split[it]
+    a = np.where(sp, np.rint(j * te / np.where(sp, ks, 1)), 0).astype(np.int64)
+    e = np.where(sp & (j + 1 < ks), np.rint((j + 1) * te / np.where(sp, ks, 1)), te).astype(np.int64)
+    slot0 = np.cumsum(np.where(split, kk, 0)) - np.where(split, kk, 0)
     grid = max(min(num_ctas, num_units), 1)
-    merges = [(items[i][0], items[i][1], items[i][2], s) for i, s in pieces.items()]
-    max_pieces = max((len(s) for *_, s in merges), default=0)
     u = np.zeros((max(num_units, 1), UNIT_FIELDS), dtype=np.int32)
-    if units:
-        u[:num_units, :7] = np.asarray(units, dtype=np.int32)
-    mm = np.zeros((len(merges), 4), dtype=np.int32)
-    ms = np.full((len(merges), max_pieces), -1, dtype=np.int32)
-    for i, (b, m, hg, s) in enumerate(merges):
-        mm[i] = (b, m, hg, len(s))
-        ms[i, : len(s)] = s
+    if num_units:
+        u[:num_units, 0] = ib[it]
+        u[:num_units, 1] = im[it]
+        u[:num_units, 2] = ihg[it]
+        u[:num_units, 3] = a
+        u[:num_units, 4] = e
+        u[:num_units, 5] = sp
+        u[:num_units, 6] = np.where(sp, slot0[it] + j, 0)
+    sidx = np.nonzero(split)[0]
+    max_pieces = int(kk[sidx].max()) if sidx.size else 0
+    mm = np.zeros((sidx.size, 4), dtype=np.int32)
+    ms = np.full((sidx.size, max_pieces), -1, dtype=np.int32)
+    if sidx.size:
+        mm[:, 0], mm[:, 1], mm[:, 2], mm[:, 3] = ib[sidx], im[sidx], ihg[sidx], kk[sidx]
+        col = np.arange(max_pieces)
+        fill = col[None, :] < kk[sidx][:, None]
+        ms[fill] = (slot0[sidx][:, None] + col[None, :])[fill]
     v_units, v_cta, v_mm, v_ms, v_cnt = _upload(
         [u.reshape(-1), np.zeros(grid + 1, np.int32), mm.reshape(-1), ms.reshape(-1), np.zeros(1, np.int32)],
         device,
     )
-    cost = sum((e - a) + item_overhead for (_, _, _, a, e, mode, _) in units if mode == 0) + sum(
-        (e - a) + PIECE_OVERHEAD for (_, _, _, a, e, mode, _) in units if mode == 1
-    )
+    cost = float((e - a).sum()) + float(item_overhead) * int((~split).sum()) + PIECE_OVERHEAD * num_slots
     return FmkPlan(
         units=v_units.view(-1, UNIT_FIELDS),
         cta_off=v_cta,
         num_units=num_units,
         num_ctas=grid,
         num_slots=num_slots,
-        merge_meta=v_mm.view(len(merges), 4) if merges else None,
-        merge_slots=v_ms.view(len(merges), max_pieces) if merges else None,
+        merge_meta=v_mm.view(sidx.size, 4) if sidx.size else None,
+        merge_slots=v_ms.view(sidx.size, max_pieces) if sidx.size else None,
         max_pieces=max_pieces,
         num_inst=num_inst,
         tile_n=tile_n,
