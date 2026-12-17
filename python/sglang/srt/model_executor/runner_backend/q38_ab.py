@@ -282,6 +282,9 @@ KEYS = {
     "SGLANG_Q38_FCE_VPUB": [("sglang.srt.layers.moe.moe_runner.q38_fce", "_VP", lambda v: v == "1")],
     # DRAFTX1: the draft-extend prune cut before o_proj (1) / HCPF in the extend with no prune (2); read per call
     "SGLANG_DRAFTX1_PRUNE": [],
+    # MOEC14 pg / shd (q38_fce opts pg / shd; the runner key carries them, so each arm captures its own engine)
+    "SGLANG_Q38_FCE_PG": [("sglang.srt.layers.moe.moe_runner.q38_fce", "_PG", lambda v: v == "1")],
+    "SGLANG_Q38_FCE_SHD": [("sglang.srt.layers.moe.moe_runner.q38_fce", "_SHD", lambda v: v == "1")],
     # MOEC8 finalize F form: the LL engine publishes into the finalize rings, the folded finalize is reduce-only
     "SGLANG_Q38_FIN_F": [("sglang.srt.layers.moe.moe_runner.q38_fin_f", "_F", lambda v: v == "1")],
     "SGLANG_Q38_SHARED_GATE_EARLY": [("sglang.kernels.ops.moe.shared_expert_gate", "_EARLY", _b())],

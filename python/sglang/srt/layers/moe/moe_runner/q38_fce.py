@@ -41,6 +41,12 @@ TK_REPS = 8
 # TEP8H vectorized pub (SGLANG_Q38_FCE_VPUB=1, q38_ab key, read per call): with pub, the engine stores FC2 rows 8 B per
 # lane per ring and the shared-down rows from an smem stage (q38fce_front opts vp, vs); the ring bits are the same.
 _VP = os.environ.get("SGLANG_Q38_FCE_VPUB", "0") == "1"
+# MOEC14 shd (SGLANG_Q38_FCE_SHD=1, q38_ab key): the shared gate_up pairs only on 12 dedicated CTAs, routed jobs on the
+# other 200 (q38fce_front opt shd; pq's per-pair arithmetic, bitwise)
+_SHD = os.environ.get("SGLANG_Q38_FCE_SHD", "0") == "1"
+# MOEC12 pg, MOEC14 faithful 4-rank read (SGLANG_Q38_FCE_PG=1, q38_ab key): warps 5-6 start the FC1 -> FC2 line poll
+# after this CTA's own first FC1 accumulator (poll timing only, bitwise)
+_PG = os.environ.get("SGLANG_Q38_FCE_PG", "0") == "1"
 _arm = None  # (wgu, wd, norm) for the next decode_front.run
 _out = None  # the engine's shared partial for the call that armed it
 _R: dict = {}
@@ -91,11 +97,12 @@ def disarm():
 
 def _opts(ll, pub=False, tk=False, vp=False):
     return (ENGINE_OPTS + (("ll",) if ll else ()) + (("pub",) if pub else ()) + (TK_OPTS if tk else ())
-            + (("vp", "vs") if pub and vp else ()))
+            + (("vp", "vs") if pub and vp else ()) + (("shd",) if _SHD else ()) + (("pg",) if _PG else ()))
 
 
 def _key(idx, rows, maxt, ll, pub, tk=False):
-    return (idx, rows, maxt, ll, pub) + (("tk",) if tk else ()) + (("vp",) if pub and _VP else ())
+    return ((idx, rows, maxt, ll, pub) + (("tk",) if tk else ()) + (("vp",) if pub and _VP else ())
+            + (("shd",) if _SHD else ()) + (("pg",) if _PG else ()))
 
 
 def _runner(dev, rows, maxt, ll, pub=False, tk=False):
@@ -196,6 +203,12 @@ def run(plan, *, rows, tile, maxt, p2t, cte, ctl, nct, quant_info, moe_kwargs, h
                     r.info())
     if pub and _VP:
         log_captured("SGLANG_Q38_FCE_VPUB", (rows, ll, tk), "rows=%d tk=%d opts=%s", rows, tk, ",".join(sorted(r.k.opts)))
+    if _PG:
+        log_captured("SGLANG_Q38_FCE_PG", (rows, ll, tk, pub), "%s rows=%d tk=%d opts=%s", "pub" if pub else "nonpub", rows,
+                     tk, ",".join(sorted(r.k.opts)))
+    if _SHD:
+        log_captured("SGLANG_Q38_FCE_SHD", (rows, ll, tk, pub), "%s rows=%d tk=%d opts=%s", "pub" if pub else "nonpub", rows,
+                     tk, ",".join(sorted(r.k.opts)))
     return g2
 
 
