@@ -1007,7 +1007,9 @@ class LogitsProcessor(nn.Module):
                 if rs:
                     # the stock RS verify still reads the full draft q (H4 would read the shards in place): built
                     # here, in the draft graph, instead of the worker's softmax over gathered FP32 logits
-                    q = q10_sds.gather_q(logits, shard, get_parallel().tp_group, sds_args.temperatures, got[2])
+                    q = q10_sds.gather_q(
+                        logits, shard, get_parallel().tp_group, sds_args.temperatures, got[2], sds_args.fold
+                    )
                     return q, ids, (got[1], got[2])
         else:
             ids = sv.sharded_top1_tokens(logits, shard, get_parallel().tp_group, nan_mode).view(rows, 1)

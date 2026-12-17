@@ -54,6 +54,13 @@ class SdsArgs(NamedTuple):
     positions: Optional[torch.Tensor]  # [rows] int64 hash positions (seeded rows)
     hpos_add: int  # added to positions before hashing (decode: 1, extend: 0)
     draft_step: int  # fast_sample's draft_step (column block step * V)
+    # Q10H2 H1.1 (rs only): (positions [rows] int64, mrope [3, rows] int64 or None, delta), advanced by the q launch
+    fold: Optional[tuple] = None
+
+
+def h2_on() -> bool:
+    """SGLANG_Q10_H2 (read per call / per capture arm; q38_ab key, booted on for its static buffer)."""
+    return os.environ.get("SGLANG_Q10_H2", "0") == "1"
 
 
 @triton.jit
@@ -348,10 +355,11 @@ def _sds_ll_kernel(
             tl.store(epoch_ptr, tag.to(tl.int32))
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["mrope_stride", "delta"])
 def _sds_q_kernel(
-    logits_ptr, stride_row, temp_ptr, temp_stride, logz_ptr, out_ptr, out_stride, V, BLOCK: tl.constexpr,
-    ACC: tl.constexpr = True,
+    logits_ptr, stride_row, temp_ptr, temp_stride, logz_ptr, out_ptr, out_stride, V, pos_ptr, mrope_ptr, mrope_stride,
+    delta, BLOCK: tl.constexpr, ACC: tl.constexpr = True, FOLD: tl.constexpr = False,
+    WRITE_MROPE: tl.constexpr = False,
 ):
     # the draft distribution the SDS draw came from, q = exp(logits / T - logZ), for the stock RS verify
     row = tl.program_id(0).to(tl.int64)
@@ -362,6 +370,14 @@ def _sds_q_kernel(
     lz = tl.load(logz_ptr + row)
     q = _exp(tl.math.div_rn(x, t) - lz, ACC)
     tl.store(out_ptr + row * out_stride + cols, q, mask=mask)
+    if FOLD:
+        # Q10H2 H1.1: the draft pass's position advance (G3 FIN_FOLD's finalize rule: positions += delta, mrope += 1),
+        # after the ll launch has read the hash positions
+        if tl.program_id(1) == 0:
+            tl.store(pos_ptr + row, tl.load(pos_ptr + row) + delta)
+            if WRITE_MROPE:
+                for a in tl.static_range(3):
+                    tl.store(mrope_ptr + a * mrope_stride + row, tl.load(mrope_ptr + a * mrope_stride + row) + 1)
 
 
 _state = None
@@ -546,28 +562,71 @@ def sds_select(
     )
 
 
-def materialize_q(full_logits: torch.Tensor, temperatures: torch.Tensor, logz: torch.Tensor) -> torch.Tensor:
+def materialize_q(
+    full_logits: torch.Tensor, temperatures: torch.Tensor, logz: torch.Tensor, fold: Optional[tuple] = None
+) -> torch.Tensor:
     """[rows, V] FP32 q = exp(logits / T - logZ) over the gathered draft logits: the distribution the SDS draw
-    came from, for the stock rejection-sampling verify (until H4 consumes the shards in place)."""
+    came from, for the stock rejection-sampling verify (until H4 consumes the shards in place). fold (Q10H2 H1.1):
+    SdsArgs.fold, the pass's position advance done by the same launch."""
     rows, v = full_logits.shape
     out = torch.empty((rows, v), dtype=torch.float32, device=full_logits.device)
     if rows:
         block = 4096
+        i64_d = _dummies(full_logits.device)[2]
+        pos, mrope, delta = fold if fold is not None else (i64_d, None, 0)
         _sds_q_kernel[(rows, -(-v // block))](
             full_logits, full_logits.stride(0), temperatures, temperatures.stride(0), logz, out, out.stride(0), v,
-            BLOCK=block, ACC=full_logits.is_cuda, num_warps=8,
+            pos, i64_d if mrope is None else mrope, 0 if mrope is None else mrope.stride(0), delta,
+            BLOCK=block, ACC=full_logits.is_cuda, FOLD=fold is not None, WRITE_MROPE=mrope is not None, num_warps=8,
         )
     return out
 
 
-def gather_q(logits: torch.Tensor, shard: VocabShard, tp_group, temperatures: torch.Tensor, logz: torch.Tensor):
+def gather_q(
+    logits: torch.Tensor, shard: VocabShard, tp_group, temperatures: torch.Tensor, logz: torch.Tensor,
+    fold: Optional[tuple] = None,
+):
     """q over the all-gathered shard logits, read in their own dtype (no FP32 logits copy, unlike
     sharded_verify.gather_full_logits)."""
     tp, rows = tp_group.world_size, logits.shape[0]
     out = torch.empty((tp,) + tuple(logits.shape), dtype=logits.dtype, device=logits.device)
     tp_group.all_gather_into_tensor(out.view(-1), logits.contiguous().view(-1))
     full = out.movedim(0, 1).reshape(rows, -1)[:, : shard.vocab_size]
-    return materialize_q(full, temperatures, logz)
+    return materialize_q(full, temperatures, logz, fold)
+
+
+def fold_ok(positions: torch.Tensor, mrope: Optional[torch.Tensor], rows: int) -> bool:
+    """Q10H2 H1.1: the layouts the q launch's fold writes (one int64 position per row, mrope [3, rows] rows-contiguous,
+    no storage shared with the positions)."""
+    return (
+        positions.dtype == torch.int64
+        and positions.shape == (rows,)
+        and positions.stride(0) == 1
+        and (
+            mrope is None
+            or (
+                mrope.dtype == torch.int64
+                and mrope.shape == (3, rows)
+                and mrope.stride(1) == 1
+                and mrope.untyped_storage().data_ptr() != positions.untyped_storage().data_ptr()
+            )
+        )
+    )
+
+
+def h2_engaged(what: str, **kw):
+    """One Q10H2_ENGAGED line per rank, site and arguments (warmup / capture time)."""
+    from sglang.srt.model_executor.runner_backend import q38_ab
+
+    kw["arm"] = q38_ab._cur
+    key = ("h2", what) + tuple(sorted(kw.items()))
+    if key not in _seen:
+        _seen.add(key)
+        import torch.distributed as dist
+
+        rank = dist.get_rank() if dist.is_initialized() else 0
+        args = " ".join(f"{k}={v}" for k, v in sorted(kw.items()))
+        print(f"Q10H2_ENGAGED {what} {args} rank={rank}", flush=True)
 
 
 def engaged(mode: str, rows: int, rs: bool, parts: int, rank: int):
@@ -653,6 +712,8 @@ def q38_preflight():
                     HPOS_ADD=1 if nan_mode == 1 else 0, IO=0, POLL=True, POLLER_LAST=False, num_warps=_WARPS,
                     grid=(1, splits),
                 )
-        _sds_q_kernel.warmup(
-            logits, 248320, f32, 1, f32, f32, 248320, 248320, BLOCK=4096, num_warps=8, grid=(1, 61)
-        )
+        for fold, mr in ((False, False), (True, False), (True, True)):
+            _sds_q_kernel.warmup(
+                logits, 248320, f32, 1, f32, f32, 248320, 248320, i64, i64, 1, 1, BLOCK=4096, FOLD=fold,
+                WRITE_MROPE=mr, num_warps=8, grid=(1, 61)
+            )

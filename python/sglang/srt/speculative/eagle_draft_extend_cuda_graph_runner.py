@@ -98,6 +98,16 @@ def resolve_draft_extend_seq_len_fill_value(
     return fill_value
 
 
+def _g4_rs_top1(ret):
+    """Q10H2: the merged next draft's inputs under rejection sampling, (q(d1) [1, 1], d1 [1, 1], q [1, V]) of the SDS
+    extend draw (LogitsProcessor._draft_shard_top1 under RS: next_token_logits holds q)."""
+    from sglang.srt.speculative.eagle_draft_cuda_graph_runner import G4Refused
+
+    if getattr(ret, "q10_sds", None) is None or ret.next_token_topk_ids is None:
+        raise G4Refused("rejection sampling without the SDS extend draw (sds_select refused)")
+    return ret.q10_sds[0].view(-1, 1), ret.next_token_topk_ids[:, :1], ret.next_token_logits
+
+
 @dataclass
 class EagleDraftExtendInputBuffers(ForwardInputBuffers):
     input_ids: torch.Tensor
@@ -699,6 +709,16 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                 )
                 if graph_top1 is not None and attention_variant is None:
                     self._g4_capture(shape_key, run_once, graph_top1, post_warmup_hook)
+                elif (
+                    q10_ok
+                    and _Q38C_EXTEND_TOP1_GRAPH
+                    and bs == 1
+                    and attention_variant is None
+                    and type(self.model_runner.model).__name__ == "Qwen4ExpForCausalLMMTP"
+                ):
+                    # Q10H2: under rejection sampling the merge reads the SDS extend draw (q(d1), d1, q) inside the
+                    # same graph, so it needs no static top-1 buffers
+                    self._g4_capture(shape_key, run_once, None, post_warmup_hook)
 
     def _g4_capture(self, shape_key, run_once, top1, hook) -> None:
         """GLUE4 SGLANG_Q38_G4_MERGE (read at capture, per q38_ab arm): this bs-1 draft extend and the next
@@ -730,6 +750,18 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             if refusal:
                 logger.warning("GLUE4_MERGE refused at capture: %s", refusal)
                 continue
+            if top1 is None:
+                # Q10H2 (rejection sampling), per arm
+                why = (
+                    "rejection sampling needs SGLANG_Q10_H2=1"
+                    if os.environ.get("SGLANG_Q10_H2", "0") != "1"
+                    else "rejection sampling needs the SDS extend draw (SGLANG_Q10_SDS=1)"
+                    if replace(shape_key, ab=q38_ab._cur) not in self._q10_keys
+                    else None
+                )
+                if why:
+                    logger.warning("GLUE4_MERGE refused at capture: %s", why)
+                    continue
             meta, run, draft_hook = draft.g4_parts()
             if mode == "2" and self._g4_aliases(draft):
                 logger.warning("GLUE4_MERGE mode 2: the draft metadata aliases the extend's; captured in line (1)")
@@ -748,7 +780,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                     torch.cuda.current_stream().wait_stream(side)
                 else:
                     meta()
-                return ret, run(top1, ret.hidden_states[:1])
+                return ret, run(top1 if top1 is not None else _g4_rs_top1(ret), ret.hidden_states[:1])
 
             def hooks():
                 for h in (hook, draft_hook):
@@ -763,8 +795,8 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                 continue
             self._g4_keys.add(key)
             logger.info(
-                "GLUE4_MERGE captured key=%s mode=%s extend_rows=%d draft_passes=%d",
-                key, mode, self.captured_req_width, draft.speculative_num_steps,
+                "GLUE4_MERGE captured key=%s mode=%s extend_rows=%d draft_passes=%d rs=%d",
+                key, mode, self.captured_req_width, draft.speculative_num_steps, top1 is None,
             )
         if arms[0][0] is not None:
             q38_ab.apply(0)
@@ -794,6 +826,9 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
     def g5_key(self):
         """GLUE5: this round's merged (GLUE4) bs-1 key if captured for the current q38_ab arm, else None."""
         if self._g5_meta is None or not self._g4_keys:
+            return None
+        if self._q10_keys:
+            # Q10H2: under rejection sampling the merged draft reads (top_k, T) rows execute fills before its replay
             return None
         from dataclasses import replace
 
@@ -1264,18 +1299,25 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                 raise RuntimeError(f"GLUE5: composed key {g5 or g5x} but this round takes {mkey}")
         elif mkey is not None and inputs_staged and self._g5_meta is None and not self._g5_meta_refused:
             self._g5_capture_meta(fb_view)
-        if self._q10_keys and mkey is None:
+        if self._q10_keys and mkey is not None and forward_batch.sampling_info.is_all_greedy:
+            # Q10H2: the merged draft is the sampled variant; an all-greedy RS round drafts with the greedy one
+            mkey = None
+        if self._q10_keys:
             from dataclasses import replace
 
             from sglang.srt.model_executor.runner_backend import q38_ab
 
             if replace(shape_key, ab=q38_ab._cur) in self._q10_keys:
-                # Q10B1 SDS: this graph draws d1 from the batch's (top_k, temperature) rows
+                # Q10B1 SDS: this graph draws d1 from the batch's (top_k, temperature) rows; Q10H2 with a merged
+                # (GLUE4) key: the next draft in it reads the draft runner's rows too, in the same launch
                 si = forward_batch.sampling_info
-                torch._foreach_copy_(
-                    [self._q10_buf[0][:raw_bs], self._q10_buf[1][:raw_bs]],
-                    [si.top_ks[:raw_bs], si.temperatures[:raw_bs]],
-                )
+                dsts = [self._q10_buf[0][:raw_bs], self._q10_buf[1][:raw_bs]]
+                srcs = [si.top_ks[:raw_bs], si.temperatures[:raw_bs]]
+                if mkey is not None:
+                    d = self.eagle_worker.cuda_graph_runner
+                    dsts += [d.top_ks[:raw_bs], d.temperatures[:raw_bs]]
+                    srcs = srcs * 2
+                torch._foreach_copy_(dsts, srcs)
         with device_timer_ctx(self.model_runner.device_timer, "eagle_draft_extend"):
             if g5 is not None or g5x is not None:
                 # GLUE5: the composed launch ran (or runs here) this draft extend and the next draft

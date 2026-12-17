@@ -831,12 +831,18 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 )
                 if host_trace.ENABLED:
                     host_trace.gpu_mark(host_trace.DRAFTG)
-                if draft_probs is not None:
+                h2 = getattr(self.cuda_graph_runner, "_h2_probs", None)
+                if draft_probs is not None and (
+                    h2 is None
+                    or draft_probs.untyped_storage().data_ptr()
+                    != h2.untyped_storage().data_ptr()
+                ):
                     # draft_probs is the one graph output read after the target
                     # forward rather than by it, and it points into the graph's
                     # private memory pool. The pool recycles that block in the
                     # meantime -- in practice the DSA top-k mask lands there and
                     # eagle_sample sees -inf. Copy out at the boundary.
+                    # (Q10H2: a stack into the runner's static buffer is not pool memory.)
                     draft_probs = draft_probs.clone()
             else:
                 if (
@@ -999,6 +1005,25 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 == forward_batch.positions.untyped_storage().data_ptr()
             ):
                 g3_mrope = None
+        # Q10H2 H1.1 (SGLANG_Q10_H2 + SGLANG_Q38_G3_FIN_FOLD + SGLANG_Q10_SDS, rejection sampling): the SDS q launch
+        # also advances positions (and mrope), with G3's last-pass restore; a pass whose SDS draw is refused keeps
+        # the eager adds
+        h11 = None
+        if (
+            needs_draft_probs
+            and os.environ.get("SGLANG_Q10_SDS", "0") == "1"
+            and os.environ.get("SGLANG_Q38_G3_FIN_FOLD", "0") == "1"
+        ):
+            from sglang.srt.speculative import q10_sds
+
+            if q10_sds.h2_on():
+                h11_mrope = None
+                if self.draft_runner.model_config.model_is_mrope:
+                    h11_mrope = forward_batch.mrope_positions
+                if q10_sds.fold_ok(forward_batch.positions, h11_mrope, topk_index.shape[0]) and (
+                    h11_mrope is not None or not self.draft_runner.model_config.model_is_mrope
+                ):
+                    h11 = (h11_mrope, getattr(forward_batch, "_g3_restore_ok", False))
 
         # Forward multiple steps
         scores = None
@@ -1054,9 +1079,13 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                         from sglang.srt.speculative.q10_sds import SdsArgs
 
                         si = forward_batch.sampling_info
+                        fold = None
+                        if h11 is not None:
+                            last = h11[1] and i == self.speculative_num_steps - 2
+                            fold = (forward_batch.positions, h11[0], 2 - self.speculative_num_steps if last else 1)
                         forward_batch._q10_sds_args = SdsArgs(
                             si.top_ks, si.temperatures, si.sampling_seed,
-                            forward_batch.positions if si.sampling_seed is not None else None, 1, i + 1,
+                            forward_batch.positions if si.sampling_seed is not None else None, 1, i + 1, fold,
                         )
                     try:
                         logits_output = self.draft_runner.forward(
@@ -1071,12 +1100,23 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 maybe_detect_inf(
                     logits_output.next_token_logits, f"draft_forward step {i}"
                 )
+                h11_done = False
                 if needs_draft_probs and logits_output.q10_sds is not None:
                     # Q10B1 SDS: X and q(X) from the shards; next_token_logits already holds q
                     topk_index = logits_output.next_token_topk_ids
                     topk_p = logits_output.q10_sds[0].view(-1, 1)
                     draft_probs_list.append(logits_output.next_token_logits)
-                    forward_batch.positions.add_(1)
+                    if h11 is None:
+                        forward_batch.positions.add_(1)
+                    else:
+                        # Q10H2 H1.1: the q launch advanced positions (and mrope) already
+                        h11_done = True
+                        if h11[1] and i == self.speculative_num_steps - 2:
+                            forward_batch._g3_pos_restored = True
+                        from sglang.srt.speculative import q10_sds
+
+                        q10_sds.h2_engaged("fold", bs=topk_index.shape[0], step=i, mrope=int(h11[0] is not None),
+                                           restore=int(bool(h11[1])))
                 elif needs_draft_probs:
                     probs, topk_p, topk_index = sample_draft_proposal(
                         logits_output.next_token_logits,
@@ -1171,7 +1211,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     )
                     topk_p, topk_index = fast_topk(probs, self.topk, dim=-1)
                     forward_batch.positions.add_(1)
-                if self.draft_runner.model_config.model_is_mrope and mrope is None:
+                if self.draft_runner.model_config.model_is_mrope and mrope is None and not h11_done:
                     forward_batch.mrope_positions.add_(1)
                 if logits_output.next_token_topk_ids is None:
                     maybe_detect_oob(
@@ -1184,9 +1224,23 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     topk_index = self.hot_token_id[topk_index]
                 hidden_states = logits_output.hidden_states
 
-        draft_probs = (
-            torch.stack(draft_probs_list, dim=1) if needs_draft_probs else None
-        )
+        draft_probs = None
+        if needs_draft_probs:
+            # Q10H2: in a draft graph captured with SGLANG_Q10_H2 on, stack into the runner's static buffer
+            h2_out = getattr(forward_batch, "_q10h2_probs_out", None)
+            if (
+                h2_out is not None
+                and os.environ.get("SGLANG_Q10_H2", "0") == "1"
+                and h2_out.shape
+                == (draft_probs_list[0].shape[0], len(draft_probs_list), draft_probs_list[0].shape[-1])
+                and all(p.dtype == h2_out.dtype for p in draft_probs_list)
+            ):
+                draft_probs = torch.stack(draft_probs_list, dim=1, out=h2_out)
+                from sglang.srt.speculative import q10_sds
+
+                q10_sds.h2_engaged("stack", bs=h2_out.shape[0], steps=h2_out.shape[1])
+            else:
+                draft_probs = torch.stack(draft_probs_list, dim=1)
 
         # Organize the results
         if draft_tokens_topk1 is not None:
@@ -1998,6 +2052,11 @@ class EAGLEWorkerV2(BaseSpecWorker):
     def init_cuda_graphs(self):
         super().init_cuda_graphs()
         self._init_step2()
+        # Q10H2: the post-verify graphs may read the draft graphs' static draft-probs buffer in place
+        h2 = getattr(getattr(self._draft_worker, "cuda_graph_runner", None), "_h2_probs", None)
+        if self._post_verify_graphs is not None and h2 is not None:
+            self._post_verify_graphs.h2_probs = h2
+            logger.info("Q10H2 post-verify graphs take RS draft probs at %s", tuple(h2.shape))
         # Build adaptive runtime states after target and draft backends exist.
         if self.adaptive_controller is not None:
             with (

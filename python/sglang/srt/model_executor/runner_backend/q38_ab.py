@@ -298,6 +298,9 @@ KEYS = {
     "SGLANG_Q38_G3_LLFUSE": [],
     # Q10B1 H1 SDS (q38fn-rubin-q10b1): read per call in LogitsProcessor._draft_shard_top1 (captured draft forwards)
     "SGLANG_Q10_SDS": [],
+    # Q10H2 (q38fn-rubin-q10h2): RS-mode graph coverage (post-verify key, GLUE4 RS merge, H1.1 fold), read per call
+    # and per capture arm; booted on for the draft graphs' static draft-probs buffer
+    "SGLANG_Q10_H2": [],
     "SGLANG_Q38_G3_SEL": [],
     "SGLANG_Q38_G3_ROOTK": [],  # read at capture (FullCudaGraphBackend._capture_one), per arm
     # GLUE4 (q38fn-rubin-glue4): read at the draft-extend runner's capture, per arm (merged extend + next draft graph)
@@ -315,7 +318,8 @@ _BOOT_ON = {_EPI: "xsave rows and the backend's support check are made at boot",
             "SGLANG_Q38_HC_PFOLD": "q38_hcpf is imported at boot only when on",
             "SGLANG_Q38_FP8DD": "the FP8 copies are attached at load only when on",
             "SGLANG_Q38_SPEC_GLUE": "spec_glue and its constants import only when on at boot",
-            "SGLANG_Q38_SPEC_SCALAR_CACHE": "forward_batch_info imports scalar_cache only when on at boot"}
+            "SGLANG_Q38_SPEC_SCALAR_CACHE": "forward_batch_info imports scalar_cache only when on at boot",
+            "SGLANG_Q10_H2": "the draft graphs' static draft-probs buffer is allocated at boot only when on"}
 
 _cur = 0
 _round = 0
