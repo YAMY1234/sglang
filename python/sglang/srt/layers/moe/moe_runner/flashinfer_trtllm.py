@@ -1003,12 +1003,16 @@ _DP1_LOGGED: set = set()
 
 def _draftp1_moe(hidden_states, router_logits, quant_info, topk_config, runner_config, output_dtype, defer_finalize,
                  ver):
-    """DRAFTP1 M1 (SGLANG_Q38_DRAFTP1_MOE=1|2|3|4 = kernel version, read per call): the MTP draft's
-    routed DeepSeek-FP8 MoE at 1-6 rows as two kernels (q38_draftp1_moe; Q2: only fp32 summation order
+    """DRAFTP1 M1 (SGLANG_Q38_DRAFTP1_MOE=1|2|3|4 = kernel version, 5 = version 4 on 1-row calls only; read per
+    call): the MTP draft's routed DeepSeek-FP8 MoE at 1-6 rows as two kernels (q38_draftp1_moe; Q2: only fp32 summation order
     differs). None when the call is not the shape it covers."""
     from sglang.srt.layers.moe.utils import RoutingMethodType
 
     T = hidden_states.shape[0]
+    if ver == 5:
+        if T != 1:
+            return None
+        ver = 4
     act_ok = quant_info.activation_type is None
     if not act_ok:
         try:
@@ -1120,7 +1124,7 @@ def fused_experts_none_to_flashinfer_trtllm_fp8(
         raise RuntimeError("FP8 deferred finalize requires block quantization")
 
     _dp1 = os.environ.get("SGLANG_Q38_DRAFTP1_MOE", "0")
-    if quant_info.block_quant and not use_routed_topk and _dp1 in ("1", "2", "3", "4"):
+    if quant_info.block_quant and not use_routed_topk and _dp1 in ("1", "2", "3", "4", "5"):
         dp1_out = _draftp1_moe(
             hidden_states, router_logits, quant_info, topk_config, runner_config, output_dtype, defer_finalize,
             int(_dp1),
