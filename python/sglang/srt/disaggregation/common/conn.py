@@ -935,6 +935,7 @@ class CommonKVManager(BaseKVManager):
         # A send returns within one timeout and an unsettled one gets one more;
         # a chunk counted past both belongs to a stuck or dead worker.
         deadline = time.monotonic() + 2 * timeout_s
+        probe_t0 = time.monotonic()
         # Counts first: a worker parks an undrained send before its count drops.
         while (
             any(count > 0 for count in list(self._staging_outstanding.values()))
@@ -950,6 +951,12 @@ class CommonKVManager(BaseKVManager):
                 return
             heartbeat()
             time.sleep(0.01)
+        if time.monotonic() - probe_t0 >= 0.05:
+            logger.warning(
+                "PROBE_SETTLED waited=%.3f wall=%.3f",
+                time.monotonic() - probe_t0,
+                time.time(),
+            )
 
     def _poll_unsettled_sends(self) -> bool:
         """Check once whether a send that already returned may still access KV

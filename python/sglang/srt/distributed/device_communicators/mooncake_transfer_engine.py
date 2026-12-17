@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import time
 from typing import Dict, List, Optional, Union
 
 from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
@@ -285,6 +286,7 @@ class MooncakeTransferEngine(KVTransferEngine):
 
         Classic TE has no QoS lanes, so `intent` is ignored.
         """
+        t0 = time.monotonic()
         try:
             ret = self.engine.batch_transfer_sync_write(
                 session_id, buffers, peer_buffer_addresses, lengths
@@ -298,6 +300,18 @@ class MooncakeTransferEngine(KVTransferEngine):
                     "'pip install mooncake-transfer-engine --upgrade'"
                 )
 
+        dt = time.monotonic() - t0
+        if ret < 0 or dt >= 1.0:
+            # PROBE (mooncake-send-sched ticket A/B, not for upstream).
+            logger.warning(
+                "PROBE_MC_SYNC ret=%s dt=%.3f sid=%s n=%d bytes=%d start_wall=%.3f",
+                ret,
+                dt,
+                session_id,
+                len(lengths),
+                sum(lengths),
+                time.time() - dt,
+            )
         if ret < 0:
             logger.debug(
                 "Failed to batch transfer data. Buffers: %s, Session: %s, "

@@ -181,6 +181,8 @@ class ParkedSend(msgspec.Struct, eq=False):
     session_id: str
     # Held by the one thread draining the ticket.
     drain_lock: object = msgspec.field(default_factory=threading.Lock)
+    # PROBE: when it was parked.
+    parked_wall: float = msgspec.field(default_factory=time.time)
 
 
 class PeerBuffers(msgspec.Struct, frozen=True):
@@ -918,18 +920,44 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         """Drain a send ticket in slices until batch_transfer_sync's deadline,
         or until the decode is known dead or teardown began; then park it if
         still undrained."""
+        probe_t0 = time.monotonic()
         while True:
             remaining_s = handle.deadline - time.monotonic()
             result = self.transport.wait(
                 handle, timeout_s=min(_SEND_TICKET_SLICE_S, max(remaining_s, 0))
             )
             if result.status is not Status.PENDING:
+                probe_dt = time.monotonic() - probe_t0
+                if result.status is not Status.DONE or probe_dt >= 1.0:
+                    logger.warning(
+                        "PROBE_TICKET outcome=%s dt=%.3f sid=%s start_wall=%.3f why=-",
+                        result.status.name,
+                        probe_dt,
+                        session_id,
+                        time.time() - probe_dt,
+                    )
                 return result
             if (
                 remaining_s <= _SEND_TICKET_SLICE_S
                 or session_id in self.failed_sessions
                 or self._stopped
             ):
+                probe_dt = time.monotonic() - probe_t0
+                logger.warning(
+                    "PROBE_TICKET outcome=PARKED dt=%.3f sid=%s start_wall=%.3f why=%s",
+                    probe_dt,
+                    session_id,
+                    time.time() - probe_dt,
+                    (
+                        "deadline"
+                        if remaining_s <= _SEND_TICKET_SLICE_S
+                        else (
+                            "blacklisted"
+                            if session_id in self.failed_sessions
+                            else "stopped"
+                        )
+                    ),
+                )
                 with self._unsettled_lock:
                     self._unsettled_sends.add(
                         ParkedSend(handle=handle, session_id=session_id)
@@ -946,12 +974,18 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             if not send.drain_lock.acquire(blocking=False):
                 continue
             try:
-                drained = (
-                    self.transport.status(send.handle).status is not Status.PENDING
-                )
+                probe_status = self.transport.status(send.handle).status
+                drained = probe_status is not Status.PENDING
             finally:
                 send.drain_lock.release()
             if drained:
+                logger.warning(
+                    "PROBE_TICKET_DRAINED status=%s sid=%s parked_s=%.3f wall=%.3f",
+                    probe_status.name,
+                    send.session_id,
+                    time.time() - send.parked_wall,
+                    time.time(),
+                )
                 with self._unsettled_lock:
                     self._unsettled_sends.discard(send)
         return bool(self._unsettled_sends)
@@ -3319,7 +3353,19 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         if not self.send_ticket:
             self._unsettled_send_time = time.monotonic()
         elif not self._has_parked_send(session_id):
+            logger.warning(
+                "PROBE_POISON room=%s sid=%s poisoned=0 wall=%.3f",
+                room,
+                session_id,
+                time.time(),
+            )
             return
+        logger.warning(
+            "PROBE_POISON room=%s sid=%s poisoned=1 wall=%.3f",
+            room,
+            session_id,
+            time.time(),
+        )
         if self.enable_deferred_decode_kv_release:
             self.poison_deferred_ack_room(room)
 
