@@ -7,6 +7,7 @@
 import collections
 import concurrent.futures
 import fnmatch
+import functools
 import glob
 import hashlib
 import itertools
@@ -1343,6 +1344,36 @@ def _populate_mapped_tensors(tensors) -> None:
 
 
 def buffered_multi_thread_safetensors_weights_iterator(
+    hf_weights_files: List[str],
+    max_workers: int,
+    disable_mmap: bool = False,
+    prefetch: bool = False,
+    prefetch_num_threads: int = 4,
+    drop_cache_after_load: bool = False,
+    key_filter=None,
+) -> Generator[Tuple[str, torch.Tensor], None, None]:
+    # TOOLS22 SGLANG_Q38_LOAD_SNAP=1 (unofficial boots only): the F2 key filter is bound to the model being loaded;
+    # an allowlisted model gets the per-rank /raid snapshot (model_loader/q38_load_snap.py). Lazy either way.
+    inner = functools.partial(
+        _buffered_multi_thread_safetensors_weights_iterator_impl,
+        hf_weights_files,
+        max_workers,
+        disable_mmap,
+        prefetch,
+        prefetch_num_threads,
+        drop_cache_after_load,
+        key_filter,
+    )
+    model = getattr(key_filter, "__self__", None)
+    if model is not None and os.environ.get("SGLANG_Q38_LOAD_SNAP", "0") == "1":
+        from sglang.srt.model_loader import q38_load_snap
+
+        if q38_load_snap.enabled_for(model):
+            return q38_load_snap.iterate(model, hf_weights_files, inner)
+    return inner()
+
+
+def _buffered_multi_thread_safetensors_weights_iterator_impl(
     hf_weights_files: List[str],
     max_workers: int,
     disable_mmap: bool = False,
