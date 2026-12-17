@@ -279,6 +279,8 @@ class FceTep(itp.IslTep):
         # fs: FC2 UMMA kk (K 64 = FC1 blocks 4kk..4kk+3) issued, in K order, once its 4M LL lines are in (one mbarrier
         # per slot and kk, one arrive per line), so the UMMA chain overlaps the hop instead of following it
         self.fs = "fs" in self.opts
+        self.fsw = self.fs and "fsw" in self.opts   # probe: fs signalling, but every group waited before any UMMA
+        self.fsn = not self.fs and "fsn" in self.opts   # probe: one BB2 wait, then the 10 single-K-group issues
         self.L = _FceLayout(M, nb)
         if self.sfh:   # one extra mbarrier: the FC1 job's 4 SFA stages
             self.L.bsf = d3._round_up(self.L.smem, 8)
@@ -294,7 +296,7 @@ class FceTep(itp.IslTep):
         self.tcpb = _fce_stage_ptx(10, 4096, sfa=False, mma=False)       # sfh: 10 SFB cps
         self.t2b = _fce_stage_ptx(10, 8192, sfa=False)                   # sfh: FC2 SFB cps + UMMAs
         self.t1a = _fce_stage_ptx(10, 4096, sfb=False)                   # sfb: FC1 SFA cps + UMMAs
-        self.t2s = _fce_stage_ptx(1, 8192, sfa=not self.s2a)             # fs: one FC2 K group (cps + UMMA)
+        self.t2s = _fce_stage_ptx(1, 8192, sfa=not self.s2a)             # fs / fsn: one FC2 K group (cps + UMMA)
         self.nu = NBLK * M                # LL lines per expert
         self.ku = (self.nu + 63) // 64    # lines per polling lane
         if self.fs:  # per poll warp w and round k: (K group, lane mask of its lines); per group: warps owning lines
@@ -803,9 +805,15 @@ class FceTep(itp.IslTep):
                 _issue(Int32(0), Int32(0), taddr + SF2, taddr + SF2 + 40, Int32(0), idesc, base + L.sfa2, Int32(0),
                        Int32(0), Int32(0), text=self.tcpa)
             b2s = base + L.b2 + slot * B2SLOT
-            if cutlass.const_expr(self.fs):
+            if cutlass.const_expr(self.fsw):
                 for kk in cutlass.range_constexpr(10):
                     self._wait(self._bg(base, slot, kk), (i >> 1) & 1)
+            if cutlass.const_expr(self.fsn):
+                self._wait(self._fb(base, BB2 + slot), (i >> 1) & 1)
+            if cutlass.const_expr(self.fs or self.fsn):
+                for kk in cutlass.range_constexpr(10):
+                    if cutlass.const_expr(self.fs and not self.fsw):
+                        self._wait(self._bg(base, slot, kk), (i >> 1) & 1)
                     if cutlass.const_expr(self.ts and kk == 9):
                         if i == 0 and cute.arch.lane_idx() == 0:
                             self._ts(tsb, TS_POLL)
