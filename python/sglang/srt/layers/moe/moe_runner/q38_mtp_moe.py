@@ -11,7 +11,8 @@ the routed sum to BF16 before the gated shared add in both forms.
 
 The stock op's runner, kwargs and tactic come from its own AutoTuner.choose_one call: every eager call first runs the
 stock routed experts once and records them (warmup and capture-warmup calls are eager), so the tuner key, PDL gate and
-tactic are the stock call's. Captured calls whose state is missing take the stock path (MTPENG1_MOE_FALLBACK line).
+tactic are the stock call's (an untuned fallback tactic [-1, -1] runs as the launcher's default tile and config).
+Captured calls whose state is missing take the stock path (MTPENG1_MOE_FALLBACK line).
 
 SGLANG_MTPENG1_MOE=2 (form ii): the same body runs unfinalized through a FlashInfer fused-MoE module rebuilt from the
 image's own sources with only the two DeepSeek FP8 DA-body do_finalize guards removed (SGLANG_MTPENG2_FI_SO, built by
@@ -106,6 +107,14 @@ def _record_stock(hidden, mlp):
     return deferred
 
 
+def _default_tile(rows):
+    """FlashInfer selectDefaultTileN for the fallback tactic (the stock call when the tuner has no entry for rows):
+    the tile below the first supported tile >= rows * top_k / local experts; the launcher then picks its default config."""
+    tiles = (8, 16, 32, 64, 128)
+    i = next((j for j, t in enumerate(tiles) if t >= rows * TOP_K / NL), len(tiles) - 1)
+    return tiles[max(i - 1, 0)]
+
+
 def _front(rows, stride, tile):
     key = ("fn", rows, stride, tile)
     if key in _STATE:
@@ -179,10 +188,7 @@ def run(hidden: torch.Tensor, mlp):
         _fallback("no_stock_record", rows)
         return stock if not cap else mlp._forward_router_experts(hidden, defer_finalize=True)
     runner, kw, tac = rec
-    if min(tac) < 0:
-        _fallback("default_tactic", rows)
-        return stock if not cap else mlp._forward_router_experts(hidden, defer_finalize=True)
-    tile = tac[0]
+    tile = tac[0] if min(tac) >= 0 else _default_tile(rows)  # untuned rows: the launcher resolves [-1, -1] itself
     fn = _front(rows, hidden.stride(0), tile)
     tabs = _tables(ex, rows, tile, hidden.device)
     if fn is None or tabs is None:
