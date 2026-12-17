@@ -348,7 +348,6 @@ SGLang supports various environment variables that can be used to configure its 
 | Environment Variable | Description | Default Value |
 | --- | --- | --- |
 | `SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND` | Send each PP prefill stage's last KV chunk when its forward ends on verified Mooncake layouts with UnifiedRadixCache. Enabled by default; set to `0` as a kill switch. If any PP stage disables it or uses an unsupported layout, all stages keep the regular send path. | `true` |
-| `SGLANG_DISAGGREGATION_PREFILL_RELEASE_DRAIN_TIMEOUT` | Maximum total time (seconds) per scheduler pass to wait for transfer workers to stop reading failed or aborted prefill requests before freeing their KV. These waits always run; after the limit, KV is freed without further waiting. Keep it well below `SGLANG_HEALTH_CHECK_TIMEOUT`. | `5.0` |
 | `SGLANG_DISAGGREGATION_THREAD_POOL_SIZE` | Thread-pool size for KV transfers. Defaults to a value computed from the CPU count at runtime. | Not set (computed at runtime) |
 | `SGLANG_DISAGGREGATION_QUEUE_SIZE` | Mooncake: how many requests one decode instance can have in transfer at once, on twice as many transfer threads shared by all decode instances. NIXL: number of transfer queues. | `4` |
 | `SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT` | Timeout (seconds) for the disaggregation bootstrap handshake. | `300` |
