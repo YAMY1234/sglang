@@ -54,6 +54,7 @@ from sglang.kernels.ops.gemm.dense_bf16_gemm_sm100_splitk import (
     _mbarrier_wait_acquire_cluster,
     _store_shared_remote_v4,
 )
+from sglang.kernels.ops.gemm import gdn3_stamp as _gs
 
 @dsl_user_op
 def _mul_rn(a, b, *, loc=None, ip=None):
@@ -224,6 +225,10 @@ class MkGdnFront:
         # GDN1 CP: the conv epilogue's inputs (indices, conv state rows, taps) are loaded at epilogue entry, before
         # the PDL wait, instead of after the split-K reduce; the caller sets it (same values, same arithmetic).
         self.conv_preload = False
+        # GDN3 rung 0: (ring, counter) addresses of gdn3_stamp family 1 and the grid's x extent, set by the caller.
+        self.stamp = False
+        self.stamp_addrs = None
+        self.stamp_gx = 0
         if split_k > 1:
             values_per_thread = cta_m * cta_n // 128
             if use_2cta or has_bias or values_per_thread % 4:
@@ -735,12 +740,22 @@ class MkGdnFront:
         k_tile_count: cutlass.Int32,
     ):
         DMA_Stage = self.num_ab_stage
+        if cutlass.const_expr(self.stamp):
+            st_lane = cute.arch.lane_idx()
+            st_bx, st_by, _ = cute.arch.block_idx()
+            st_cta = st_bx + st_by * cutlass.Int32(self.stamp_gx)
+            st_g0 = _gs.gt()
+            st_c0 = _gs.clk()
+            st_slot = _gs.take(self.stamp_addrs, st_cta, 0, st_lane)
 
         # PDL griddepcontrol.wait: B is the activation, produced by an
         # upstream kernel. Block until that kernel signals completion. A
         # is weights (already resident), so DMA_A doesn't need this.
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
+        if cutlass.const_expr(self.stamp):
+            st_g1 = _gs.gt()
+            st_c1 = _gs.clk()
 
         # See dma_a_warp for empty_phase + fused arrive-and-expect-tx logic.
         empty_phase = cutlass.Int32(1)
@@ -770,6 +785,9 @@ class MkGdnFront:
             if stage == (DMA_Stage - 1):
                 empty_phase = empty_phase ^ 1
 
+        if cutlass.const_expr(self.stamp):
+            _gs.put_row(self.stamp_addrs, 1, st_cta, st_slot,
+                        {0: st_g0, 1: st_c0, 2: st_g1, 3: st_c1, 4: _gs.clk()}, st_lane)
         # 32-thread arrive on bar_tma_epilog: signals epilog "activations
         # issued" so the bias-load can fire after all B tiles have landed.
         # Only needed when has_bias=True; elided otherwise.
@@ -810,6 +828,11 @@ class MkGdnFront:
         k_tile_count: cutlass.Int32,  # Tiles_K — outer loop count
     ):
         DMA_Stage = self.num_ab_stage
+        if cutlass.const_expr(self.stamp):
+            st_lane = cute.arch.lane_idx()
+            st_bx, st_by, _ = cute.arch.block_idx()
+            st_cta = st_bx + st_by * cutlass.Int32(self.stamp_gx)
+            st_slot = _gs.take(self.stamp_addrs, st_cta, 1, st_lane)
 
         # ---- TMEM allocation (manual) ----
         # We allocate TMEM explicitly here rather than via the convenience
@@ -854,9 +877,15 @@ class MkGdnFront:
             commit_mask = 0b11 if self.use_2cta else None
 
             full_phase = cutlass.Int32(0)
+            if cutlass.const_expr(self.stamp):
+                cute.arch.mbarrier_wait(bar_full, full_phase)
+                st_first = _gs.clk()
+                st_last = st_first
             for k_tile in cutlass.range(k_tile_count, unroll=1):
                 stage = k_tile % DMA_Stage
                 cute.arch.mbarrier_wait(bar_full + stage, full_phase)
+                if cutlass.const_expr(self.stamp):
+                    st_last = _gs.clk()
                 _tcgen05_fence(before=False)
 
                 # Inner-K loop: NumMma_K straight-line tcgen05.mma instructions.
@@ -896,6 +925,8 @@ class MkGdnFront:
             # Wake the epilog (1-thread arrive on the 1-arrival barrier).
             with cute.arch.elect_one():
                 tcgen05.commit(bar_mma_epilog, commit_mask, self.cta_group)
+            if cutlass.const_expr(self.stamp):
+                _gs.put_row(self.stamp_addrs, 1, st_cta, st_slot, {5: st_first, 6: st_last, 7: _gs.clk()}, st_lane)
 
         # ---- TMEM dealloc: wait for own EPILOG's tcgen05.ld to retire, free.
         # bar_tmem_alloc phase 1 fires after EPILOG's tcgen05.ld is observable
@@ -941,6 +972,10 @@ class MkGdnFront:
         split_rank: cutlass.Int32,
         n_idx: cutlass.Int32,
     ):
+        if cutlass.const_expr(self.stamp):
+            st_bx, st_by, _ = cute.arch.block_idx()
+            st_cta = st_bx + st_by * cutlass.Int32(self.stamp_gx)
+            st_slot = _gs.take(self.stamp_addrs, st_cta, 2, epi_tid)
         # GDN1 CP: the conv inputs depend only on earlier steps (conv state, written by the previous step's commit)
         # and static data (indices, taps), like the core's pre-wait checkpoint reads; load them now so the conv after
         # the reduce has no dependent global load. Indices are clamped so every load is in bounds; the conv below
@@ -1095,6 +1130,8 @@ class MkGdnFront:
             rBiasAcc.store(rBias.load().to(self.acc_dtype))
 
         cute.arch.mbarrier_wait(bar_mma_epilog, 0)  # accumulator ready
+        if cutlass.const_expr(self.stamp):
+            st_mma = _gs.clk()
         _tcgen05_fence(before=False)
 
         # TMEM → RMEM (one tcgen05.ld for the 64×8 tile).
@@ -1109,6 +1146,8 @@ class MkGdnFront:
         # Phase 1 of bar_tmem_alloc: 128 from this warp + 32 from MMA = 160.
         # MMA's mbarrier_wait(bar_tmem_alloc, 1) clears and it dealloc's.
         cute.arch.mbarrier_arrive(bar_tmem_alloc)
+        if cutlass.const_expr(self.stamp):
+            st_tmem = _gs.clk()
 
         # Add bias in fp32 before the dtype cast.
         if cutlass.const_expr(self.has_bias):
@@ -1138,6 +1177,10 @@ class MkGdnFront:
                         rAcc[value_idx] = rAcc[value_idx] + mailbox[
                             peer * values_per_peer + epi_tid * values_per_thread + value_idx]
             is_owner = split_rank == 0
+        if cutlass.const_expr(self.stamp):
+            st_red = _gs.clk()
+            st_out = st_red
+            st_conv = st_red
 
         if is_owner:
             # fp32 → bf16 cast in RMEM.
@@ -1165,6 +1208,9 @@ class MkGdnFront:
             # dance (make_identity_tensor + elem_less + basic_copy_if) isn't
             # needed; the explicit `predicated_tensor_origin` marker isn't either.
             cute_ext.partition_and_copy(thr_t2r, rD, gD_epi[None, None, 0, 0])
+            if cutlass.const_expr(self.stamp):
+                st_out = _gs.clk()
+                st_conv = st_out
 
             feature_base = cute.arch.block_idx()[0] * 64
             if feature_base < self.qkv_channels:
@@ -1232,3 +1278,9 @@ class MkGdnFront:
                                 conv_state[slot, channel, 0] = c0
                                 conv_state[slot, channel, 1] = c1
                                 conv_state[slot, channel, 2] = c2
+                if cutlass.const_expr(self.stamp):
+                    st_conv = _gs.clk()
+        if cutlass.const_expr(self.stamp):
+            _gs.put_row(self.stamp_addrs, 1, st_cta, st_slot,
+                        {8: st_mma, 9: st_tmem, 10: st_red, 11: st_out, 12: st_conv, 13: _gs.gt(),
+                         14: split_rank, 15: st_slot}, epi_tid)

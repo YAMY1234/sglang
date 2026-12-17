@@ -14,6 +14,7 @@ import torch
 from cutlass.cute import experimental as cute_ext
 from cutlass.cute.runtime import from_dlpack
 from .q38_mkgdn_front_core import MkGdnFront
+from sglang.kernels.ops.gemm import gdn3_stamp as _gs
 
 _CACHE = {}
 
@@ -88,7 +89,9 @@ def run(x, packed_weight, conv_weight, conv_bias, conv_state, state_indices,
         stages = min(stages, 8)
     # GDN1 CP (read per call, in the compile key; same bits): conv inputs loaded before the PDL wait.
     conv_pre = os.environ.get("SGLANG_Q38_GDN_FRONT_CONV_PRE", "0") == "1"
-    key = (stages, split_k, conv_pre, x.device.index, conv_bias is not None, int(pad_slot),
+    # GDN3 rung 0 (SGLANG_GDN3_STAMP=1, boot-only): phase stamps in the TP4 rows-4 split-K front.
+    stamp = _gs.ON and rows == 4 and channels == 2560 and split_k == 2
+    key = (stages, split_k, conv_pre, stamp, x.device.index, conv_bias is not None, int(pad_slot),
            tuple((tuple(t.shape), tuple(t.stride()), t.dtype) for t in tensors))
     args = tuple(_view(t, 16 if i in (0, 1, 2, 3) else 2)
                  for i, t in enumerate(tensors))
@@ -106,6 +109,8 @@ def run(x, packed_weight, conv_weight, conv_bias, conv_state, state_indices,
         op.conv_has_bias = conv_bias is not None
         op.pad_slot = int(pad_slot)
         op.conv_preload = conv_pre
+        if stamp:
+            op.stamp, op.stamp_addrs, op.stamp_gx = True, _gs.addrs(x.device.index, 1), -(-packed_width // 64)
         compiled = cute_ext.compile(op, *args, stream)
         _CACHE[key] = compiled
         if split_k > 1:
