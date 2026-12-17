@@ -116,6 +116,19 @@ def _ll_poll(addr, y0, y1, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _spin_clk(n: int, *, loc=None, ip=None):
+    """MOEF1 dw probe: busy-wait n SM cycles (%clock)."""
+    _asm(None, [], "{ .reg .pred p; .reg .b32 t0, t1;\n"
+         "mov.u32 t0, %clock;\n"
+         "DWS_${:uid}:\n"
+         "mov.u32 t1, %clock;\n"
+         "sub.u32 t1, t1, t0;\n"
+         f"setp.lt.u32 p, t1, {n};\n"
+         "@p bra DWS_${:uid};\n"
+         "}", "~{memory}", loc, ip)
+
+
+@dsl_user_op
 def _tk_poll16(addr, backoff=0, *, loc=None, ip=None):
     """MOEC10 TKE: this lane's 16 staging words at addr (4 x v4, ld.volatile as the front's router CTA) until bit 16
     of every word in the warp is set. One asm loop that exits on vote.all with bra.uni, so ptxas keeps the MMA warp's
@@ -213,7 +226,7 @@ TILE = 8                      # the front's tile (trtllm-gen t128x8: one tile pe
 OPTS = ("tmpf", "w2mid", "xu")
 XOPTS = ("pl", "np", "ph", "pq", "ll", "llw", "wu",
          "pub", "tk", "tkb", "tkc", "tq", "tr", "g1", "vp", "vs",
-         "fs1", "ea", "tp", "hd", "lpa", "lpp")    # MOEF1 rig opts (bitwise; see __init__)                # ll: MOEC7 2a-LL hand-off (poll the front's LL words, PDL wait
+         "fs1", "ea", "tp", "hd", "lpa", "lpp", "dw2", "dw5")    # MOEF1 rig opts (bitwise; see __init__)                # ll: MOEC7 2a-LL hand-off (poll the front's LL words, PDL wait
                               # at exit; implies wu); rig probes: llw = ll + the entry PDL wait kept, wu = warp-uniform
                               # role index without ll; pl: pairs after this CTA's FC1 epilogues; np: no shared expert (timing probe);
                               # ph: pairs on the last NPC CTAs; pq: one pair per CTA (0..159), K split over its 4
@@ -306,6 +319,9 @@ class FceFront(fe.FceTep):
         self.lpa = "lpa" in self.opts
         self.lpp = "lpp" in self.opts
         self.lp0 = self.G - 72
+        # MOEF1 dw2 / dw5 (probe, sensitivity of the layer to gap #6): warp 7 spins ~200 / ~500 ns (2.09 GHz) before
+        # the CTA's first FC1 issue; slope d(layer) / d(delay) says whether the first TMA is on the critical path.
+        self.dw = 420 if "dw2" in self.opts else (1045 if "dw5" in self.opts else 0)
         assert not (self.ea or self.tp or self.hd) or (self.tk and not self.tkc)
         if self.fs1:
             self.L.fst = d3._round_up(self.L.smem, 16)
@@ -818,7 +834,7 @@ class FceFront(fe.FceTep):
     def _e_produce(self, tmap13, w13_sf, tmap2, w2_sf, ctrl, base, nv, tag, tsb):
         """FceTep._e_produce; under the MOEF1 opts fs1 / ea the first FC1 job goes through _issue_fc1_e (ea: it was
         issued in _front_tables_tk already). Everything after the first job is FceTep's code."""
-        if cutlass.const_expr(not (self.fs1 or self.ea or self.lpp)):
+        if cutlass.const_expr(not (self.fs1 or self.ea or self.lpp or self.dw)):
             fe.FceTep._e_produce(self, tmap13, w13_sf, tmap2, w2_sf, ctrl, base, nv, tag, tsb)
         else:
             bidx, _, _ = cute.arch.block_idx()
@@ -827,6 +843,10 @@ class FceFront(fe.FceTep):
             f2 = self._f2(bidx)
             if cutlass.const_expr(not self.ea):
                 if bidx < j1n:
+                    if cutlass.const_expr(self.dw > 0):
+                        if cute.arch.lane_idx() == 0:
+                            _spin_clk(self.dw)
+                        cute.arch.sync_warp()
                     if cutlass.const_expr(self.fs1):
                         e = _smem(base + self.L.vinfo, NLOC)[bidx // J1E] & 511
                         self._issue_fc1_e(bidx, e, tmap13, w13_sf, base, _smem(base + self.L.fst, 8))
