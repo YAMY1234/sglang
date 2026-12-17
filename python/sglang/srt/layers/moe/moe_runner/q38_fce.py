@@ -35,6 +35,23 @@ _seen: set = set()
 _S2: dict = {}  # id(experts) -> one FC1 scale for both halves (g1_scale_c == norm * g1_alphas), as the engine assumes
 
 
+def _w8() -> int:
+    """TEP8H M2: the TP / EP width of the hybrid's MoE (8), else 0 (TEP4: 128 local experts, shared shard 160)."""
+    from sglang.srt.layers.dp_attention import tep8h_moe
+
+    if not tep8h_moe():
+        return 0
+    from sglang.srt.runtime_context import get_parallel
+
+    return get_parallel().tp_size
+
+
+def _shape():
+    """(local experts, shared expert shard columns, pub width) of this rank's engine."""
+    w = _w8()
+    return (512 // w, 640 // w, w) if w else (128, 160, 4)
+
+
 def wants(hidden: torch.Tensor, mlp) -> bool:
     if not _FCE or hidden.shape[0] not in ROWS or torch.compiler.is_compiling():
         return False
@@ -44,8 +61,9 @@ def wants(hidden: torch.Tensor, mlp) -> bool:
         return False
     gu, dn = se.gate_up_proj.weight, se.down_proj.weight
     w2q = getattr(ex, "w2_input_scale_quant", None)
-    if not (gu.dtype == torch.bfloat16 and tuple(gu.shape) == (320, 2560) and gu.is_contiguous()
-            and dn.dtype == torch.bfloat16 and tuple(dn.shape) == (2560, 160) and dn.is_contiguous()
+    _, si, _ = _shape()
+    if not (gu.dtype == torch.bfloat16 and tuple(gu.shape) == (2 * si, 2560) and gu.is_contiguous()
+            and dn.dtype == torch.bfloat16 and tuple(dn.shape) == (2560, si) and dn.is_contiguous()
             and w2q is not None and w2q.numel() == 1 and w2q.dtype == torch.float32
             and getattr(ex, "w13_weight", None) is not None and ex.w13_weight.dtype == torch.uint8):
         return False
@@ -85,7 +103,9 @@ def _runner(dev, rows, maxt, ll, pub=False):
     if key not in _R:
         from sglang.kernels.ops.moe.q38fce_front import FceFrontRunner
 
-        _R[key] = FceFrontRunner(dev, rows, maxt, opts=_opts(ll, pub))
+        _, si, w = _shape()
+        kw = {"shared_is": si, "pub_world": w} if w != 4 else {}  # TEP8H: the TP8 shared shard, 8 rings
+        _R[key] = FceFrontRunner(dev, rows, maxt, opts=_opts(ll, pub), **kw)
     return _R[key]
 
 
@@ -95,7 +115,7 @@ def prepare(*, rows, tile, maxt, quant_info, moe_kwargs, hidden_states):
     rings and the folded finalize runs reduce-only."""
     global _arm
     a, _arm = _arm, None
-    if a is None or rows not in ROWS or tile != 8 or quant_info.local_num_experts != 128:
+    if a is None or rows not in ROWS or tile != 8 or quant_info.local_num_experts != _shape()[0]:
         return None
     x = hidden_states
     if x.dtype != torch.bfloat16 or x.stride(1) != 1 or x.stride(0) % 8 or x.shape[1] != 2560:

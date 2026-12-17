@@ -78,6 +78,17 @@ class _Ard:
         return ss
 
 
+def _attn_rank() -> int:
+    """The rank the attention fold kernels are compiled for: the attn_tp rank in the TEP8H hybrid, else global."""
+    from sglang.srt.layers.dp_attention import is_tep8h
+
+    if is_tep8h():
+        from sglang.srt.runtime_context import get_parallel
+
+        return get_parallel().attn_tp_group.rank_in_group
+    return torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+
+
 def _say(site, rows):
     if (site, rows) not in _seen:
         _seen.add((site, rows))
@@ -169,7 +180,7 @@ def _ard_compile(R, hc):
     from sglang.kernels.ops.gemm.hc_mix_splitk import _get_scratch
 
     rows, dev = R.shape[0], R.device
-    rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+    rank = _attn_rank()
     if dev not in _ARD_CNT:
         _ARD_CNT[dev] = A.ard_counter(dev)
     td, _ = _tactics(hc, rows)

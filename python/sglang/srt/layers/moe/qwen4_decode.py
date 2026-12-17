@@ -18,7 +18,7 @@ from sglang.srt.distributed.comm_cleanup import register_comm_cleanup
 from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
     CustomAllReduceV2,
 )
-from sglang.srt.layers.dp_attention import is_enable_moe_cp_allgather, is_sm103_tep
+from sglang.srt.layers.dp_attention import is_enable_moe_cp_allgather, tep8h_moe, tep_moe_tp4_ok
 from sglang.srt.layers.moe.moe_runner import q38_fce, q38_fin_f
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.runtime_context import get_exec, get_lora, get_parallel, get_spec
@@ -52,9 +52,9 @@ def prepare_qwen4_decode_comm(
     parallel = get_parallel()
     # GB300 TEP: the EP group is the TP group; this rank's routed experts (index -1 elsewhere)
     # and its TP shard of the shared expert are summed by the one fused all-reduce.
-    tep = is_sm103_tep() and parallel.moe_tp_size == 1
+    tep = tep_moe_tp4_ok() and parallel.moe_tp_size == 1
     if (
-        parallel.tp_size != 4
+        parallel.tp_size != (8 if tep8h_moe() else 4)  # TEP8H M2: the finalize AR over the 8-rank TP group
         or parallel.attn_dp_size != 1
         or (parallel.moe_ep_size != 1 and not tep)
         or get_lora().enable_lora

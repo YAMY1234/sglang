@@ -44,6 +44,8 @@ from sglang.srt.layers.dp_attention import (
     is_allocation_symmetric,
     is_dp_attention_enabled,
     is_sm103_tep,
+    tep8h_moe,
+    tep_moe_tp4_ok,
     set_dp_buffer_len,
 )
 from sglang.srt.layers.hyperconnection import (
@@ -1936,15 +1938,20 @@ def _tep8h_repcheck(layer_id: int, hidden_states: torch.Tensor) -> None:
     mixes two routings. Fingerprint (sum, position-weighted sum of the bf16 bits) all-gathered over attn_cp."""
     if torch.cuda.is_current_stream_capturing() or get_parallel().attn_cp_size == 1:
         return
-    v = hidden_states.contiguous().view(torch.int16).to(torch.int64).reshape(-1)
-    pos = torch.arange(1, v.numel() + 1, device=v.device, dtype=torch.int64)
-    fp = torch.stack([v.sum(), (v * pos).sum()]).view(1, 2)
+    rows = hidden_states.shape[0]
+    v = hidden_states.contiguous().view(torch.int16).to(torch.int64).reshape(max(rows, 1), -1)
+    pos = torch.arange(1, v.shape[1] + 1, device=v.device, dtype=torch.int64)
+    fp = torch.stack([v.sum(1), (v * pos).sum(1)], dim=1).reshape(1, -1)  # per-row fingerprints [1, rows * 2]
     allfp = get_parallel().attn_cp_group.all_gather(fp, dim=0)
     _TEP8H_RC["n"] += 1
     if not bool((allfp == allfp[:1]).all()):
         _TEP8H_RC["bad"] += 1
-        logger.warning("TEP8H_REPCHECK DIVERGE layer=%d rows=%d fp=%s", layer_id, hidden_states.shape[0],
-                       allfp.tolist())
+        bad = (allfp != allfp[:1]).reshape(allfp.shape[0], -1, 2).any(dim=2).any(dim=0)
+        from sglang.srt.model_executor.runner import get_is_capture_mode
+
+        # rows that differ between the replicas; capture=1: the graph-capture warmup's dummy rows
+        logger.warning("TEP8H_REPCHECK DIVERGE layer=%d rows=%d bad_rows=%s capture=%d", layer_id, rows,
+                       bad.nonzero().flatten().tolist()[:32], int(bool(get_is_capture_mode())))
     if _TEP8H_RC["n"] % 1024 == 1:
         logger.info("TEP8H_REPCHECK %s checks=%d diverged=%d", "ok" if _TEP8H_RC["bad"] == 0 else "DIVERGE",
                     _TEP8H_RC["n"], _TEP8H_RC["bad"])
@@ -2172,8 +2179,8 @@ class Qwen4ExpLayerExtensionMixin:
             norms
             if l1b_ok
             or get_parallel().attn_dp_size == 1
-            and get_parallel().attn_cp_size == 1
-            and (get_parallel().moe_ep_size == 1 or is_sm103_tep())
+            and (get_parallel().attn_cp_size == 1 or tep8h_moe())  # TEP8H: replicas hold every row
+            and (get_parallel().moe_ep_size == 1 or tep_moe_tp4_ok())
             and not get_attn_tp_context().input_scattered
             and get_moe_a2a_backend().is_none()
             else None
@@ -2499,7 +2506,7 @@ class Qwen4ExpLayerExtensionMixin:
             and (not self.mlp._q38_d6 or os.environ.get("SGLANG_Q38_DRAFT_FP8_DEFER", "0") == "1")
             and (
                 hidden_states.shape[0] == 1
-                or (is_sm103_tep() and 1 <= hidden_states.shape[0] <= _TEP_DECODE_MOE_MAX_ROWS)
+                or (tep_moe_tp4_ok() and 1 <= hidden_states.shape[0] <= _TEP_DECODE_MOE_MAX_ROWS)
             )
             and hidden_states.dtype == torch.bfloat16
             and not get_attn_tp_context().input_scattered

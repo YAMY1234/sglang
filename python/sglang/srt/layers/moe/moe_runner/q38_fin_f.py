@@ -38,20 +38,31 @@ def prepare(rows, quant_info) -> bool:
         return False
     import torch.distributed as dist
 
-    if not dist.is_initialized() or dist.get_world_size() != 4:
-        return False
-    # static EP4 ownership only (MOEB2 RB: 512 local experts, offset 0 on every rank -> rank 0 alone would pass the
+    from sglang.srt.layers.moe.moe_runner.q38_fce import _w8
+
+    w8 = _w8()  # TEP8H M2: W8 rings over the TP group, experts [64 r, 64 r + 64) on TP rank r
+    if w8:
+        from sglang.srt.runtime_context import get_parallel
+
+        tpg = get_parallel().tp_group
+        world, rank, group = tpg.world_size, tpg.rank_in_group, tpg.device_group
+    else:
+        if not dist.is_initialized() or dist.get_world_size() != 4:
+            return False
+        world, rank, group = 4, dist.get_rank(), None
+    # static EP ownership only (MOEB2 RB: 512 local experts, offset 0 on every rank -> rank 0 alone would pass the
     # offset test and publish while its peers do not); both tests keep the decision the same on all ranks
-    if quant_info.local_num_experts != 128 or quant_info.local_expert_offset != 128 * dist.get_rank():
+    nloc = 512 // world
+    if quant_info.local_num_experts != nloc or quant_info.local_expert_offset != nloc * rank:
         return False
     if _ring is None:
         if torch.cuda.is_current_stream_capturing():
             return False
-        _ring = _fr().build_ring(dist.get_rank())
+        _ring = _fr().build_ring(rank, group, world) if w8 else _fr().build_ring(rank)
         for s in range(_fr().SLOTS):  # device tables now: a capture cannot copy them in
             _ring.pub_table(s)
         for npin in (8, 16):
-            _fr()._module_w(npin)
+            _fr()._module_w(npin, world=world)
     hcpf = sys.modules.get("sglang.srt.layers.q38_hcpf")
     return hcpf is not None and hcpf.wants("ffn", rows)
 

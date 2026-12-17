@@ -350,6 +350,10 @@ class Envs:
     SGLANG_Q38_TEP8H = EnvBool(False)
     # TEP8H probe (eager forwards only, syncs): per-layer fingerprint of the MoE input, all-gathered over attn_cp.
     SGLANG_Q38_TEP8H_REPCHECK = EnvBool(False)
+    # TEP8H M1.5: the served attention-side TEP kernels at W4 on attn_tp (group-explicit; 0 = M1 stock attention).
+    SGLANG_Q38_TEP8H_ATTN = EnvBool(True)
+    # TEP8H M2: the served decode MoE (fused finalize AR / FCE / F) at W8 over the TP group (0 = stock MoE).
+    SGLANG_Q38_TEP8H_MOE = EnvBool(True)
     # Experimental FN target router + input NVFP4 quantization, SM103 TP1/EP1.
     SGLANG_Q38_ROUTER_FRONT = EnvBool(False)
     SGLANG_Q38_ROUTER_HYBRID = EnvBool(False)

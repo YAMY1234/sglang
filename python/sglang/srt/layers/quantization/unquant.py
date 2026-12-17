@@ -485,6 +485,12 @@ def _kaud1_tactic(ov: str, key, tactic):
 def _tep_rank() -> int:
     import torch.distributed as dist
 
+    from sglang.srt.layers.dp_attention import is_tep8h
+
+    if is_tep8h():  # TEP8H: the published TP sums are the attention-side ones (this node's attn_tp group)
+        from sglang.srt.runtime_context import get_parallel
+
+        return get_parallel().attn_tp_group.rank_in_group
     return dist.get_rank()
 
 

@@ -37,8 +37,19 @@ def wants(hidden_states, gate_weight, experts) -> bool:
             and hidden_states.dtype == torch.bfloat16 and hidden_states.shape[1] == H
             and hidden_states.stride(1) == 1 and hidden_states.stride(0) % 8 == 0
             and gate_weight.shape == (E, H) and gate_weight.is_contiguous()
-            and getattr(experts, "num_local_experts", None) == 128
+            and getattr(experts, "num_local_experts", None) == _nloc()
             and not torch.compiler.is_compiling())
+
+
+def _nloc() -> int:
+    """Local experts per EP rank: 128 (EP4), or 512 / tp_size in the TEP8H hybrid's W8 MoE (64)."""
+    from sglang.srt.layers.dp_attention import tep8h_moe
+
+    if tep8h_moe():
+        from sglang.srt.runtime_context import get_parallel
+
+        return E // get_parallel().tp_size
+    return 128
 
 
 def defer_router(hidden_states, gate_weight):
@@ -117,7 +128,7 @@ def run(pending, *, hidden_states, topk_output, quant_info, moe_kwargs):
     if not (
         cfg.top_k == TOP_K and cfg.correction_bias is None and not cfg.num_expert_group and not cfg.topk_group
         and quant_info.routing_method_type == RoutingMethodType.RenormalizeNaive
-        and quant_info.global_num_experts == E and nl == 128 and off % nl == 0
+        and quant_info.global_num_experts == E and nl == _nloc() and off % nl == 0
         and qfr._quant_recipe_matches()
         and deferred_hidden is hidden_states
         and not AutoTuner.get().is_tuning_mode

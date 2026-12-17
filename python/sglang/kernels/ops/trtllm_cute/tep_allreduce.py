@@ -847,21 +847,26 @@ class TepTpSum:
         return out
 
 
-def build_tp_sum(rank: int, use_pdl: bool, early: bool = False) -> TepTpSum:
+def build_tp_sum(rank: int, use_pdl: bool, early: bool = False, group=None) -> TepTpSum:
     """The plain TP sum (`TepTpSum`) over the 4-rank torch process group (WORLD, the TP group of
     one NVLink domain): the finalize launch's transport and arithmetic -- every rank publishes
     its bf16 partial to the three peers' slot, reads theirs, sums the four in fp32 in rank order
     and rounds once -- without the finalize. Its own three slots of `TP_SUM_MAX_ROWS` rows.
-    Collective: every rank calls it with the same arguments."""
+    Collective: every rank calls it with the same arguments. `group` (TEP8H): a 4-rank GroupCoordinator (the
+    attention-TP group of one node); `rank` is then the rank in it."""
     import torch.distributed as dist
     import torch.distributed._symmetric_memory as symm_mem
 
-    assert dist.is_initialized() and dist.get_world_size() == WORLD and dist.get_rank() == rank
+    if group is not None and not (dist.get_world_size() == WORLD and group.rank_in_group == dist.get_rank()):
+        assert group.world_size == WORLD and group.rank_in_group == rank, (group.world_size, group.rank_in_group, rank)
+        group = group.device_group
+    else:
+        assert dist.is_initialized() and dist.get_world_size() == WORLD and dist.get_rank() == rank
+        group = dist.group.WORLD
     dev = torch.device("cuda", torch.cuda.current_device())
     shape = (SLOTS, WORLD, TP_SUM_MAX_ROWS * HIDDEN)
     buffer = symm_mem.empty(shape, dtype=torch.bfloat16, device=dev)
     buffer.view(torch.int16).fill_(_NEG_ZERO_BF16_I16)
-    group = dist.group.WORLD
     handle = symm_mem.rendezvous(buffer, group=getattr(group, "group_name", group))
     peer_buffers = [handle.get_buffer(p, buffer.shape, buffer.dtype) for p in range(WORLD)]
     peers = tuple(int(b.data_ptr()) for b in peer_buffers)

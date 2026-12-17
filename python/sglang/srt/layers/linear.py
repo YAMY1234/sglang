@@ -1849,8 +1849,10 @@ class RowParallelLinear(LinearBase):
             if forward_batch is not None and not forward_batch.forward_mode.is_decode_or_idle():
                 return None
             from sglang.srt.distributed.parallel_state import get_tp_group
+            from sglang.srt.layers.dp_attention import is_tep8h
 
-            return get_tp_group()
+            # TEP8H: the layer's attention-side TP sum runs on this node's attn_tp group
+            return get_parallel().attn_tp_group if is_tep8h() else get_tp_group()
         if not (
             ((self.reduce_results and get_group_rank_size(self.tp_group)[1] > 1) or self.use_decode_attn_tp)
             and not should_skip_mlp_all_reduce()

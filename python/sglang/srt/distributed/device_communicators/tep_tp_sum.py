@@ -96,7 +96,20 @@ def _eligible(group, x) -> bool:
 
     from sglang.srt.layers.dp_attention import is_sm103_tep
 
-    return is_sm103_tep() and dist.get_world_size() == 4 and group.rank_in_group == dist.get_rank()
+    if not is_sm103_tep():
+        return False
+    from sglang.srt.layers.dp_attention import is_tep8h
+
+    if is_tep8h():  # TEP8H M1.5: the attention-side sums run on this node's 4-rank attn_tp group
+        from sglang.srt.runtime_context import get_parallel
+
+        return group is get_parallel().attn_tp_group
+    return dist.get_world_size() == 4 and group.rank_in_group == dist.get_rank()
+
+
+def _group_rank(group) -> int:
+    """The rank the TP-sum kernels are compiled for: the rank in `group` (== the global rank in TEP4)."""
+    return group.rank_in_group
 
 
 def all_reduce(group, x):
@@ -117,13 +130,13 @@ def all_reduce(group, x):
     if _STATE["op"] is None:
         if capturing:
             return None
-        _STATE["op"] = tep_allreduce.build_tp_sum(dist.get_rank(), True, early=True)
+        _STATE["op"] = tep_allreduce.build_tp_sum(_group_rank(group), True, early=True, group=group)
         if _HCPF_MOD in sys.modules:  # LLHC2: compile the folded launch outside any capture
             from sglang.kernels.ops.gemm import hcpf_kern
 
             for npin in _fold_npins():
                 for ge in hcpf_kern.ge_variants():
-                    hcpf_kern._tp_fold_fn(dist.get_rank(), npin, False, ge)
+                    hcpf_kern._tp_fold_fn(_group_rank(group), npin, False, ge)
     if not capturing:
         if pub_on():
             _STATE["op"].compile_pub()
@@ -132,7 +145,7 @@ def all_reduce(group, x):
 
                 for npin in _fold_npins():
                     for ge in hcpf_kern.ge_variants():
-                        hcpf_kern._tp_fold_fn(dist.get_rank(), npin, True, ge)
+                        hcpf_kern._tp_fold_fn(_group_rank(group), npin, True, ge)
         return None
     x = x.contiguous()
     if x.shape[0] > 16 and x.shape[0] not in _WIDE_LOGGED:

@@ -660,7 +660,8 @@ class FceFrontRunner:
         assert x.shape == (self.M, H) and x.stride(1) == 1 and x.stride(0) % 8 == 0
         assert (pub is not None) == self.k.pub and (pub is None or (pub.dtype == torch.int64
                                                                      and pub.numel() == self.k.W + 1))
-        assert wgu.shape == (2 * self.k.IS, H) and wd.shape == (H, self.k.IS) and w1.shape[0] == NLOC
+        # TEP8H: an EP8 rank holds 64 local experts (the front's tables index [0, 64); tensor maps follow w1)
+        assert wgu.shape == (2 * self.k.IS, H) and wd.shape == (H, self.k.IS) and w1.shape[0] in (NLOC, NLOC // 2)
         t13, t2 = self._tmaps(w1, w2)
         P = lambda t: Int64(t.data_ptr())  # noqa: E731
         args = [P(t13), P(s1), P(t2), P(s2), P(a1), P(a2), P(norm), P(x), P(wgu), P(wd), P(p2t), P(cte), P(ctl),

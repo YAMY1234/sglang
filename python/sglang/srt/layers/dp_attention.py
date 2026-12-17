@@ -531,8 +531,23 @@ def is_tep8h() -> bool:
 @functools.lru_cache(maxsize=1)
 def is_sm103_tep() -> bool:
     """GB300, or Rubin unless SGLANG_Q38_TEP_SM107=0, in the TEP layout: the gate of the TEP decode paths.
-    TEP8H M1: off in the hybrid (the TEP4 kernels assume a 4-rank world; their group-explicit ports come in M1.5)."""
-    return (is_sm103() or (is_sm107() and envs.SGLANG_Q38_TEP_SM107.get())) and is_tep_layout() and not is_tep8h()
+    TEP8H: the attention-side paths run at W4 on attn_tp (M1.5, SGLANG_Q38_TEP8H_ATTN); MoE-side sites that assume
+    a 4-rank TP group also check tep8h_moe()."""
+    return (is_sm103() or (is_sm107() and envs.SGLANG_Q38_TEP_SM107.get())) and is_tep_layout() and (
+        not is_tep8h() or envs.SGLANG_Q38_TEP8H_ATTN.get())
+
+
+@functools.lru_cache(maxsize=1)
+def tep8h_moe() -> bool:
+    """TEP8H M2 (SGLANG_Q38_TEP8H_MOE): the served decode MoE (fused finalize AR, FCE, F) at W = tp_size on the TP
+    group. False outside the hybrid."""
+    return is_tep8h() and envs.SGLANG_Q38_TEP8H_MOE.get() and is_sm103_tep()
+
+
+def tep_moe_tp4_ok() -> bool:
+    """MoE-side TEP4 sites (they assume a 4-rank TP group = WORLD): the TEP layout outside the hybrid, or the hybrid's
+    W8 port."""
+    return is_sm103_tep() and (not is_tep8h() or tep8h_moe())
 
 
 def get_dp_tp_group() -> GroupCoordinator:

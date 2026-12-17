@@ -51,6 +51,7 @@ from sglang.srt.layers.aux_hidden_states import (
 from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
     is_sm103_tep,
+    tep_moe_tp4_ok,
 )
 from sglang.srt.layers.flashinfer_comm_fusion import uses_cutedsl_ar_fusion
 from sglang.srt.layers.layer_boundary import (
@@ -1010,7 +1011,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             pre_quant_input = Nvfp4RouterInput(packed, scales)
         elif self._mrg_logits is not None:
             router_logits, self._mrg_logits = self._mrg_logits, None
-        elif defer_finalize and is_sm103_tep() and _decode_front_wants(
+        elif defer_finalize and tep_moe_tp4_ok() and _decode_front_wants(
             hidden_states, self.gate.weight, self.experts
         ):
             from sglang.srt.layers.moe.moe_runner import decode_front
