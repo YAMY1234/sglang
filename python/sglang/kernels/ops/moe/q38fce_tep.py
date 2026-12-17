@@ -77,6 +77,12 @@ def ld_ll(addr, tag, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _gtdep(x, *, loc=None, ip=None):
+    """MOEC16 s0t: %globaltimer_lo read once x is available (x is an unused asm input)."""
+    return Int32(_asm(T.i32(), [_i32(x, loc, ip)], "mov.u32 $0, %globaltimer_lo;", "=r,r", loc, ip))
+
+
+@dsl_user_op
 def st_shared_v4(addr, a, b, c, d, *, loc=None, ip=None):
     _asm(None, [_i32(v, loc, ip) for v in (addr, a, b, c, d)], "st.shared.v4.u32 [$0], {$1, $2, $3, $4};",
          "r,r,r,r,r,~{memory}", loc, ip)
@@ -296,6 +302,7 @@ class FceTep(itp.IslTep):
         self.tk = False   # MOEC10 TKE (q38fce_front opt tk): the PDL trigger moves to warp 6
         self.spread = "spread" in self.opts
         self.D = 0   # MOEC14 shd (q38fce_front): CTAs 0 .. D - 1 run the shared gate_up only, routed jobs on D .. G - 1
+        self.s0t = False   # MOEC16 per-warp stamp probe (q38fce_front opt s0t; rig only, needs ts)
         self.xu = "xu" in self.opts
         # MOEC12 rig opts (bitwise by construction): pg = the FC1->FC2 line poll starts once this CTA's own first FC1
         # accumulator is ready (its lines are among the 20 jobs its FC2 needs); sfh = scale-factor copies off the MMA
@@ -643,11 +650,21 @@ class FceTep(itp.IslTep):
         j1n = nv * J1E
         j2n = nv * J2E
         f2 = self._f2(bidx)
+        if cutlass.const_expr(self.s0t):   # warp 7 path start; the first job's vinfo word in hand
+            if cute.arch.lane_idx() == 0:
+                self._txv(tsb, 22, _gtimer())
+            if bidx < j1n:
+                e0 = _smem(base + self.L.vinfo, NLOC)[bidx // J1E]
+                if cute.arch.lane_idx() == 0:
+                    self._txv(tsb, 24, _gtdep(e0))
         if bidx < j1n:
             self._issue_fc1(bidx, tmap13, w13_sf, base, Int32(0))
             if cutlass.const_expr(self.ts):
                 if cute.arch.lane_idx() == 0:
                     self._ts(tsb, 4)
+            if cutlass.const_expr(self.s0t):
+                if cute.arch.lane_idx() == 0:
+                    self._txv(tsb, 23, _gtimer())
         if cutlass.const_expr(self.w2l < 0):
             if f2 < j2n:
                 self._issue_fc2(f2, tmap2, w2_sf, base, Int32(0))
@@ -689,6 +706,12 @@ class FceTep(itp.IslTep):
         """First FC2 unit of this CTA (spread: Gr - 1 - bidx; bidx is the routed index)."""
         return (self.Gr - 1 - bidx) if self.spread else bidx
 
+    @cute.jit
+    def _txv(self, tsb, k, v):
+        """MOEC16 s0t: v into word k of this CTA's second stamp region (G * 32 words past the first)."""
+        b = cute.arch.block_idx()[0]
+        cute.arch.store(gptr(tsb + Int64((self.G + b) * 32 + k) * 4), Int32(v))
+
     @property
     def Gr(self):
         """Routed CTAs (MOEC14 shd: CTAs 0 .. D - 1 hold no routed job; D = 0 otherwise)."""
@@ -709,6 +732,9 @@ class FceTep(itp.IslTep):
         bidx = self._rb()   # MOEC14 shd: routed index
         lane = cute.arch.lane_idx()
         if bidx < nv * J1E:
+            if cutlass.const_expr(self.s0t):
+                if lane == 0:
+                    self._txv(self._ptsb, 25, _gtimer())
             if cutlass.const_expr(self.xu):
                 stage_x_unrolled(xq, xsf, base + self.L.b1, base + self.L.sfb1, self.M)
             else:
@@ -730,6 +756,8 @@ class FceTep(itp.IslTep):
             cute.arch.sync_warp()
             if lane == 0:
                 cute.arch.mbarrier_arrive(self._fb(base, BBX))
+                if cutlass.const_expr(self.s0t):
+                    self._txv(self._ptsb, 26, _gtimer())
 
     @cute.jit
     def _e_poll(self, lines, base, nv, tag):
@@ -756,6 +784,9 @@ class FceTep(itp.IslTep):
                 if pl + 64 * k < self.nu:
                     pend = pend | Int32(1 << k)
             t0 = _gtimer()
+            if cutlass.const_expr(self.s0t):
+                if i == 0 and pl == 0:
+                    self._txv(self._ptsb, 29, t0)
             gdone = Int32(0)
             while self._pany(pend) != 0:
                 for k in cutlass.range_constexpr(self.ku):
@@ -799,6 +830,9 @@ class FceTep(itp.IslTep):
                 cute.arch.sync_warp()
                 if lane == 0:
                     cute.arch.mbarrier_arrive(self._fb(base, BB2 + slot))
+            if cutlass.const_expr(self.s0t):
+                if i == 0 and pl == 0:
+                    self._txv(self._ptsb, 30, _gtimer())
             i += 1
             j += self.Gr
 
@@ -813,6 +847,9 @@ class FceTep(itp.IslTep):
         j2n = nv * J2E
         if bidx < j1n:
             self._wait(self._fb(base, BBX), 0)
+            if cutlass.const_expr(self.s0t):
+                if cute.arch.lane_idx() == 0:
+                    self._txv(tsb, 0, _gtimer())
             npair = Int32(1)
             if cutlass.const_expr(self.sbxn):
                 if bidx >= self.p0 and bidx < self.p0 + self.npc:
@@ -869,14 +906,26 @@ class FceTep(itp.IslTep):
                            Int32(1 if q > 0 else 0), idesc, base + L.sfa1 + q * SFA_STAGE, base + L.b1 + q * 2560,
                            base + L.sfb1 + q * 1280, cb,
                            text=self.t1m if self.sfh else (self.t1a if (self.sfb or self.sbx) else self.t1))
+                if cutlass.const_expr(self.s0t and q == 3):   # job 0: last stage landed was TS_FC1DATA; issue returned
+                    if i == 0 and cute.arch.lane_idx() == 0:
+                        self._txv(tsb, 2, _gtimer())
             i += 1
             j += self.Gr
         n1 = i   # this CTA's FC1 jobs
+        if cutlass.const_expr(self.s0t):   # the last FC1 job's accumulator complete, seen by the issuing warp itself
+            if n1 > 0:
+                self._wait(self._fb(base, BAC1 + n1 - 1), 0)
+                if cute.arch.lane_idx() == 0:
+                    self._txv(tsb, 3, _gtimer())
+                    self._txv(tsb, 27, n1)
         i = Int32(0)
         j = self._f2(bidx)
         while j < j2n:
             slot = i & 1
             self._wait(self._fb(base, BF2), i & 1)
+            if cutlass.const_expr(self.s0t):
+                if i == 0 and cute.arch.lane_idx() == 0:
+                    self._txv(tsb, 4, _gtimer())
             if cutlass.const_expr(self.sf2 == self.sf1):   # ROWS8 alias: SF1 stage 0 free once the last FC1 job is done
                 if i == 0 and n1 > 0:
                     self._wait(self._fb(base, BAC1 + n1 - 1), 0)
@@ -916,8 +965,17 @@ class FceTep(itp.IslTep):
                 _issue(base + L.a2, taddr + self.acc2 + 8 * i, taddr + self.sf2, taddr + self.sf2 + 40, Int32(0), idesc,
                        base + L.sfa2, b2s, b2s + B2_BYTES, base + L.bar + (self.bac2 + i) * 8,
                        text=self.t2b if self.s2a else self.t2)
+                if cutlass.const_expr(self.s0t):
+                    if i == 0 and cute.arch.lane_idx() == 0:
+                        self._txv(tsb, 6, _gtimer())
             i += 1
             j += self.Gr
+        if cutlass.const_expr(self.s0t):   # FC2 unit 0's accumulator complete, seen by the issuing warp
+            if i > 0:
+                self._wait(self._fb(base, self.bac2), 0)
+                if cute.arch.lane_idx() == 0:
+                    self._txv(tsb, 7, _gtimer())
+                    self._txv(tsb, 28, i)
 
     @cute.jit
     def _e_epi(self, a1, a2, norm, lines, g2, base, nv, tag, tsb):

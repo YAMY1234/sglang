@@ -207,7 +207,7 @@ NPC = NPT // EPI_WARPS        # CTAs holding the shared gate_up pairs (40)
 TILE = 8                      # the front's tile (trtllm-gen t128x8: one tile per present local expert at M <= 8)
 OPTS = ("tmpf", "w2mid", "xu")
 XOPTS = ("pl", "np", "ph", "pq", "ll", "llw", "wu",
-         "pub", "tk", "tkb", "tkc", "tq", "tr", "g1", "vp", "vs", "shd", "shw", "sbo")                # ll: MOEC7 2a-LL hand-off (poll the front's LL words, PDL wait
+         "pub", "tk", "tkb", "tkc", "tq", "tr", "g1", "vp", "vs", "shd", "shw", "sbo", "s0t")                # ll: MOEC7 2a-LL hand-off (poll the front's LL words, PDL wait
                               # at exit; implies wu); rig probes: llw = ll + the entry PDL wait kept, wu = warp-uniform
                               # role index without ll; pl: pairs after this CTA's FC1 epilogues; np: no shared expert (timing probe);
                               # ph: pairs on the last NPC CTAs; pq: one pair per CTA (0..159), K split over its 4
@@ -309,6 +309,10 @@ class FceFront(fe.FceTep):
         self.tq = "tq" in self.opts
         self.tr = "tr" in self.opts
         self.tkr = min(TK_REPS, 32 // M)   # ROWS8: staging replicas of M rows in the front's [32, 512] buffer (4 at M 8)
+        # MOEC16 s0t (rig probe, needs ts): per-warp globaltimer stamps of warps 0 / 3 / 4 / 5 / 7 in a second stamp
+        # region (words listed in moec16/README.md; the runner doubles tsb)
+        self.s0t = "s0t" in self.opts
+        assert ts or not self.s0t
         assert not (self.tq or self.tr) or (self.tk and not self.tkc)
 
     @cute.jit
@@ -337,6 +341,7 @@ class FceFront(fe.FceTep):
         smem = alloc.allocate_array(Int32, L.smem // 4, byte_alignment=1024)
         base = smem.toint()
         self._pbase = base
+        self._ptsb = tsb   # trace-time handle for stamp probes in methods without a tsb argument
         misc = self._misc(base)
         xbar = sptr(base + L.xbar, Int64, 8)
         xbar_a = base + L.xbar
@@ -790,6 +795,9 @@ class FceFront(fe.FceTep):
             if cutlass.const_expr(self.ts):
                 if tidx == 0:
                     self._tsv(tsb, TS_SLOTS + 0, fe._gtimer())     # x ready (overwrites the entry clock)
+            if cutlass.const_expr(self.s0t):
+                if tidx == 0:
+                    self._txv(tsb, 8, fe._gtimer())
             if cutlass.const_expr(self.xnc):
                 pass
             elif cutlass.const_expr(self.shd):
@@ -801,11 +809,16 @@ class FceFront(fe.FceTep):
             if cutlass.const_expr(self.ts):
                 if tidx == 0:
                     self._tsv(tsb, TS_SLOTS + 1, fe._gtimer())     # warp 0's pair done (overwrites the wait clock)
+            if cutlass.const_expr(self.s0t):
+                if tidx == 0:
+                    self._txv(tsb, 10, fe._gtimer())
             cute.arch.barrier(barrier_id=d3._EPI_BAR, number_of_threads=EPI_WARPS * 32)
             if tidx == 0:
                 cute.arch.atomic_add(gptr(ctrl + C_S * 4), Int32(1), sem="release", scope="gpu")
                 if cutlass.const_expr(self.ts):
                     self._ts(tsb, 9)
+                if cutlass.const_expr(self.s0t):
+                    self._txv(tsb, 11, fe._gtimer())
 
     @cute.jit
     def _pair_q(self, wv, j, base, act, x=None, xrow=None):
@@ -851,6 +864,12 @@ class FceFront(fe.FceTep):
         if lane < self.M:
             pt[(2 * warp) * 8 + lane] = isl.as_f32(sel_g)
             pt[(2 * warp + 1) * 8 + lane] = isl.as_f32(sel_u)
+        if cutlass.const_expr(self.s0t):   # warp 0 / warp 3 K-quarter dot done
+            if lane == 0:
+                if warp == 0:
+                    self._txv(self._ptsb, 9, fe._gtimer())
+                if warp == 3:
+                    self._txv(self._ptsb, 21, fe._gtimer())
         cute.arch.barrier(barrier_id=d3._EPI_BAR, number_of_threads=EPI_WARPS * 32)
         if warp == 0:
             if lane < self.M:
@@ -958,12 +977,16 @@ class FceFront(fe.FceTep):
         h0 = bidx * H // self.G
         h1 = (bidx + 1) * H // self.G
         if tidx == 0:
+            if cutlass.const_expr(self.s0t):
+                self._txv(tsb, 14, fe._gtimer())
             if cutlass.const_expr(self.sbo > 0):
                 self._spin_b(ctrl + C_S * 4, tag * self.npc)
             else:
                 self._spin(ctrl + C_S * 4, tag * self.npc, ctrl)
             if cutlass.const_expr(self.ts):
                 self._ts(tsb, 10)
+            if cutlass.const_expr(self.s0t):
+                self._txv(tsb, 15, fe._gtimer())
         cute.arch.barrier(barrier_id=d3._EPI_BAR, number_of_threads=EPI_WARPS * 32)
         acts_t = _smem(base + L.acts, self.M * IS // 2)
         q = tidx
@@ -973,6 +996,9 @@ class FceFront(fe.FceTep):
                 acts_t[q * 4 + z] = v[z]
             q += EPI_WARPS * 32
         cute.arch.barrier(barrier_id=d3._EPI_BAR, number_of_threads=EPI_WARPS * 32)
+        if cutlass.const_expr(self.s0t):
+            if tidx == 0:
+                self._txv(tsb, 16, fe._gtimer())
         ch = cutlass.min(lane, Int32(DCH_T - 1))
         stg = None
         if cutlass.const_expr(self.vs):
@@ -996,6 +1022,9 @@ class FceFront(fe.FceTep):
                         stg[lane * 16 + (hr - h0)] = san16(fe.bf16_bits_from_f32(sel))
                     elif cutlass.const_expr(not self.xpb):
                         self._pub_sh(base, lane, hr, fe.bf16_bits_from_f32(sel), sh)
+        if cutlass.const_expr(self.s0t):
+            if tidx == 0:
+                self._txv(tsb, 17, fe._gtimer())
         if cutlass.const_expr(self.vs):
             # row m's columns h0 .. h1 - 1 are contiguous in each ring: warp w stores ring w, two rows of 16 columns
             # per store instruction
@@ -1010,6 +1039,9 @@ class FceFront(fe.FceTep):
         if cutlass.const_expr(self.ts):
             if tidx == 0:
                 self._tsv(tsb, TS_SLOTS + 15, fe._gtimer())
+        if cutlass.const_expr(self.s0t):
+            if tidx == 0:
+                self._txv(tsb, 18, fe._gtimer())
 
     @cute.jit
     def _pub_sh(self, base, m, hr, bits, sh):
@@ -1106,12 +1138,18 @@ class FceFront(fe.FceTep):
                 if cutlass.const_expr(self.ts):
                     if i == 0 and lane == 0 and (warp & 1) == 0:
                         self._ts(tsb, 6)
+                if cutlass.const_expr(self.s0t):
+                    if i == 0 and lane == 0 and warp == 0:
+                        self._txv(tsb, 12, fe._gtimer())
                 blk = (r >> 1) * 4 + warp
                 self._fc1_ll(tl + fe.ACC1 + 8 * i, _ldg(a1 + Int64(e) * 4, Float32), nc, tb,
                              lines + Int64((v * NBLK + blk) * self.M) * 32, tag)
                 if cutlass.const_expr(self.ts):
                     if lane == 0:
                         self._ts(tsb, 7)
+                if cutlass.const_expr(self.s0t):
+                    if i == 0 and lane == 0 and warp == 0:
+                        self._txv(tsb, 13, fe._gtimer())
             i += 1
             j += self.Gr
         if cutlass.const_expr(self.pl and not self.np):
@@ -1129,7 +1167,13 @@ class FceFront(fe.FceTep):
             if cutlass.const_expr(self.ts):
                 if i == 0 and tidx == 0:
                     self._ts(tsb, 8)
+            if cutlass.const_expr(self.s0t):
+                if i == 0 and tidx == 0:
+                    self._txv(tsb, 19, fe._gtimer())
             self._fc2_g2(tl + self.acc2 + 8 * i, u, _ldg(a2 + Int64(e) * 4, Float32), v, mask[e], g2)
+            if cutlass.const_expr(self.s0t):
+                if i == 0 and tidx == 0:
+                    self._txv(tsb, 20, fe._gtimer())
             i += 1
             j += self.Gr
         if cutlass.const_expr(self.ts):
@@ -1154,7 +1198,7 @@ class FceFrontRunner:
         self.act = torch.zeros(M, IS, dtype=torch.bfloat16, device=dev)
         self.sh = torch.zeros(M, H, dtype=torch.bfloat16, device=dev)
         self.nts = nts
-        self.tsb = torch.zeros(nts, self.k.G * 2 * TS_SLOTS, dtype=torch.int32, device=dev)
+        self.tsb = torch.zeros(nts, self.k.G * 2 * TS_SLOTS * (2 if self.k.s0t else 1), dtype=torch.int32, device=dev)
         self.tmaps = {}
         self.compiled = None
 
