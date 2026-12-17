@@ -286,6 +286,7 @@ class FceTep(itp.IslTep):
         self.tmpf = "tmpf" in self.opts
         self.w2l = 3 if "w2late" in self.opts else (1 if "w2mid" in self.opts else -1)
         self.tk = False   # MOEC10 TKE (q38fce_front opt tk): the PDL trigger moves to warp 6
+        self.bd1 = 0      # MOEC18/20 body-delay probe (FceFront bdl point 1; SM clocks): warp 7 before its first FC1 TMA
         self.spread = "spread" in self.opts
         self.D = 0   # MOEC14 shd (q38fce_front): CTAs 0 .. D - 1 run the shared gate_up only, routed jobs on D .. G - 1
         self.xu = "xu" in self.opts
@@ -625,6 +626,15 @@ class FceTep(itp.IslTep):
         cute.arch.sync_warp()
 
     @cute.jit
+    def _bspin(self, n: cutlass.Constexpr):
+        """MOEC18 body-delay probe: busy-wait n SM clocks (clock64; VR200 globaltimer ticks are too coarse)."""
+        t0 = cute.arch.clock64()
+        done = Int32(0)
+        while done == Int32(0):
+            if cute.arch.clock64() - t0 >= Int64(n):
+                done = Int32(1)
+
+    @cute.jit
     def _e_produce(self, tmap13, w13_sf, tmap2, w2_sf, ctrl, base, nv, tag, tsb):
         """Warp 7: this CTA's first FC1 job and first FC2 unit at once (w2mid / w2late: the FC2 unit after FC1 stage
         1 / 3 lands), L2 prefetch of the rest, trigger + exit count, then the overflow jobs / units as slots free up."""
@@ -632,6 +642,8 @@ class FceTep(itp.IslTep):
         j1n = nv * J1E
         j2n = nv * J2E
         f2 = self._f2(bidx)
+        if cutlass.const_expr(self.bd1 > 0):
+            self._bspin(self.bd1)
         if bidx < j1n:
             self._issue_fc1(bidx, tmap13, w13_sf, base, Int32(0))
             if cutlass.const_expr(self.ts):
