@@ -205,7 +205,7 @@ XOPTS = ("pl", "np", "ph", "pq", "ll", "llw", "wu",
                               # pub: MOEC8 F form (see the module docstring); tk: MOEC10 TKE (top-k in the engine,
                               # see _front_tables_tk; needs ll, M == 4)
 RING_MAXR = 8                 # hcpf_finred ring: rows per source
-M12OPTS = ("pg", "sfh", "sf4", "sfb", "sbx", "sbxn", "s2a", "fs", "fsw", "fsn", "ps",  # MOEC12 rig opts handled by q38fce_tep.FceTep (pass through to it)
+M12OPTS = ("pg", "sfh", "sf4", "sfb", "sbx", "sbxn", "s2a", "fs", "fsw", "fsn", "ps", "sb4", "sbr",  # MOEC12 rig opts handled by q38fce_tep.FceTep (pass through to it)
            "xsd", "xpb",      # MOEC12 timing probes (outputs not valid): xsd = no shared down at all (no S spin, act
                               # load, dot or store); xpb = shared down computed, its stores skipped
            "xnx", "xnc",      # xnx = pair CTAs skip the x bulk copy (stale smem x); xnc = pairs skip the gate_up dot
