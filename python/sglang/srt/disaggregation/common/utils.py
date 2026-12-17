@@ -160,6 +160,9 @@ class TransferScheduler:
         # with a queued chunk and none held.
         self._ready: Dict[Hashable, List[Tuple[int, int]]] = {}
         self._inflight: Dict[Hashable, int] = {}
+        # Chunks done without requeue, per target with a room queued or held;
+        # a target's entry goes once it has neither, so its count restarts.
+        self._completed: Dict[Hashable, int] = {}
         # Targets with a ready room and under the cap, each listed once.
         self._servable: Deque[Hashable] = deque()
         self._closed = False
@@ -203,6 +206,8 @@ class TransferScheduler:
             room.busy = False
             if requeue:
                 room.chunks.appendleft((next(self._put_order), chunk))
+            else:
+                self._completed[room.target] += 1
             target = room.target
             inflight = self._inflight.pop(target) - 1
             if inflight:
@@ -216,6 +221,17 @@ class TransferScheduler:
                 self._make_ready(chunk.room, room)
             elif not room.chunks:
                 del self._rooms[chunk.room]
+            if target not in self._inflight and target not in self._ready:
+                del self._completed[target]
+
+    def target_counts(self) -> Dict[Hashable, Tuple[int, int]]:
+        """(rooms held by workers, chunks done without requeue) of each target
+        with a room queued or held."""
+        with self._cond:
+            return {
+                target: (self._inflight.get(target, 0), completed)
+                for target, completed in self._completed.items()
+            }
 
     def close(self) -> None:
         """Wake every worker: get() returns None once nothing is left to hand out."""
@@ -226,6 +242,7 @@ class TransferScheduler:
     def _make_ready(self, room_id: int, room: _RoomSends) -> None:
         ready = self._ready.setdefault(room.target, [])
         heapq.heappush(ready, (room.chunks[0][0], room_id))
+        self._completed.setdefault(room.target, 0)
         if self._inflight.get(room.target, 0) < self._max_inflight:
             if len(ready) == 1:
                 self._servable.append(room.target)
