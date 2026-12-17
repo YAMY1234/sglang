@@ -74,9 +74,9 @@ def run(verbose=1):
     from sglang.srt.layers.attention.qsa import pool_decode_e4m3_qkf as qkf
 
     dev = torch.device("cuda")
-    g0 = torch.Generator().manual_seed(7)
-    kc = (torch.randn(NS, 1, DIM, generator=g0) * 0.5).to(torch.float8_e4m3fn).to(dev)
-    vc = (torch.randn(NS, 1, DIM, generator=g0) * 0.5).to(torch.float8_e4m3fn).to(dev)
+    g0 = torch.Generator(device=dev).manual_seed(7)
+    kc = (torch.randn(NS, 1, DIM, generator=g0, device=dev) * 0.5).to(torch.float8_e4m3fn)
+    vc = (torch.randn(NS, 1, DIM, generator=g0, device=dev) * 0.5).to(torch.float8_e4m3fn)
     for rows, seed, ties in ((4, 0, False), (4, 2, True), (8, 1, False), (8, 6, False), (8, 4, True), (8, 5, True)):
         mp, reqs, qpos, lens, loc, ends, scores, g = _case(rows, seed, ties, dev)
         n_ent = pde.ent_width(rows, 1, IB, RATIO)
@@ -150,9 +150,10 @@ def bench(ctx=93000, sites=12, reps=24, rows=4):
     ends = ((qpos + 1) // RATIO).int()
     mp, reqs, qpos, lens, loc, ends = (x.to(dev) for x in (mp, reqs, qpos, lens, loc, ends))
     lay = []
+    gd = torch.Generator(device=dev).manual_seed(ctx)
     for _ in range(sites):
-        kc = (torch.randn(ns, 1, DIM, generator=g) * 0.5).to(torch.float8_e4m3fn).to(dev)
-        vc = (torch.randn(ns, 1, DIM, generator=g) * 0.5).to(torch.float8_e4m3fn).to(dev)
+        kc = (torch.randn(ns, 1, DIM, generator=gd, device=dev) * 0.5).to(torch.float8_e4m3fn)
+        vc = (torch.randn(ns, 1, DIM, generator=gd, device=dev) * 0.5).to(torch.float8_e4m3fn)
         sc = torch.randn(rows, W, generator=g).to(dev)
         qa = qkf.QkfArgs(torch.randn(rows, HEADS * 2 * DIM, generator=g).to(torch.bfloat16).to(dev),
                          torch.randn(rows, DIM, generator=g).to(torch.bfloat16).to(dev),
