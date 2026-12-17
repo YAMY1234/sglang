@@ -141,6 +141,16 @@ for _op, _target, _backends in (
             )
         )
 del _op, _target, _backends, _bk
+for _fn in ("pp_exit_split", "pp_entry_norm"):
+    register_kernel(
+        KernelSpec(
+            op=f"layernorm.muse_spark_{_fn}",
+            backend=KernelBackend.TRITON,
+            target=f"sglang.kernels.ops.layernorm.muse_spark_pp_boundary:{_fn}",
+            capabilities=CUDA_ONLY,
+        )
+    )
+del _fn
 
 # gfx950 TLX kernels; see "TLX kernel backend" in kernels/README.md.
 for _op, _target in (
