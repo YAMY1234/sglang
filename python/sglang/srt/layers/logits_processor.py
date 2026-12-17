@@ -50,6 +50,7 @@ from sglang.srt.layers.dp_attention import (
     get_dp_dtype,
     get_dp_hidden_size,
     is_sm107_tep,
+    sm107_tep_or_tp1,
 )
 from sglang.srt.layers.logprob_processor import (
     InputLogprobProcessor,
@@ -411,7 +412,7 @@ def g3_select_rows(x: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
     """x[index] for a 1-D integer index; on Rubin TEP via index_select, one small-index copy kernel instead of the
     generic advanced-index gather. Same rows, bitwise."""
     if (
-        is_sm107_tep()
+        sm107_tep_or_tp1("TP1_GLUE")
         and index.dim() == 1
         and index.dtype in (torch.int32, torch.int64)
         and index.device == x.device

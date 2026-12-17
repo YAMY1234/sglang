@@ -21,6 +21,13 @@ def _rubin_tep() -> bool:
     return is_sm107_tep()
 
 
+def _rubin_core() -> bool:
+    """early_hist / o_out drop: Rubin TEP, or Rubin TP1 with MIDX3's TP1_GDN (same bits; in the compile key)."""
+    from sglang.srt.layers.dp_attention import sm107_tep_or_tp1
+
+    return sm107_tep_or_tp1("TP1_GDN")
+
+
 class Params(ctypes.Structure):
     """Params of src/core.cu."""
 
@@ -156,7 +163,7 @@ def core(qkv, a, b, A_log, dt_bias, checkpoint, ring_d, ring_k, ring_g,
         o_out=ptr(out), prof=0)
     # Rubin TEP (in the compile key; same bits): early_hist loads the committed ring history before the PDL wait;
     # the raw o_out store is dropped when the norm is fused (nothing reads it).
-    rubin = _rubin_tep()
+    rubin = _rubin_core()
     early_hist = int(rubin)
     store_o = int(not (fused and rubin))
     _, fn = _kernel(qkv.device.index, hk, hv, dt_bias.dtype==torch.bfloat16,

@@ -12,7 +12,7 @@ from transformers import PretrainedConfig
 
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
-from sglang.srt.layers.dp_attention import is_sm107_tep
+from sglang.srt.layers.dp_attention import is_sm107_tep, sm107_tep_or_tp1
 from sglang.srt.layers.layernorm import GemmaRMSNorm
 from sglang.srt.layers.logits_processor import (
     LogitsMetadata,
@@ -142,7 +142,7 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
     def _fuse_residual_linear_shared(
         self, input_embeds: torch.Tensor, hidden_states: torch.Tensor
     ) -> torch.Tensor:
-        if not _HEAD_GEMM_FOLD and not _L44_ELFOLD and self.hc_count == 4 and is_sm107_tep():
+        if not _HEAD_GEMM_FOLD and not _L44_ELFOLD and self.hc_count == 4 and sm107_tep_or_tp1("TP1_I1A"):
             ws = (self.fc_embedding.weight, self.fc_hidden.weight)
             if i1a.eligible(input_embeds, hidden_states) and all(
                 w.dtype == torch.bfloat16 and w.is_contiguous() and w.shape == (2560, 2560) for w in ws

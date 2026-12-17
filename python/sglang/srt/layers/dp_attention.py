@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import os
 from enum import IntEnum, auto
 from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple
 
@@ -520,6 +521,26 @@ def is_sm103_tep() -> bool:
 def is_sm107_tep() -> bool:
     """Rubin in the TEP layout: the Qwen3.8 Rubin TEP decode kernels run by default here."""
     return is_sm107() and is_tep_layout()
+
+
+# MIDX3 (mid-x TP1 port): Rubin TEP decode paths that need no TP collective, opened at TP1 one group at a time.
+# Module flags, read per call (q38_ab keys); all off = as released (TEP only).
+TP1_I1A = os.environ.get("SGLANG_Q38_TP1_I1A", "0") == "1"  # fused MTP input kernel
+TP1_GLUE = os.environ.get("SGLANG_Q38_TP1_GLUE", "0") == "1"  # PLE prefetch stream, pdl_small early, logits gather
+TP1_EAGER2 = os.environ.get("SGLANG_Q38_TP1_EAGER2", "0") == "1"  # verify replay prep R3 + mamba track fold
+TP1_GDN = os.environ.get("SGLANG_Q38_TP1_GDN", "0") == "1"  # GDN core early_hist, no o_out store under a fused norm
+
+
+@functools.lru_cache(maxsize=1)
+def is_sm107_tp1() -> bool:
+    """Rubin, one GPU per server (TP, attention DP/CP and EP all 1)."""
+    p = get_parallel()
+    return is_sm107() and p.tp_size == 1 and p.attn_dp_size == 1 and p.attn_cp_size == 1 and p.moe_ep_size == 1
+
+
+def sm107_tep_or_tp1(flag: str) -> bool:
+    """is_sm107_tep(), or Rubin TP1 with the MIDX3 module flag ``flag`` (TP1_*) on."""
+    return is_sm107_tep() or (globals()[flag] and is_sm107_tp1())
 
 
 def get_dp_tp_group() -> GroupCoordinator:

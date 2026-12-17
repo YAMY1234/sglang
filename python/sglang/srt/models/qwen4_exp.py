@@ -47,6 +47,7 @@ from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
     is_sm103_tep,
     is_sm107_tep,
+    sm107_tep_or_tp1,
     set_dp_buffer_len,
 )
 from sglang.srt.layers.hyperconnection import (
@@ -222,7 +223,7 @@ def _k46_ple_tail(full_hidden, gated_value, conv_output, valid, out, batch) -> b
 def _ple_early() -> bool:
     """Rubin TEP: PLE work that does not read the hidden states (batch layout, n-gram ids, gather, table all-reduce,
     scale, key/value projections, key norm) runs on the PLE prefetch stream off the decode critical chain (bitwise)."""
-    return is_sm107_tep()
+    return sm107_tep_or_tp1("TP1_GLUE")
 
 
 # Opt-in, read once: target-verify PLE layout in one launch at any batch.

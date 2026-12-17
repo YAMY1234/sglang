@@ -30,7 +30,7 @@ from sglang.srt.layers.attention.linear.gdn_replayssm_ucache import (
 )
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
 from sglang.srt.layers.attention.mamba.mamba import MambaMixer2
-from sglang.srt.layers.dp_attention import is_sm107_tep
+from sglang.srt.layers.dp_attention import is_sm107_tep, sm107_tep_or_tp1
 from sglang.srt.layers.attention.mamba.mamba2_metadata import (
     ForwardMetadata,
     Mamba2Metadata,
@@ -836,7 +836,7 @@ class MambaAttnBackendBase(AttentionBackend):
         # Rubin TEP: the track-index refresh below joins the region's launch
         track_folded = (
             mamba_track_indices is not None
-            and is_sm107_tep()
+            and sm107_tep_or_tp1("TP1_EAGER2")
             and eager2_prep.active()
             and self._state_ids.write is None
             and not (_validate_mamba_replay_state_indices and not in_capture)

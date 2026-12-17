@@ -60,6 +60,7 @@ from sglang.srt.layers.dp_attention import (
     DpPaddingMode,
     is_sm107_tep,
     set_dp_buffer_len,
+    sm107_tep_or_tp1,
     set_is_extend_in_batch,
 )
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
@@ -385,7 +386,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 if not self.model_runner.spec_algorithm.supports_target_verify_for_draft():
                     raise RuntimeError("This should not happen")
             self.capture_forward_mode = ForwardMode.TARGET_VERIFY
-            if is_sm107_tep() and not self.model_runner.is_draft_worker:
+            if sm107_tep_or_tp1("TP1_EAGER2") and not self.model_runner.is_draft_worker:
                 _eager2.build()
         elif self.is_dllm:
             self.capture_forward_mode = ForwardMode.DLLM_EXTEND
@@ -1693,7 +1694,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         )
         # Rubin TEP: the verify replay's input copy, QSA metadata and mamba state indices as one launch
         # (kernels/ops/speculative/eager2_prep.py region R3)
-        e2 = is_sm107_tep() and self._eager2_r3_ok(is_ragged=is_ragged, early_staged=early_staged)
+        e2 = sm107_tep_or_tp1("TP1_EAGER2") and self._eager2_r3_ok(is_ragged=is_ragged, early_staged=early_staged)
         if e2:
             _eager2.begin("R3")
         try:

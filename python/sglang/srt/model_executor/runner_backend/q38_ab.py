@@ -217,7 +217,11 @@ KEYS = {
     "SGLANG_Q38_EXTEND_FOLD": [("sglang.srt.speculative.eagle_draft_extend_cuda_graph_runner", "_EXTEND_FOLD",
                                 lambda v: int(v or 0))],
     # LLK3 PDL glue: every module that copies pdl_small.ENABLED / EARLY at import reads it again per launch
-    "SGLANG_Q38C_PDL_SMALL": [(m, "_PDL_SMALL", _b()) for m in _PDL_MODS],
+    "SGLANG_Q38C_PDL_SMALL": [(m, "_PDL_SMALL", _b()) for m in _PDL_MODS]
+                             + [("sglang.kernels.ops.pdl_small", "ENABLED", _b())],
+    # MIDX3 TP1 ports of Rubin TEP paths (dp_attention.sm107_tep_or_tp1 reads these flags per call)
+    **{f"SGLANG_Q38_TP1_{g}": [("sglang.srt.layers.dp_attention", f"TP1_{g}", _b())]
+       for g in ("I1A", "GLUE", "EAGER2", "GDN")},
     "SGLANG_LLK3_PDL_EARLY": [(m, "_PDL_EARLY", _b()) for m in _PDL_EARLY_MODS],
     "SGLANG_Q38_GATE_EARLY_PDL": [("sglang.kernels.ops.elementwise.elementwise", "_GATE_EARLY_PDL", _b())],
     # HCK1 HC up gate-epilogue prefetch (dense_bf16_gemm_sm100_splitk_epilogue.py): read per call, compile-cache key
@@ -309,6 +313,7 @@ KEYS = {
 _BOOT_ON = {_EPI: "xsave rows and the backend's support check are made at boot",
             "SGLANG_Q38_HEAD_SHARD_DIE_LOCAL": "the die-local shard copy is placed at load",
             "SGLANG_Q38_TP1_LOWM_ROUTES": "the TP1 keys are installed and checked against stock at load",
+            "SGLANG_Q38_TP1_EAGER2": "the eager2 prep module is built at the verify runner's init only when on",
             "SGLANG_Q38_HC_OUT_PROJ_FOLD": "hc_fold is imported at boot only when on",
             "SGLANG_Q38_HC_PFOLD": "q38_hcpf is imported at boot only when on",
             "SGLANG_Q38_FP8DD": "the FP8 copies are attached at load only when on",
