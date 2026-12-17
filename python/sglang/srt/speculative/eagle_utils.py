@@ -1030,7 +1030,7 @@ def eagle_sample(
                 real_draft_tokens=False,
                 finish=False,
             )
-        else:
+        elif s1_outs is None:  # SAMP1 K1 already wrote the chain_accept(verify) outputs
             predict, accept_index, num_correct_drafts = verify_tree_greedy_func(
                 predicts=predict,
                 accept_index=accept_index,
