@@ -1427,14 +1427,15 @@ class SplitKDenseGemmKernel:
     @cute.experimental.jit
     def fold_reduce_store(
         self, rAcc, thr_t2r, epi_tile, fold_tile, fold_rstd, mailbox, bar_reduce, split_rank, epi_tid, gD_tile, n_idx,
-        rows,
+        rows, staged: cutlass.Constexpr = False,
     ):
         """fold down: stage the split's TMEM partial in SMEM, scale it by its branch's rstd per row, reduce across
         the cluster in the stock peer order, and store bf16(silu(scale * sum)) (thread t: tile elements 4t..4t+3,
         M fastest). HCK2 rs 1: only the live rows (threads < 16 * fold_rows) go to rank 0; rs 2: reduce-scatter."""
-        sTile_epi = cute.flat_divide(fold_tile, epi_tile)
-        cute_ext.partition_and_copy(thr_t2r, rAcc, sTile_epi[None, None, 0, 0])
-        cute.arch.barrier(barrier_id=_FOLD_BARRIER_ID, number_of_threads=self.epilog_threads)
+        if cutlass.const_expr(not staged):
+            sTile_epi = cute.flat_divide(fold_tile, epi_tile)
+            cute_ext.partition_and_copy(thr_t2r, rAcc, sTile_epi[None, None, 0, 0])
+            cute.arch.barrier(barrier_id=_FOLD_BARRIER_ID, number_of_threads=self.epilog_threads)
         if cutlass.const_expr(self.stamp != 0):
             if epi_tid == 0:
                 self._st(8)
@@ -2792,6 +2793,42 @@ class SplitKArdKernel(SplitKDenseGemmKernel):
 # the chunk's last reader, restores the slot sentinel. The arithmetic is v1's: bitwise the served chain.
 _ARD2_BAR_P = 8  # all threads of the CTA: B stages written
 _ARD2_BAR_E = 10  # warps 4-7: trees -> rstd
+_ARD2_BAR_MS1 = 11  # HCK6 MS: the 4 mma.sync warps (partials in smem)
+_ARD2_BAR_MS2 = 12  # HCK6 MS: mma.sync warps arrive, epilogue warps 4-7 wait (fold_tile staged)
+_MS_W0 = 8  # HCK6 MS: warps 8..11 run the K-split mma.sync (10 k16 steps each)
+_MS_NW = 4
+_MS_LD = 68  # words per (warp, row) partial line: 64 + 4 pad, so the fragment stores spread over all banks
+_GS_W0 = 12  # HCK6 GS: warps 12..15 of bidx-0 CTAs form the gate dots, rows split across them
+_ARD_A_STAGE_BYTES = 16384  # one A stage: 64 rows x 128 bf16, 128B-swizzle atoms (8 rows x 64) M-major then K
+
+
+@dsl_user_op
+def _bar_arrive_n(bar_id: int, n: int, *, loc=None, ip=None) -> None:
+    _fasm(None, [], f"bar.arrive {bar_id}, {n};", "", loc, ip)
+
+
+@dsl_user_op
+def _ldsm_x4(addr: Int32, *, loc=None, ip=None):
+    res = _fasm(llvm.StructType.get_literal([T.i32()] * 4), [addr.ir_value(loc=loc, ip=ip)],
+                "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {$0, $1, $2, $3}, [$4];", "=r,=r,=r,=r,r", loc, ip)
+    return tuple(Int32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(4))
+
+
+@dsl_user_op
+def _ldsm_x2(addr: Int32, *, loc=None, ip=None):
+    res = _fasm(llvm.StructType.get_literal([T.i32()] * 2), [addr.ir_value(loc=loc, ip=ip)],
+                "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {$0, $1}, [$2];", "=r,=r,r", loc, ip)
+    return tuple(Int32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(2))
+
+
+@dsl_user_op
+def _mma16816_bf16(a, b, c, *, loc=None, ip=None):
+    """mma.sync m16n8k16 row.col f32 += bf16 x bf16: a 4 x b32, b 2 x b32, c 4 x f32 -> 4 x f32."""
+    res = _fasm(llvm.StructType.get_literal([T.f32()] * 4),
+                [x.ir_value(loc=loc, ip=ip) for x in (*a, *b, *c)],
+                "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {$0, $1, $2, $3}, {$4, $5, $6, $7}, "
+                "{$8, $9}, {$10, $11, $12, $13};", "=f,=f,=f,=f,r,r,r,r,r,r,f,f,f,f", loc, ip)
+    return [Float32(llvm.extractvalue(T.f32(), res, [i], loc=loc, ip=ip)) for i in range(4)]
 
 
 def ard2_warps(rows: int) -> int:
@@ -2809,9 +2846,19 @@ class SplitKArd2Kernel(SplitKArdKernel):
     are sized for (fold_rows stays the 1/2/4/8 bucket: the gate warp's butterfly, leaves and epilogue use it)."""
 
     def __init__(self, *, warps: int, prod_rows: int, leaf: int = 0, tsw: int = 0, acc_k: int = 1, pw: int = 0,
-                 **kw):
+                 ms: int = 0, gs: int = 0, **kw):
         super().__init__(**kw)
         self.pw = pw  # HCK6 PW: one thread reads every tensor param before the PDL wait (constant-cache warm)
+        # HCK6 MS (Q2): warps 8..11 run the MMA as a K-split mma.sync (ldmatrix from the A / B stages) and sum their
+        # 4 partials in fixed order straight into fold_tile; no tcgen05, no TMEM. GS: the gate dots of bidx-0 CTAs
+        # split by row over warps 12..15 (same per-(row, c) chains and lane tree: bitwise), needs GE2's smem inj.
+        self.ms = ms
+        self.gs = gs
+        if ms and (acc_k != 1 or warps < _MS_W0 + _MS_NW):
+            raise ValueError("ARD v2 MS: acc_k 1 and >= 12 warps")
+        if gs and (self.ge != 2 or warps < _GS_W0 + 4):
+            raise ValueError("ARD v2 GS: GE2 and >= 16 warps")
+        self.gs_n = min(4, self.fold_rows) if gs else 1  # gate warps
         if acc_k not in (1, 2, 4, 8):
             raise ValueError("ARD v2 ACC: 1, 2, 4 or 8 accumulators")
         self.acc_k = acc_k
@@ -2901,6 +2948,9 @@ class SplitKArd2Kernel(SplitKArdKernel):
             sinj = cute_ext.allocate(cutlass.Int32, cute.AddressSpace.smem, cute.make_layout(_FOLD_HC * 320),
                                      alignment=128)
             bar_inj = _mbar(1)
+        if cutlass.const_expr(self.ms != 0):
+            pms = cute_ext.allocate(cutlass.Float32, cute.AddressSpace.smem,
+                                    cute.make_layout(_MS_NW * self.cta_n * _MS_LD), alignment=128)
         if cutlass.const_expr(self.hk != 0):
             # HCK4: this call's ring slot (used only at the stamps) and the CTA start time
             self._hk_seq = _hk_ld_b32(Int64(self.hk_ctr))
@@ -2950,57 +3000,220 @@ class SplitKArd2Kernel(SplitKArdKernel):
             self.ard2_tma_a(bar_full, bar_empty, cute.local_tile(mA, (self.cta_m, self.cta_k), (bidx, None, l_idx)),
                             sA, cute_ext.get_cta_v_map_ab(mA, mnk_tiler, tiled_mma, "A"), k_tile_start)
         elif warp_idx == 2:
-            cute.arch.alloc_tmem(256, tmem_base_ptr, is_two_cta=False)
-            _tcgen05_fence(before=True)
-            cute.arch.mbarrier_arrive(bar_tmem_alloc)
-            cute.arch.relinquish_tmem_alloc_permit(is_two_cta=False)
+            if cutlass.const_expr(self.ms == 0):
+                cute.arch.alloc_tmem(256, tmem_base_ptr, is_two_cta=False)
+                _tcgen05_fence(before=True)
+                cute.arch.mbarrier_arrive(bar_tmem_alloc)
+                cute.arch.relinquish_tmem_alloc_permit(is_two_cta=False)
         self.ard2_produce(tid, sB, leaf, bar_full, mYw, bidx, split_rank, dX, dSlot, dRes, dPprev, dNormw, dComb,
                           dY, dCnt, bar_ss)
         if warp_idx == 0:
-            self._drain_producer(bar_empty, Int32(1 ^ ((_ARD_KT // stages) & 1)), Int32(_ARD_KT))
+            if cutlass.const_expr(self.ms == 0):
+                self._drain_producer(bar_empty, Int32(1 ^ ((_ARD_KT // stages) & 1)), Int32(_ARD_KT))
         elif warp_idx == 1:
             self.ard2_counter(split_rank, mYw, dSlot, dCnt)
         elif warp_idx == 2:
-            self.ard2_mma(bar_full, bar_empty, bar_mma_epilog, bar_tmem_alloc, tiled_mma, sA, sB, tmem_base_ptr,
-                          acc_layout, self.cta_k // cute.size(tiled_mma.shape_mnk, mode=[2]))
+            if cutlass.const_expr(self.ms == 0):
+                self.ard2_mma(bar_full, bar_empty, bar_mma_epilog, bar_tmem_alloc, tiled_mma, sA, sB, tmem_base_ptr,
+                              acc_layout, self.cta_k // cute.size(tiled_mma.shape_mnk, mode=[2]))
         elif warp_idx == 3:
-            if bidx == 0:
-                if cutlass.const_expr(self.ge == 2):
-                    self.ard2_gate_warp(fold_rstd, mRstd, mPart, mYw, sB, sinj, bar_inj, split_rank, n_idx)
-                else:
-                    self.ard_gate_warp(fold_rstd, mRstd, mInj, mPart, mYw, split_rank, n_idx)
+            if cutlass.const_expr(self.gs == 0):
+                if bidx == 0:
+                    if cutlass.const_expr(self.ge == 2):
+                        self.ard2_gate_warp(fold_rstd, mRstd, mPart, mYw, sB, sinj, bar_inj, split_rank, n_idx)
+                    else:
+                        self.ard_gate_warp(fold_rstd, mRstd, mInj, mPart, mYw, split_rank, n_idx)
         elif warp_idx < 8:
             epi_tid = tid - 128
             self.ard2_rstd(epi_tid, leaf, ssw, bar_ss, fold_rstd, mYw, bidx, split_rank)
-            self.epilog_warp(
-                bar_tma_epilog,
-                bar_mma_epilog,
-                bar_tmem_alloc,
-                tmem_base_ptr,
-                acc_layout,
-                cute.local_tile(mC, c_tiler_mn, (bidx, n_idx, l_idx)),
-                cute.local_tile(mC, c_tiler_mn, (bidx, n_idx, l_idx)),
-                epi_tid,
-                mC.element_type,
-                utils.LayoutEnum.from_tensor(mC),
-                mailbox,
-                bar_reduce,
-                split_rank,
-                mailbox,
-                mC,
-                mC,
-                bidx,
-                n_idx,
-                mRstd,
-                mRstd,
-                fold_tile,
-                fold_rstd,
-            )
+            if cutlass.const_expr(self.ms != 0):
+                _bar_sync_n(_ARD2_BAR_MS2, 128 + 32 * _MS_NW)
+                if cutlass.const_expr(self.hk != 0):
+                    if epi_tid == 0:
+                        self._st(6)
+                self.fold_reduce_store(None, None, None, fold_tile, fold_rstd, mailbox, bar_reduce, split_rank,
+                                       epi_tid, cute.local_tile(mC, c_tiler_mn, (bidx, n_idx, l_idx)), n_idx,
+                                       cute.size(mRstd, mode=[0]), staged=True)
+            else:
+                self.epilog_warp(
+                    bar_tma_epilog,
+                    bar_mma_epilog,
+                    bar_tmem_alloc,
+                    tmem_base_ptr,
+                    acc_layout,
+                    cute.local_tile(mC, c_tiler_mn, (bidx, n_idx, l_idx)),
+                    cute.local_tile(mC, c_tiler_mn, (bidx, n_idx, l_idx)),
+                    epi_tid,
+                    mC.element_type,
+                    utils.LayoutEnum.from_tensor(mC),
+                    mailbox,
+                    bar_reduce,
+                    split_rank,
+                    mailbox,
+                    mC,
+                    mC,
+                    bidx,
+                    n_idx,
+                    mRstd,
+                    mRstd,
+                    fold_tile,
+                    fold_rstd,
+                )
             if cutlass.const_expr(self.hk != 0):
                 if bidx == 0:
                     if split_rank == 0:
                         if epi_tid == 0:
                             _hk_red_add(Int64(self.hk_ctr), Int32(1))
+        elif warp_idx < _MS_W0 + _MS_NW:
+            if cutlass.const_expr(self.ms != 0):
+                self.ard2_ms(bar_full, sA, sB, pms, fold_tile, warp_idx - _MS_W0, tid - 32 * _MS_W0)
+        elif warp_idx < _GS_W0 + 4:
+            if cutlass.const_expr(self.gs != 0):
+                if bidx == 0:
+                    if warp_idx < _GS_W0 + self.gs_n:
+                        self.ard2_gate_split(fold_rstd, mRstd, mPart, mYw, sB, sinj, bar_inj, split_rank, n_idx,
+                                             warp_idx - _GS_W0)
+
+    @cute.experimental.jit
+    def ard2_ms(self, bar_full, sA: cute.Tensor, sB: cute.Tensor, pms: cute.Tensor, fold_tile, mw: cutlass.Int32,
+                r: cutlass.Int32):
+        """HCK6 MS (Q2): warp mw of 4 takes k16 steps 10 mw .. 10 mw + 9 of the CTA's 40: per step one ldmatrix.x2 of
+        B (8 rows) and, per 16-row m tile, one ldmatrix.x4 of A and one mma.sync m16n8k16 (4 chains of 10, fp32).
+        Partials go to smem; the 4 warps then sum them in warp order (0 + 1 + 2 + 3) into fold_tile[m, n] and hand it
+        to the epilogue warps (_ARD2_BAR_MS2). Same products and fp32 accumulation as the tcgen05 path, other order."""
+        lane = cute.arch.lane_idx()
+        for s in cutlass.range_constexpr(_ARD_KT):
+            cute.arch.mbarrier_wait(bar_full + s, Int32(0))  # A landed (TMA) and B-ready (tid 0 after bar P)
+        sa0 = sA.iterator.toint()
+        sb0 = sB.iterator.toint()
+        q = lane // Int32(8)
+        rr = lane % Int32(8)
+        qb = (lane % Int32(16)) // Int32(8)
+        acc = [[Float32(0.0)] * 4 for _ in range(4)]
+        for j in cutlass.range_constexpr(10):
+            ks = mw * Int32(10) + Int32(j)
+            st = ks // Int32(8)
+            kk = ks % Int32(8)
+            h = kk // Int32(4)
+            # B: rows n = lane % 8, k chunk (kk % 4) * 2 + qb of the stage's 64-wide half h (128B swizzle: chunk ^ n)
+            cb = (kk % Int32(4)) * Int32(2) + qb
+            b = _ldsm_x2(sb0 + st * Int32(_ARD_STAGE_BYTES) + h * Int32(1024) + rr * Int32(128)
+                         + ((cb ^ rr) * Int32(16)))
+            ca = (kk % Int32(4)) * Int32(2) + q // Int32(2)
+            abase = sa0 + st * Int32(_ARD_A_STAGE_BYTES) + h * Int32(8192) + rr * Int32(128) + ((ca ^ rr) * Int32(16))
+            for mt in cutlass.range_constexpr(4):
+                a = _ldsm_x4(abase + (Int32(mt * 2) + q % Int32(2)) * Int32(1024))
+                acc[mt] = _mma16816_bf16(a, b, acc[mt])
+        # fragment (g = lane / 4, t = lane % 4): c0 (m g, n 2t), c1 (g, 2t+1), c2 (g+8, 2t), c3 (g+8, 2t+1)
+        p0 = pms.iterator.toint()
+        g = lane // Int32(4)
+        t = lane % Int32(4)
+        wbase = p0 + (mw * Int32(self.cta_n) + t * Int32(2)) * Int32(_MS_LD * 4)
+        for mt in cutlass.range_constexpr(4):
+            m0 = Int32(mt * 16) + g
+            _st_shared_f32(wbase + m0 * Int32(4), acc[mt][0])
+            _st_shared_f32(wbase + (Int32(_MS_LD) + m0) * Int32(4), acc[mt][1])
+            _st_shared_f32(wbase + (m0 + Int32(8)) * Int32(4), acc[mt][2])
+            _st_shared_f32(wbase + (Int32(_MS_LD) + m0 + Int32(8)) * Int32(4), acc[mt][3])
+        _bar_sync_n(_ARD2_BAR_MS1, 32 * _MS_NW)
+        if cutlass.const_expr(self.hk != 0):
+            if r == Int32(0):
+                self._st(3)
+        tot = self.cta_m * self.cta_n
+        for i in cutlass.range_constexpr(tot // (32 * _MS_NW)):
+            e = r + Int32(i * 32 * _MS_NW)
+            m = e % Int32(self.cta_m)
+            n = e // Int32(self.cta_m)
+            v = _ld_shared_f32(p0 + (n * Int32(_MS_LD) + m) * Int32(4))
+            for w in cutlass.range_constexpr(1, _MS_NW):
+                v = v + _ld_shared_f32(p0 + ((Int32(w * self.cta_n) + n) * Int32(_MS_LD) + m) * Int32(4))
+            fold_tile[m, n] = v
+        if cutlass.const_expr(self.hk != 0):
+            if r == Int32(0):
+                self._st(7)
+        _bar_arrive_n(_ARD2_BAR_MS2, 128 + 32 * _MS_NW)
+
+    @cute.experimental.jit
+    def ard2_gate_split(self, fold_rstd, mRstd: cute.Tensor, mPart: cute.Tensor, mYw: cute.Tensor, sB: cute.Tensor,
+                        sinj: cute.Tensor, bar_inj, split_rank: cutlass.Int32, n_idx: cutlass.Int32,
+                        gw: cutlass.Int32):
+        """HCK6 GS: ard2_gate_warp with the rows split over gs_n warps (warp gw takes rows gw, gw + gs_n, ...). Each
+        (row, c) dot keeps its per-lane chain and its lane tree (16, 8, 4, 2, 1; fp add commutes, so the packing of
+        values into lanes does not change any sum): bitwise the one-warp gate."""
+        ng = cutlass.const_expr(self.gs_n)
+        rpw = cutlass.const_expr(self.fold_rows // ng)
+        lane = cute.arch.lane_idx()
+        rows = cute.size(mYw, mode=[0])
+        spb = self.split_k // _FOLD_HC
+        branch = split_rank // spb
+        span_vecs = cutlass.const_expr(_FOLD_HC * _FOLD_HIDDEN // self.split_k // 8)
+        nlv = cutlass.const_expr((span_vecs + 31) // 32)
+        tail = cutlass.const_expr(span_vecs % 32)
+        vecs = []
+        for vi in cutlass.range_constexpr(nlv):
+            if cutlass.const_expr(vi == nlv - 1 and tail != 0):
+                vecs.append(cutlass.select_(lane < tail, lane + 32 * vi, lane))
+            else:
+                vecs.append(lane + 32 * vi)
+        wl = cutlass.select_(lane < tail, Float32(1.0), Float32(0.0)) if tail != 0 else Float32(1.0)
+        cute.arch.mbarrier_wait(bar_inj, Int32(0))
+        si0 = sinj.iterator.toint()
+        sb0 = sB.iterator.toint()
+        inj = []
+        for c in cutlass.range_constexpr(_FOLD_HC):
+            for vi in cutlass.range_constexpr(nlv):
+                inj.append(_ld_shared_v4_b32(si0 + Int32(c * 1280) + vecs[vi] * Int32(16)))
+        yws = []
+        for tr in cutlass.range_constexpr(rpw):
+            jr = gw + Int32(tr * ng)
+            for vi in cutlass.range_constexpr(nlv):
+                kv = vecs[vi]
+                boff = ((kv // Int32(16)) * Int32(_ARD_STAGE_BYTES) + ((kv % Int32(16)) // Int32(8)) * Int32(1024)
+                        + jr * Int32(128) + ((kv % Int32(8)) ^ jr) * Int32(16))
+                yws.append(_ld_shared_v4_b32(sb0 + boff))
+        live = cutlass.const_expr(rpw * _FOLD_HC)
+        d = [Float32(0.0)] * live
+        for tr in cutlass.range_constexpr(rpw):
+            for vi in cutlass.range_constexpr(nlv):
+                for q in cutlass.range_constexpr(4):
+                    y_lo, y_hi = _bf16x2_f32(yws[tr * nlv + vi][q])
+                    if cutlass.const_expr(vi == nlv - 1 and tail != 0):
+                        y_lo = y_lo * wl
+                        y_hi = y_hi * wl
+                    for c in cutlass.range_constexpr(_FOLD_HC):
+                        i_lo, i_hi = _bf16x2_f32(inj[c * nlv + vi][q])
+                        d[tr * _FOLD_HC + c] = d[tr * _FOLD_HC + c] + y_lo * i_lo
+                        d[tr * _FOLD_HC + c] = d[tr * _FOLD_HC + c] + y_hi * i_hi
+        for lvl in cutlass.range_constexpr(5):
+            o = cutlass.const_expr(16 >> lvl)
+            if cutlass.const_expr(o >= live):
+                for i in cutlass.range_constexpr(live):
+                    d[i] = d[i] + cute.arch.shuffle_sync_bfly(d[i], offset=o)
+            else:
+                up = (lane & o) != 0
+                for i in cutlass.range_constexpr(o):
+                    send = cutlass.select_(up, d[i], d[i + o])
+                    keep = cutlass.select_(up, d[i + o], d[i])
+                    d[i] = keep + cute.arch.shuffle_sync_bfly(send, offset=o)
+        _bar_sync_n(_ARD_BAR_G, 128 + 32 * ng)
+        rstd = fold_rstd[lane % self.cta_n]
+        if gw == Int32(0):
+            if split_rank % spb == 0:
+                row_l = n_idx * self.cta_n + lane % self.cta_n
+                if lane < self.cta_n:
+                    if row_l < rows:
+                        mRstd[row_l, branch] = rstd
+        jl = gw + ((lane % live) // _FOLD_HC) * Int32(ng)
+        row_s = n_idx * self.cta_n + jl
+        r_s = cute.arch.shuffle_sync(rstd, jl)
+        if lane < live:
+            if row_s < rows:
+                _st_f32(mPart.iterator.toint() + (Int64(row_s) * Int64(self.fold_slots * _FOLD_HC)
+                                                  + Int64(split_rank * _FOLD_HC + lane % _FOLD_HC)) * Int64(4),
+                        r_s * d[0])
+        if cutlass.const_expr(self.hk != 0):
+            if lane == 0:
+                self._st(12)
 
     @cute.experimental.jit
     def ard2_gate_warp(self, fold_rstd, mRstd: cute.Tensor, mPart: cute.Tensor, mYw: cute.Tensor, sB: cute.Tensor,
@@ -3329,7 +3542,10 @@ class SplitKArd2Kernel(SplitKArdKernel):
             if epi_tid == Int32(0):
                 self._st(5)
         if bidx == 0:
-            _bar_arrive_g()
+            if cutlass.const_expr(self.gs != 0):
+                _bar_arrive_n(_ARD_BAR_G, 128 + 32 * self.gs_n)
+            else:
+                _bar_arrive_g()
 
 
 @cute.experimental.jit
@@ -3381,7 +3597,7 @@ def run_splitk_dense_silu_ard(x, slot_buf, res, pprev, normw, b, out, tactic: Sp
     fr = next(r for r in (1, 2, 4, 8) if r >= rows)
     # HCK5/HCK6 v2 variants, read per call (q38_ab keys): LEAF, TSW, GE (1; 2 = smem y_w + bulk inj), PW (bitwise),
     # ACC (Q2)
-    v2x = (0, 0, 0, 1, 0)
+    v2x = (0, 0, 0, 1, 0, 0, 0)
     if ver == 1:
         nw, pr = 8, fr
     else:
@@ -3389,7 +3605,10 @@ def run_splitk_dense_silu_ard(x, slot_buf, res, pprev, normw, b, out, tactic: Sp
         nw, pr = nw or ard2_warps(rows), rows
         v2x = (int(os.environ.get("SGLANG_HCK5_LEAF", "0")), int(os.environ.get("SGLANG_HCK6_TSW", "0")),
                int(os.environ.get("SGLANG_HCK6_GE", "0")), int(os.environ.get("SGLANG_HCK5_ACC", "1") or 1),
-               int(os.environ.get("SGLANG_HCK6_PW", "0")))
+               int(os.environ.get("SGLANG_HCK6_PW", "0")), int(os.environ.get("SGLANG_HCK6_MS", "0")),
+               int(os.environ.get("SGLANG_HCK6_GS", "0")))
+        if v2x[5] or v2x[6]:  # HCK6 MS (warps 8..11) / GS (warps 12..15)
+            nw = max(nw, _GS_W0 + 4)
     key = (ver, nw, pr, rs, sgf, int(rank), npin, fr, x.dtype, tactic, float(scale), float(eps), cute_tensors[4],
            HK_RING if ver != 1 else 0, v2x)
     compiled = _ARD_COMPILE_CACHE.get(key)
@@ -3400,7 +3619,7 @@ def run_splitk_dense_silu_ard(x, slot_buf, res, pprev, normw, b, out, tactic: Sp
             kernel = SplitKArdKernel(**kw)
         else:
             kernel = SplitKArd2Kernel(warps=nw, prod_rows=pr, leaf=v2x[0], tsw=v2x[1], ge=v2x[2], acc_k=v2x[3],
-                                      pw=v2x[4], **kw)
+                                      pw=v2x[4], ms=v2x[5], gs=v2x[6], **kw)
         f32, bf = _torch.float32, _torch.bfloat16
         nn, kk = 8, _CTA_K * 80
 
