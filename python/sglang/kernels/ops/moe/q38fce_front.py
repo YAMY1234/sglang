@@ -254,7 +254,7 @@ NPC = NPT // EPI_WARPS        # CTAs holding the shared gate_up pairs (40)
 TILE = 8                      # the front's tile (trtllm-gen t128x8: one tile per present local expert at M <= 8)
 OPTS = ("tmpf", "w2mid", "xu")
 XOPTS = ("pl", "np", "ph", "pq", "ll", "llw", "wu",
-         "pub", "tk", "tkb", "tkc", "tq", "tr", "g1", "vp", "vs", "shd", "shw", "sbo", "tkw", "ub")                # ll: MOEC7 2a-LL hand-off (poll the front's LL words, PDL wait
+         "pub", "tk", "tkb", "tkc", "tq", "tr", "g1", "vp", "vs", "shd", "shw", "sbo", "tkw", "ub", "relp", "pdl")                # ll: MOEC7 2a-LL hand-off (poll the front's LL words, PDL wait
                               # at exit; implies wu); rig probes: llw = ll + the entry PDL wait kept, wu = warp-uniform
                               # role index without ll; pl: pairs after this CTA's FC1 epilogues; np: no shared expert (timing probe);
                               # ph: pairs on the last NPC CTAs; pq: one pair per CTA (0..159), K split over its 4
@@ -359,6 +359,10 @@ class FceFront(fe.FceTep):
         # RELP_OFF.., pr4 fob rel mode 2) instead of the quant flag; the LL last-CTA clear also zeroes them
         self.relp = "relp" in self.opts
         assert not self.relp or "tq" in self.opts, "relp needs tq"
+        # MOEC18 pdl (u_mfl reopen rig, REVIEW2 item 1, needs tq + ll): warp 0 acquires x with griddepcontrol.wait on
+        # its main-stream primary (HC up' in the pr4 fob mock, no rel) instead of a flag poll; no producer fence
+        self.pdl = "pdl" in self.opts
+        assert not self.pdl or ("tq" in self.opts and self.ll and not self.llw and not self.relp), "pdl needs tq + ll"
         # MOEC14 sbo (bitwise, poll timing only): 128 ns backoff in every CTA's shared-down spin on the act-ready counter
         # C_S (212 pollers on the line the 160 pair CTAs' release atomics hit)
         self.sbo = 128 if "sbo" in self.opts else 0
@@ -820,7 +824,9 @@ class FceFront(fe.FceTep):
         aux = p2t + Int64(self.aux_off)
         misc = self._misc(base)
         tkt = _smem(base + L.tkt, 8)
-        if cutlass.const_expr(self.relp):
+        if cutlass.const_expr(self.pdl):
+            _gdc_wait_asm()   # grid completion of the primary: its stores are visible, no fence needed
+        elif cutlass.const_expr(self.relp):
             _tk_poll_relp(aux + Int64(RELP_OFF + lane) * 4, ((lane - Int32(RELP_N - 64)) >> 31) & Int32(1))
         else:
             ql = cutlass.min(lane, Int32(self.nq - 1))
@@ -828,7 +834,8 @@ class FceFront(fe.FceTep):
         if cutlass.const_expr(self.ts):
             if lane == 0:
                 tkt[7] = _gtimer()
-        _fence_acq_rel()
+        if cutlass.const_expr(not self.pdl):
+            _fence_acq_rel()
         if cutlass.const_expr(self.ts):
             if lane == 0:
                 tkt[0] = _gtimer()
