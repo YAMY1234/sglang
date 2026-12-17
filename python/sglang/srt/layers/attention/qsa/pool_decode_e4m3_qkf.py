@@ -499,9 +499,9 @@ class _SplitKFoldKernel(_SplitKKernel):
             wq = _addr(mWq, (e,))
             wk = _addr(mWk, (e,))
             wa = cutlass.Int64(cutlass.select_(n < group, wq, wk))
-            w2 = _bf16x2_f32(_ldg_b32(wa))
-            wv[2 * si] = w2[0]
-            wv[2 * si + 1] = w2[1]
+            wpair = _bf16x2_f32(_ldg_b32(wa))
+            wv[2 * si] = wpair[0]
+            wv[2 * si + 1] = wpair[1]
         for zi in cutlass.range_constexpr((M - group) * dim // THREADS):
             ze = tidx + zi * THREADS
             sQ[group + ze // dim, ze % dim] = cutlass.BFloat16(0.0)
@@ -577,11 +577,11 @@ class _SplitKFoldKernel(_SplitKKernel):
             qq = s // nr
             e = qq * 64 + 2 * lane
             sn = cutlass.min(s, nseg - 1) % nr
-            w0 = _ldsf(part_addr + 4 * sn)
-            w1 = _ldsf(part_addr + 4 * (sn + nr))
-            w2 = _ldsf(part_addr + 4 * (sn + 2 * nr))
-            w3 = _ldsf(part_addr + 4 * (sn + 3 * nr))
-            inv = _inv_rms(_add_rn(_add_rn(w0, w2), _add_rn(w1, w3)), cutlass.Float32(self.eps))
+            pw0 = _ldsf(part_addr + 4 * sn)
+            pw1 = _ldsf(part_addr + 4 * (sn + nr))
+            pw2 = _ldsf(part_addr + 4 * (sn + 2 * nr))
+            pw3 = _ldsf(part_addr + 4 * (sn + 3 * nr))
+            inv = _inv_rms(_add_rn(_add_rn(pw0, pw2), _add_rn(pw1, pw3)), cutlass.Float32(self.eps))
             b0 = _norm(inv, xv[2 * si], wv[2 * si])
             b1 = _norm(inv, xv[2 * si + 1], wv[2 * si + 1])
             o0 = b0
@@ -611,11 +611,11 @@ class _SplitKFoldKernel(_SplitKKernel):
                 c = tidx % 16
                 src = row * dim + 16 * c
                 if tidx < 16:
-                    kw = _lds128(nk_addr + src)
-                    _stg128(pK.toint() + lr * ks0 + cutlass.Int64(kvh * ks1 + 16 * c), kw[0], kw[1], kw[2], kw[3])
+                    kq = _lds128(nk_addr + src)
+                    _stg128(pK.toint() + lr * ks0 + cutlass.Int64(kvh * ks1 + 16 * c), kq[0], kq[1], kq[2], kq[3])
                 else:
-                    vw = _lds128(nv_addr + src)
-                    _stg128(pV.toint() + lr * vs0 + cutlass.Int64(kvh * vs1 + 16 * c), vw[0], vw[1], vw[2], vw[3])
+                    vq = _lds128(nv_addr + src)
+                    _stg128(pV.toint() + lr * vs0 + cutlass.Int64(kvh * vs1 + 16 * c), vq[0], vq[1], vq[2], vq[3])
 
         k_base = pK.toint()
         v_base = pV.toint()
