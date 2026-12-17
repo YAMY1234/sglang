@@ -266,6 +266,7 @@ class FceTep(itp.IslTep):
         # land, each stage then issues only its 10 UMMAs; FC2: SFA cps once the W2 unit lands, SFB cps + UMMAs at b2)
         self.pg = "pg" in self.opts
         self.sfh = "sfh" in self.opts
+        self.sf4 = "sf4" in self.opts   # sfh variant: the SFA atoms as four 5 KB bulks
         self.L = _FceLayout(M, nb)
         if self.sfh:   # one extra mbarrier: the FC1 job's 4 SFA stages
             self.L.bsf = d3._round_up(self.L.smem, 8)
@@ -499,7 +500,12 @@ class FceTep(itp.IslTep):
                 if pre == 0:   # the 4 stages' scale atoms (contiguous 20 KB both sides) ahead of the A stages
                     bs = self._bsf(base)
                     cute.arch.mbarrier_arrive_and_expect_tx(bs, 4 * SFA_STAGE)
-                    bulk_g2s(base + self.L.sfa1, sfsrc, 4 * SFA_STAGE, bs.toint(), True)
+                    if cutlass.const_expr(self.sf4):   # four 5 KB bulks instead of one 20 KB bulk
+                        for q in cutlass.range_constexpr(4):
+                            bulk_g2s(base + self.L.sfa1 + q * SFA_STAGE, sfsrc + q * SFA_STAGE, SFA_STAGE, bs.toint(),
+                                     True)
+                    else:
+                        bulk_g2s(base + self.L.sfa1, sfsrc, 4 * SFA_STAGE, bs.toint(), True)
             for q in cutlass.range_constexpr(4):
                 if pre != 0:
                     tma_prefetch_3d(tmap13, Int32(0), row0, Int32(5 * q))
@@ -682,13 +688,12 @@ class FceTep(itp.IslTep):
         while j < j1n:
             r = j - (j // J1E) * J1E
             ab = base + L.a1 - (r & 1) * 4096
-            if cutlass.const_expr(self.sfh):   # every scale copy of this job before its first UMMA
+            if cutlass.const_expr(self.sfh):   # every scale copy of this job before its first UMMA; after bsf, which
+                self._wait(self._bsf(base), i & 1)   # the producer arms only after the previous job's commit (TMEM WAR)
                 _fence_after()
                 for q in cutlass.range_constexpr(4):
                     _issue(Int32(0), Int32(0), taddr + SF1 + 80 * q, taddr + SF1 + 80 * q + 40, Int32(0), idesc,
                            base + L.sfa1 + q * SFA_STAGE, Int32(0), base + L.sfb1 + q * 1280, Int32(0), text=self.tcpb)
-                self._wait(self._bsf(base), i & 1)
-                _fence_after()
                 for q in cutlass.range_constexpr(4):
                     _issue(Int32(0), Int32(0), taddr + SF1 + 80 * q, taddr + SF1 + 80 * q + 40, Int32(0), idesc,
                            base + L.sfa1 + q * SFA_STAGE, Int32(0), base + L.sfb1 + q * 1280, Int32(0), text=self.tcpa)
