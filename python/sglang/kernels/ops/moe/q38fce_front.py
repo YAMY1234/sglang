@@ -513,6 +513,9 @@ class FceFront(fe.FceTep):
                 jb = Int32(0)
                 q0 = Int32(0)
                 n = Int32(2)
+                f = Int32(0)
+                j = Int32(0)
+                r = Int32(0)
                 if ub != 0:
                     f = (w0 >> (16 * i)) & 0xFFFF
                     v = f & 127
@@ -569,6 +572,8 @@ class FceFront(fe.FceTep):
             while i < n2:
                 v = Int32(0)
                 u = Int32(0)
+                g = Int32(0)
+                j = Int32(0)
                 if ub != 0:
                     g = (w1 >> (16 * i)) & 0xFFFF
                     v = g & 127
