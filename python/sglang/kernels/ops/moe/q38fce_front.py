@@ -207,7 +207,7 @@ NPC = NPT // EPI_WARPS        # CTAs holding the shared gate_up pairs (40)
 TILE = 8                      # the front's tile (trtllm-gen t128x8: one tile per present local expert at M <= 8)
 OPTS = ("tmpf", "w2mid", "xu")
 XOPTS = ("pl", "np", "ph", "pq", "ll", "llw", "wu",
-         "pub", "tk", "tkb", "tkc", "tq", "tr", "g1", "vp", "vs", "shd", "shw")                # ll: MOEC7 2a-LL hand-off (poll the front's LL words, PDL wait
+         "pub", "tk", "tkb", "tkc", "tq", "tr", "g1", "vp", "vs", "shd", "shw", "sbo")                # ll: MOEC7 2a-LL hand-off (poll the front's LL words, PDL wait
                               # at exit; implies wu); rig probes: llw = ll + the entry PDL wait kept, wu = warp-uniform
                               # role index without ll; pl: pairs after this CTA's FC1 epilogues; np: no shared expert (timing probe);
                               # ph: pairs on the last NPC CTAs; pq: one pair per CTA (0..159), K split over its 4
@@ -295,6 +295,9 @@ class FceFront(fe.FceTep):
         # rig variants (bitwise; the tagged-word poll still validates): tkb = 200 ns backoff between staging polls;
         # tkc = warp 4 first waits for the front GEMM CTAs' done counter (LL word 2; front opt tkc), then one read
         self.tkb = 200 if "tkb" in self.opts else 0
+        # MOEC14 sbo (bitwise, poll timing only): 128 ns backoff in every CTA's shared-down spin on the act-ready counter
+        # C_S (212 pollers on the line the 160 pair CTAs' release atomics hit)
+        self.sbo = 128 if "sbo" in self.opts else 0
         self.tkc = "tkc" in self.opts
         # MOEC11 (bitwise): tq = warp 0 acquires the quant flag, reads the tag and starts the pair x copy, so the four
         # token warps only poll their rows (warp 5 no longer serializes quant -> row); tr = engine CTA b reads staging
@@ -911,6 +914,20 @@ class FceFront(fe.FceTep):
                 pp += 4
 
     @cute.jit
+    @cute.jit
+    def _spin_b(self, addr, target):
+        """_spin with self.sbo ns of nanosleep between polls (bounded: trap after SPIN_NS)."""
+        t0 = _gtimer()
+        ok = Int32(0)
+        while ok == Int32(0):
+            v = cute.arch.load(gptr(addr), Int32, sem="acquire", scope="gpu")
+            if v - target >= 0:
+                ok = Int32(1)
+            else:
+                fe.nanosleep(self.sbo)
+                if _gtimer() - t0 > Int32(SPIN_NS):
+                    _trap()
+
     def _sdown_f(self, dv, act, sh, ctrl, base, tag, tsb):
         """FceTep._sdown with the act-ready counter over the NPC pair CTAs."""
         L = self.L
@@ -921,7 +938,10 @@ class FceFront(fe.FceTep):
         h0 = bidx * H // self.G
         h1 = (bidx + 1) * H // self.G
         if tidx == 0:
-            self._spin(ctrl + C_S * 4, tag * self.npc, ctrl)
+            if cutlass.const_expr(self.sbo > 0):
+                self._spin_b(ctrl + C_S * 4, tag * self.npc)
+            else:
+                self._spin(ctrl + C_S * 4, tag * self.npc, ctrl)
             if cutlass.const_expr(self.ts):
                 self._ts(tsb, 10)
         cute.arch.barrier(barrier_id=d3._EPI_BAR, number_of_threads=EPI_WARPS * 32)
