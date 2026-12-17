@@ -456,14 +456,6 @@ class TestDecodePrefillRankDeath(CustomTestCase):
         self._join_probes()
         self.assertTrue(self._released(self.prefill))
 
-    def test_a_fence_that_found_no_connection_counts(self):
-        """0: the rank holds no QP to this decode, so none of its writes can land."""
-        self.engine.fence = lambda target_hostname: 0
-
-        self._kill(self.prefill)
-
-        self.assertTrue(self._released(self.prefill))
-
     def test_without_a_fence_the_room_waits_for_its_deadline(self):
         """The dead rank's posted writes may still land."""
 
@@ -471,8 +463,13 @@ class TestDecodePrefillRankDeath(CustomTestCase):
             raise RuntimeError("fence failed")
 
         cases = {
-            "no RDMA transport (MNNVL, TCP)": (
+            "a transport other than RDMA (MNNVL, TCP)": (
                 _FencingEngine(lambda target_hostname: -1),
+                PREFILL_SESSION,
+            ),
+            # 0 is also what a session name that matches nothing returns.
+            "a fence that retired no connection": (
+                _FencingEngine(lambda target_hostname: 0),
                 PREFILL_SESSION,
             ),
             "the fence raises": (_FencingEngine(fence_raises), PREFILL_SESSION),
