@@ -10,8 +10,14 @@ worker does). With DYN_SGLANG_PUSH_EARLY_CLOSE=1 as well, a single-choice respon
 that carries finish_reason (it also carries the last tokens and the usage); the generator is still drained for its
 cleanup and sends nothing more. Transport only: the same objects in the same order. Nothing reads output length.
 Unset keys, or a process without Dynamo, leave everything unchanged.
+
+With DYN_SGLANG_PULL_EARLY_RETURN=1 instead (and DYN_SGLANG_PUSH_EGRESS unset), the response stays on Dynamo's pull
+path, and the worker's generator returns on the pull after the single-choice finish_reason chunk. The handler's teardown
+runs in a background task. Per-chunk transport is unchanged (SERV1 12-17: push egress read +0.005..+0.007 ms/step on
+the scheduler's TP0 step at C1, one boot pair); only the end-of-stream tail moves off the critical path.
 """
 
+import asyncio
 import logging
 import os
 import sys
@@ -41,6 +47,42 @@ async def _drive_push_egress(stream, response_sender, early_close=False):
         response_sender.close()
     if False:  # makes this an async generator, which the Rust driver requires
         yield
+
+
+_BACKGROUND = set()
+
+
+def _is_final(response) -> bool:
+    return isinstance(response, Mapping) and bool(response.get("finish_reason")) and not response.get("index")
+
+
+async def _drain(stream):
+    async with aclosing(stream) as s:
+        async for _ in s:
+            pass
+
+
+def _pull_early_return_capable(func):
+    # An async generator function with the handler's own (pull) signature: Rust's probe follows __wrapped__.
+    @wraps(func)
+    async def dispatch(request, context=None):
+        stream = func(request) if context is None else func(request, context=context)
+        early = _single_choice(request)
+        handed_off = False
+        try:
+            async for response in stream:
+                yield response
+                if early and _is_final(response):
+                    handed_off = True
+                    task = asyncio.get_running_loop().create_task(_drain(stream))
+                    _BACKGROUND.add(task)
+                    task.add_done_callback(_BACKGROUND.discard)
+                    return
+        finally:
+            if not handed_off:
+                await stream.aclose()
+
+    return dispatch
 
 
 def _single_choice(request) -> bool:
@@ -75,7 +117,9 @@ def _push_egress_capable(func, early):
 
 
 def maybe_install_dynamo_push_egress() -> None:
-    if os.environ.get("DYN_SGLANG_PUSH_EGRESS") != "1":
+    push = os.environ.get("DYN_SGLANG_PUSH_EGRESS") == "1"
+    pull_early = os.environ.get("DYN_SGLANG_PULL_EARLY_RETURN") == "1"
+    if not push and not pull_early:
         return
     drain = sys.modules.get("dynamo.sglang.drain")
     worker_drain = getattr(drain, "WorkerDrain", None)
@@ -84,6 +128,16 @@ def maybe_install_dynamo_push_egress() -> None:
         return
     wrap = worker_drain.wrap
     if getattr(wrap, "_sglang_push_egress", False):
+        return
+    if not push:
+
+        @wraps(wrap)
+        def pull_wrap(self, handler):
+            return _pull_early_return_capable(wrap(self, handler))
+
+        pull_wrap._sglang_push_egress = True
+        worker_drain.wrap = pull_wrap
+        logger.info("Dynamo pull early return installed on WorkerDrain.wrap")
         return
     early = os.environ.get("DYN_SGLANG_PUSH_EARLY_CLOSE") == "1"
 
