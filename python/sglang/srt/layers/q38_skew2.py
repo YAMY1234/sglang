@@ -48,13 +48,15 @@ def setup(dev) -> None:
 
 
 def _compact_fin(fring, n):
-    """[n, 168] int64: hdr 8, tids 20, src ready max / min over the 10 groups [4 rows][14], warp exit max [4][4],
-    all-sources max / min [4], poll start min [4]."""
+    """[n, 176] int64: hdr 8, tids 20, src ready max / min over the 10 groups [4 rows][14], warp exit max [4][4],
+    all-sources max / min [4], poll start min [4], groups whose entry carries this call's seq [4], block entry min [4].
+    Groups tagged with another call's seq are dropped (zeroed) first."""
     from sglang.kernels.ops.gemm import hcpf_finred as FR
 
     r = fring.view(n, FR.STAMP_REC)
-    b = r[:, 28:828].view(n, 4, 10, 20)
+    b = r[:, 28:988].view(n, 4, 10, 24)
     big = torch.iinfo(torch.int64).max
+    b = torch.where((b[..., 20:21] == r[:, 3].view(n, 1, 1, 1)), b, 0)  # entries of another call (seq tag) -> missing
     src = b[..., :14]
     smax = src.amax(2)
     smin = torch.where(src > 0, src, big).amin(2)
@@ -62,7 +64,10 @@ def _compact_fin(fring, n):
     dmax = b[..., 18].amax(2)
     dmin = torch.where(b[..., 18] > 0, b[..., 18], big).amin(2)
     pst = torch.where(b[..., 19] > 0, b[..., 19], big).amin(2)
-    return torch.cat([r[:, :28], smax.reshape(n, -1), smin.reshape(n, -1), wex.reshape(n, -1), dmax, dmin, pst], 1)
+    nvalid = (b[..., 20] > 0).sum(2)
+    ent = torch.where(b[..., 21] > 0, b[..., 21], big).amin(2)
+    return torch.cat([r[:, :28], smax.reshape(n, -1), smin.reshape(n, -1), wex.reshape(n, -1), dmax, dmin, pst, nvalid,
+                      ent], 1)
 
 
 def _compact_ard(ard):
@@ -85,7 +90,7 @@ def _loop(dev, fring, fctr, ard, actr, d, rank):
     torch.cuda.set_device(dev)
     st = torch.cuda.Stream(dev)
     n = fring.numel() // FR.STAMP_REC
-    hf = torch.empty((n, 168), dtype=torch.int64, pin_memory=True)
+    hf = torch.empty((n, 176), dtype=torch.int64, pin_memory=True)
     ha = torch.empty((4096, 7), dtype=torch.int64, pin_memory=True) if ard is not None else None
     hc = torch.empty(20, dtype=torch.int32, pin_memory=True)
     start = int(os.environ.get("SGLANG_SKEW2_START", "3000"))
