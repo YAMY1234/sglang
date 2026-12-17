@@ -33,6 +33,10 @@ _LL = os.environ.get("SGLANG_Q38_FCE_LL", "0") == "1"
 # waits for the router CTA's tables and a second hop.
 _TK = os.environ.get("SGLANG_Q38_FCE_TK", "0") == "1"
 TK_ROWS = (4,)
+# MOEC11 TKE v2 (bitwise): tq = quant acquire in warp 0, tr = the engine polls one of 8 staging replicas (the front
+# writes them: decode_front passes tkr = TK_REPS)
+TK_OPTS = ("tk", "tq", "tr")   # g1 (grid SMs - 1) killed in rig r4b: +0.063 us/layer vs tq.tr
+TK_REPS = 8
 _arm = None  # (wgu, wd, norm) for the next decode_front.run
 _out = None  # the engine's shared partial for the call that armed it
 _R: dict = {}
@@ -82,7 +86,7 @@ def disarm():
 
 
 def _opts(ll, pub=False, tk=False):
-    return ENGINE_OPTS + (("ll",) if ll else ()) + (("pub",) if pub else ()) + (("tk",) if tk else ())
+    return ENGINE_OPTS + (("ll",) if ll else ()) + (("pub",) if pub else ()) + (TK_OPTS if tk else ())
 
 
 def _runner(dev, rows, maxt, ll, pub=False, tk=False):
@@ -177,6 +181,7 @@ def q38_preflight():
 
     from sglang.kernels.ops.moe.q38fce_front import FceFront
 
-    k = FceFront(torch.cuda.get_device_properties(0).multi_processor_count, 4, 40, opts=_opts(_LL, tk=_LL and _TK))
+    o = _opts(_LL, tk=_LL and _TK)
+    k = FceFront(torch.cuda.get_device_properties(0).multi_processor_count - (1 if "g1" in o else 0), 4, 40, opts=o)
     cute.compile(k, *([Int64(0)] * 22), Int32(2560), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
     return k.L.smem
