@@ -48,9 +48,15 @@ def _init() -> bool:
         _st["tag"] = os.path.join(d, f"g6s-pid{os.getpid()}")
         _st["ring"] = torch.zeros(_C * _N + 1, dtype=torch.int64, device=torch.cuda.current_device())
         _st["host"] = [torch.empty(_C * _N + 1, dtype=torch.int64, pin_memory=True) for _ in range(2)]
-        for col in (7, 6):  # JIT both variants now; then clear the ring
-            _launch(col)
+        try:
+            for col in (7, 6):  # JIT both variants now; then clear the ring
+                _launch(col)
+        except Exception as e:  # noqa: BLE001 - the probe must not take the boot down
+            _st["off"] = True
+            print(f"GLUE6 STAMP refused: {e!r}", flush=True)
+            return False
         _st["ring"].zero_()
+        print(f"GLUE6 STAMP ready: {_st['tag']}", flush=True)
     return True
 
 
