@@ -287,30 +287,22 @@ class FceFront(fe.FceTep):
                     self._ts(tsb, 2)
             bar_arrive(_TAB_BAR, THREADS)
             nv = misc[d3._M_NV]
-            ub = Int32(0)
-            w0 = Int32(0)
-            w1 = Int32(0)
             if cutlass.const_expr(self.bal):
                 ub, w0, w1 = self._b_words(base, nv)
-            if ub != 0:
-                if warp == MMA_WARP:
-                    self._b_mma(base, w0, w1, tsb)
-                if warp == STG_WARP:
-                    if (w0 & 0x6000) != 0:
-                        self._b_stage_x(xq, xsf, base)
-                if warp == STG_WARP or warp == STG_WARP + 1:
-                    self._b_poll(lines, base, w1, tag)
-                if warp == PROD_WARP:
-                    self._b_produce(tmap13, tmq, tmt, w13_sf, tmap2, w2_sf, ctrl, base, w0, w1, tag, tsb)
+                if ub != 0:
+                    if warp == MMA_WARP:
+                        self._b_mma(base, w0, w1, tsb)
+                    if warp == STG_WARP:
+                        if (w0 & 0x6000) != 0:
+                            self._b_stage_x(xq, xsf, base)
+                    if warp == STG_WARP or warp == STG_WARP + 1:
+                        self._b_poll(lines, base, w1, tag)
+                    if warp == PROD_WARP:
+                        self._b_produce(tmap13, tmq, tmt, w13_sf, tmap2, w2_sf, ctrl, base, w0, w1, tag, tsb)
+                else:
+                    self._e_warps(xq, xsf, lines, tmap13, w13_sf, tmap2, w2_sf, ctrl, base, nv, tag, tsb)
             else:
-                if warp == MMA_WARP:
-                    self._e_mma(base, nv, tsb)
-                if warp == STG_WARP:
-                    self._e_stage_x(xq, xsf, base, nv)
-                if warp == STG_WARP or warp == STG_WARP + 1:
-                    self._e_poll(lines, base, nv, tag)
-                if warp == PROD_WARP:
-                    self._e_produce(tmap13, w13_sf, tmap2, w2_sf, ctrl, base, nv, tag, tsb)
+                self._e_warps(xq, xsf, lines, tmap13, w13_sf, tmap2, w2_sf, ctrl, base, nv, tag, tsb)
         _fence_before()
         cute.arch.barrier()
         if cutlass.const_expr(self.ts):
@@ -476,10 +468,12 @@ class FceFront(fe.FceTep):
             ub, w0, w1 = self._b_words(base, nv)
         j1n = nv * J1E
         j2n = nv * J2E
-        if ub != 0:
-            j1n = Int32(0)
-            j2n = Int32(0)
-            for p in cutlass.range_constexpr(2):       # bal: this CTA's FC1 pieces, warp = quarter
+        if cutlass.const_expr(self.bal):
+            if ub != 0:
+                j1n = Int32(0)
+                j2n = Int32(0)
+        if cutlass.const_expr(self.bal):
+            for p in cutlass.range_constexpr(2):       # bal: this CTA's FC1 pieces, warp = quarter (none if ub = 0)
                 f = (w0 >> (16 * p)) & 0xFFFF
                 n = (f >> 13) & 3
                 q0 = (f >> 11) & 3
@@ -521,8 +515,8 @@ class FceFront(fe.FceTep):
             self._pairs_f(wv, item, base, act, ctrl, xbar, tsb)
         if cutlass.const_expr(not self.np):
             self._sdown_f(dv, act, sh, ctrl, base, tag, tsb)
-        if ub != 0:
-            for s_ in cutlass.range_constexpr(2):      # bal: this CTA's FC2 units
+        if cutlass.const_expr(self.bal):
+            for s_ in cutlass.range_constexpr(2):      # bal: this CTA's FC2 units (none if ub = 0)
                 g = (w1 >> (16 * s_)) & 0xFFFF
                 if (g & 0x2000) != 0:
                     v = g & 127
@@ -552,6 +546,19 @@ class FceFront(fe.FceTep):
             if tidx == 0:
                 self._ts(tsb, 12)
 
+    @cute.jit
+    def _e_warps(self, xq, xsf, lines, tmap13, w13_sf, tmap2, w2_sf, ctrl, base, nv, tag, tsb):
+        """Warps 4-7 on E4's job map (j % G)."""
+        warp = cute.arch.thread_idx()[0] // 32
+        if warp == MMA_WARP:
+            self._e_mma(base, nv, tsb)
+        if warp == STG_WARP:
+            self._e_stage_x(xq, xsf, base, nv)
+        if warp == STG_WARP or warp == STG_WARP + 1:
+            self._e_poll(lines, base, nv, tag)
+        if warp == PROD_WARP:
+            self._e_produce(tmap13, w13_sf, tmap2, w2_sf, ctrl, base, nv, tag, tsb)
+
     # --------------------------------------------------------------------------------------------- bal (MOEC6)
     @cute.jit
     def _fb2(self, base, i):
@@ -559,13 +566,17 @@ class FceFront(fe.FceTep):
 
     @cute.jit
     def _b_words(self, base, nv):
-        """(1 if nv uses the balanced map, this CTA's piece word, unit word)."""
+        """(1 if nv uses the balanced map, this CTA's piece word, unit word); words 0 otherwise."""
         ix = cutlass.min(cutlass.max(nv - self.nvb0, Int32(0)), Int32(self.nvb1 - self.nvb0))
         jw = _smem(base + self.L.jm, self.nbw)
         ub = Int32(0)
+        w0 = Int32(0)
+        w1 = Int32(0)
         if nv >= self.nvb0 and nv <= self.nvb1:
             ub = Int32(1)
-        return ub, jw[2 * ix], jw[2 * ix + 1]
+            w0 = jw[2 * ix]
+            w1 = jw[2 * ix + 1]
+        return ub, w0, w1
 
     @cute.jit
     def _b_paddr(self, base, w0, p):
