@@ -428,7 +428,7 @@ class TestReceiveCompletion(CustomTestCase):
         manager = CommonKVManager.__new__(CommonKVManager)
         manager._deferred_abort_ack_tracker = {}
         manager._deferred_abort_generation = 0
-        manager._prefill_dead_at = {}
+        manager._prefill_fenced = {}
         manager._prefill_connected_at = {}
         manager.enable_deferred_decode_kv_release = deferred
         manager.local_ip, manager.rank_port = "10.0.0.1", 6000

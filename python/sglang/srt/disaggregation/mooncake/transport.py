@@ -153,5 +153,10 @@ class MooncakeTransport(Transport):
         """Lifts the engine's blacklist of a failed session when it answers."""
         return self._engine.send_probe(session_id)
 
+    def fence_peer(self, session_id: str) -> int:
+        """>= 0 once no write from the dead session can land here; -1 if the
+        engine cannot fence."""
+        return self._engine.fence_peer(session_id)
+
     def close(self) -> None:
         self.deregister(list(self._registrations))
