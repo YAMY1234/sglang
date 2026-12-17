@@ -620,6 +620,8 @@ def _s1_k2_kernel(
     prefix, extend, post_lens, positions, start_locs, mrope, MROPE_STRIDE,
     req_pool_indices, req_to_token, w_seq_lens_out, w_positions, w_mrope, w_draft_locs, w_window_locs,
     w_mrope_stride, w_fill,
+    c_req_pool_indices, runner_write_window, track_indices, num_accept_tokens, runner_req_pool_indices,
+    runner_out_cache_loc, runner_track_indices, published_seq_lens,
     W: tl.constexpr, WB: tl.constexpr, SIMULATE: tl.constexpr, REAL_DRAFT_TOKENS: tl.constexpr,
     PREDICT_STRIDE: tl.constexpr, INDEX_STRIDE_0: tl.constexpr, INDEX_STRIDE_1: tl.constexpr,
     ACCEPT_STRIDE: tl.constexpr, SEQ_STRIDE: tl.constexpr, CBLOCK: tl.constexpr, DRAFT_WIDTH: tl.constexpr,
@@ -627,6 +629,7 @@ def _s1_k2_kernel(
     WINDOW_ON: tl.constexpr, POOL_LEN: tl.constexpr, STEPS: tl.constexpr, WINDOW: tl.constexpr,
     WBLOCK: tl.constexpr, WRITE_SEQ_LENS: tl.constexpr, WRITE_POSITIONS: tl.constexpr, WRITE_MROPE: tl.constexpr,
     WRITE_DRAFT: tl.constexpr, WRITE_WINDOW: tl.constexpr,
+    RUNNER_INPUTS: tl.constexpr = False, RUNNER_TRACK: tl.constexpr = False,
 ):
     # chain_accept(finish) -> prepare_verify_commit_outputs -> stage_next_draft, each body unchanged, one request
     _chain_accept_kernel(
@@ -640,7 +643,11 @@ def _s1_k2_kernel(
         INDEX_STRIDE_0, INDEX_STRIDE_1, ACCEPT_STRIDE, SEQ_STRIDE, CBLOCK, last_steps, track_steps, correct, select,
         ids, DRAFT_WIDTH, TRACK_INTERVAL, prefix=prefix, extend=extend, post_lens=post_lens, positions=positions,
         start_locs=start_locs, mrope=mrope, MROPE_STRIDE=MROPE_STRIDE, EXTEND_LAYOUT=EXTEND_LAYOUT,
-        EXTEND_MROPE=EXTEND_MROPE,
+        EXTEND_MROPE=EXTEND_MROPE, req_pool_indices=c_req_pool_indices, runner_write_window=runner_write_window,
+        track_indices=track_indices, num_accept_tokens=num_accept_tokens,
+        runner_req_pool_indices=runner_req_pool_indices, runner_out_cache_loc=runner_out_cache_loc,
+        runner_track_indices=runner_track_indices, published_seq_lens=published_seq_lens,
+        RUNNER_INPUTS=RUNNER_INPUTS, RUNNER_TRACK=RUNNER_TRACK,
     )
     if WINDOW_ON:
         tl.debug_barrier()
@@ -650,6 +657,12 @@ def _s1_k2_kernel(
             WRITE_SEQ_LENS=WRITE_SEQ_LENS, WRITE_POSITIONS=WRITE_POSITIONS, WRITE_MROPE=WRITE_MROPE,
             WRITE_DRAFT=WRITE_DRAFT, WRITE_WINDOW=WRITE_WINDOW,
         )
+
+
+_S1_RUNNER_ARGS = (
+    "req_pool_indices", "runner_write_window", "track_indices", "num_accept_tokens", "runner_req_pool_indices",
+    "runner_out_cache_loc", "runner_track_indices", "published_seq_lens",
+)
 
 
 def s1_k2_outputs(pending):
@@ -688,12 +701,15 @@ def s1_k2(pending, accept_lens, out_index, commit_launch, window_launch):
         *((x if x is not None else dummy for x in (w_out, w_pos, w_mrope, w_draft, w_win)) if w is not None
           else (dummy,) * 5),
         w_mstride if w is not None else 0, w_fill if w is not None else 0,
+        # SGLANG_PERFLL_RS_D1: the commit body also writes the draft extend runner's inputs
+        *(ck.get(k) if ck.get(k) is not None else dummy for k in _S1_RUNNER_ARGS),
         W=acc.shape[1], WB=triton.next_power_of_2(acc.shape[1]), SIMULATE=sim is not None,
         REAL_DRAFT_TOKENS=p["real_draft_tokens"],
         PREDICT_STRIDE=pstride, INDEX_STRIDE_0=is0, INDEX_STRIDE_1=is1,
         ACCEPT_STRIDE=astride, SEQ_STRIDE=sstride, CBLOCK=ck["BLOCK"],
         DRAFT_WIDTH=ck["DRAFT_WIDTH"], TRACK_INTERVAL=ck["TRACK_INTERVAL"],
         EXTEND_LAYOUT=ck.get("EXTEND_LAYOUT", False), EXTEND_MROPE=ck.get("EXTEND_MROPE", False),
+        RUNNER_INPUTS=ck.get("RUNNER_INPUTS", False), RUNNER_TRACK=ck.get("RUNNER_TRACK", False),
         WINDOW_ON=w is not None,
         **(dict(POOL_LEN=wk["pool_len"], STEPS=wk["STEPS"], WINDOW=wk["WINDOW"], WBLOCK=wk["BLOCK"],
                 WRITE_SEQ_LENS=wk["WRITE_SEQ_LENS"], WRITE_POSITIONS=wk["WRITE_POSITIONS"],

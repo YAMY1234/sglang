@@ -352,11 +352,10 @@ class EaglePostVerifyGraphs:
             with torch.cuda.stream(hidden_stream):
                 extend.hidden_states.copy_(slot.hidden)
         # SAMP1 (SGLANG_SAMP1_FUSE): one request whose K1 ran defers chain_accept(finish) to K2, which also
-        # writes the commit outputs and the next draft's window (each body unchanged)
+        # writes the commit outputs (with RS_D1, the extend runner's inputs too) and the next draft's window
         pending = (
             {}
-            if extend is None
-            and slot.num_requests == 1
+            if slot.num_requests == 1
             and slot.tokens_per_request
             and self._extend_layout
             and os.environ.get("SGLANG_SAMP1_FUSE", "0") == "1"
@@ -423,7 +422,7 @@ class EaglePostVerifyGraphs:
             )
             if race.SAMP1_CHECK:
                 self._s1_check(pending, pre, commit, stage, accept_lens, accept_index, slot,
-                               (new_seq_lens, bonus_tokens, commit_steps, draft_extend_inputs))
+                               (new_seq_lens, bonus_tokens, commit_steps, draft_extend_inputs), extend)
         if extend is not None:
             main.wait_stream(hidden_stream)
             draft_extend_inputs = (*draft_extend_inputs, extend)
@@ -438,9 +437,10 @@ class EaglePostVerifyGraphs:
         )
 
     @staticmethod
-    def _s1_check(pending, pre, commit, stage, accept_lens, accept_index, slot, got) -> None:
+    def _s1_check(pending, pre, commit, stage, accept_lens, accept_index, slot, got, extend) -> None:
         """SGLANG_SAMP1_CHECK: the served chain_accept(finish) + commit + window on the pre-K2 copies, compared on
-        the device with K2's outputs (no sync); window outputs are snapshotted, then rewritten by the served launch."""
+        the device with K2's outputs (no sync). K2's outputs are snapshotted first: the window, and with RS_D1 the
+        commit outputs and the extend runner's inputs, are the same buffers the served launches rewrite."""
         from sglang.kernels.ops.speculative.eagle import chain_accept
         from sglang.srt.speculative import sharded_topk_race as race
 
@@ -448,6 +448,12 @@ class EaglePostVerifyGraphs:
         nd = slot.next_draft
         wnames = ("seq_lens", "positions", "mrope", "draft_out_cache_loc", "window")
         wsnap = [] if nd is None else [getattr(nd, k).clone() for k in wnames if getattr(nd, k) is not None]
+        rnames = ("num_accept_tokens", "req_pool_indices", "out_cache_loc", "mamba_track_indices",
+                  "published_seq_lens")
+        rnames = () if extend is None else tuple(k for k in rnames if getattr(extend, k) is not None)
+        rsnap = [getattr(extend, k).clone() for k in rnames]
+        flat = lambda o: [t for t in _flatten(o) if isinstance(t, torch.Tensor)]  # noqa: E731
+        gsnap = [t.clone() for t in flat(got)]
         mine = [pending["predict"], pending["num_correct_drafts"], accept_lens, accept_index]
         sim = pending["simulated_acc_len"]
         al2, ai2 = chain_accept(
@@ -459,13 +465,16 @@ class EaglePostVerifyGraphs:
         ref = commit(p2, ai2, al2, None)
         if nd is not None:
             stage(ref[0], None)
-        flat = lambda o: [t for t in _flatten(o) if isinstance(t, torch.Tensor)]  # noqa: E731
         bad = torch.zeros((), dtype=torch.bool, device=accept_lens.device)
-        for a, b in zip(mine + flat(got), [p2, n2, al2, ai2] + flat(ref)):
+        rf = flat(ref)
+        assert len(gsnap) == len(rf)
+        for a, b in zip(mine + gsnap, [p2, n2, al2, ai2] + rf):
             bad = bad | (a != b).any()
         if nd is not None:
             for a, k in zip(wsnap, [k for k in wnames if getattr(nd, k) is not None]):
                 bad = bad | (a != getattr(nd, k)).any()
+        for a, k in zip(rsnap, rnames):
+            bad = bad | (a != getattr(extend, k)).any()
         race._s1_count("k2", bad)
 
     def _commit(self, slot: SimpleNamespace, outputs: tuple) -> None:
