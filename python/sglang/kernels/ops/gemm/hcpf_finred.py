@@ -294,7 +294,7 @@ struct HcpfFinRed {
 // branch, ~2.5 sources instead of 10), the 4 partials meet in smem, every warp sums them in rank order (reduce_vec),
 // then warp w folds HC branch w (a fourth of the served fold per lane). Same arithmetic, same ss partition: bitwise.
 template <uint32_t kHiddenDim, uint32_t kTopK, uint32_t kNpin, bool kUsePDL, uint32_t kMaxRows, bool kWait,
-          bool kTrigLate, uint32_t kDlyClk, bool kFw>
+          bool kTrigLate, uint32_t kDlyClk, uint32_t kFw>
 __global__ __launch_bounds__(128) void hcpf_finred_w_kernel(const __grid_constant__ FinRedParams p) {
   using namespace device;
   constexpr uint32_t kHc = 4;
@@ -407,10 +407,11 @@ __global__ __launch_bounds__(128) void hcpf_finred_w_kernel(const __grid_constan
   comb.store(p.hc.combined + (static_cast<int64_t>(row) * kHc + w) * kHiddenDim, hvec);
   ywv.store(p.hc.yw + (static_cast<int64_t>(row) * kHc + w) * kHiddenDim, hvec);
   if (lane == 0) p.hc.ss[(row * kNpp + g) * kHc + w] = sq;
-  if constexpr (kFw) {  // MOEC17 #6 rung 1: this block's y / comb / yw / ss are written: count it for HC down'
+  if constexpr (kFw != 0) {  // MOEC17 #6 rung 1: this block's y / comb / yw / ss are written: count it for HC down'
     __syncthreads();
     if (threadIdx.x == 0) {
-      asm volatile("fence.acq_rel.gpu;\n\tred.release.gpu.global.add.u32 [%0], 1;" ::"l"(p.fw) : "memory");
+      if constexpr (kFw == 1) asm volatile("fence.acq_rel.gpu;" ::: "memory");  // fw1 form; 2: the release alone
+      asm volatile("red.release.gpu.global.add.u32 [%0], 1;" ::"l"(p.fw) : "memory");
     }
   }
   const uint4 mk = make_uint4(0x80008000u, 0x80008000u, 0x80008000u, 0x80008000u);
@@ -421,7 +422,7 @@ __global__ __launch_bounds__(128) void hcpf_finred_w_kernel(const __grid_constan
   fr_st_volatile(const_cast<bf16_t*>(base + (kTopK + w) * kSrcStride), mk);
 }
 
-template <uint32_t kNpin, bool kUsePDL, bool kWait, bool kTrigLate, uint32_t kDlyClk, bool kFw>
+template <uint32_t kNpin, bool kUsePDL, bool kWait, bool kTrigLate, uint32_t kDlyClk, uint32_t kFw>
 struct HcpfFinRedW {
   using TensorView = tvm::ffi::TensorView;
   static void run(TensorView out, TensorView ring, int64_t slot, TensorView tids, TensorView weights,
@@ -555,7 +556,8 @@ def _module(npin: int, ge: bool, wait: bool = True, sleep_ns: int = 0, probe4: b
     return mod
 
 
-def _module_w(npin: int, wait: bool = True, trig_late: bool = False, dly_clk: int = 0, fw: bool = False):
+def _module_w(npin: int, wait: bool = True, trig_late: bool = False, dly_clk: int = 0, fw: int = 0):
+    fw = int(fw)
     key = ("w", npin, wait, trig_late, dly_clk, fw)
     mod = _MOD.get(key)
     if mod is None:
@@ -587,7 +589,7 @@ def warm(npins=(8, 16), ges=(False, True)):
 
 
 def finred(ring, slot, tids, weights, gate, res, part, normw, wait=True, sleep_ns=0, probe4=False, trig_late=False,
-           impl="w", dly_clk=0, fw=None):
+           impl="w", dly_clk=0, fw=None, fw_mode=1):
     """The reduce-only finalize + fold of one site. Returns (y, combined, yw, ss). wait / sleep_ns: rig probes (wait
     False skips the PDL wait before the stores: only where no output can alias the predecessor's buffers)."""
     rows = tids.shape[0]
@@ -596,7 +598,7 @@ def finred(ring, slot, tids, weights, gate, res, part, normw, wait=True, sleep_n
     yw = torch.empty_like(comb)
     ss = torch.empty((rows, NPP * HC), dtype=torch.float32, device=tids.device)
     if impl == "w":  # v2 (warp per rank, then warp per branch); the gate is the same expression in both GE modes
-        mod = _module_w(part.shape[1] // HC, wait, trig_late, dly_clk, fw is not None)
+        mod = _module_w(part.shape[1] // HC, wait, trig_late, dly_clk, 0 if fw is None else fw_mode)
     else:
         mod = _module(part.shape[1] // HC, os.environ.get("SGLANG_Q38_HC_GE", "0") == "1", wait, sleep_ns, probe4,
                       trig_late)

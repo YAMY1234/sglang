@@ -416,14 +416,15 @@ def _ld_v4_cg(addr: Int64, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def _fw_poll(addr: Int64, target: Int32, *, loc=None, ip=None) -> None:
+def _fw_poll(addr: Int64, target: Int32, acq: bool = False, *, loc=None, ip=None) -> None:
     """MOEC17 #6 rung 1 (FW): the int32 at addr (ld.relaxed.gpu, every lane the same word) until >= target, vote.all +
-    bra.uni exit, then fence.acq_rel.gpu (acquire). Whole warps only. Bounded: trap after 2 s."""
+    bra.uni exit, then fence.acq_rel.gpu (acquire). acq (fw2): ld.acquire.gpu polls and no fence. Whole warps only.
+    Bounded: trap after 2 s."""
     _fasm(None, [addr.ir_value(loc=loc, ip=ip), target.ir_value(loc=loc, ip=ip)],
           "{\n.reg .pred p, q;\n.reg .b32 v, t0, t1;\n"
           "mov.u32 t0, %globaltimer_lo;\n"
           "FWP_${:uid}:\n"
-          "ld.relaxed.gpu.global.b32 v, [$0];\n"
+          + ("ld.acquire.gpu.global.b32 v, [$0];\n" if acq else "ld.relaxed.gpu.global.b32 v, [$0];\n") +
           "setp.ge.s32 p, v, $1;\n"
           "vote.sync.all.pred p, p, 0xffffffff;\n"
           "@p bra.uni FWH_${:uid};\n"
@@ -433,7 +434,7 @@ def _fw_poll(addr: Int64, target: Int32, *, loc=None, ip=None) -> None:
           "@q trap;\n"
           "bra.uni FWP_${:uid};\n"
           "FWH_${:uid}:\n"
-          "fence.acq_rel.gpu;\n}\n", "l,r,~{memory}", loc, ip)
+          + ("}\n" if acq else "fence.acq_rel.gpu;\n}\n"), "l,r,~{memory}", loc, ip)
 
 
 @dsl_user_op
@@ -600,8 +601,9 @@ class SplitKDenseGemmKernel:
         # >= rows * 10 blocks) instead of the PDL grid wait, keeping one grid wait in warp 3 so this grid still
         # completes after finred; 2 = fold up zeroes that counter (dead mPart slot) after its grid wait (down' done).
         self.fw = fw
-        if fw and not ((fw == 1 and fold == "down" and dx & 1 and not ko) or (fw == 2 and fold == "up" and not ko)):
-            raise ValueError("FW 1 needs fold down with dx 1 and no ko; FW 2 needs fold up and no ko")
+        # 3 = 1 with ld.acquire polls and no fence after them (fw2).
+        if fw and not ((fw in (1, 3) and fold == "down" and dx & 1 and not ko) or (fw == 2 and fold == "up" and not ko)):
+            raise ValueError("FW 1/3 need fold down with dx 1 and no ko; FW 2 needs fold up and no ko")
         # HCX1 BLD (bitwise): warp 1 loads the B operand (the activation: y_w for down', t for up') with plain L2
         # loads after the grid wait and writes the B stages itself (ARD v2's swizzled layout) instead of the TMA.
         self.bld = bld
@@ -953,8 +955,8 @@ class SplitKDenseGemmKernel:
                 True,
             )
         elif warp_idx == 1:
-            if cutlass.const_expr(self.fw == 1):  # MOEC17 FW: y_w written (generic) -> its TMA (async proxy)
-                _fw_poll(Int64(mX.iterator.toint()), Int32(cute.size(mSS, mode=[0]) * 10))
+            if cutlass.const_expr(self.fw in (1, 3)):  # MOEC17 FW: y_w written (generic) -> its TMA (async proxy)
+                _fw_poll(Int64(mX.iterator.toint()), Int32(cute.size(mSS, mode=[0]) * 10), self.fw == 3)
                 _fence_proxy_async_global()
             if cutlass.const_expr(self.bld != 0):
                 self.bld_b_warp(mB, sB, bar_full, bar_empty, n_idx, k_tile_start, k_tile_count)
@@ -996,7 +998,7 @@ class SplitKDenseGemmKernel:
                                         cute.size(mA, mode=[1]) // self.split_k, bidx, mX)
             if cutlass.const_expr(self.ko & 16):
                 cute.arch.griddepcontrol_wait()
-            if cutlass.const_expr(self.fw == 1):  # MOEC17 FW: this grid completes only after finred_w does
+            if cutlass.const_expr(self.fw in (1, 3)):  # MOEC17 FW: this grid completes only after finred_w does
                 cute.arch.griddepcontrol_wait()
             if cutlass.const_expr(self.fw == 2):  # MOEC17 FW: down' is complete (no poller left): zero its counter
                 cute.arch.griddepcontrol_wait()
@@ -1072,8 +1074,8 @@ class SplitKDenseGemmKernel:
         for c in cutlass.range_constexpr(_FOLD_HC):
             for vi in cutlass.range_constexpr(nlv):
                 inj.append(_ld_v4_b32(inj_base + (Int64(c) * Int64(kdim) + Int64(k0 + vecs[vi] * 8)) * Int64(2)))
-        if cutlass.const_expr(self.fw == 1):  # MOEC17 FW: every finred_w block's y_w / ss stored (mFw = the counter)
-            _fw_poll(Int64(mFw.iterator.toint()), Int32(cute.size(mSS, mode=[0]) * 10))
+        if cutlass.const_expr(self.fw in (1, 3)):  # MOEC17 FW: every finred_w block's y_w / ss stored (mFw = counter)
+            _fw_poll(Int64(mFw.iterator.toint()), Int32(cute.size(mSS, mode=[0]) * 10), self.fw == 3)
         else:
             cute.arch.griddepcontrol_wait()
         yw_base = mYw.iterator.toint()
@@ -1164,7 +1166,7 @@ class SplitKDenseGemmKernel:
         is_a: cutlass.Constexpr,
     ):
         stages = self.num_ab_stage
-        if cutlass.const_expr(not is_a and self.use_pdl and not (self.ko & 16) and self.fw != 1):
+        if cutlass.const_expr(not is_a and self.use_pdl and not (self.ko & 16) and self.fw not in (1, 3)):
             cute.arch.griddepcontrol_wait()
         if cutlass.const_expr(not is_a and self.stamp != 0):
             if cute.arch.lane_idx() == 0:
@@ -1411,10 +1413,10 @@ class SplitKDenseGemmKernel:
     ):
         if cutlass.const_expr(self.fold == "down"):
             # rstd of this split's branch for the tile's rows, before the MMA completes.
-            if cutlass.const_expr(self.fw == 1):
+            if cutlass.const_expr(self.fw in (1, 3)):
                 # MOEC17 FW: warp 4 (the ss readers) polls the counter; warps 5-7 wait at barrier 6 (dx 1) instead.
                 if epi_tid < 32:
-                    _fw_poll(Int64(mX.iterator.toint()), Int32(cute.size(mSS, mode=[0]) * 10))
+                    _fw_poll(Int64(mX.iterator.toint()), Int32(cute.size(mSS, mode=[0]) * 10), self.fw == 3)
             elif cutlass.const_expr(not (self.ko & 16)):
                 cute.arch.griddepcontrol_wait()
             if cutlass.const_expr(self.ko & 8):
@@ -2736,7 +2738,7 @@ def run_splitk_dense_silu_mask(
 
 def run_splitk_dense_silu_fold(a, b, out, pdl: bool, tactic: SplitKTactic, scale: float, ss, rstd, inject, part,
                                *, npp: int, eps: float, slots: int = 16, max_m: int = _MAX_M, fw=None,
-                               compile_only: bool = False):
+                               compile_only: bool = False, fw_acq: bool = False):
     """LLHC2 fold down: ``out = bf16(silu(scale * sum_s rstd[:, b(s)] * (A @ B)_s))`` with A = y_w [M, 4 * 2560],
     ss [M, npp * 4] fp32 sum-of-squares partials, rstd [M, 4] fp32 (written), inject [4, 4 * 2560] bf16 and part
     [M, split_k * 4] fp32 (written: the next read's gate partials)."""
@@ -2762,7 +2764,7 @@ def run_splitk_dense_silu_fold(a, b, out, pdl: bool, tactic: SplitKTactic, scale
         fold_rows=next(r for r in (1, 2, 4, 8) if r >= min(m, 8)),
         log_rows=m,
         bld_ok=a.stride(0) == k and m <= 8 and k == tactic.split_k * 5 * _CTA_K,
-        fw=1 if fw is not None else 0,
+        fw=(3 if fw_acq else 1) if fw is not None else 0,
     )
     if compile_only:
         return out

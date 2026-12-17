@@ -30,6 +30,8 @@ _FINRED_DLY = int(os.environ.get("SGLANG_Q38_FINRED_DLY", "0") or 0)
 # MOEC17 #6 rung 1 (q38_ab key, bitwise): finred_w counts its blocks into a per-site int32 and the down' polls it
 # instead of the PDL grid wait; the up' zeroes it after its grid wait. Every captured site owns one counter (never
 # shared across sites or graphs), so a site whose y_w reaches no down' only leaves its own counter growing, unread.
+# Modes (rung 1b): 1 = finred fence + red.release, down' relaxed polls + fence; 2 = red.release alone, down' ld.acquire
+# polls, no fence; 3 = the mode-1 producer only (down' keeps its grid wait; the counters grow unread).
 _FINRED_FW = int(os.environ.get("SGLANG_Q38_FINRED_FW", "0") or 0)
 _FW_N = 4096
 _FW_BUF: dict = {}  # device -> int32 [_FW_N] zeros (allocated outside capture)
@@ -143,7 +145,13 @@ def _fw_maybe() -> bool:
     return _FINRED_FW != 0 or "SGLANG_Q38_FINRED_FW" in os.environ.get("SGLANG_Q38_AB_ARMS", "")
 
 
-def _run_mix(yw, ss, hc, slots=K.NPIN, fw=None, compile_only=False):
+def _fw_modes() -> set:
+    import re
+    return ({_FINRED_FW} | {int(m) for m in re.findall(r'SGLANG_Q38_FINRED_FW"\s*:\s*"(\d)"',
+                                                         os.environ.get("SGLANG_Q38_AB_ARMS", ""))}) - {0}
+
+
+def _run_mix(yw, ss, hc, slots=K.NPIN, fw=None, compile_only=False, fw_acq=False):
     rows = yw.shape[0]
     td, tu = _tactics(hc, rows)
     from sglang.kernels.ops.gemm.hc_mix_splitk import _get_scratch
@@ -155,13 +163,13 @@ def _run_mix(yw, ss, hc, slots=K.NPIN, fw=None, compile_only=False):
     part = torch.empty((rows, slots * K.HC), dtype=torch.float32, device=yw.device)
     FK.run_splitk_dense_silu_fold(yw, w_down.T, t_pad[:rows, :low], True, td, 1.0 / hc.hc_count, ss, rstd,
                                   _inject(hc), part, npp=K.NPP, eps=hc.hc_norm.variance_epsilon, slots=slots, fw=fw,
-                                  compile_only=compile_only)
+                                  compile_only=compile_only, fw_acq=fw_acq)
     mixed = torch.empty((rows, hc.hidden_size), dtype=yw.dtype, device=yw.device)
     FK.run_splitk_dense_gate_fold(t_pad[:rows], hc._mix_up_weight_padded.T, yw, mixed, True, tu, 1.0 / hc.hc_count,
                                   hc.hc_count, rstd, k_real=low, fw=fw, compile_only=compile_only)
     if fw is not None and not compile_only:
         from sglang.kernels.ops.q38_engaged import log_captured
-        log_captured("SGLANG_Q38_FINRED_FW_HCD", (rows, slots), "rows=%d slots=%d", rows, slots)
+        log_captured("SGLANG_Q38_FINRED_FW_HCD", (rows, slots, fw_acq), "acq=%d rows=%d slots=%d", int(fw_acq), rows, slots)
     return mixed, part
 
 
@@ -241,11 +249,14 @@ def arm(kind, R, part, next_hc):
                 if R.device not in _FW_BUF:
                     _FW_BUF[R.device] = torch.zeros(_FW_N, dtype=torch.int32, device=R.device)
                 from sglang.kernels.ops.gemm import hcpf_finred as FR
-                for slots in {K.NPIN, _slots(next_hc, rows)}:
-                    _run_mix(yw, torch.ones((rows, K.NPP * K.HC), dtype=torch.float32, device=R.device), next_hc,
-                             slots, fw=_FW_BUF[R.device][:1], compile_only=True)
-                for npin in {K.NPIN, SLOTS}:
-                    FR._module_w(npin, fw=True)
+                modes = _fw_modes()
+                for acq in {m == 2 for m in modes if m in (1, 2)}:
+                    for slots in {K.NPIN, _slots(next_hc, rows)}:
+                        _run_mix(yw, torch.ones((rows, K.NPP * K.HC), dtype=torch.float32, device=R.device), next_hc,
+                                 slots, fw=_FW_BUF[R.device][:1], compile_only=True, fw_acq=acq)
+                for m in {2 if m == 2 else 1 for m in modes}:
+                    for npin in {K.NPIN, SLOTS}:
+                        FR._module_w(npin, fw=m)
         if kind == "attn" and _ard_maybe() and _ard_ok(next_hc, rows) and not any(k[0] == rows for k in _ard_warm):
             _ard_compile(R, next_hc)
         return
@@ -316,14 +327,15 @@ def finalize_f(fin, weights, gate):
             raise RuntimeError("MOEC17 FW: more captured finred_w sites than counters")
         fw = _FW_BUF[R.device][i:i + 1]
     y, comb, yw, ss = FR.finred(ring.buffer, slot, tids, weights, gate, R, part, nxt.hc_norm.weight.data,
-                                dly_clk=_FINRED_DLY, fw=fw)
-    _FW_PEND = fw
+                                dly_clk=_FINRED_DLY, fw=fw, fw_mode=2 if _FINRED_FW == 2 else 1)
+    _FW_PEND = None if _FINRED_FW == 3 else fw
     if _FINRED_DLY:
         from sglang.kernels.ops.q38_engaged import log_captured
         log_captured("SGLANG_Q38_FINRED_DLY", (rows, _FINRED_DLY), "clk=%d rows=%d", _FINRED_DLY, rows)
     if fw is not None:
         from sglang.kernels.ops.q38_engaged import log_captured
-        log_captured("SGLANG_Q38_FINRED_FW", (rows, part.shape[1]), "rows=%d npin=%d", rows, part.shape[1] // K.HC)
+        log_captured("SGLANG_Q38_FINRED_FW", (rows, part.shape[1], _FINRED_FW), "mode=%d rows=%d npin=%d", _FINRED_FW, rows,
+                     part.shape[1] // K.HC)
     _out = (y, comb, yw, ss, nxt)
     _say("ffn-f", rows)
     return y
@@ -394,7 +406,7 @@ def mix(normed, hc, next_hc=None):
     if ard is not None and slots == 16:
         mixed, part = _run_mix_ard(yw, ard, hc)
     else:
-        mixed, part = _run_mix(yw, ard.late(yw) if ard is not None else ss, hc, slots, fw=fw)
+        mixed, part = _run_mix(yw, ard.late(yw) if ard is not None else ss, hc, slots, fw=fw, fw_acq=_FINRED_FW == 2)
     _say("mix", yw.shape[0])
     # [rows, slots, 4]: a served write-back reads 2-D partials as extend gate totals and recomputes the gate from
     # residuals[1], which here is y_w, not xn (pf4/pf5 G1c and AL failure before PLE layers and the last layer)
