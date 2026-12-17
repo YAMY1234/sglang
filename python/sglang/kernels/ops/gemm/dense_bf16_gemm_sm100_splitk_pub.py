@@ -60,7 +60,7 @@ class SplitKDenseGemmPubKernel(SplitKDenseGemmKernel):
     F) the owner CTAs also reduce the peers' tiles from this rank's slot (`rank` = this rank in the TP group)."""
 
     def __init__(self, *, fuse: bool = False, rank: int = 0, stamp=None, out_b: bool = False, mu: bool = False,
-                 **kw) -> None:
+                 dacc: bool = False, **kw) -> None:
         super().__init__(**kw)
         # GDN3 R4 (SGLANG_GDN3_OUT_B=1): B (activations) by one warp's cp.async after the PDL wait, not one TMA
         # per k-tile stage; needs every k tile resident at once (k tiles per CTA == stages, even) and mma_n 8.
@@ -68,6 +68,9 @@ class SplitKDenseGemmPubKernel(SplitKDenseGemmKernel):
         # GDN3 MU (SGLANG_GDN3_MMA_U=1): the MMA warp's stage and k-block loops unrolled at compile time (every k tile
         # resident: k tiles per CTA == stages); same tcgen05.mma sequence, constant operand descriptors.
         self.mu = bool(mu)
+        # GDN3 DA (SGLANG_GDN3_DACC=1): even k-blocks accumulate into TMEM accumulator 0, odd into 1 (two independent
+        # MMA chains), the epilogue adds them in fp32: an accumulation reorder, not bitwise.
+        self.dacc = bool(dacc)
         self.fuse = bool(fuse)
         self.rank = int(rank)
         # GDN3 rung 0: (ring, counter) device addresses of gdn3_stamp family 0, or None (no stamp code).
@@ -176,7 +179,7 @@ class SplitKDenseGemmPubKernel(SplitKDenseGemmKernel):
         )
 
         acc_layout = cute_ext.make_tmem_layout_acc(
-            tiled_mma, self.mma_tiler_mn, acc_stage=1
+            tiled_mma, self.mma_tiler_mn, acc_stage=2 if self.dacc else 1
         )
         c_tiler_mn = (self.cta_m, self.cta_n)
 
@@ -313,7 +316,7 @@ class SplitKDenseGemmPubKernel(SplitKDenseGemmKernel):
                     False,
                 )
         elif warp_idx == 2:
-            if cutlass.const_expr(self.stamp or self.mu):
+            if cutlass.const_expr(self.stamp or self.mu or self.dacc):
                 self.mma_st(
                     bar_full,
                     bar_empty,
@@ -484,7 +487,36 @@ class SplitKDenseGemmPubKernel(SplitKDenseGemmKernel):
             cute.arch.mbarrier_wait(bar_full, full_phase)
             c_first = _gs.clk()
             c_last = c_first
-        if cutlass.const_expr(self.mu):
+        if cutlass.const_expr(self.dacc):
+            accumulator1 = cute.make_tensor(tmem_ptr, acc_layout)[None, None, None, 1]
+            for k_tile in cutlass.range(k_tile_count, unroll=1):
+                stage = k_tile % self.num_ab_stage
+                cute.arch.mbarrier_wait(bar_full + stage, full_phase)
+                if cutlass.const_expr(self.stamp):
+                    c_last = _gs.clk()
+                _tcgen05_fence(before=False)
+                for kb2 in range(mma_inst_tile_k // 2):
+                    if kb2 == 0:
+                        mma_atom.set(tcgen05.Field.ACCUMULATE, k_tile != 0)
+                    else:
+                        mma_atom.set(tcgen05.Field.ACCUMULATE, True)
+                    cute_ext.dot(
+                        mma_atom,
+                        cute.append_ones(sA[None, None, 2 * kb2, stage], up_to_rank=3),
+                        cute.append_ones(sB[None, None, 2 * kb2, stage], up_to_rank=3),
+                        accumulator,
+                    )
+                    cute_ext.dot(
+                        mma_atom,
+                        cute.append_ones(sA[None, None, 2 * kb2 + 1, stage], up_to_rank=3),
+                        cute.append_ones(sB[None, None, 2 * kb2 + 1, stage], up_to_rank=3),
+                        accumulator1,
+                    )
+                with cute.arch.elect_one():
+                    tcgen05.commit(bar_empty + stage, None, self.cta_group)
+                if stage == self.num_ab_stage - 1:
+                    full_phase = full_phase ^ 1
+        elif cutlass.const_expr(self.mu):
             for k_tile in cutlass.range_constexpr(self.num_ab_stage):
                 cute.arch.mbarrier_wait(bar_full + k_tile, 0)
                 if cutlass.const_expr(self.stamp):
@@ -573,6 +605,11 @@ class SplitKDenseGemmPubKernel(SplitKDenseGemmKernel):
             cute.arch.retrieve_tmem_ptr(self.acc_dtype, 16, tmem_base_ptr),
             acc_layout,
         )[((None, None), 0, 0, 0)]
+        if cutlass.const_expr(self.dacc):
+            acc_view1 = cute.make_tensor(
+                cute.arch.retrieve_tmem_ptr(self.acc_dtype, 16, tmem_base_ptr),
+                acc_layout,
+            )[((None, None), 0, 0, 1)]
 
         epi_tile = (self.cta_m, self.cta_n)
         tiled_copy_t2r = cute.nvgpu.tcgen05.make_tmem_copy(
@@ -630,15 +667,27 @@ class SplitKDenseGemmPubKernel(SplitKDenseGemmKernel):
                 )
                 rBiasAcc.store(rBias.load().to(self.acc_dtype))
 
+        if cutlass.const_expr(self.dacc):
+            rAcc1 = cute_ext.allocate(
+                self.acc_dtype,
+                cute.AddressSpace.rmem,
+                rmem_layout,
+                alignment=32,
+            )
         cute.arch.mbarrier_wait(bar_mma_epilog, 0)
         if cutlass.const_expr(self.stamp):
             c_mma = _gs.clk()
         _tcgen05_fence(before=False)
         cute_ext.partition_and_copy(thr_t2r, acc_view, rAcc)
+        if cutlass.const_expr(self.dacc):
+            cute_ext.partition_and_copy(thr_t2r, acc_view1, rAcc1)
         # Make tcgen05.ld visible before TMEM release and RMEM use.
         cute.arch.fence_view_async_tmem_load()
         _tcgen05_fence(before=True)
         cute.arch.mbarrier_arrive(bar_tmem_alloc)
+        if cutlass.const_expr(self.dacc):
+            for value_idx in cutlass.range_constexpr(cute.size(rmem_layout)):
+                rAcc[value_idx] = rAcc[value_idx] + rAcc1[value_idx]
         if cutlass.const_expr(self.stamp):
             c_tmem = _gs.clk()
 
@@ -774,13 +823,14 @@ def _get_compiled_pub(
     stamp: bool = False,
     out_b: bool = False,
     mu: bool = False,
+    dacc: bool = False,
 ):
     import torch
 
     with torch.cuda.device(device_index):
         st = _gs.addrs(device_index, 0) if stamp else None
-        if out_b or mu:
-            print(f"GDN3_PUB_COMPILE tactic={tactic!r} out_b={int(out_b)} mu={int(mu)} pdl={int(use_pdl)} "
+        if out_b or mu or dacc:
+            print(f"GDN3_PUB_COMPILE tactic={tactic!r} out_b={int(out_b)} mu={int(mu)} dacc={int(dacc)} pdl={int(use_pdl)} "
                   f"fuse={int(fuse)} stamp={int(stamp)}", flush=True)
         a, b, c, _ = _base._make_compile_repr_tensors(dtype, False, *leading_dims)
         ps = [_base._make_compile_repr_tensors(dtype, False, *leading_dims)[2] for _ in range(6)]
@@ -788,7 +838,7 @@ def _get_compiled_pub(
             _bmm_no_bias_pub,
             SplitKDenseGemmPubKernel(
                 tactic=tactic, use_pdl=use_pdl, has_bias=False, early_trigger=early_trigger, fuse=fuse, rank=rank,
-                stamp=st, out_b=out_b, mu=mu,
+                stamp=st, out_b=out_b, mu=mu, dacc=dacc,
             ),
             a,
             b,
@@ -814,6 +864,11 @@ def _mu(tactic: SplitKTactic, k: int) -> bool:
     return os.environ.get("SGLANG_GDN3_MMA_U", "0") == "1" and k // 128 // tactic.split_k == tactic.ab_stages
 
 
+def _dacc() -> bool:
+    """GDN3 DA (SGLANG_GDN3_DACC=1, read per call, q38_ab key): two TMEM accumulators (accumulation reorder)."""
+    return os.environ.get("SGLANG_GDN3_DACC", "0") == "1"
+
+
 def _stamp(a, b, tactic: SplitKTactic) -> bool:
     """GDN3 rung 0: stamp the GDN out_proj (K 1536 -> N 2560) launches when SGLANG_GDN3_STAMP=1 (ring: 80 CTAs)."""
     return (_gs.ON and tuple(b.shape) == (1536, 2560) and a.shape[0] <= 8
@@ -825,7 +880,7 @@ def compile_pub(a, b, out, pdl: bool, tactic: SplitKTactic, fuse: bool = False, 
     tensors = _base._to_cute_swap(a, b, out, None)
     return _get_compiled_pub(
         a.get_device(), a.dtype, tactic, pdl, tensors[4], _base.splitk_early_trigger(), bool(fuse), int(rank),
-        _stamp(a, b, tactic), _out_b(tactic, a.shape[1]), _mu(tactic, a.shape[1]),
+        _stamp(a, b, tactic), _out_b(tactic, a.shape[1]), _mu(tactic, a.shape[1]), _dacc(),
     )
 
 
@@ -846,7 +901,7 @@ def run_splitk_dense_pub(a, b, out, pdl: bool, tactic: SplitKTactic, peers, own=
         tensors = _base._to_cute_swap(a, b, out, None)
         compiled = _get_compiled_pub(
             a.get_device(), a.dtype, tactic, pdl, tensors[4], _base.splitk_early_trigger(), own is not None,
-            int(rank) if own is not None else 0, _stamp(a, b, tactic), _out_b(tactic, a.shape[1]), _mu(tactic, a.shape[1]),
+            int(rank) if own is not None else 0, _stamp(a, b, tactic), _out_b(tactic, a.shape[1]), _mu(tactic, a.shape[1]), _dacc(),
         )
         pts = [_base._from_dlpack_dynamic(_swap_c(p), tensors[4][2]) for p in (views if own is not None else
                                                                                  views + views)]
