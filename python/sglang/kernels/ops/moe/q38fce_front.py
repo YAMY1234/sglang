@@ -914,7 +914,6 @@ class FceFront(fe.FceTep):
                 pp += 4
 
     @cute.jit
-    @cute.jit
     def _spin_b(self, addr, target):
         """_spin with self.sbo ns of nanosleep between polls (bounded: trap after SPIN_NS)."""
         t0 = _gtimer()
@@ -928,6 +927,7 @@ class FceFront(fe.FceTep):
                 if _gtimer() - t0 > Int32(SPIN_NS):
                     _trap()
 
+    @cute.jit
     def _sdown_f(self, dv, act, sh, ctrl, base, tag, tsb):
         """FceTep._sdown with the act-ready counter over the NPC pair CTAs."""
         L = self.L
