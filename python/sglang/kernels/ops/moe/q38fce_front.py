@@ -289,7 +289,9 @@ class FceFront(fe.FceTep):
             nv = misc[d3._M_NV]
             if cutlass.const_expr(self.bal):
                 ub, w0, w1 = self._b_words(base, nv)
-                if ub != 0:
+                if ub == 0:                  # E4's path first (fall-through code layout for the common nv)
+                    self._e_warps(xq, xsf, lines, tmap13, w13_sf, tmap2, w2_sf, ctrl, base, nv, tag, tsb)
+                else:
                     if warp == MMA_WARP:
                         self._b_mma(base, w0, w1, tsb)
                     if warp == STG_WARP:
@@ -299,8 +301,6 @@ class FceFront(fe.FceTep):
                         self._b_poll(lines, base, w1, tag)
                     if warp == PROD_WARP:
                         self._b_produce(tmap13, tmq, tmt, w13_sf, tmap2, w2_sf, ctrl, base, w0, w1, tag, tsb)
-                else:
-                    self._e_warps(xq, xsf, lines, tmap13, w13_sf, tmap2, w2_sf, ctrl, base, nv, tag, tsb)
             else:
                 self._e_warps(xq, xsf, lines, tmap13, w13_sf, tmap2, w2_sf, ctrl, base, nv, tag, tsb)
         _fence_before()
