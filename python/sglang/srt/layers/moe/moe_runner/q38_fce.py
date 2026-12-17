@@ -22,6 +22,11 @@ ROWS = (4, 5, 6)
 FRONT_EARLY = int(os.environ.get("SGLANG_Q38_FCE_FRONT_EARLY", "2"))
 # q38fce_front opts: E4's (tmpf, w2mid, xu) + pq (one shared gate_up pair per CTA, K over its 4 epilogue warps).
 ENGINE_OPTS = ("tmpf", "w2mid", "xu", "pq")
+# MOEC6 (SGLANG_Q38_FCE_BAL=1, q38_ab key; default off): byte-balanced job map at nv 11-14 local experts (FC1 in
+# 32-row quarter pieces, late FC2 units on the heavy CTAs; q38fce_front.bal_jobmap). RESERVE: top CTAs kept free of
+# FC1 pieces (boot-only).
+_BAL = os.environ.get("SGLANG_Q38_FCE_BAL", "0") == "1"
+BAL_RESERVE = int(os.environ.get("SGLANG_Q38_FCE_BAL_RESERVE", "0"))
 _arm = None  # (wgu, wd, norm) for the next decode_front.run
 _out = None  # the engine's shared partial for the call that armed it
 _R: dict = {}
@@ -71,11 +76,12 @@ def disarm():
 
 
 def _runner(dev, rows, maxt):
-    key = (dev.index, rows, maxt)
+    key = (dev.index, rows, maxt, _BAL)
     if key not in _R:
         from sglang.kernels.ops.moe.q38fce_front import FceFrontRunner
 
-        _R[key] = FceFrontRunner(dev, rows, maxt, opts=ENGINE_OPTS)
+        _R[key] = FceFrontRunner(dev, rows, maxt, opts=ENGINE_OPTS + (("bal",) if _BAL else ()),
+                                 bal_reserve=BAL_RESERVE)
     return _R[key]
 
 
@@ -96,7 +102,7 @@ def run(*, rows, tile, maxt, p2t, cte, ctl, nct, quant_info, moe_kwargs, hidden_
     xq, xsf = moe_kwargs["hidden_states"], moe_kwargs["hidden_states_scale"]
     if xq.numel() != rows * 1280 or xsf.numel() != rows * 160 or not xq.is_contiguous() or not xsf.is_contiguous():
         return None
-    r = _R.get((x.device.index, rows, maxt))
+    r = _R.get((x.device.index, rows, maxt, _BAL))
     if (r is None or not r.ready(quant_info.w13_weight)) and torch.cuda.is_current_stream_capturing():
         return None  # buffers, compile and tensor maps outside any capture (the capture's warmup runs eagerly first)
     r = _runner(x.device, rows, maxt)
@@ -119,6 +125,9 @@ def q38_preflight():
 
     from sglang.kernels.ops.moe.q38fce_front import FceFront
 
-    k = FceFront(torch.cuda.get_device_properties(0).multi_processor_count, 4, 40, opts=ENGINE_OPTS)
-    cute.compile(k, *([Int64(0)] * 22), Int32(2560), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
-    return k.L.smem
+    sm = []
+    for o in ((), ("bal",)) if _BAL else ((),):
+        k = FceFront(torch.cuda.get_device_properties(0).multi_processor_count, 4, 40, opts=ENGINE_OPTS + o)
+        cute.compile(k, *([Int64(0)] * 25), Int32(2560), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
+        sm.append(k.L.smem)
+    return sm
