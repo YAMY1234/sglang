@@ -177,49 +177,6 @@ def _bx_arrive_relaxed(*, loc=None, ip=None):
                     is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
 
 
-@dsl_user_op
-def _q13_hadd_wa(base, kv, shift: int, *, loc=None, ip=None):
-    """QSA13 WA: +1 at bin `kv >> shift` of the shared histogram at `base` (kv < 0: no key), one red per distinct bin
-    of the warp (match.any), so lanes on one bin cost one atomic. Every lane of the warp calls it."""
-    llvm.inline_asm(
-        None,
-        [cutlass.Int32(base).ir_value(loc=loc, ip=ip), cutlass.Int32(kv).ir_value(loc=loc, ip=ip)],
-        "{\n\t.reg .b32 b, pe, lt, lo, cn, a;\n\t.reg .pred v, l;\n\tsetp.ge.s32 v, $1, 0;\n\t"
-        f"shr.s32 b, $1, {shift};\n\t"
-        "match.any.sync.b32 pe, b, 0xffffffff;\n\tmov.u32 lt, %lanemask_lt;\n\tand.b32 lo, pe, lt;\n\t"
-        "setp.eq.and.u32 l, lo, 0, v;\n\tpopc.b32 cn, pe;\n\tshl.b32 a, b, 2;\n\tadd.u32 a, a, $0;\n\t"
-        "@l red.shared.add.u32 [a], cn;\n\t}",
-        "r,r,~{memory}",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
-def _q13_hadd_zb(base, kv, shift: int, *, loc=None, ip=None):
-    """QSA13 ZB: keys > 0 add 1 at bin `kv >> shift`; keys == 0 (clamped negative scores, all on bin 0) are counted
-    with one ballot per warp and one red by the lowest such lane. Every lane of the warp calls it."""
-    llvm.inline_asm(
-        None,
-        [cutlass.Int32(base).ir_value(loc=loc, ip=ip), cutlass.Int32(kv).ir_value(loc=loc, ip=ip)],
-        "{\n\t.reg .b32 b, m, cn, a, lt, lo;\n\t.reg .pred z, p, l;\n\tsetp.eq.s32 z, $1, 0;\n\t"
-        "vote.sync.ballot.b32 m, z, 0xffffffff;\n\tsetp.gt.s32 p, $1, 0;\n\t"
-        f"shr.s32 b, $1, {shift};\n\t"
-        "shl.b32 a, b, 2;\n\tadd.u32 a, a, $0;\n\t@p red.shared.add.u32 [a], 1;\n\t"
-        "mov.u32 lt, %lanemask_lt;\n\tand.b32 lo, m, lt;\n\tsetp.eq.and.u32 l, lo, 0, z;\n\tpopc.b32 cn, m;\n\t"
-        "@l red.shared.add.u32 [$0], cn;\n\t}",
-        "r,r,~{memory}",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-
-
 def _dsmem(ptr, rank):
     return cutlass.Int32(cute.arch.map_dsmem_ptr(ptr, rank).toint())
 
@@ -725,9 +682,7 @@ class _SbiKernel(_Tk1Kernel):
         self.lgate = bool(self.opt & 4096)
         assert not self.lgate or (self.opt & 2 and not self.opt & 4)
         self.bsh = 18 if self.lgate else 19
-        #: QSA13 step-2 histogram adds (same counts, so the same output): opt & 8192 (WA) one atomic per distinct bin
-        #: of a warp (match.any); opt & 16384 (ZB) zero keys counted with one ballot per warp. opt & 32768: cluster 16.
-        self.hmode = 1 if self.opt & 8192 else (2 if self.opt & 16384 else 0)
+        #: QSA13 opt & 32768: cluster 16 (launch()).
         #: QSA13 opt & 65536 (G8P): 8-key units dealt round robin (unit u = groups 2u, 2u + 1 to CTA u % C), the two
         #: groups of a unit on adjacent lanes, so each 32 B sector a warp loads is used whole by one CTA (the 4-key deal
         #: leaves half of every sector to the neighbouring CTA, so the cluster reads each row from L2 twice).
@@ -747,14 +702,8 @@ class _SbiKernel(_Tk1Kernel):
         for j in cutlass.range_constexpr(G):
             for c in cutlass.range_constexpr(KPT):
                 kv = keys[c, j]
-                if const_expr(self.hmode == 1):
-                    _q13_hadd_wa(_saddr(hist.iterator), kv, shift)
-                else:
-                    if const_expr(self.hmode == 2):
-                        _q13_hadd_zb(_saddr(hist.iterator), kv, shift)
-                    else:
-                        if kv >= 0:
-                            cute.arch.atomic_add(hist.iterator + (kv >> shift), cutlass.Int32(1), scope="cta")
+                if kv >= 0:
+                    cute.arch.atomic_add(hist.iterator + (kv >> shift), cutlass.Int32(1), scope="cta")
 
     def smem_bytes(self) -> int:
         words = (3 * _HIST + 2048 + 2 * 256 + self.nb + 2 * self.C * self.cps + 32 + 64 + self.threads
