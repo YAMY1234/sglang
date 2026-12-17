@@ -27,7 +27,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 
 from . import q38fce_tcg_moe as d3
 from . import q38fce_tep as fe
-from .q38fce_isl_tep import C_S, DCH_T, IS, NLOC, NPT, PMAX_T
+from .q38fce_isl_tep import C_ERR, C_S, DCH_T, IS, NLOC, NPT, PMAX_T
 from . import q38fce_island as isl
 from .q38fce_island import (CPL, _RT_BAR, _TAB_BAR, bar_arrive, bar_sync, ld_global_v4, sel_eq, shfl_bfly,
                             st_global_u16, st_global_v2)
@@ -55,6 +55,17 @@ C_HS, _M_HS = 120, 7
 HS_TILES, HS_K, HS_KP, HS_ROW = 80, 320, 384, 10240   # tiles, real K, padded row length (elements), y_w row
 HS_COL, HS_GT = 496, 9        # TMEM accumulator columns 496..503 (unused by the engine); gate tile pitch (f32)
 HS_IDESC = (1 << 4) | (1 << 7) | (1 << 10) | ((8 >> 3) << 17) | ((128 >> 4) << 24)   # kind::f16 bf16 -> f32, M128 N8
+# MOER1 SX (opt sx): the shared gate_up on tensor cores in SX_D dedicated CTAs. CTA c owns pairs [16 c, 16 c + 16) over
+# all of K: A rows 32 q + r = K quarter q (640) of gate row 16 c + r (r < 16) / up row IS + 16 c + r - 16, B rows 4 q + n
+# = token n's K quarter q, so D[32 q + r, 4 q + n] is quarter q's partial (block diagonal, N16); warps sum the four
+# quarters in K order in smem. No cross-CTA reduction. Routed jobs on CTAs SX_D .. G - 1 (FceTep.D).
+SX_D, SX_P = 10, 16           # shared CTAs, pairs per CTA
+SX_KQ = H // 4                # K quarter (640)
+SX_A = 128 * SX_KQ * 2        # A slab per CTA: [80 kc][128 rows][16 B] = 163840 B at smem 0 (b1 .. sfa2, routed only)
+SX_B = 16 * SX_KQ * 2         # B: [80 kc][16 rows][16 B] = 20480 B in the xs region (no pair x copy under sx)
+SX_COL = 496                  # TMEM accumulator columns 496..511 (unused by the engine)
+SX_IDESC = (1 << 4) | (1 << 7) | (1 << 10) | ((16 >> 3) << 17) | ((128 >> 4) << 24)  # kind::f16 bf16 -> f32, M128 N16
+SX_ERR_A, SX_ERR_M = 0x5301, 0x5302   # ctrl[C_ERR] before the trap: A slab wait / UMMA commit wait timed out
 
 
 @dsl_user_op
@@ -293,6 +304,32 @@ def _hs_ptx() -> str:
 _HS_PTX = _hs_ptx()
 
 
+def _sx_ptx() -> str:
+    """MOER1 SX: 40 K16 UMMAs (kind::f16, M128 N16, K order) and the commit; one elected thread. No-swizzle K-major:
+    A [kc][128 rows][16 B] (LBO 2048, SBO 128), B [kc][16 rows][16 B] (LBO 256, SBO 128); start addresses masked to 14
+    bits (MOEC19 d31c51f0). Operands: A smem, B smem, accumulator TMEM, instruction descriptor, commit mbarrier."""
+    ab = d3.desc_bits(2048, 128, d3.SW_NONE)
+    bb = d3.desc_bits(256, 128, d3.SW_NONE)
+    t = ["{ .reg .pred e, p, q; .reg .b32 l; .reg .b64 dA, dB, da, db;",
+         "elect.sync l|e, 0xffffffff; setp.ne.b32 p, $3, $3; setp.eq.b32 q, $3, $3;",
+         "cvt.u64.u32 dA, $0; shr.u64 dA, dA, 4; and.b64 dA, dA, 16383;",
+         "cvt.u64.u32 dB, $1; shr.u64 dB, dB, 4; and.b64 dB, dB, 16383;"]
+    for kb in range(SX_KQ // 16):
+        t.append(f"add.s64 da, dA, {ab + kb * 4096 // 16}; add.s64 db, dB, {bb + kb * 512 // 16};"
+                 f" @e tcgen05.mma.cta_group::1.kind::f16 [$2], da, db, $3, {'p' if kb == 0 else 'q'};")
+    t.append("@e tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [$4]; }")
+    return " ".join(t)
+
+
+_SX_PTX = _sx_ptx()
+
+
+@dsl_user_op
+def _sx_issue(a, b, acc, idesc, bar, *, loc=None, ip=None):
+    _asm(None, [Int32(v).ir_value(loc=loc, ip=ip) for v in (a, b, acc, idesc, bar)], _SX_PTX, "r,r,r,r,r,~{memory}",
+         loc, ip)
+
+
 @dsl_user_op
 def _hs_issue(a, b, acc, idesc, bar, *, loc=None, ip=None):
     _asm(None, [Int32(v).ir_value(loc=loc, ip=ip) for v in (a, b, acc, idesc, bar)], _HS_PTX, "r,r,r,r,r,~{memory}",
@@ -307,7 +344,7 @@ TILE = 8                      # the front's tile (trtllm-gen t128x8: one tile pe
 OPTS = ("tmpf", "w2mid", "xu")
 XOPTS = ("pl", "np", "ph", "pq", "ll", "llw", "wu",
          "pub", "tk", "tkb", "tkc", "tq", "tr", "g1", "vp", "vs", "shd", "shw", "sbo", "tkw", "ub", "relp", "pdl",
-         "hs")                # ll: MOEC7 2a-LL hand-off (poll the front's LL words, PDL wait
+         "hs", "sx")          # ll: MOEC7 2a-LL hand-off (poll the front's LL words, PDL wait
                               # at exit; implies wu); rig probes: llw = ll + the entry PDL wait kept, wu = warp-uniform
                               # role index without ll; pl: pairs after this CTA's FC1 epilogues; np: no shared expert (timing probe);
                               # ph: pairs on the last NPC CTAs; pq: one pair per CTA (0..159), K split over its 4
@@ -436,6 +473,21 @@ class FceFront(fe.FceTep):
             self.L.hsbar = d3._round_up(self.L.smem, 8)
             self.L.smem = d3._round_up(self.L.hsbar + 8, 16)
             assert self.L.smem <= 232448, self.L.smem
+        # MOER1 SX (see SX_D): CTAs < SX_D run the shared gate_up tile, routed roles on SX_D .. G - 1; p0 = G puts every
+        # pq pair CTA test out of range (no pair rows, no pair x copy), npc stays NPT (the S target: SX_D x SX_P)
+        self.sx = "sx" in self.opts
+        if self.sx:
+            assert self.pq and self.ll and self.tq and M == 4 and not (
+                self.shd or self.hs or self.pl or self.np or self.xnc or self.xnx or self.xg or "ph" in self.opts), self.opts
+            assert SX_D * SX_P == NPT and SX_D < grid
+            self.D = SX_D
+            self.p0 = grid
+            # A [0, SX_A) inside the routed operand regions (b1 .. b2); B in xs; partials + 2 mbarriers in tbuf
+            assert SX_A <= self.L.tbuf and self.L.xs + SX_B <= self.L.acts, (self.L.tbuf, self.L.xs, self.L.acts)
+            self.L.sxpt = self.L.tbuf
+            self.L.sxbar = self.L.tbuf + 16 * 32 * 4
+            assert self.L.sxbar + 16 <= self.L.xs and self.L.sxbar % 8 == 0
+            assert fe.SF2 + 80 <= SX_COL and SX_COL + 16 <= TMEM_COLS
 
     @cute.jit
     def __call__(self, tmap13: Int64, w13_sf: Int64, tmap2: Int64, w2_sf: Int64, a1: Int64, a2: Int64, norm: Int64,
@@ -480,6 +532,10 @@ class FceFront(fe.FceTep):
             if cutlass.const_expr(self.hs):
                 cute.arch.mbarrier_init(sptr(base + L.hsbar, Int64, 8), 1)
                 misc[_M_HS] = cute.arch.atomic_add(gptr(ctrl + C_HS * 4), Int32(1), sem="relaxed", scope="gpu")
+            if cutlass.const_expr(self.sx):
+                if bidx < SX_D:
+                    cute.arch.mbarrier_init(sptr(base + L.sxbar, Int64, 8), 1)
+                    cute.arch.mbarrier_init(sptr(base + L.sxbar + 8, Int64, 8), 1)
             if cutlass.const_expr(self.fs):
                 for g in cutlass.range_constexpr(20):
                     cute.arch.mbarrier_init(self._bg(base, g // 10, g % 10), self.fsc[g % 10])
@@ -550,6 +606,12 @@ class FceFront(fe.FceTep):
         if cutlass.const_expr(self.hs):
             if misc[_M_HS] < Int32(HS_TILES):
                 self._hs_tile(x, xrow, tsb, p2t, base, misc[_M_HS])
+        if cutlass.const_expr(self.sx):   # static weights (the runner's re-laid gate_up in the wgu slot): before any wait
+            if bidx < SX_D and tidx == 0:
+                sxa = base + L.sxbar
+                cute.arch.mbarrier_arrive_and_expect_tx(sptr(sxa, Int64, 8), SX_A)
+                for i in cutlass.range_constexpr(SX_A // 16384):
+                    d3.bulk_g2s(base + i * 16384, wgu + Int64(bidx) * SX_A + i * 16384, 16384, sxa)
         if cutlass.const_expr(self.shd):   # static weights: before any wait
             if bidx < SHD and tidx == 0:
                 s0 = bidx * NPT // SHD
@@ -575,7 +637,10 @@ class FceFront(fe.FceTep):
             if cutlass.const_expr(self.tq):
                 if warp == 0:
                     self._tq_quant(p2t, ctrl, x, xrow, base, xbar, xbar_a)
-            if cutlass.const_expr(not self.pl and not self.np):
+            if cutlass.const_expr(self.sx):
+                if bidx < SX_D:
+                    self._sx_tile(x, xrow, act, ctrl, base, tsb)
+            elif cutlass.const_expr(not self.pl and not self.np):
                 self._pairs_f(wv, item, base, act, ctrl, xbar, tsb, x, xrow)
             bar_sync(_TAB_BAR, THREADS)
             tag = misc[d3._M_TAG]
@@ -997,6 +1062,83 @@ class FceFront(fe.FceTep):
             cute.arch.store(gptr(aux + Int64(RELP_OFF + t) * 4), Int32(-(1 << 31)), sem="release", scope="gpu")
 
     @cute.jit
+    def _sx_wait(self, bar, ctrl, code):
+        """Bounded mbarrier wait (phase 0) for the sx tile; on timeout ctrl[C_ERR] = code (GPU coredump), then trap."""
+        t0 = _gtimer()
+        while Int32(cute.arch.mbarrier_try_wait(bar, 0)) == 0:
+            if _gtimer() - t0 > Int32(SPIN_NS):
+                cute.arch.store(gptr(ctrl + C_ERR * 4), Int32(code), sem="relaxed", scope="gpu")
+                _trap()
+
+    @cute.jit
+    def _sx_tile(self, x, xrow, act, ctrl, base, tsb):
+        """MOER1 SX, warps 0-3 of CTA c < SX_D, after warp 0's quant acquire (_tq_quant: x is visible): x into B
+        ([kc][4 q + n][16 B], cp.async), A slab landed (pre-wait bulk copies), 40 UMMAs into TMEM columns SX_COL..;
+        warp q takes its lanes' block-diagonal columns 4 q .. 4 q + 3 (quarter q's partials of rows 32 q + r) into smem;
+        64 threads sum the quarters in K order, round g / u to bf16 and store act[n, 16 c + p] = bf16(silu(g) u) (the
+        pq epilogue's recipe); then one release of SX_P on the act-ready counter C_S (served target NPT per launch)."""
+        L = self.L
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        warp = self._warp(tidx)
+        lane = cute.arch.lane_idx()
+        misc = self._misc(base)
+        cute.arch.barrier(barrier_id=d3._EPI_BAR, number_of_threads=EPI_WARPS * 32)   # after warp 0's acquire
+        if cutlass.const_expr(self.ts):
+            if tidx == 0:
+                self._ts(tsb, 5)   # sx: x ready (the routed fc1_first_data column; D CTAs run no job)
+        nch = 4 * SX_KQ // 8      # 16 B chunks per token row (320)
+        for i in cutlass.range_constexpr(self.M * nch // (EPI_WARPS * 32)):
+            c = tidx + EPI_WARPS * 32 * i
+            n = c // nch
+            rem = c - n * nch     # = 80 q + kc: the chunk's offset in the row is rem * 16 B
+            q = rem // (SX_KQ // 8)
+            kc = rem - q * (SX_KQ // 8)
+            _cp_async16(base + L.xs + kc * 256 + (q * 4 + n) * 16, x + Int64(xrow) * (2 * n) + Int64(rem * 16))
+        _cp_async_wait_all()
+        _fence_proxy_async_smem()
+        cute.arch.barrier(barrier_id=d3._EPI_BAR, number_of_threads=EPI_WARPS * 32)
+        tm = misc[d3._M_TMEM]
+        if warp == 0:
+            self._sx_wait(sptr(base + L.sxbar, Int64, 8), ctrl, SX_ERR_A)
+            if cutlass.const_expr(self.ts):
+                if lane == 0:
+                    self._ts(tsb, 4)   # sx: A slab landed (seen after x; the first_tma column)
+            _fence_after()
+            _sx_issue(base, base + L.xs, tm + SX_COL, Int32(SX_IDESC), base + L.sxbar + 8)
+        self._sx_wait(sptr(base + L.sxbar + 8, Int64, 8), ctrl, SX_ERR_M)
+        _fence_after()
+        vv = d3.ld_acc(tm + ((warp * 32) << 16) + SX_COL, 16)
+        pt = _smem(base + L.sxpt, 16 * 32, Float32)
+        for n in cutlass.range_constexpr(4):
+            v = vv[n]
+            for qq in cutlass.range_constexpr(1, 4):
+                v = sel_eq(warp, Int32(qq), vv[4 * qq + n], v)
+            pt[(warp * 4 + n) * 32 + lane] = d3.as_f32(v)
+        if cutlass.const_expr(self.ts):
+            if tidx == 0:
+                self._ts(tsb, 6)   # sx: UMMA done (the fc1_acc column)
+        cute.arch.barrier(barrier_id=d3._EPI_BAR, number_of_threads=EPI_WARPS * 32)
+        if tidx < self.M * SX_P:
+            n = tidx // SX_P
+            p = tidx - n * SX_P
+            g = isl.add_rn(isl.add_rn(isl.add_rn(pt[n * 32 + p], pt[(4 + n) * 32 + p]), pt[(8 + n) * 32 + p]),
+                           pt[(12 + n) * 32 + p])
+            u = isl.add_rn(isl.add_rn(isl.add_rn(pt[n * 32 + SX_P + p], pt[(4 + n) * 32 + SX_P + p]),
+                                      pt[(8 + n) * 32 + SX_P + p]), pt[(12 + n) * 32 + SX_P + p])
+            gb = isl.as_f32(d3.bf16_bits_from_f32(g) << 16)
+            ub = isl.as_f32(d3.bf16_bits_from_f32(u) << 16)
+            isl.st_global_u16(act + (Int64(n) * IS + bidx * SX_P + p) * 2, d3.bf16_bits_from_f32(isl.silu_mul(gb, ub)))
+        if cutlass.const_expr(self.ts):
+            if tidx == 0:
+                self._ts(tsb, 7)   # sx: act stored (the last_ll_store column)
+        cute.arch.barrier(barrier_id=d3._EPI_BAR, number_of_threads=EPI_WARPS * 32)
+        if tidx == 0:
+            cute.arch.atomic_add(gptr(ctrl + C_S * 4), Int32(SX_P), sem="release", scope="gpu")
+            if cutlass.const_expr(self.ts):
+                self._ts(tsb, 9)   # S release (as the pairs' pairs_done)
+
+    @cute.jit
     def _tk_tail(self, p2t, stage, ctrl, base):
         """MOEC10 TKE, warp 6 after the tables: the router's LL header, then count / last-CTA clear, then trigger."""
         lane = cute.arch.lane_idx()
@@ -1404,6 +1546,15 @@ class FceFront(fe.FceTep):
                 self._ts(tsb, 12)
 
 
+def sx_weight(wgu):
+    """MOER1 sx: gate_up [2 IS, H] bf16 re-laid per shared CTA c as the UMMA A slab [kc 80][row 32 q + r][8], row 32 q + r
+    = K quarter q of gate row SX_P c + r (r < SX_P) / up row IS + SX_P c + r - SX_P: [SX_D, 80, 128, 8], SX_A bytes per
+    CTA (the served wgu is kept: sx off reads it)."""
+    assert wgu.shape == (2 * IS, H) and wgu.is_contiguous()
+    return (wgu.view(2, SX_D, SX_P, 4, SX_KQ).permute(1, 3, 0, 2, 4).reshape(SX_D, 128, SX_KQ // 8, 8)
+            .permute(0, 2, 1, 3).contiguous())
+
+
 class FceFrontRunner:
     """Buffers and the compiled FceFront for one device, M rows and front table capacity. Outputs: g2 [maxt * 8, 2560]
     bf16 rows at the front's e2p, sh [M, 2560] bf16 (this rank's shared partial, pre-gate)."""
@@ -1423,15 +1574,18 @@ class FceFrontRunner:
         self.nts = nts
         self.tsb = torch.zeros(nts, self.k.G * 2 * TS_SLOTS, dtype=torch.int32, device=dev)
         self.tmaps = {}
+        self.sxw = {}       # MOER1 sx: wgu data_ptr -> sx_weight(wgu), built on an eager call (never inside a capture)
+        self.sxr = set()    # w1 data_ptrs whose call has its sx weights (ready() gates captures on it)
         self.compiled = None
 
     def info(self):
         L = self.k.L
         return {"grid": self.k.G, "M": self.M, "maxt": self.k.maxt, "smem": L.smem, "opts": sorted(self.k.opts),
-                "ts": self.k.ts, "engine": "E4/2b"}
+                "ts": self.k.ts, "engine": "E4/2b", **({"sx_D": self.k.D, "sx_Gr": self.k.Gr} if self.k.sx else {})}
 
     def ready(self, w1) -> bool:
-        return self.compiled is not None and w1.data_ptr() in self.tmaps
+        return (self.compiled is not None and w1.data_ptr() in self.tmaps
+                and (not self.k.sx or w1.data_ptr() in self.sxr))
 
     def precompile(self, w1, w2, xstride):
         """Tensor maps for these experts and the compiled kernel, without a launch (eager only)."""
@@ -1460,6 +1614,12 @@ class FceFrontRunner:
         assert wgu.shape == (2 * IS, H) and wd.shape == (H, IS) and w1.shape[0] == NLOC
         assert (stage is not None) == self.k.tk
         t13, t2 = self._tmaps(w1, w2)
+        if self.k.sx:   # the re-laid copy takes the wgu slot (only the shared CTAs read it)
+            if wgu.data_ptr() not in self.sxw:
+                assert not torch.cuda.is_current_stream_capturing(), "sx weights are built eagerly, before capture"
+                self.sxw[wgu.data_ptr()] = sx_weight(wgu)
+            self.sxr.add(w1.data_ptr())
+            wgu = self.sxw[wgu.data_ptr()]
         P = lambda t: Int64(t.data_ptr())  # noqa: E731
         if stage is not None:
             assert stage.dtype == torch.int32 and stage.is_contiguous() and stage.numel() >= self.M * 512
