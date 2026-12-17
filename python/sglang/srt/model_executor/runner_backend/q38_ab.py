@@ -230,6 +230,10 @@ KEYS = {
     "SGLANG_HCK6_GE": [],
     "SGLANG_HCK5_ACC": [],
     "SGLANG_HCK6_PW": [],
+    # HCX1: hcpf_splitk reads these per call (compile-cache key): down' / up' B operand by plain loads (BLD), up'
+    # skips its zero pad MMAs (PADK, k_real from q38_hcpf); both bitwise
+    "SGLANG_HCX1_BLD": [],
+    "SGLANG_HCX1_PADK": [],
     # DRAFTS1: the MTP layer's HC fold (B+C), its first read (A), the target's terminal-mix fold (read per call)
     "SGLANG_Q38_DRAFT_HCPF": [],
     "SGLANG_Q38_DRAFT_HCPF_A": [],
