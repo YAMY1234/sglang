@@ -14,6 +14,7 @@ import torch
 from cutlass.cute import experimental as cute_ext
 from cutlass.cute.runtime import from_dlpack
 from .q38_mkgdn_front_core import MkGdnFront
+from sglang.kernels.ops.gemm.dense_bf16_gemm_sm100_splitk import SplitKTactic as _SplitKTactic, tsg_plan as _tsg_plan
 
 _CACHE = {}
 
@@ -90,6 +91,10 @@ def run(x, packed_weight, conv_weight, conv_bias, conv_state, state_indices,
     conv_pre = os.environ.get("SGLANG_Q38_GDN_FRONT_CONV_PRE", "0") == "1"
     key = (stages, split_k, conv_pre, x.device.index, conv_bias is not None, int(pad_slot),
            tuple((tuple(t.shape), tuple(t.stride()), t.dtype) for t in tensors))
+    # HCX2 TSG (read per call, q38_ab keys): weights' K16 slices to TMEM before the grid wait (M64 N8 only)
+    tsg = _tsg_plan(_SplitKTactic(64, cta_n, split_k, stages), packed_width, width, x.dtype, (2, 1, 1))
+    if tsg[2]:
+        key += (tsg,)
     args = tuple(_view(t, 16 if i in (0, 1, 2, 3) else 2)
                  for i, t in enumerate(tensors))
     stream = cuda.CUstream(torch.cuda.current_stream(x.device).cuda_stream)
@@ -106,6 +111,7 @@ def run(x, packed_weight, conv_weight, conv_bias, conv_state, state_indices,
         op.conv_has_bias = conv_bias is not None
         op.pad_slot = int(pad_slot)
         op.conv_preload = conv_pre
+        op.tsg, op.tsg_lo, op.tsg_mode = tsg
         compiled = cute_ext.compile(op, *args, stream)
         _CACHE[key] = compiled
         if split_k > 1:

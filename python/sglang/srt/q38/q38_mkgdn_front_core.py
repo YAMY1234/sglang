@@ -51,6 +51,7 @@ from cutlass.cute.runtime import from_dlpack, make_fake_stream
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 from sglang.kernels.ops.gemm.dense_bf16_gemm_sm100_splitk import (
+    SplitKDenseGemmKernel as _SplitK,
     _mbarrier_wait_acquire_cluster,
     _store_shared_remote_v4,
 )
@@ -221,6 +222,10 @@ class MkGdnFront:
         # [r*T/split_k, (r+1)*T/split_k) in FP32 and ranks 1.. push their partials to rank 0
         # through DSMEM (protocol of dense_bf16_gemm_sm100_splitk); rank 0 runs the epilogue.
         self.split_k = split_k
+        # HCX2 TSG (the dense split-K kernel's: weights' K16 slices to TMEM before the grid wait); the caller sets
+        # tsg / tsg_lo / tsg_mode from dense_bf16_gemm_sm100_splitk.tsg_plan.
+        self.tsg, self.tsg_lo, self.tsg_mode = 0, 0, ""
+        self.epilog_threads = 128
         # GDN1 CP: the conv epilogue's inputs (indices, conv state rows, taps) are loaded at epilogue entry, before
         # the PDL wait, instead of after the split-K reduce; the caller sets it (same values, same arithmetic).
         self.conv_preload = False
@@ -230,6 +235,11 @@ class MkGdnFront:
                 raise ValueError("split_k > 1 needs 1-CTA MMA, no bias and 4k values per epilogue thread")
             self.cluster_shape = (1, split_k, 1)
             self.mailbox_elements = (split_k - 1) * 128 * values_per_thread
+
+    # HCX2 TSG: the dense split-K kernel's barrier setup, fill and MMA warp (same smem / TMEM layouts at M64 N8)
+    tsg_barriers = _SplitK.tsg_barriers
+    tsg_fill = _SplitK.tsg_fill
+    mma_warp_tsg = _SplitK.mma_warp_tsg
 
     def __repr__(self) -> str:
         return (
@@ -449,6 +459,7 @@ class MkGdnFront:
         bar_mma_epilog = bar_mma_epilog_arr.iterator  # Pointer[Int64]
         bar_tmem_alloc = bar_tmem_alloc_arr.iterator  # Pointer[Int64]
         tmem_base_ptr = tmem_base_arr.iterator  # Pointer[Int32]
+        bar_a, bar_tsg = self.tsg_barriers(bar_full, DMA_Stage)
         mailbox = sE  # dummy operands when split_k == 1 (reduction compiled out)
         bar_reduce = bar_mma_epilog
         if cutlass.const_expr(self.split_k > 1):
@@ -467,7 +478,11 @@ class MkGdnFront:
         if warp_idx == 0:
             with cute.arch.elect_one():
                 for i in range(DMA_Stage):
-                    cute.arch.mbarrier_init(bar_full + i, 2 * num_mma_ctas)
+                    if cutlass.const_expr(self.tsg_mode != ""):
+                        cute.arch.mbarrier_init(bar_full + i, 1)
+                        cute.arch.mbarrier_init(bar_a + i, 1)
+                    else:
+                        cute.arch.mbarrier_init(bar_full + i, 2 * num_mma_ctas)
                 for i in range(DMA_Stage):
                     cute.arch.mbarrier_init(bar_empty + i, 1)  # MMA tcgen05.commit
                 cute.arch.mbarrier_init(bar_tma_epilog, 32)  # whole DMA_B warp
@@ -475,6 +490,9 @@ class MkGdnFront:
                 cute.arch.mbarrier_init(
                     bar_tmem_alloc, 32 + 128
                 )  # MMA + 4 EPILOG warps
+                if cutlass.const_expr(self.tsg_mode != ""):
+                    cute.arch.mbarrier_init(bar_tsg, 32)
+                    cute.arch.mbarrier_init(bar_tsg + 1, 128)
                 if cutlass.const_expr(self.split_k > 1):
                     # Rank 0's arrive-and-expect plus the peers' st.async byte credits.
                     cute.arch.mbarrier_init(bar_reduce, 1)
@@ -561,7 +579,7 @@ class MkGdnFront:
         # ---- Warp dispatch (warp 3 idle, kept for 256-thread parity) ----
         if warp_idx == 0:
             self.dma_a_warp(
-                bar_full,
+                bar_a,
                 bar_empty,
                 leader_rank,
                 gA_tile,
@@ -583,23 +601,29 @@ class MkGdnFront:
                 k_tile_count,
             )
         elif warp_idx == 2:
-            self.mma_warp(
-                is_leader,
-                bar_full,
-                bar_empty,
-                bar_mma_epilog,
-                bar_tmem_alloc,
-                tiled_mma,
-                sA,
-                sB,
-                tmem_base_ptr,
-                acc_layout,
-                mma_inst_tile_k,
-                k_tile_count,
-            )
+            if cutlass.const_expr(self.tsg_mode != ""):
+                self.mma_warp_tsg(bar_full, bar_a, bar_tsg, bar_empty, bar_mma_epilog, bar_tmem_alloc, sA, sB,
+                                  tmem_base_ptr, k_tile_count)
+            else:
+                self.mma_warp(
+                    is_leader,
+                    bar_full,
+                    bar_empty,
+                    bar_mma_epilog,
+                    bar_tmem_alloc,
+                    tiled_mma,
+                    sA,
+                    sB,
+                    tmem_base_ptr,
+                    acc_layout,
+                    mma_inst_tile_k,
+                    k_tile_count,
+                )
         elif warp_idx >= 4:
             # Epilog tid is 128..255 in the CTA; offset to 0..127 for partition.
             epi_tid = tidx - 128
+            if cutlass.const_expr(self.tsg_mode == "ts"):
+                self.tsg_fill(sA, bar_a, bar_tsg, tmem_base_ptr, epi_tid)
             self.epilog_warp(
                 bar_tma_epilog,
                 bar_mma_epilog,
