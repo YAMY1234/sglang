@@ -107,6 +107,13 @@ _QSA5_DDXF = os.environ.get("SGLANG_QSA5_DDXF", "0") == "1"
 # QSA5 MAPPF (default off, q38_ab key): pool_decode_e4m3's split-K prefetches the row's req_to_token entries to L2
 # before its PDL wait (verify, DEX, DDX).
 _QSA5_MAPPF = os.environ.get("SGLANG_QSA5_MAPPF", "0") == "1"
+
+
+def _qkn1_ovl(prestored) -> bool:
+    """QKN1 (SGLANG_QKN1_EPI, read per call): the prestored q / gate / K-V may come from the qkv GEMM's epilogue, which
+    releases its dependents early, so the split-K reads q after its wait (q_ovl: wait, then release, q under the
+    resolve)."""
+    return bool(prestored) and os.environ.get("SGLANG_QKN1_EPI", "0") == "1"
 # QSA5 DEXF (default off, q38_ab key; needs DEX): the same for the draft extend: its rope launch stores the new K/V and
 # DEX's split-K reads q after its PDL wait (drops the extend's write launch).
 _QSA5_DEXF = os.environ.get("SGLANG_QSA5_DEXF", "0") == "1"
@@ -2105,6 +2112,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 indices if tok_in else indices.to(torch.int32).contiguous(), metadata.sequence_lengths,
                 indexer.decode_logical_positions, loc.to(torch.int64), layer.scaling,
                 ratio=self.compress_ratio, gate=merge_gate, token_indices=tok_in, q_post=q_post, map_pf=_QSA5_MAPPF,
+                q_ovl=_qkn1_ovl(kv_prestored),
             )
         else:
             from sglang.srt.layers.attention.qsa.pool_decode import qsa_pool_sparse_decode
@@ -2471,7 +2479,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             k.dtype != kc.dtype, merge_gate is not None, prestored), rows)
         output = pool_decode_e4m3.sparse_decode_e4m3_lookup(
             q3, kc, vc, self.req_to_token_pool.req_to_token, row_requests, indices, metadata.sequence_lengths, loc,
-            layer.scaling, gate=merge_gate, q_post=prestored, map_pf=_QSA5_MAPPF,
+            layer.scaling, gate=merge_gate, q_post=prestored, map_pf=_QSA5_MAPPF, q_ovl=_qkn1_ovl(prestored),
         )
         if merge_gate is not None:
             return output, True
