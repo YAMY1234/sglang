@@ -98,6 +98,13 @@ def st_shared_u8(addr, a, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _ballot(x, *, loc=None, ip=None):
+    """Warp ballot of (x != 0) (full mask; the caller is warp-converged)."""
+    return Int32(_asm(T.i32(), [_i32(x, loc, ip)],
+                      "{ .reg .pred p; setp.ne.b32 p, $1, 0; vote.sync.ballot.b32 $0, p, 0xffffffff; }", "=r,r", loc, ip))
+
+
+@dsl_user_op
 def nanosleep(ns: int, *, loc=None, ip=None):
     _asm(None, [], f"nanosleep.u32 {ns};", "~{memory}", loc, ip)
 
@@ -290,6 +297,20 @@ class FceTep(itp.IslTep):
         self.t2s = _fce_stage_ptx(1, 8192, sfa=not self.s2a)             # fs: one FC2 K group (cps + UMMA)
         self.nu = NBLK * M                # LL lines per expert
         self.ku = (self.nu + 63) // 64    # lines per polling lane
+        if self.fs:  # per poll warp w and round k: (K group, lane mask of its lines); per group: warps owning lines
+            own = {}
+            self.fsm = [[[] for _ in range(self.ku)] for _ in range(2)]
+            for w in range(2):
+                for k in range(self.ku):
+                    gm = {}
+                    for ln in range(32):
+                        u = 32 * w + ln + 64 * k
+                        if u < self.nu:
+                            g = (u // M) >> 2
+                            gm[g] = gm.get(g, 0) | (1 << ln)
+                            own.setdefault(g, set()).add(w)
+                    self.fsm[w][k] = [(g, m - (1 << 32) if m >= 1 << 31 else m) for g, m in sorted(gm.items())]
+            self.fsc = [len(own[g]) for g in range(10)]
 
     @cute.jit
     def __call__(self, tmap13: Int64, w13_sf: Int64, tmap2: Int64, w2_sf: Int64, a1: Int64, a2: Int64, norm: Int64,
@@ -303,6 +324,14 @@ class FceTep(itp.IslTep):
     @cute.jit
     def _fb(self, base, i):
         return sptr(base + self.L.bar + i * 8, Int64, 8)
+
+    @cute.jit
+    def _pany(self, pend):
+        """Poll loop condition: this lane's pending lines; fs: any lane's (the loop stays warp-converged)."""
+        r = pend
+        if cutlass.const_expr(self.fs):
+            r = _ballot(pend)
+        return r
 
     @cute.jit
     def _bg(self, base, slot, kk):
@@ -346,7 +375,7 @@ class FceTep(itp.IslTep):
                 cute.arch.mbarrier_init(self._bsf(base), 1)
             if cutlass.const_expr(self.fs):
                 for g in cutlass.range_constexpr(20):
-                    cute.arch.mbarrier_init(self._bg(base, g // 10, g % 10), 4 * self.M)
+                    cute.arch.mbarrier_init(self._bg(base, g // 10, g % 10), self.fsc[g % 10])
             cute.arch.mbarrier_init_fence()
         if warp == MMA_WARP:
             cute.arch.alloc_tmem(TMEM_COLS, misc.iterator + d3._M_TMEM)
@@ -667,7 +696,8 @@ class FceTep(itp.IslTep):
                 if pl + 64 * k < self.nu:
                     pend = pend | Int32(1 << k)
             t0 = _gtimer()
-            while pend != 0:
+            gdone = Int32(0)
+            while self._pany(pend) != 0:
                 for k in cutlass.range_constexpr(self.ku):
                     if ((pend >> k) & 1) != 0:
                         u = pl + 64 * k
@@ -677,10 +707,28 @@ class FceTep(itp.IslTep):
                             m = u - blk * self.M
                             st_shared_v2(b2s + (blk >> 1) * 128 + m * 16 + (blk & 1) * 8, d[0], d[1])
                             st_shared_u8(sfs + (blk >> 2) * 128 + m * 16 + (blk & 3), d[2])
-                            if cutlass.const_expr(self.fs):
-                                cute.arch.fence_proxy("async.shared", space="cta")
-                                cute.arch.mbarrier_arrive(self._bg(base, slot, blk >> 2))
                             pend = pend & Int32(~(1 << k))
+                if cutlass.const_expr(self.fs):   # K groups whose lines (of this warp) are all in: one fence, arrive
+                    newg = Int32(0)
+                    for k in cutlass.range_constexpr(self.ku):
+                        b = _ballot(((pend >> k) & 1) ^ 1)
+                        if pl < 32:
+                            for t in cutlass.range_constexpr(len(self.fsm[0][k])):
+                                if (b & Int32(self.fsm[0][k][t][1])) == Int32(self.fsm[0][k][t][1]):
+                                    newg = newg | Int32(1 << self.fsm[0][k][t][0])
+                        else:
+                            for t in cutlass.range_constexpr(len(self.fsm[1][k])):
+                                if (b & Int32(self.fsm[1][k][t][1])) == Int32(self.fsm[1][k][t][1]):
+                                    newg = newg | Int32(1 << self.fsm[1][k][t][0])
+                    newg = newg & (gdone ^ Int32(-1))
+                    if newg != 0:
+                        cute.arch.fence_proxy("async.shared", space="cta")
+                        cute.arch.sync_warp()
+                        if lane == 0:
+                            for g in cutlass.range_constexpr(10):
+                                if ((newg >> g) & 1) != 0:
+                                    cute.arch.mbarrier_arrive(self._bg(base, slot, g))
+                        gdone = gdone | newg
                 if pend != 0:
                     if cutlass.const_expr(self.ps):
                         nanosleep(64)
