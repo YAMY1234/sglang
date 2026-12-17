@@ -234,6 +234,8 @@ KEYS = {
     "SGLANG_Q38_RACE_ARGMAX": [],
     "SGLANG_Q38_TOP20_V2": [],
     "SGLANG_TAIL1_TOP20": [],
+    # TSEL3 FS: one-warp-a-row TAIL1 select (sharded_topk_race.tail1_top20 reads it per call; bitwise)
+    "SGLANG_TSEL3_FS": [],
     # HCK2 ARD: q38_hcpf.tp_sum (SR fold sites) skips the TP-sum fold; the next down' polls the slot (read per call)
     "SGLANG_Q38_HC_ARD": [],
     # HCK5/HCK6 ARD v2 variants (hcpf_ard.run_splitk_dense_silu_ard reads them per call, compile-cache key): leaf push

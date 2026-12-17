@@ -245,6 +245,8 @@ class EaglePostVerifyGraphs:
             # GLUE5: "0" = this arm's graphs leave the draft extend inputs to its runner (stock)
             os.environ.get("SGLANG_GLUE5_RSD1", "1"),
             os.environ.get("SGLANG_SAMP1_FUSE", "0"),
+            # TSEL3 FS: the select kernel inside the graph body
+            os.environ.get("SGLANG_TSEL3_FS", "0"),
         )
 
     def _make_slot(
