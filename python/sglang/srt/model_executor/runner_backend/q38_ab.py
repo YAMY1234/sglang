@@ -165,7 +165,7 @@ KEYS = {
     # AR1 D6: Qwen4 MTP draft FP8 block-scale experts on the fused finalize all-reduce (read per call)
     "SGLANG_Q38_DRAFT_FP8_DEFER": [],
     # DRAFTP1 M1: flashinfer_trtllm FP8 block-scale site reads it per call (draft routed MoE at 1-4 rows in two
-    # kernels); compile happens at eager calls with the key on, so boot it at 1
+    # kernels; "2" = v2 kernels); eager calls with the key on compile both variants, so boot it at 1
     "SGLANG_Q38_DRAFTP1_MOE": [],
     # LLK2 TP1 small-M route pack (fork a179ecd41a6): route_for reads TP1_SERVE per call, _mtp_fc reads _MTP_FC_ROUTE
     "SGLANG_Q38_TP1_LOWM_ROUTES": [("sglang.srt.layers.quantization.sm107_bf16_smallm", "TP1_SERVE", _b())],

@@ -1001,9 +1001,11 @@ def _l17_install():
 _DP1_LOGGED: set = set()
 
 
-def _draftp1_moe(hidden_states, router_logits, quant_info, topk_config, runner_config, output_dtype, defer_finalize):
-    """DRAFTP1 M1 (SGLANG_Q38_DRAFTP1_MOE=1, read per call): the MTP draft's routed DeepSeek-FP8 MoE at 1-4 rows as two
-    kernels (q38_draftp1_moe; Q2: only fp32 summation order differs). None when the call is not the shape it covers."""
+def _draftp1_moe(hidden_states, router_logits, quant_info, topk_config, runner_config, output_dtype, defer_finalize,
+                 v2):
+    """DRAFTP1 M1 (SGLANG_Q38_DRAFTP1_MOE=1, or 2 for the v2 kernels; read per call): the MTP draft's routed DeepSeek-FP8
+    MoE at 1-4 rows as two kernels (q38_draftp1_moe; Q2: only fp32 summation order differs). None when the call is not
+    the shape it covers."""
     from sglang.srt.layers.moe.utils import RoutingMethodType
 
     T = hidden_states.shape[0]
@@ -1032,25 +1034,26 @@ def _draftp1_moe(hidden_states, router_logits, quant_info, topk_config, runner_c
 
     run = dp1.runner(hidden_states.device)
     capturing = torch.cuda.is_current_stream_capturing()
-    if capturing and not run.ready(T, defer_finalize):
-        if ("cold", T, defer_finalize) not in _DP1_LOGGED:
-            _DP1_LOGGED.add(("cold", T, defer_finalize))
-            logger.warning("Q38_DRAFTP1_MOE_SKIP rows=%d deferred=%d: not compiled before capture", T, defer_finalize)
+    if capturing and not run.ready(T, defer_finalize, v2):
+        if ("cold", T, defer_finalize, v2) not in _DP1_LOGGED:
+            _DP1_LOGGED.add(("cold", T, defer_finalize, v2))
+            logger.warning("Q38_DRAFTP1_MOE_SKIP rows=%d deferred=%d v2=%d: not compiled before capture", T,
+                           int(defer_finalize), int(v2))
         return None
-    if capturing and (T, defer_finalize) not in _DP1_LOGGED:
-        _DP1_LOGGED.add((T, defer_finalize))
-        logger.info("Q38_DRAFTP1_MOE_ENGAGED rows=%d deferred=%d", T, int(defer_finalize))
+    if capturing and (T, defer_finalize, v2) not in _DP1_LOGGED:
+        _DP1_LOGGED.add((T, defer_finalize, v2))
+        logger.info("Q38_DRAFTP1_MOE_ENGAGED rows=%d deferred=%d v2=%d", T, int(defer_finalize), int(v2))
     args = (router_logits.contiguous(), hidden_states.contiguous(), quant_info.w13_weight,
             quant_info.w13_weight_scale_inv, quant_info.w2_weight, quant_info.w2_weight_scale_inv,
             quant_info.local_expert_offset)
     if defer_finalize:
-        g2, wb, idx = run(*args, deferred=True)
+        g2, wb, idx = run(*args, deferred=True, v2=v2)
         return FlashInferTrtllmDeferredFinalizeOutput(
             gemm2_out=g2, expert_weights=wb, expanded_idx_to_permuted_idx=idx, top_k=10
         )
     with use_symmetric_memory(get_parallel().tp_group, disabled=not is_allocation_symmetric()):
         out = torch.empty(T, 2560, dtype=torch.bfloat16, device=hidden_states.device)
-    return run(*args, out=out)
+    return run(*args, out=out, v2=v2)
 
 
 def fused_experts_none_to_flashinfer_trtllm_fp8(
@@ -1116,13 +1119,11 @@ def fused_experts_none_to_flashinfer_trtllm_fp8(
     if defer_finalize and not quant_info.block_quant:
         raise RuntimeError("FP8 deferred finalize requires block quantization")
 
-    if (
-        quant_info.block_quant
-        and not use_routed_topk
-        and os.environ.get("SGLANG_Q38_DRAFTP1_MOE", "0") == "1"
-    ):
+    _dp1 = os.environ.get("SGLANG_Q38_DRAFTP1_MOE", "0")
+    if quant_info.block_quant and not use_routed_topk and _dp1 in ("1", "2"):
         dp1_out = _draftp1_moe(
-            hidden_states, router_logits, quant_info, topk_config, runner_config, output_dtype, defer_finalize
+            hidden_states, router_logits, quant_info, topk_config, runner_config, output_dtype, defer_finalize,
+            _dp1 == "2",
         )
         if dp1_out is not None:
             return StandardCombineInput(hidden_states=dp1_out)

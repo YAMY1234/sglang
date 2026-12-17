@@ -247,14 +247,69 @@ def key_val(key):
     return bits_f32(b << 16), Int32(0xFFFF) - (key & Int32(0xFFFF))
 
 
+def top10(pL, t, lane):
+    """The token's top-10 packed keys in rank order (every lane holds all 10)."""
+    keys = topk_keys(pL, t, lane)
+    tops = []
+    for r in range(TOPK):
+        m = keys[0]
+        for i in range(1, 16):
+            m = umax(m, keys[i])
+        gm = redux_max_u32(m)
+        tops.append(gm)
+        for i in range(16):
+            keys[i] = sel(keys[i] == gm, Int32(0), keys[i])
+    return tops
+
+
+def softmax10(tops, lane, fast):
+    """routingCustom SoftmaxPostprocess over the top-10 in rank order: lane r < 10 gets (expert, bf16 weight as f32)."""
+    v = Float32(0.0)
+    ide = Int32(0)
+    for r in range(TOPK):
+        vr, ir = key_val(tops[r])
+        v = sel(lane == r, vr, v)
+        ide = sel(lane == r, ir, ide)
+    mx = wmax(sel(lane < TOPK, v, Float32(-3.0e38)))
+    ev = sel(lane < TOPK, fexp(v - mx, fast), Float32(0.0))
+    s = wsum(ev)
+    return ide, bf16_rn(fdiv(ev, s, fast))
+
+
+def xquant(pX, t, xt, aq, sa, fast):
+    """Threads xt in [0, 160): x -> e4m3 per 128 (per_token_group_quant: amax >= 1e-10, scale amax / 448,
+    q = x * (448 / amax)) into aq (4 codes a word) and sa (scales)."""
+    kb = xt // 8
+    xo = pX + Int64(t * (H * 2) + xt * 32)
+    xw = ldg_cg16(xo) + ldg_cg16(xo + Int64(16))
+    xf = []
+    for i in range(8):
+        xf.extend(bf16x2_f32(xw[i]))
+    am = fabs(xf[0])
+    for i in range(1, 16):
+        am = fmaxf(am, fabs(xf[i]))
+    am = fmaxf(wmax(am, (4, 2, 1)), Float32(1e-10))
+    qs = fdiv(Float32(448.0), am, fast)
+    for i in range(4):
+        aq[xt * 4 + i] = f32x4_e4m3x4(xf[4 * i] * qs, xf[4 * i + 1] * qs, xf[4 * i + 2] * qs, xf[4 * i + 3] * qs)
+    sa[kb] = am * Float32(1.0 / 448.0)  # the 8 threads of a block store the same value
+
+
+@dsl_user_op
+def prefetch_l2(addr, *, loc=None, ip=None):
+    _asm(T.i32(), [_ir(addr, Int64, loc, ip)], "{ prefetch.global.L2 [$1]; mov.u32 $0, 0; }", "=r,l", loc, ip,
+         side=True)
+
+
 K1_SMEM = 8192
 K2_SMEM = 2048
 
 
 class K1:
-    def __init__(self, tokens, fast):
+    def __init__(self, tokens, fast, v2=False):
         self.T = tokens
         self.fast = fast
+        self.v2 = v2  # x quant by warps 1-5 beside warp 0's top-10 (v1: after it)
 
     @cute.jit
     def __call__(self, pL: Int64, pX: Int64, pW: Int64, pS: Int64, pEid: Int64, pWt: Int64, pWb: Int64,
@@ -285,34 +340,16 @@ class K1:
         cute.arch.griddepcontrol_wait()
         cute.arch.griddepcontrol_launch_dependents()
         if warp == 0:
-            keys = topk_keys(pL, t, lane)
+            tops = top10(pL, t, lane)
             mine = Int32(0)
-            tops = []
             for r in cutlass.range_constexpr(TOPK):
-                m = keys[0]
-                for i in cutlass.range_constexpr(1, 16):
-                    m = umax(m, keys[i])
-                gm = redux_max_u32(m)
-                tops.append(gm)
-                mine = sel(k == r, gm, mine)
-                for i in cutlass.range_constexpr(16):
-                    keys[i] = sel(keys[i] == gm, Int32(0), keys[i])
+                mine = sel(k == r, tops[r], mine)
             _, ex = key_val(mine)
             el = ex - loff
             if lane == 0:
                 sI[0] = sel((el >= 0) & (el < LE), el, Int32(-1))
             if (k == 0) & (j == 0) & (g == 0):
-                # routingCustom SoftmaxPostprocess over the top-10 in rank order (lanes < 10).
-                v = Float32(0.0)
-                ide = Int32(0)
-                for r in cutlass.range_constexpr(TOPK):
-                    vr, ir = key_val(tops[r])
-                    v = sel(lane == r, vr, v)
-                    ide = sel(lane == r, ir, ide)
-                mx = wmax(sel(lane < TOPK, v, Float32(-3.0e38)))
-                ev = sel(lane < TOPK, fexp(v - mx, self.fast), Float32(0.0))
-                s = wsum(ev)
-                wv = bf16_rn(fdiv(ev, s, self.fast))
+                ide, wv = softmax10(tops, lane, self.fast)
                 if lane < TOPK:
                     le = ide - loff
                     loc_ok = (le >= 0) & (le < LE)
@@ -321,6 +358,9 @@ class K1:
                     stg_b32(pIdx + Int64(slot * 4), sel(loc_ok, slot, Int32(-1)))
                     stg_f32(pWt + Int64(slot * 4), wv)
                     stg_b16(pWb + Int64(slot * 2), bf16_bits(wv))
+        if cutlass.const_expr(self.v2):
+            if (tid >= 32) & (tid < 192):
+                xquant(pX, t, tid - 32, aq, sa, self.fast)
         cute.arch.sync_threads()
         e = sI[0]
         if e >= 0:
@@ -337,24 +377,9 @@ class K1:
                 off = Int64(kq0 + 64 * s + 16 * c)
                 wa.append(ldg_nc16(w0 + off))
                 wa.append(ldg_nc16(w1 + off))
-            # x -> e4m3 per 128 (per_token_group_quant: amax >= 1e-10, scale amax / 448, q = x * (448 / amax))
-            if tid < 160:
-                kb = tid // 8
-                xo = pX + Int64(t * (H * 2) + tid * 32)
-                xw = ldg_cg16(xo) + ldg_cg16(xo + Int64(16))
-                xf = []
-                for i in cutlass.range_constexpr(8):
-                    xf.extend(bf16x2_f32(xw[i]))
-                am = fabs(xf[0])
-                for i in cutlass.range_constexpr(1, 16):
-                    am = fmaxf(am, fabs(xf[i]))
-                am = fmaxf(wmax(am, (4, 2, 1)), Float32(1e-10))
-                qs = fdiv(Float32(448.0), am, self.fast)
-                for i in cutlass.range_constexpr(4):
-                    aq[tid * 4 + i] = f32x4_e4m3x4(xf[4 * i] * qs, xf[4 * i + 1] * qs, xf[4 * i + 2] * qs,
-                                                   xf[4 * i + 3] * qs)
-                if tid % 8 == 0:
-                    sa[kb] = am * Float32(1.0 / 448.0)
+            if cutlass.const_expr(not self.v2):
+                if tid < 160:
+                    xquant(pX, t, tid, aq, sa, self.fast)
             cute.arch.sync_threads()
             acc0 = Float32(0.0)
             acc2 = Float32(0.0)
@@ -426,18 +451,21 @@ class K1:
 
 
 class K2:
-    def __init__(self, tokens, deferred):
+    def __init__(self, tokens, deferred, v2=False, fast=1):
         self.T = tokens
         self.deferred = deferred
+        self.v2 = v2  # route from the logits and L2-prefetch the FC2 rows before griddepcontrol.wait (v1: after it)
+        self.fast = fast
 
     @cute.jit
-    def __call__(self, pEid: Int64, pWt: Int64, pIq: Int64, pIs: Int64, pW: Int64, pS: Int64, pOut: Int64,
-                 stream: cuda.CUstream):
-        self.kernel(pEid, pWt, pIq, pIs, pW, pS, pOut).launch(
+    def __call__(self, pL: Int64, pEid: Int64, pWt: Int64, pIq: Int64, pIs: Int64, pW: Int64, pS: Int64,
+                 pOut: Int64, loff: Int32, stream: cuda.CUstream):
+        self.kernel(pL, pEid, pWt, pIq, pIs, pW, pS, pOut, loff).launch(
             grid=[self.T * (H // K2_ROWS), 1, 1], block=[256, 1, 1], smem=K2_SMEM, stream=stream, use_pdl=True)
 
     @cute.kernel
-    def kernel(self, pEid: Int64, pWt: Int64, pIq: Int64, pIs: Int64, pW: Int64, pS: Int64, pOut: Int64):
+    def kernel(self, pL: Int64, pEid: Int64, pWt: Int64, pIq: Int64, pIs: Int64, pW: Int64, pS: Int64,
+               pOut: Int64, loff: Int32):
         tid, _, _ = cute.arch.thread_idx()
         bid, _, _ = cute.arch.block_idx()
         warp = tid // 32
@@ -448,12 +476,36 @@ class K2:
         sE = smem.allocate_tensor(Int32, cute.make_layout(16), 16)
         sW = smem.allocate_tensor(Float32, cute.make_layout(16), 16)
         sV = smem.allocate_tensor(Float32, cute.make_layout(TOPK * K2_ROWS), 16)
-        cute.arch.griddepcontrol_wait()
-        cute.arch.griddepcontrol_launch_dependents()
-        if tid < TOPK:
-            sE[tid] = ldg_cg32(pEid + Int64((t * TOPK + tid) * 4))
-            sW[tid] = ldg_cgf(pWt + Int64((t * TOPK + tid) * 4))
-        cute.arch.sync_threads()
+        if cutlass.const_expr(self.v2):
+            # The logits come from the router GEMM, two grids back: K1 triggers this launch only after its own
+            # griddepcontrol.wait, so they are complete here. Nothing K1 writes is read before the wait below.
+            if warp == 0:
+                tops = top10(pL, t, lane)
+                ide, wv = softmax10(tops, lane, self.fast)
+                if lane < TOPK:
+                    le = ide - loff
+                    sE[lane] = sel((le >= 0) & (le < LE), le, Int32(-1))
+                    sW[lane] = wv
+            cute.arch.sync_threads()
+            pr0 = cb * K2_ROWS + 16 * (warp % 2) + lane // 4
+            np_ = Int32(0)
+            for kk in cutlass.range_constexpr(TOPK):
+                ep = sE[kk]
+                if (ep >= 0) & ((np_ % 4) == warp // 2) & (lane % 4 == 0):
+                    pw = pW + (Int64(ep) * H + Int64(pr0)) * I
+                    for m in cutlass.range_constexpr(5):
+                        prefetch_l2(pw + Int64(128 * m))
+                        prefetch_l2(pw + Int64(8 * I + 128 * m))
+                np_ = np_ + sel(ep >= 0, Int32(1), Int32(0))
+            cute.arch.griddepcontrol_wait()
+            cute.arch.griddepcontrol_launch_dependents()
+        else:
+            cute.arch.griddepcontrol_wait()
+            cute.arch.griddepcontrol_launch_dependents()
+            if tid < TOPK:
+                sE[tid] = ldg_cg32(pEid + Int64((t * TOPK + tid) * 4))
+                sW[tid] = ldg_cgf(pWt + Int64((t * TOPK + tid) * 4))
+            cute.arch.sync_threads()
         rg = warp % 2
         sw = warp // 2
         g8 = lane // 4
@@ -528,34 +580,41 @@ class DraftP1Moe:
         self.g2 = z((MAX_T * TOPK, H), torch.bfloat16)
         self.fn = {}
 
-    def ready(self, tokens, deferred):
-        return ("k1", tokens) in self.fn and ("k2", tokens, bool(deferred)) in self.fn
+    def ready(self, tokens, deferred, v2=False):
+        return ("k1", tokens, v2) in self.fn and ("k2", tokens, bool(deferred), v2) in self.fn
 
     def _compiled(self, key, make):
         if key not in self.fn:
             z = Int64(0)
             st = cuda.CUstream(torch.cuda.current_stream(self.dev).cuda_stream)
-            kern, n = make()
-            args = [z] * n + ([Int32(0)] if key[0] == "k1" else [])
-            self.fn[key] = cute.compile(kern, *args, st)
+            kern, n64, n32 = make()
+            self.fn[key] = cute.compile(kern, *([z] * n64 + [Int32(0)] * n32), st)
         return self.fn[key]
 
-    def __call__(self, logits, x, w13, s13, w2, s2, local_offset, out=None, deferred=False):
+    def kernels(self, T_, deferred, v2):
+        k1 = self._compiled(("k1", T_, v2), lambda: (K1(T_, self.fast, v2), 12, 1))
+        k2 = self._compiled(("k2", T_, deferred, v2), lambda: (K2(T_, deferred, v2, self.fast), 8, 1))
+        return k1, k2
+
+    def __call__(self, logits, x, w13, s13, w2, s2, local_offset, out=None, deferred=False, v2=False):
         T_ = x.shape[0]
+        deferred = bool(deferred)
         assert 1 <= T_ <= MAX_T and logits.dtype == torch.bfloat16 and x.dtype == torch.bfloat16
         assert logits.is_contiguous() and x.is_contiguous() and tuple(logits.shape) == (T_, E)
-        k1 = self._compiled(("k1", T_), lambda: (K1(T_, self.fast), 12))
-        k2 = self._compiled(("k2", T_, bool(deferred)), lambda: (K2(T_, bool(deferred)), 7))
+        if not torch.cuda.is_current_stream_capturing():  # both variants, so a q38_ab arm can switch at capture
+            self.kernels(T_, deferred, not v2)
+        k1, k2 = self.kernels(T_, deferred, v2)
         st = cuda.CUstream(torch.cuda.current_stream(self.dev).cuda_stream)
         P = lambda t: Int64(t.data_ptr())  # noqa: E731
+        lo = Int32(local_offset)
         k1(P(logits), P(x), P(w13), P(s13), P(self.eid), P(self.wt), P(self.wb), P(self.idx), P(self.ws),
-           P(self.cnt), P(self.iq), P(self.isc), Int32(local_offset), st)
+           P(self.cnt), P(self.iq), P(self.isc), lo, st)
         if deferred:
-            k2(P(self.eid), P(self.wt), P(self.iq), P(self.isc), P(w2), P(s2), P(self.g2), st)
+            k2(P(logits), P(self.eid), P(self.wt), P(self.iq), P(self.isc), P(w2), P(s2), P(self.g2), lo, st)
             return self.g2[: T_ * TOPK], self.wb[: T_ * TOPK].view(T_, TOPK), self.idx[: T_ * TOPK]
         if out is None:
             out = torch.empty(T_, H, dtype=torch.bfloat16, device=x.device)
-        k2(P(self.eid), P(self.wt), P(self.iq), P(self.isc), P(w2), P(s2), P(out), st)
+        k2(P(logits), P(self.eid), P(self.wt), P(self.iq), P(self.isc), P(w2), P(s2), P(out), lo, st)
         return out
 
 
@@ -570,9 +629,9 @@ def runner(device, fast=1):
 
 
 def q38_preflight():
-    """bin/ovlpre.py hook: compile K1 / K2 at the served shapes (rows 1 and 4, finalized and deferred), no launch."""
+    """bin/ovlpre.py hook: compile K1 / K2 at the served shapes (rows 1 and 4, finalized and deferred, v1 and v2)."""
     r = runner(torch.cuda.current_device())
     for t in (1, 4):
-        r._compiled(("k1", t), lambda: (K1(t, r.fast), 12))
         for d in (False, True):
-            r._compiled(("k2", t, d), lambda: (K2(t, d), 7))
+            for v2 in (False, True):
+                r.kernels(t, d, v2)
