@@ -275,7 +275,7 @@ __global__ __launch_bounds__(q38_ple_tail_detail::kThreads) void q38_ple_tail_ke
   const auto gmem = tile::Memory<Storage>::cta(kThreads);
   __shared__ float gate_sums[4];
   __shared__ float norm_smem[2][kWarpThreads];
-  __shared__ __align__(16) bf16_t x_smem[kGroupSize];
+  __shared__ __align__(32) bf16_t x_smem[kGroupSize];
 
   // Constants: independent of the producer, so they load before the wait.
   const Storage conv_norm_w = gmem.load(params.conv_norm_w + branch * kGroupSize, 0);

@@ -72,11 +72,19 @@ def can_q38_ple_tail(
         and value.dtype == torch.bfloat16
         and value.shape == (rows, _HIDDEN)
         and value.is_contiguous()
+        # 32-byte vectors per thread (16 BF16), 16-byte vectors for the gate layout
+        and residual.data_ptr() % 32 == 0
+        and value.data_ptr() % 32 == 0
+        and key.data_ptr() % 16 == 0
+        and query.data_ptr() % 16 == 0
         and _bf16_vec(conv_norm_w, _ROW)
         and _bf16_vec(hc_norm_w, _ROW)
         and conv_w.dtype == torch.bfloat16
         and conv_w.shape == (_ROW, 1, 4)
         and conv_w.is_contiguous()
+        and conv_w.data_ptr() % 16 == 0
+        and conv_norm_w.data_ptr() % 32 == 0
+        and hc_norm_w.data_ptr() % 32 == 0
         and state.dtype == torch.bfloat16
         and state.ndim == 3
         and state.shape[1:] == (_ROW, _STATE)
