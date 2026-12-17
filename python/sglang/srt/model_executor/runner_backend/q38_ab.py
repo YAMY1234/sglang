@@ -248,6 +248,7 @@ KEYS = {
     "SGLANG_Q38_FCE": [("sglang.srt.layers.moe.moe_runner.q38_fce", "_FCE", lambda v: v == "1")],
     # MOEC7 2a-LL: front -> FC engine hand-off through LL words (decode_front.run reads _LL per call via prepare)
     "SGLANG_Q38_FCE_LL": [("sglang.srt.layers.moe.moe_runner.q38_fce", "_LL", lambda v: v == "1")],
+    "SGLANG_Q38_FCE_TK": [("sglang.srt.layers.moe.moe_runner.q38_fce", "_TK", lambda v: v == "1")],
     # MOEC8 finalize F form: the LL engine publishes into the finalize rings, the folded finalize is reduce-only
     "SGLANG_Q38_FIN_F": [("sglang.srt.layers.moe.moe_runner.q38_fin_f", "_F", lambda v: v == "1")],
     "SGLANG_Q38_SHARED_GATE_EARLY": [("sglang.kernels.ops.moe.shared_expert_gate", "_EARLY", _b())],
