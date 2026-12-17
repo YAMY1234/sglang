@@ -490,6 +490,19 @@ _EPILOGUE_MODES = ("none", "silu", "silu_mask", "gate")
 
 #: Named barrier for the gate epilogue's SMEM staging round-trip.
 _GATE_BARRIER_ID = 7
+# MOEC15 rel: aux words of the MoE layer's table buffer (decode_front tab + off_aux): the LL quant flag the engine
+# acquires before reading x (moe_decode_front LL_QF / LL_V), and a spare arrival counter (last aux word).
+REL_FLAG, REL_CNT, REL_V = 62, 127, -(1 << 31)
+
+
+def _gptr32(addr):
+    return cute.make_ptr(Int32, addr, cute.AddressSpace.gmem, assumed_align=4)
+
+
+@dsl_user_op
+def _fence_acq_rel_gpu(*, loc=None, ip=None) -> None:
+    llvm.inline_asm(None, [], "fence.acq_rel.gpu;", "~{memory}", has_side_effects=True, is_align_stack=False,
+                    asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
 
 #: Alignment of the gate epilogue SMEM tile.
 _GATE_TILE_ALIGN_BYTES = 16
@@ -523,7 +536,14 @@ class SplitKDenseGemmKernel:
         bld: int = 0,
         padk: int = 0,
         ts: int = 0,
+        rel: bool = False,
     ) -> None:
+        # MOEC15 rel (fold up only): after the gate epilogue's x stores each CTA counts itself on aux word REL_CNT of
+        # the MoE layer's table buffer (passed in the dead mSS slot); the last one clears it and sets the LL quant
+        # flag word, so the MoE engine's x acquire waits on this grid's end (front-less MoE hop).
+        if rel and fold != "up":
+            raise ValueError("rel needs fold up")
+        self.rel = rel
         # HCX1 BLD (bitwise): warp 1 loads the B operand (the activation: y_w for down', t for up') with plain L2
         # loads after the grid wait and writes the B stages itself (ARD v2's swizzled layout) instead of the TMA.
         self.bld = bld
@@ -1517,6 +1537,19 @@ class SplitKDenseGemmKernel:
                             self._st(14)
                         if epi_tid == 127:
                             self._st(13)
+                    if cutlass.const_expr(self.rel):
+                        cute.arch.barrier(barrier_id=_GATE_BARRIER_ID, number_of_threads=self.epilog_threads)
+                        if epi_tid == 0:
+                            gdx, gdy, gdz = cute.arch.grid_dim()
+                            rp = mSS.iterator.toint()
+                            _fence_acq_rel_gpu()   # this CTA's x stores (ordered by the barrier) before its count
+                            old = cute.arch.atomic_add(_gptr32(rp + Int64(REL_CNT * 4)), Int32(1), sem="acq_rel",
+                                                       scope="gpu")
+                            if old == Int32(gdx * gdy * gdz) - Int32(1):
+                                cute.arch.store(_gptr32(rp + Int64(REL_CNT * 4)), Int32(0), sem="relaxed", scope="gpu")
+                                _fence_acq_rel_gpu()
+                                cute.arch.store(_gptr32(rp + Int64(REL_FLAG * 4)), Int32(REL_V), sem="relaxed",
+                                                scope="gpu")
                 else:
                     rD.store(rAcc.load().to(c_dtype))
                     # Preserve TMEM coordinates; the copy predicates output tails.
@@ -1817,6 +1850,36 @@ def _bmm_fold_up(
     )
 
 
+@cute.experimental.jit
+def _bmm_fold_up_rel(
+    gemm_op: cutlass.Constexpr,
+    a: cute.Tensor,
+    b: cute.Tensor,
+    c: cute.Tensor,
+    x: cute.Tensor,
+    out: cute.Tensor,
+    rstd: cute.Tensor,
+    rel: cute.Tensor,
+    stream: _cuda.CUstream,
+):
+    """MOEC15 rel: _bmm_fold_up with the MoE layer's aux words (int32 [128]) in the dead mSS slot."""
+    c = cute.make_tensor(c.iterator, cute.select(c.layout, mode=[1, 2, 0]))
+    gemm_op(
+        cute.make_tensor(a.iterator, cute.select(a.layout, mode=[1, 2, 0])),
+        cute.make_tensor(b.iterator, cute.select(b.layout, mode=[2, 1, 0])),
+        c,
+        cute.make_tensor(c.iterator, cute.select(c.layout, mode=[0, 1, 2])),
+        x,
+        out,
+        rel,
+        rstd,
+        c,
+        c,
+        c,
+        stream,
+    )
+
+
 def _from_dlpack_dynamic(tensor, leading_dim: int, assumed_align: int = 32):
     return from_dlpack(tensor, assumed_align=assumed_align).mark_layout_dynamic(
         leading_dim=leading_dim
@@ -1944,6 +2007,7 @@ def _get_compiled_splitk_kernel(
     fold_rows: int = 8,
     bld_ok: bool = False,
     fold_kreal: int = 0,
+    rel: bool = False,
 ):
     # LLGF1: launch with the smem the kernel allocates (its own accounting + gate tile + 1 KB) instead of the whole
     # SM, so PDL successors can become resident beside it. Read per call (q38_ab key); same code and bits.
@@ -1968,6 +2032,7 @@ def _get_compiled_splitk_kernel(
     ts = int(os.environ.get("SGLANG_HCX1_TS", "0")) if (fold == "up" and tactic.mma_m == 128 and tactic.mma_n == 8
                                                          and tactic.split_k == 1 and tactic.ab_stages >= 3) else 0
     key = (
+        rel,
         ko,
         bld,
         padk,
@@ -2020,6 +2085,7 @@ def _get_compiled_splitk_kernel(
         bld=bld,
         padk=padk,
         ts=ts,
+        rel=rel,
     )
     if real_smem:
         need = _smem_bytes(tactic, tactic.ab_stages)
@@ -2031,9 +2097,14 @@ def _get_compiled_splitk_kernel(
     compile_tensors = _make_compile_repr_tensors(
         dtype, has_bias, *leading_dims, epilogue_mode=epilogue_mode, fold=fold, fold_npp=fold_npp
     )
+    if rel:
+        compile_tensors = compile_tensors + (_from_dlpack_dynamic(_torch.zeros(128, dtype=_torch.int32, device="cuda"),
+                                                                  0, 4),)
     stream = _cuda.CUstream(_torch.cuda.current_stream().cuda_stream)
     if fold == "down":
         compiled = cute_ext.compile(_bmm_fold_down, kernel, *compile_tensors, stream)
+    elif fold == "up" and rel:
+        compiled = cute_ext.compile(_bmm_fold_up_rel, kernel, *compile_tensors, stream)
     elif fold == "up":
         compiled = cute_ext.compile(_bmm_fold_up, kernel, *compile_tensors, stream)
     elif epilogue_mode == "gate":
@@ -2266,9 +2337,10 @@ def run_splitk_dense_silu_fold(a, b, out, pdl: bool, tactic: SplitKTactic, scale
 
 
 def run_splitk_dense_gate_fold(a, b, x, out, pdl: bool, tactic: SplitKTactic, scale: float, group: int, rstd,
-                               k_real: int = 0):
+                               k_real: int = 0, rel=None):
     """LLHC2 fold up: run_splitk_dense_gate with ``xv = fp32(x[m, g * hs + j]) * rstd[m, g]`` (x = y_w). k_real > 0:
-    columns k_real.. of a and b are zero (HCX1 PADK may skip their MMAs)."""
+    columns k_real.. of a and b are zero (HCX1 PADK may skip their MMAs). rel (MOEC15, int32 [128] = the MoE layer's
+    table aux words): release the engine's x acquire from this grid's end (REL_FLAG / REL_CNT)."""
     m, n, k = _validate_runtime_tensors(a, b, None, x)
     validate_tactic(tactic, m, n, k)
     hs = n // group
@@ -2286,8 +2358,10 @@ def run_splitk_dense_gate_fold(a, b, x, out, pdl: bool, tactic: SplitKTactic, sc
         fold="up",
         bld_ok=a.stride(0) == k and m <= 8 and k == 3 * _CTA_K,
         fold_kreal=k_real if k - _CTA_K < k_real < k else 0,
+        rel=rel is not None,
     )
     stream = _cuda.CUstream(_torch.cuda.current_stream(a.device).cuda_stream)
+    extra = () if rel is None else (_from_dlpack_dynamic(rel, 0, 4),)
     compiled(*cute_tensors[:3], _from_dlpack_dynamic(x, 1), _from_dlpack_dynamic(out, 1),
-             _from_dlpack_dynamic(rstd, 1, 16), stream)
+             _from_dlpack_dynamic(rstd, 1, 16), *extra, stream)
     return out

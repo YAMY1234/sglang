@@ -729,6 +729,7 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
         tkr: int = 1,
         fdl: int = 0,
         fdq: int = 0,
+        noqf: bool = False,
     ) -> None:
         super().__init__(
             num_rows=num_rows,
@@ -794,6 +795,8 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
             raise ValueError(f"fdl={fdl} fdq={fdq} must be in [0, 5000] ns")
         self.fdl = fdl
         self.fdq = fdq
+        # MOEC15 fob rig mock: the quant CTAs skip the LL quant flag (the HC up' grid's rel release sets it instead)
+        self.noqf = noqf
         self.threads = threads
         self.tok_per_warp = -(-num_rows // k_warps)
         if self.tok_per_warp > 2:
@@ -1408,7 +1411,7 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
         if const_expr(self.ts):
             if tidx == 0:
                 self._stp(tab_ptr, 14, 1)
-        if const_expr(self.ll):
+        if const_expr(self.ll and not self.noqf):
             if tidx == 0:
                 # this CTA's x stores (ordered by the barrier above) before its valid word
                 _fence_acq_rel_gpu()
