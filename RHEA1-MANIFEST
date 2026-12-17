@@ -1,2 +1,4 @@
-tsel5/bench/pdlrig.py	e05f3120ae8108c0c92db5886ea50299
-tsel5/bench/pdl.sh	76ce0afb2b32e77d27838e19efffbc55
+tsel5/src/python/sglang/srt/model_executor/runner_backend/q38_ab.py	e3597a0819086a752728c437c02f8515
+tsel5/src/python/sglang/srt/speculative/eagle_post_verify_graphs.py	949dba0497d80d31a03ea9d348638e4d
+tsel5/src/python/sglang/srt/speculative/sharded_topk_race.py	47cedec3b2826d84078378aa74695e45
+tsel5/src/python/sglang/srt/speculative/tsel3_fs.py	3be71b850c9adb98f68e0f1b8f1cf539
