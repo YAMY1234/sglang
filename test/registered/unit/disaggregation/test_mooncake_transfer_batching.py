@@ -1874,5 +1874,103 @@ class TestMooncakeDcpPackWindows(CustomTestCase):
         manager.send_aux.assert_not_called()
 
 
+class TestMooncakeStagingSendFailure(CustomTestCase):
+    @patch(
+        "sglang.srt.disaggregation.common.staging_buffer.gather_all_layers_to_staging"
+    )
+    @patch(
+        "sglang.srt.disaggregation.common.staging_handler.get_schedule",
+        return_value=SimpleNamespace(chunked_prefill_size=1),
+    )
+    def test_failed_staging_write_fails_only_its_room(self, _schedule, _gather):
+        """A staged write the transport fails must fail only its room; the
+        worker thread stays alive and sends the next chunk."""
+        manager, queue = TestMooncakeEarlySend._worker(None, rooms=(1, 2))
+        queue.get_nowait()
+        queue.get_nowait()
+        for room in (1, 2):
+            queue.put(TransferKVChunk(room, [0], slice(0, 1), False, None, None))
+        queue.put(None)
+        # Room 1 goes to a dead decode, room 2 to a live one; both need staging.
+        for room, session in ((1, "dead"), (2, "live")):
+            manager.transfer_infos[room] = {
+                session: SimpleNamespace(
+                    room=room,
+                    is_dummy=False,
+                    endpoint="127.0.0.1",
+                    dst_port=room,
+                    mooncake_session_id=session,
+                    dst_device_kv_indices=None,
+                    dst_kv_indices=[10],
+                    staging=SimpleNamespace(offsets=[0], rounds=[0], ends=[64]),
+                )
+            }
+        registration = manager.decode_kv_args_table["peer"]
+        vars(registration).update(
+            dst_tp_rank=0,
+            staging_base_ptr=0x100000,
+            staging_total_size=4096,
+            staging=None,
+        )
+        failures = {}
+
+        def conclude_failure(*, bootstrap_room, failure_reason):
+            manager.request_status[bootstrap_room] = KVPoll.Failed
+            failures[bootstrap_room] = failure_reason
+
+        tensor = SimpleNamespace(shape=(1, 1, 8), element_size=lambda: 2)
+        vars(manager).update(
+            enable_staging=True,
+            is_mla_backend=False,
+            is_hybrid_mla_backend=False,
+            attn_tp_size=2,
+            pp_size=1,
+            kv_args=SimpleNamespace(
+                kv_data_ptrs=[1],
+                main_kv_page_row=None,
+                engine_rank=0,
+                total_kv_head_num=2,
+            ),
+            kv_buffer_tensors={
+                "k_buffers": [tensor],
+                "v_buffers": [tensor],
+                "page_size": 1,
+            },
+            decode_kv_args_table={"dead": registration, "live": registration},
+            conclude_failure=conclude_failure,
+            send_chunk_ready=MagicMock(),
+            _is_watermark_ready=lambda *args: True,
+        )
+        for name in (
+            "_try_create_staging_strategy",
+            "_do_staging_transfer",
+            "send_kvcache_staged",
+            "_transfer_copies",
+        ):
+            setattr(manager, name, partial(getattr(MooncakeKVManager, name), manager))
+        attach_mooncake_transport(
+            manager,
+            engine_writes(lambda session, writes: -1 if session == "dead" else 0),
+            staging=[0x9000],
+            peer_staging=0x100000,
+            sessions=("dead", "live"),
+        )
+
+        MooncakeKVManager.transfer_worker(
+            manager,
+            queue,
+            MagicMock(),
+            staging_buffer=SimpleNamespace(
+                fits=lambda size: True, get_ptr=lambda: 0x9000
+            ),
+        )
+
+        self.assertEqual(manager.request_status[1], KVPoll.Failed)
+        self.assertIn("Failed to send kv chunk of 1", failures[1])
+        self.assertEqual(manager.request_status[2], KVPoll.WaitingForInput)
+        manager.send_chunk_ready.assert_called_once()
+        self.assertEqual(manager.send_chunk_ready.call_args.kwargs["room"], 2)
+
+
 if __name__ == "__main__":
     unittest.main()
