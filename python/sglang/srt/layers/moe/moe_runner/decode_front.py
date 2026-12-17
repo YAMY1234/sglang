@@ -24,6 +24,8 @@ _STATE: dict = {}
 AUX_PAD = 64 + 128
 # MOEC2 SGLANG_Q38_FRONT_EARLY (q38_ab key; part of the compile key): MoeDecodeFrontKernel's early PDL trigger mode.
 _EARLY = int(os.environ.get("SGLANG_Q38_FRONT_EARLY", "0") or 0)
+# MOEC15 SGLANG_Q38_FRONT_FDL (q38_ab key, timing probe only): ns spin before the router GEMM CTAs' logit stores.
+_FDL = int(os.environ.get("SGLANG_Q38_FRONT_FDL", "0") or 0)
 # (router logits placeholder, router weight, hidden states) from defer_router to run
 _PENDING: dict = {}
 
@@ -147,13 +149,15 @@ def run(pending, *, hidden_states, topk_output, quant_info, moe_kwargs):
     early = q38_fce.front_early(plan)
     fn = _compile(rows, hidden_states.stride(0), nl, tile, early=early,
                   ll=bool(q38_fce.front_ctrl(plan)), tk=q38_fce.front_tk(plan),
-                  tkr=q38_fce.TK_REPS if q38_fce.front_tk(plan) else 1)
+                  tkr=q38_fce.TK_REPS if q38_fce.front_tk(plan) else 1, fdl=_FDL)
     if fn is None:
         log_captured("Q38_DECODE_FRONT_FALLBACK", ("compile", rows, tile), "why=compile rows=%d tile=%d", rows, tile)
         return fallback()
     early = _EARLY if early is None else early
     if early:
         log_captured("SGLANG_Q38_FRONT_EARLY", (rows, tile, early), "early=%d rows=%d tile=%d", early, rows, tile)
+    if _FDL:
+        log_captured("SGLANG_Q38_FRONT_FDL", (rows, tile, _FDL), "fdl=%d rows=%d tile=%d", _FDL, rows, tile)
     # Per layer (keyed by its expert weights): tables, ids, weights, staging buffer; the deferred finalize reads them later.
     tkey = ("tab", quant_info.w13_weight.data_ptr(), rows, tile)
     if tkey not in _STATE:

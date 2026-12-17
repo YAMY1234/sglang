@@ -272,6 +272,8 @@ KEYS = {
     # MOEC2: shared act + down kernel, MoE decode front early trigger mode, shared gate early launch (read at capture)
     "SGLANG_Q38_SHARED_DOWN_ACT": [("sglang.srt.models.qwen2_moe", "_Q38_SHARED_DOWN", _b())],
     "SGLANG_Q38_FRONT_EARLY": [("sglang.srt.layers.moe.moe_runner.decode_front", "_EARLY", lambda v: int(v or 0))],
+    # MOEC15: front delay probe (ns spin before the router GEMM CTAs' logit stores; part of the compile key)
+    "SGLANG_Q38_FRONT_FDL": [("sglang.srt.layers.moe.moe_runner.decode_front", "_FDL", lambda v: int(v or 0))],
     "SGLANG_Q38_FCE": [("sglang.srt.layers.moe.moe_runner.q38_fce", "_FCE", lambda v: v == "1")],
     # MOEC7 2a-LL: front -> FC engine hand-off through LL words (decode_front.run reads _LL per call via prepare)
     "SGLANG_Q38_FCE_LL": [("sglang.srt.layers.moe.moe_runner.q38_fce", "_LL", lambda v: v == "1")],
