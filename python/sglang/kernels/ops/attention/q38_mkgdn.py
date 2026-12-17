@@ -61,6 +61,11 @@ class Params(ctypes.Structure):
         ("y_stride", ctypes.c_int64),
         ("o_out", ctypes.c_void_p),
         ("prof", ctypes.c_void_p),
+        ("lmp_cnt", ctypes.c_void_p),  # LMP_D only; unused by LMP_R (other builds end at prof and never read it)
+        ("px", ctypes.c_void_p),  # LMP_R: the previous GDN layer's Lamport slots, reset at entry
+        ("pz", ctypes.c_void_p),
+        ("pa", ctypes.c_void_p),
+        ("pb", ctypes.c_void_p),
     ]
 
 
@@ -71,13 +76,19 @@ def _check(result, what):
     return result[1] if len(result) == 2 else result[1:]
 
 @cache
-def _kernel(device, hk, hv, dt_bf16, fused_norm, norm_f32, vrows, variant=0, early_hist=0, store_o=1):
+def _kernel(device, hk, hv, dt_bf16, fused_norm, norm_f32, vrows, variant=0, early_hist=0, store_o=1, lmp_r=0, pro2=0):
     from cuda.bindings import driver as cu, nvrtc
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("prewarm MK_GDN before graph capture")
     defs = dict(TT=4, HK=hk, HV=hv, DT_BF16=int(dt_bf16),
                 FUSED_NORM=int(fused_norm), NORM_F32=int(norm_f32),
                 VROWS=vrows, STORE_O=store_o, TRIGGER=2, PROF=0, NW=4, MINB=1, EARLY_HIST=early_hist)
+    if lmp_r:
+        defs["LMP"], defs["LMP_R"] = 1, 1
+    if pro2:
+        defs["PRO2"] = 1
+        import logging
+        logging.getLogger(__name__).info("GDN core two-load prologue (PRO2) in use: hk=%d hv=%d lmp_r=%d", hk, hv, lmp_r)
     if variant:
         defs["FLAT_STORES"] = 1
         import logging
@@ -105,11 +116,15 @@ def _kernel(device, hk, hv, dt_bf16, fused_norm, norm_f32, vrows, variant=0, ear
 def core(qkv, a, b, A_log, dt_bias, checkpoint, ring_d, ring_k, ring_g,
          ring_dlo, ring_klo, state_indices, replay_indices, write_pos,
          cache_base, is_flush, out, *, z=None, norm_weight=None,
-         normalized=None, eps=1e-6, vrows=128):
+         normalized=None, eps=1e-6, vrows=128, lmp_prev=None):
     """Write raw BF16 O; optionally write BF16 RMSNorm*sigmoid(z).
 
     qkv is convolved [M,(2*HK+HV)*128], a/b are packed-row-strided.
     Cursors/checkpoint belong to completed prior steps; caller must join commit.
+    lmp_prev (LMP_R, rows 4 + fused norm only): qkv / z / a / b are the front's Lamport slots (BF16 0xFFFF = not yet
+    written), which the core polls instead of waiting on the front's grid; lmp_prev = the previous GDN layer's
+    (qkv, z, a, b) slots (same strides), which this launch puts back to 0xFFFF at entry. The out_proj in between must
+    trigger after its PDL wait (split-K publish trigger mode 2).
     """
     from cuda.bindings import driver as cu
     hk, hv = ring_k.shape[1], checkpoint.shape[1]
@@ -140,6 +155,12 @@ def core(qkv, a, b, A_log, dt_bias, checkpoint, ring_d, ring_k, ring_g,
         raise ValueError("fused RMS requires a full-head owner")
     if fused and (z is None or norm_weight is None):
         raise ValueError("fused norm needs z and norm_weight")
+    lmp_r = lmp_prev is not None
+    if lmp_r and (not fused or rows != 4 or vrows != 128 or z is None
+                  or tuple(t.stride(0) for t in lmp_prev) != (qkv.stride(0), z.stride(0), a.stride(0), b.stride(0))
+                  or lmp_prev[0].data_ptr() == qkv.data_ptr()):
+        raise ValueError("MK_GDN LMP_R needs rows 4, the fused norm and another layer's slots with these strides")
+    px, pz, pa, pb = lmp_prev if lmp_r else (None,) * 4
     ptr = lambda t: 0 if t is None else t.data_ptr()
     stride = lambda t: 0 if t is None else t.stride(0)
     y = out if not fused else normalized
@@ -153,15 +174,19 @@ def core(qkv, a, b, A_log, dt_bias, checkpoint, ring_d, ring_k, ring_g,
         replay_index64=int(replay_indices.dtype==torch.int64), write_pos=ptr(write_pos),
         cache_base=ptr(cache_base), is_flush=ptr(is_flush), norm_w=ptr(norm_weight),
         scale=0, eps=eps, qscale=128**-0.5, y=ptr(y), y_stride=y.stride(0),
-        o_out=ptr(out), prof=0)
+        o_out=ptr(out), prof=0, lmp_cnt=0, px=ptr(px), pz=ptr(pz), pa=ptr(pa), pb=ptr(pb))
     # Rubin TEP (in the compile key; same bits): early_hist loads the committed ring history before the PDL wait;
     # the raw o_out store is dropped when the norm is fused (nothing reads it).
     rubin = _rubin_tep()
     early_hist = int(rubin)
     store_o = int(not (fused and rubin))
+    # Rubin TEP (in the compile key; same bits): the early prologue in two dependent loads (indices, then every
+    # committed ring row).
+    pro2 = int(early_hist and vrows == 128)
     _, fn = _kernel(qkv.device.index, hk, hv, dt_bias.dtype==torch.bfloat16,
                     fused, norm_weight is not None and norm_weight.dtype==torch.float32, vrows,
-                    int(_BS1_VARIANT and rows == 4 and hk == 4 and hv == 12 and fused), early_hist, store_o)
+                    int(_BS1_VARIANT and rows == 4 and hk == 4 and hv == 12 and fused), early_hist, store_o,
+                    int(lmp_r), pro2)
     cfg = cu.CUlaunchConfig()
     cfg.gridDimX, cfg.gridDimY, cfg.gridDimZ = rows//4*hv*(128//vrows), 1, 1
     cfg.blockDimX, cfg.blockDimY, cfg.blockDimZ = 128, 1, 1

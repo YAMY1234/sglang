@@ -151,6 +151,16 @@ def _log_split_conv_once(path: str, num_tokens: int) -> None:
 _mk_gdn_logged: set[str] = set()
 
 
+_lmp_r_logged: set[int] = set()
+
+
+def _log_lmp_r_once(rows: int) -> None:
+    if rows in _lmp_r_logged:
+        return
+    _lmp_r_logged.add(rows)
+    logger.info("GDN verify front -> core by Lamport slots (LMP_R) in use: rows=%d", rows)
+
+
 def _log_mk_gdn_once(rows: int, fused_norm: bool) -> None:
     variant = "conv+norm" if fused_norm else "conv"
     if variant in _mk_gdn_logged:
@@ -2273,23 +2283,65 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 or getattr(pool, "replayssm_spec_fold", False)
                 or getattr(pool, "replayssm_is_kda", False)):
                 raise ValueError("MK_GDN fused norm requires the BF16 circular ReplaySSM path")
+        # Rubin TEP4 rows 4 with the fused norm (LMP_R, same bits): the front writes this layer's Lamport slots, which
+        # the core polls instead of waiting on the front's grid; the next GDN layer's core resets them at entry.
+        from sglang.srt.layers.dp_attention import is_sm107_tep
+
+        lmp_r = (norm_weight is not None and rows == 4 and os.environ.get("SGLANG_Q38C_MK_GDN", "0") == "1"
+                 and is_sm107_tep())
+        qkv_dim = layer.q_dim + layer.k_dim + layer.v_dim
+        z_end = qkv_dim + layer.v_dim
+        self._lmp_r_prev = (self._lmp_r_prev_slots(layer.layer_id, x, weight.shape[0], layer.conv_weights.shape[0],
+                                                   qkv_dim, z_end, layer.num_v_heads) if lmp_r else None)
         packed, convolved = run(
             x, weight, layer.conv_weights, layer.bias,
             params.conv[0], meta.mamba_cache_indices[:batch],
             params.intermediate_conv_window[0],
             self.verify_intermediate_state_indices[:batch], pad_slot=PAD_SLOT_ID,
+            **({"out": self._lmp_r_slots(layer.layer_id, x, weight.shape[0], layer.conv_weights.shape[0])}
+               if lmp_r else {}),
         )
-        qkv_dim = layer.q_dim + layer.k_dim + layer.v_dim
-        z_end = qkv_dim + layer.v_dim
         z = packed[:, qkv_dim:z_end].view(rows, layer.num_v_heads, 128)
         b = packed[:, z_end:z_end + layer.num_v_heads]
         a = packed[:, z_end + layer.num_v_heads:]
+        self._lmp_r_core = False
         core = self.forward_extend(
             layer, forward_batch, convolved, a, b, q38_conv_applied=True,
             q38_mk_z=z if norm_weight is not None else None,
-            q38_mk_norm_weight=norm_weight, q38_mk_norm_eps=norm_eps,
+            q38_mk_norm_weight=norm_weight, q38_mk_norm_eps=norm_eps, q38_lmp_r=lmp_r,
         )
-        return core, z
+        if lmp_r and not self._lmp_r_core:
+            # a front that wrote the slots with no polling core would leave them non-sentinel for the next step
+            raise RuntimeError("MK_GDN LMP_R: the MK core did not take the slots")
+        if lmp_r:
+            _log_lmp_r_once(rows)
+        return core, None if lmp_r else z
+
+    def _lmp_r_slots(self, layer_id, x, packed_width, channels):
+        """Per-layer LMP_R Lamport slots (packed [4, packed_width], conv_out [4, channels]), BF16 0xFFFF when free.
+        The protocol leaves the last layer's slots taken until the next step's first core."""
+        slots = self.__dict__.setdefault("_lmp_r_slot_map", {})
+        key = (layer_id, x.device.index)
+        if key not in slots:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("MK_GDN LMP_R: slots are allocated by an eager verify before graph capture")
+            slots[key] = tuple(torch.full((4, n), -1, dtype=torch.int16, device=x.device).view(torch.bfloat16)
+                               for n in (packed_width, channels))
+        return slots[key]
+
+    def _lmp_r_prev_slots(self, layer_id, x, packed_width, channels, qkv_dim, z_end, nv):
+        """(conv_out, z, a, b) views of the previous LMP_R layer's slots (the largest layer id below this one, else the
+        largest: the last layer's, taken in the previous step). The first eager call of the first layer has none yet
+        (nothing taken either) and resets a spare slot; graph capture always follows two eager warmups."""
+        dev = x.device.index
+        ids = sorted(k[0] for k in self.__dict__.get("_lmp_r_slot_map", {})
+                     if k[1] == dev and isinstance(k[0], int) and k[0] != layer_id)
+        below = [i for i in ids if i < layer_id]
+        pid = below[-1] if below else (ids[-1] if ids else None)
+        if pid is None and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("MK_GDN LMP_R: no previous GDN layer's slots at graph capture")
+        packed, conv = self._lmp_r_slots("spare" if pid is None else pid, x, packed_width, channels)
+        return conv, packed[:, qkv_dim:z_end], packed[:, z_end + nv:], packed[:, z_end:z_end + nv]
 
     # Import-time selection keeps the disabled entry and launch body stock.
     if _Q38C_EXTEND_PATH:
@@ -2567,6 +2619,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                         norm_weight=kwargs.get("q38_mk_norm_weight"),
                         norm_eps=kwargs.get("q38_mk_norm_eps", 1e-6),
                         return_normalized=kwargs.get("q38_m32_return_normalized", False),
+                        lmp_r=kwargs.get("q38_lmp_r", False),
                     )
                 else:
                     # The recurrent fallback needs the per-draft snapshots, which
@@ -2942,6 +2995,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                         norm_weight=kwargs.get("q38_mk_norm_weight"),
                         norm_eps=kwargs.get("q38_mk_norm_eps", 1e-6),
                         return_normalized=kwargs.get("q38_m32_return_normalized", False),
+                        lmp_r=kwargs.get("q38_lmp_r", False),
                     )
                 else:
                     # The recurrent fallback needs the per-draft snapshots, which
@@ -3324,6 +3378,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
         norm_weight: Optional[torch.Tensor] = None,
         norm_eps: float = 1e-6,
         return_normalized: bool = False,
+        lmp_r: bool = False,
     ) -> torch.Tensor:
         """ReplaySSM GDN spec-verify (Part B of #28511).
 
@@ -3389,7 +3444,10 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 mamba_pool.replayssm_spec_write_pos, mamba_pool.replayssm_cache_base,
                 mamba_pool.replayssm_is_flush, out,
                 z=norm_z, norm_weight=norm_weight, normalized=normalized, eps=norm_eps,
+                lmp_prev=self._lmp_r_prev if lmp_r else None,
             )
+            if lmp_r:
+                self._lmp_r_core = True
             if seq_len == 32 and return_normalized and normalized is not None:
                 return result.reshape(value.shape), True
             return result.reshape(value.shape)
