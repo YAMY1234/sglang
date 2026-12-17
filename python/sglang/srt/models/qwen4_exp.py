@@ -791,7 +791,10 @@ def _pad_token_rows(x: torch.Tensor, total_tokens: int) -> torch.Tensor:
 
 
 def _use_attn_tp_ngram() -> bool:
-    return is_dp_attention_enabled() and envs.SGLANG_USE_ATTN_TP_NGRAM.get()
+    from sglang.srt.layers.dp_attention import is_tep8h
+
+    # TEP8H: the PLE n-gram sums stay inside one attention replica (attn_tp), as the embedding's.
+    return (is_dp_attention_enabled() and envs.SGLANG_USE_ATTN_TP_NGRAM.get()) or is_tep8h()
 
 
 class Qwen4ExpPLEGroupedNorm(nn.Module):
@@ -1924,6 +1927,27 @@ if _L47_PACK:
 
     _packed_moe.install()
 _HC_PDL_CHAIN = os.environ.get("SGLANG_Q38_HC_PDL_CHAIN", "0") == "1"
+_TEP8H_REPCHECK = envs.SGLANG_Q38_TEP8H_REPCHECK.get()
+_TEP8H_RC = {"n": 0, "bad": 0}
+
+
+def _tep8h_repcheck(layer_id: int, hidden_states: torch.Tensor) -> None:
+    """TEP8H probe (eager only; syncs): the attention replicas must hand the MoE bit-identical rows, or one EP8 sum
+    mixes two routings. Fingerprint (sum, position-weighted sum of the bf16 bits) all-gathered over attn_cp."""
+    if torch.cuda.is_current_stream_capturing() or get_parallel().attn_cp_size == 1:
+        return
+    v = hidden_states.contiguous().view(torch.int16).to(torch.int64).reshape(-1)
+    pos = torch.arange(1, v.numel() + 1, device=v.device, dtype=torch.int64)
+    fp = torch.stack([v.sum(), (v * pos).sum()]).view(1, 2)
+    allfp = get_parallel().attn_cp_group.all_gather(fp, dim=0)
+    _TEP8H_RC["n"] += 1
+    if not bool((allfp == allfp[:1]).all()):
+        _TEP8H_RC["bad"] += 1
+        logger.warning("TEP8H_REPCHECK DIVERGE layer=%d rows=%d fp=%s", layer_id, hidden_states.shape[0],
+                       allfp.tolist())
+    if _TEP8H_RC["n"] % 1024 == 1:
+        logger.info("TEP8H_REPCHECK %s checks=%d diverged=%d", "ok" if _TEP8H_RC["bad"] == 0 else "DIVERGE",
+                    _TEP8H_RC["n"], _TEP8H_RC["bad"])
 _MID_ROWS_GEMM = os.environ.get("SGLANG_Q38_MID_ROWS_GEMM", "0") == "1"  # L48: mid_rows in_proj / out_proj + early release of the up kernel
 if _MID_ROWS_GEMM:
     from sglang.kernels.ops.gemm.mid_rows import INPROJ_MAX_ROWS as _L48_INPROJ_MAX_ROWS
@@ -2466,6 +2490,8 @@ class Qwen4ExpLayerExtensionMixin:
                 and (forward_batch.forward_mode.is_decode() or forward_batch.forward_mode.is_target_verify())):
             _packed_moe.arm(self.mlp)  # the prepare's DP gather becomes the packed gather
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+        if _TEP8H_REPCHECK:
+            _tep8h_repcheck(self.layer_id, hidden_states)
         l47 = _packed_moe.take() if _L47_PACK else None
         if (
             self._decode_moe_comm is not None
