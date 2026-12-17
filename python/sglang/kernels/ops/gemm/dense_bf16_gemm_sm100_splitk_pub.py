@@ -814,9 +814,10 @@ def _mu(tactic: SplitKTactic, k: int) -> bool:
     return os.environ.get("SGLANG_GDN3_MMA_U", "0") == "1" and k // 128 // tactic.split_k == tactic.ab_stages
 
 
-def _stamp(a, b) -> bool:
-    """GDN3 rung 0: stamp the GDN out_proj (K 1536 -> N 2560) launches when SGLANG_GDN3_STAMP=1."""
-    return _gs.ON and tuple(b.shape) == (1536, 2560) and a.shape[0] <= 8
+def _stamp(a, b, tactic: SplitKTactic) -> bool:
+    """GDN3 rung 0: stamp the GDN out_proj (K 1536 -> N 2560) launches when SGLANG_GDN3_STAMP=1 (ring: 80 CTAs)."""
+    return (_gs.ON and tuple(b.shape) == (1536, 2560) and a.shape[0] <= 8
+            and 2560 // tactic.mma_m * tactic.split_k <= _gs.CTAS[0])
 
 
 def compile_pub(a, b, out, pdl: bool, tactic: SplitKTactic, fuse: bool = False, rank: int = 0):
@@ -824,7 +825,7 @@ def compile_pub(a, b, out, pdl: bool, tactic: SplitKTactic, fuse: bool = False, 
     tensors = _base._to_cute_swap(a, b, out, None)
     return _get_compiled_pub(
         a.get_device(), a.dtype, tactic, pdl, tensors[4], _base.splitk_early_trigger(), bool(fuse), int(rank),
-        _stamp(a, b), _out_b(tactic, a.shape[1]), _mu(tactic, a.shape[1]),
+        _stamp(a, b, tactic), _out_b(tactic, a.shape[1]), _mu(tactic, a.shape[1]),
     )
 
 
@@ -845,7 +846,7 @@ def run_splitk_dense_pub(a, b, out, pdl: bool, tactic: SplitKTactic, peers, own=
         tensors = _base._to_cute_swap(a, b, out, None)
         compiled = _get_compiled_pub(
             a.get_device(), a.dtype, tactic, pdl, tensors[4], _base.splitk_early_trigger(), own is not None,
-            int(rank) if own is not None else 0, _stamp(a, b), _out_b(tactic, a.shape[1]), _mu(tactic, a.shape[1]),
+            int(rank) if own is not None else 0, _stamp(a, b, tactic), _out_b(tactic, a.shape[1]), _mu(tactic, a.shape[1]),
         )
         pts = [_base._from_dlpack_dynamic(_swap_c(p), tensors[4][2]) for p in (views if own is not None else
                                                                                  views + views)]
