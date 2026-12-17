@@ -686,13 +686,30 @@ def served_tactic(m: int, n: int, k: int):
         tactic = uq._kaud1_tactic(ov, (m, n, k), tactic)
     if (tactic.mma_m, tactic.mma_n, tactic.split_k) != (SEG, MAX_ROWS, 2):
         return None
-    if uq._MID_ROWS_GEMM or uq._GEMMTAC is not None or uq._bf16_gemm_pins_on:
+    # _bf16_gemm_dispatch_impl's earlier routes take a key only when they list it (served C1 has GEMMTAC m 16/20 and TP1
+    # pins on, neither listing the TP4 qkv at rows <= 8), so refuse per key, not whenever a route is on
+    if uq._MID_ROWS_GEMM and uq.mid_plan(m, n, k) is not None:
         return None
+    if uq._GEMMTAC is not None and (m, n, k) in uq._GEMMTAC._load():
+        return None
+    if uq._bf16_gemm_pins_on:
+        from sglang.srt.layers import bf16_gemm_pins
+
+        if (m, n, k) in bf16_gemm_pins._load().get("entries", {}):
+            return None
     return tactic
 
 
 _ENGAGED = []
 _CHECKED: dict = {}  # rows -> the first eager call's qkv matched the stock qkv_proj bitwise
+_STOCK: set = set()  # (rows, why) already logged: the key is on but this call keeps the stock route
+
+
+def _stock(rows: int, why: str):
+    if (rows, why) not in _STOCK:
+        _STOCK.add((rows, why))
+        logger.info("SGLANG_QKN1_EPI stock rows=%d why=%s", rows, why)
+    return None
 
 
 def prepare_qkn(attn, positions, hidden_states, kv_fold):
@@ -709,13 +726,15 @@ def prepare_qkn(attn, positions, hidden_states, kv_fold):
             and getattr(attn.qkv_proj, "bias", None) is None and w.shape[0] == (2 * qh + 2 * kh) * HEAD_DIM
             and rot.cos_sin_cache.dtype == torch.float32 and loc.dtype == torch.int64
             and attn.q_norm.variance_epsilon == attn.k_norm.variance_epsilon):
-        return None
+        return _stock(rows, "shape") if rows <= MAX_ROWS else None  # prefill rows: no line per size
     tactic = served_tactic(rows, w.shape[0], w.shape[1])
-    if tactic is None or _CHECKED.get(rows) is False:
+    if tactic is None:
+        return _stock(rows, "route")
+    if _CHECKED.get(rows) is False:
         return None
     capturing = torch.cuda.is_current_stream_capturing()
     if rows not in _CHECKED and capturing:
-        return None
+        return _stock(rows, "unchecked-under-capture")
     qkv = x.new_empty(rows, w.shape[0])
     q = x.new_empty(rows, qh * HEAD_DIM)
     gate = x.new_empty(rows, qh * HEAD_DIM)
