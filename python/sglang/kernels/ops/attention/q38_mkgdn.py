@@ -71,7 +71,7 @@ def _check(result, what):
     return result[1] if len(result) == 2 else result[1:]
 
 @cache
-def _kernel(device, hk, hv, dt_bf16, fused_norm, norm_f32, vrows, variant=0, early_hist=0, store_o=1):
+def _kernel(device, hk, hv, dt_bf16, fused_norm, norm_f32, vrows, variant=0, early_hist=0, store_o=1, gdly=(0, 0)):
     from cuda.bindings import driver as cu, nvrtc
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("prewarm MK_GDN before graph capture")
@@ -80,7 +80,12 @@ def _kernel(device, hk, hv, dt_bf16, fused_norm, norm_f32, vrows, variant=0, ear
                 VROWS=vrows, STORE_O=store_o, TRIGGER=2, PROF=0, NW=4, MINB=1, EARLY_HIST=early_hist)
     # CPATH1 probe (default off): profiler-off stamps into cpath_stamp's ring (measurement only)
     from sglang.srt.model_executor.runner_backend import cpath_stamp
-    defs.update(cpath_stamp.cuda_defs("q38_mkgdn_core.cu", "hk=%d hv=%d vrows=%d fused=%d" % (hk, hv, vrows, int(fused_norm))))
+    defs.update(cpath_stamp.cuda_defs("q38_mkgdn_core.cu", "hk=%d hv=%d vrows=%d fused=%d gdly=%d,%d" % (
+        hk, hv, vrows, int(fused_norm), gdly[0], gdly[1])))
+    if gdly != (0, 0):
+        defs["CPATH1_GDLY_PRE"], defs["CPATH1_GDLY_POST"] = gdly
+        import logging
+        logging.getLogger(__name__).info("SGLANG_CPATH1_GDLY ENGAGED pre=%d post=%d hk=%d hv=%d", gdly[0], gdly[1], hk, hv)
     if variant:
         defs["FLAT_STORES"] = 1
         import logging
@@ -162,9 +167,10 @@ def core(qkv, a, b, A_log, dt_bias, checkpoint, ring_d, ring_k, ring_g,
     rubin = _rubin_tep()
     early_hist = int(rubin)
     store_o = int(not (fused and rubin))
+    gdly = (int(os.environ.get("SGLANG_CPATH1_GDLY_PRE", "0")), int(os.environ.get("SGLANG_CPATH1_GDLY_POST", "0")))
     _, fn = _kernel(qkv.device.index, hk, hv, dt_bias.dtype==torch.bfloat16,
                     fused, norm_weight is not None and norm_weight.dtype==torch.float32, vrows,
-                    int(_BS1_VARIANT and rows == 4 and hk == 4 and hv == 12 and fused), early_hist, store_o)
+                    int(_BS1_VARIANT and rows == 4 and hk == 4 and hv == 12 and fused), early_hist, store_o, gdly)
     cfg = cu.CUlaunchConfig()
     cfg.gridDimX, cfg.gridDimY, cfg.gridDimZ = rows//4*hv*(128//vrows), 1, 1
     cfg.blockDimX, cfg.blockDimY, cfg.blockDimZ = 128, 1, 1

@@ -177,6 +177,19 @@ struct Cp1Exit {
 #define CP1D(a, b, dep) do { } while (0)
 #define CP1_ENTRY() do { } while (0)
 #endif
+// CPATH1 GDLY probe (default 0 = no code): spin N SM clocks before the PDL wait (longer prologue) / after the first
+// activation data is used (later output); per-arm compile key from q38_mkgdn.core()
+#ifndef CPATH1_GDLY_PRE
+#define CPATH1_GDLY_PRE 0
+#endif
+#ifndef CPATH1_GDLY_POST
+#define CPATH1_GDLY_POST 0
+#endif
+__device__ __forceinline__ void cp1_spin(long long n) {
+  const long long t0 = clock64();
+  while (clock64() - t0 < n) {
+  }
+}
 __device__ __forceinline__ void pdl_wait() { CP1(2, 3); asm volatile("griddepcontrol.wait;" ::: "memory"); CP1(4, 5); }
 __device__ __forceinline__ void pdl_launch() { CP1(6, 7); asm volatile("griddepcontrol.launch_dependents;" ::: "memory"); }
 
@@ -381,6 +394,9 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
 
   STAMP(1, bflo(H[1][1][3].w) + bflo(H[0][0][0].x) + rscale);
   CP1D(12, 13, bflo(H[1][1][3].w) + bflo(H[0][0][0].x) + rscale);
+#if CPATH1_GDLY_PRE
+  cp1_spin(CPATH1_GDLY_PRE);
+#endif
   // ---------------- the wait: the step's activations from here on ----------------
   pdl_wait();
   STAMP(2, 0.f);
@@ -447,6 +463,9 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
   const float km0 = __shfl_sync(FULL, kmul, 4 * t0), km1 = __shfl_sync(FULL, kmul, 4 * t1);
   STAMP(3, km0 + bflo(QN[3].w));
   CP1D(14, 15, km0 + bflo(QN[3].w));
+#if CPATH1_GDLY_POST
+  { asm volatile("" ::"f"(km0 + bflo(QN[3].w))); cp1_spin(CPATH1_GDLY_POST); }
+#endif
   // gates of token = lane, cumulative log-decay by an 8-lane scan
   float gl = 0.f, beta = 0.f;
   if (lane < TT) {
