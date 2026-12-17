@@ -375,7 +375,7 @@ class FceFrontRunner:
     bf16 rows at the front's e2p, sh [M, 2560] bf16 (this rank's shared partial, pre-gate)."""
 
     def __init__(self, dev, M, maxt, ts=False, nts=1, opts=OPTS):
-        assert all(o in OPTS + XOPTS for o in opts), opts
+        assert all(o in OPTS + XOPTS + ("spread", "ps", "w2late") for o in opts), opts  # + FceTep job-map / poll opts
         props = torch.cuda.get_device_properties(dev)
         self.k = FceFront(props.multi_processor_count, M, maxt, ts=ts, opts=opts)
         self.M = M
