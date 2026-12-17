@@ -48,10 +48,16 @@ def run(x, packed_weight, conv_weight, conv_bias, conv_state, state_indices,
     """
     rows, width = x.shape
     channels = conv_weight.shape[0]
+    # DRAFTK2 (SGLANG_DK2_GDN, read per call): MTP k4-k6 verify, one request of T = 5..7 rows (TP4, B1).
+    tpr = window.shape[1] if window.dim() == 4 else 4
+    dk2 = (tpr in (5, 6, 7) and rows == tpr and channels == 2560
+           and os.environ.get("SGLANG_DK2_GDN", "0") == "1")
     # G4 (SGLANG_Q38_MK_GDN_ROWS32): TP4 M20-M32, 5..8 requests in one 32-token tile.
     g4 = (rows in (20, 24, 28, 32) and channels == 2560
           and os.environ.get("SGLANG_Q38_MK_GDN_ROWS32", "0") == "1")
-    if ((rows not in (4, 8, 12) and not (
+    if dk2 and width == 2560:
+        pass
+    elif ((rows not in (4, 8, 12) and not (
             rows == 16 and channels == 2560
             and os.environ.get("SGLANG_Q38C_MK_GDN_WIDE", "0") == "1") and not g4)
             or width != 2560 or channels not in (2560, 10240)):
@@ -64,7 +70,7 @@ def run(x, packed_weight, conv_weight, conv_bias, conv_state, state_indices,
         raise ValueError('native BF16 projection is required')
     if conv_weight.shape != (channels, 4) or conv_state.shape[1] != channels:
         raise ValueError('native width-four convolution required')
-    if conv_state.shape[2] < 3 or window.shape[1:4] != (4, channels, 3):
+    if conv_state.shape[2] < 3 or window.shape[1:4] != (tpr if dk2 else 4, channels, 3):
         raise ValueError('native three-history/four-step window required')
     packed = torch.empty((rows, packed_width), device=x.device, dtype=x.dtype)
     conv_out = torch.empty((rows, channels), device=x.device, dtype=x.dtype)
@@ -76,19 +82,19 @@ def run(x, packed_weight, conv_weight, conv_bias, conv_state, state_indices,
     tensors = (a, b, c, c, conv_weight, bias, conv_state,
                state_indices, window, intermediate_indices, conv_out)
     stages = (int(os.environ.get("Q38_GDNPROJ_FRONT_STAGES", "6"))
-              if rows == 4 and channels == 2560 else 6)
+              if (rows == 4 or dk2) and channels == 2560 else 6)
     split_k = _split_k(rows, channels, width)
     if split_k > 1:
         # Split 4 at 4 stages keeps two CTAs per SM (260 CTAs in one wave).
         stages = int(os.environ.get("SGLANG_Q38_GDN_FRONT_SPLITK_STAGES",
                                     "6" if split_k == 2 else "4"))
-    cta_n = 8 if rows == 4 else 32 if g4 else 16
+    cta_n = 8 if (rows == 4 or dk2) else 32 if g4 else 16
     if g4:
         # A 64x32 stage is 24 KB: 8 stages leave room for sE (4 KB) and a split-4 mailbox (24 KB) in 227 KB.
         stages = min(stages, 8)
     # GDN1 CP (read per call, in the compile key; same bits): conv inputs loaded before the PDL wait.
     conv_pre = os.environ.get("SGLANG_Q38_GDN_FRONT_CONV_PRE", "0") == "1"
-    key = (stages, split_k, conv_pre, x.device.index, conv_bias is not None, int(pad_slot),
+    key = (stages, split_k, conv_pre, tpr if dk2 else 4, x.device.index, conv_bias is not None, int(pad_slot),
            tuple((tuple(t.shape), tuple(t.stride()), t.dtype) for t in tensors))
     args = tuple(_view(t, 16 if i in (0, 1, 2, 3) else 2)
                  for i, t in enumerate(tensors))
@@ -106,6 +112,7 @@ def run(x, packed_weight, conv_weight, conv_bias, conv_state, state_indices,
         op.conv_has_bias = conv_bias is not None
         op.pad_slot = int(pad_slot)
         op.conv_preload = conv_pre
+        op.tokens_per_req = tpr if dk2 else 4
         compiled = cute_ext.compile(op, *args, stream)
         _CACHE[key] = compiled
         if split_k > 1:

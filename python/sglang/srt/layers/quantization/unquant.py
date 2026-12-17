@@ -277,9 +277,24 @@ _BF16_WARP_SPLITK_TUNED_TACTICS = {
 }
 
 
+# DRAFTK2 (SGLANG_DK2_GEMM, read per call): MTP k4-k6 verify rows 5-7 of the Qwen4-Exp TP4 decode shapes take the
+# M=4 tactic (token tile 8 covers them) instead of cuBLAS split-K + reduce. Not bitwise to cuBLAS (Q2).
+_DK2_GEMM_TACTICS = {
+    (m, n, k): t
+    for (m4, n, k), t in _BF16_SPLITK_TUNED_TACTICS.items()
+    if m4 == 4 and k in (1536, 2560)
+    for m in (5, 6, 7)
+}
+
+
+def _dk2_gemm_on() -> bool:
+    return os.environ.get("SGLANG_DK2_GEMM", "0") == "1"
+
+
 def use_bf16_splitk_gemm(m: int, n: int, k: int) -> bool:
     key = (m, n, k)
-    return key in _BF16_SPLITK_TUNED_TACTICS or key in _BF16_WARP_SPLITK_TUNED_TACTICS
+    return (key in _BF16_SPLITK_TUNED_TACTICS or key in _BF16_WARP_SPLITK_TUNED_TACTICS
+            or (key in _DK2_GEMM_TACTICS and _dk2_gemm_on()))
 
 
 def precompile_splitk_tactics() -> bool:
@@ -301,7 +316,8 @@ def precompile_splitk_tactics() -> bool:
             stock_gemm=lambda x, w: _bf16_gemm_dispatch_unpinned(x, w, None)
         )
     device = torch.cuda.current_device()
-    for m, n, k in {**_BF16_SPLITK_TUNED_TACTICS, **_BF16_WARP_SPLITK_TUNED_TACTICS}:
+    for m, n, k in {**_BF16_SPLITK_TUNED_TACTICS, **_BF16_WARP_SPLITK_TUNED_TACTICS,
+                    **(_DK2_GEMM_TACTICS if _dk2_gemm_on() else {})}:
         x = torch.zeros(m, k, dtype=torch.bfloat16, device=device)
         weight = torch.zeros(n, k, dtype=torch.bfloat16, device=device)
         out = torch.empty(m, n, dtype=torch.bfloat16, device=device)
@@ -444,7 +460,7 @@ def _bf16_splitk_gemm_out(
         tactic = _direct_default_tactic(m, n, k)
         _run_direct_dense(x_2d, weight.T, out, True, tactic)
     else:
-        tactic = _splitk_tactic(*_BF16_SPLITK_TUNED_TACTICS[(m, n, k)])
+        tactic = _splitk_tactic(*(_BF16_SPLITK_TUNED_TACTICS.get((m, n, k)) or _DK2_GEMM_TACTICS[(m, n, k)]))
         views = _tep_pub_peers(x_2d, weight, bias, out, tactic, (m, n, k))
         if views is not None:
             from sglang.kernels.ops.gemm.dense_bf16_gemm_sm100_splitk_pub import run_splitk_dense_pub

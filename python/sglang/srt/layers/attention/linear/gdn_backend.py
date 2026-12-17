@@ -150,6 +150,16 @@ def _log_split_conv_once(path: str, num_tokens: int) -> None:
 _mk_gdn_logged: set[str] = set()
 
 
+def _dk2_gdn_rows(draft_token_num, batch) -> bool:
+    """DRAFTK2 (SGLANG_DK2_GDN, read per call): MTP k4-k6 target verify of one request takes the MK GDN front + core
+    at 5-7 rows a request (the kernels hold up to 8 tokens a request)."""
+    return (int(draft_token_num) in (5, 6, 7) and batch == 1
+            and os.environ.get("SGLANG_DK2_GDN", "0") == "1")
+
+
+_DK2_GDN_LOGGED = set()
+
+
 def _log_mk_gdn_once(rows: int, fused_norm: bool) -> None:
     variant = "conv+norm" if fused_norm else "conv"
     if variant in _mk_gdn_logged:
@@ -2234,6 +2244,12 @@ class GDNAttnBackend(MambaAttnBackendBase):
 
     def q38_inproj_conv_supported(self, forward_batch):
         meta = self.forward_metadata
+        if _dk2_gdn_rows(forward_batch.spec_info.draft_token_num, meta.query_start_loc.shape[0] - 1):
+            # DRAFTK2: MTP k4-k6 verify (5-7 rows), one request, MK front + core
+            return (not pp_spec_stable_rows_enabled() and self.mis_metadata is None
+                    and meta.retrieve_next_token is None
+                    and meta.retrieve_next_sibling is None
+                    and meta.retrieve_parent_token is None)
         return (not pp_spec_stable_rows_enabled() and self.mis_metadata is None
                 and forward_batch.spec_info.draft_token_num == 4
                 and (meta.query_start_loc.shape[0] == 2 or (
@@ -2258,7 +2274,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
         from sglang.kernels.ops.mamba.causal_conv1d_triton import PAD_SLOT_ID
         meta = self.forward_metadata
         params = self.state_layer_cache(layer.layer_id)
-        rows, batch = x.shape[0], x.shape[0] // 4
+        rows, batch = x.shape[0], x.shape[0] // int(forward_batch.spec_info.draft_token_num)
         if norm_weight is not None:
             pool = self.state_pool
             if (params.temporal.dtype != torch.bfloat16
@@ -3355,10 +3371,11 @@ class GDNAttnBackend(MambaAttnBackendBase):
         d_cache = layer_cache.replayssm_d  # [slots, HV, L, V]
         max_cache_len = d_cache.shape[-2]  # ring length L
         out = q.new_empty(seq_len, HV, V)
+        dk2 = _dk2_gdn_rows(draft_token_num, seq_len // max(int(draft_token_num), 1)) and seq_len == draft_token_num
         if (
             os.environ.get("SGLANG_Q38C_MK_GDN", "0") == "1"
-            and draft_token_num == 4
-            and (seq_len in (4, 8, 12) or (
+            and (dk2 or draft_token_num == 4)
+            and (dk2 or seq_len in (4, 8, 12) or (
                 seq_len == 16 and (H, HV) == (4, 12)
                 and os.environ.get("SGLANG_Q38C_MK_GDN_WIDE", "0") == "1") or (
                 seq_len == 32 and (H, HV) == (4, 12)
@@ -3386,7 +3403,12 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 mamba_pool.replayssm_spec_write_pos, mamba_pool.replayssm_cache_base,
                 mamba_pool.replayssm_is_flush, out,
                 z=norm_z, norm_weight=norm_weight, normalized=normalized, eps=norm_eps,
+                **({"tokens_per_req": int(draft_token_num)} if dk2 else {}),
             )
+            if dk2 and seq_len not in _DK2_GDN_LOGGED:
+                _DK2_GDN_LOGGED.add(seq_len)
+                logger.info("DK2_GDN_ENGAGED core rows=%d fused_norm=%d capturing=%d", seq_len,
+                            int(normalized is not None), int(torch.cuda.is_current_stream_capturing()))
             if seq_len == 32 and return_normalized and normalized is not None:
                 return result.reshape(value.shape), True
             return result.reshape(value.shape)

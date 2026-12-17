@@ -24,9 +24,14 @@ _EARLY = int(os.environ.get("SGLANG_Q38_FRONT_EARLY", "0") or 0)
 _PENDING: dict = {}
 
 
+# DRAFTK2 (SGLANG_DK2_MOE, read per call): MTP k4-k6 verify rows 5-7 (one request); the kernel takes any
+# num_rows <= 32, the multiples of 4 above are only the MTP-3 verify shapes. Same math per row (bitwise path).
+_DK2_ROWS = (5, 6, 7)
+
+
 def wants(hidden_states, gate_weight, experts) -> bool:
     rows = hidden_states.shape[0]
-    if rows not in ROWS:
+    if rows not in ROWS and not (rows in _DK2_ROWS and os.environ.get("SGLANG_DK2_MOE", "0") == "1"):
         return False
     from sglang.srt.layers.moe.moe_runner import q38_fused_routing as qfr
 
