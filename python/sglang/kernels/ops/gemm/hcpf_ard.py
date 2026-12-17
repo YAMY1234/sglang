@@ -425,12 +425,95 @@ STAMP_PTS = 16
 STAMP_CTAS = 1280
 STAMP_UP_OFF = STAMP_CTAS * STAMP_PTS * 16
 
+#: HCK4 in-server ring (SGLANG_HCK4_STAMP, set by q38_hcpf before the first ARD compile; v2 only): ring[seq % HK_N]
+#: [cta][pt] of (globaltimer, clock64) u64 pairs, cta = bx + 5 * by (80 CTAs); seq = int32 at HK_CTR read by every thread
+#: at CTA start, bumped by CTA (0, 0) after its stores. Points: 0 wait return, 1 last warp's poll return (max clock64
+#: over the CTA's warps), 2 B-ready, 3 MMA committed, 4 leaves landed, 5 rstd, 6 MMA done seen, 7 TMEM loaded,
+#: 8 staged, 9 sent (peer) / received (owner), 10 owner sum, 11 stores (owner) or = 9, 12 gate warp end, 13/14 epilogue
+#: thread 127 / 64 end, 15 CTA start.
+HK_RING = 0
+HK_CTR = 0
+HK_N = 4096
+HK_PTS = 16
+HK_CTAS = 80
+
 
 @dsl_user_op
 def _stamp_at(addr: Int64, *, loc=None, ip=None) -> None:
     _fasm(None, [addr.ir_value(loc=loc, ip=ip)],
           "{\n.reg .u64 hk2t;\n.reg .u64 hk2c;\nmov.u64 hk2t, %globaltimer;\nmov.u64 hk2c, %clock64;\n"
           "st.global.v2.u64 [$0], {hk2t, hk2c};\n}\n", "l", loc, ip)
+
+
+@dsl_user_op
+def _hk_ld_b32(addr: Int64, *, loc=None, ip=None) -> Int32:
+    return Int32(_fasm(T.i32(), [addr.ir_value(loc=loc, ip=ip)], "ld.relaxed.gpu.global.b32 $0, [$1];", "=r,l", loc, ip))
+
+
+@dsl_user_op
+def _hk_red_add(addr: Int64, v: Int32, *, loc=None, ip=None) -> None:
+    _fasm(None, [addr.ir_value(loc=loc, ip=ip), v.ir_value(loc=loc, ip=ip)], "red.relaxed.gpu.global.add.u32 [$0], $1;",
+          "l,r", loc, ip)
+
+
+@dsl_user_op
+def _hk_now(*, loc=None, ip=None):
+    """(globaltimer, clock64) now, as values."""
+    res = _fasm(llvm.StructType.get_literal([T.i64(), T.i64()]), [],
+                "mov.u64 $0, %globaltimer;\nmov.u64 $1, %clock64;", "=l,=l", loc, ip)
+    return (Int64(llvm.extractvalue(T.i64(), res, [0], loc=loc, ip=ip)),
+            Int64(llvm.extractvalue(T.i64(), res, [1], loc=loc, ip=ip)))
+
+
+@dsl_user_op
+def _hk_put(addr: Int64, t: Int64, c: Int64, *, loc=None, ip=None) -> None:
+    _fasm(None, [addr.ir_value(loc=loc, ip=ip), t.ir_value(loc=loc, ip=ip), c.ir_value(loc=loc, ip=ip)],
+          "st.global.v2.u64 [$0], {$1, $2};", "l,l,l", loc, ip)
+
+
+@dsl_user_op
+def _hk_warp_stamp(saddr: Int32, *, loc=None, ip=None) -> None:
+    """After the warp's poll: warp-sync, then lane 0 puts (globaltimer, clock64) at smem saddr."""
+    _fasm(None, [saddr.ir_value(loc=loc, ip=ip)],
+          "{\n.reg .pred p;\n.reg .u32 l;\n.reg .u64 t, c;\nbar.warp.sync -1;\nmov.u32 l, %laneid;\n"
+          "mov.u64 t, %globaltimer;\nmov.u64 c, %clock64;\nsetp.eq.u32 p, l, 0;\n@p st.shared.v2.u64 [$0], {t, c};\n}\n",
+          "r", loc, ip)
+
+
+_HK_ADDR = ("{\n.reg .u32 hx, hy, hs;\n.reg .u64 ha;\nmov.u32 hx, %ctaid.x;\nmov.u32 hy, %ctaid.y;\n"
+            "mad.lo.u32 hx, hy, @CY@, hx;\nand.b32 hs, $1, @NM@;\nmad.lo.u32 hs, hs, @NC@, hx;\n"
+            "mul.wide.u32 ha, hs, @RB@;\nadd.u64 ha, ha, $0;\n")
+
+
+def _hk_addr_text(cy):
+    return (_HK_ADDR.replace("@CY@", str(cy)).replace("@NM@", str(HK_N - 1)).replace("@NC@", str(HK_CTAS))
+            .replace("@RB@", str(HK_PTS * 16)))
+
+
+@dsl_user_op
+def _hk_st(base_p: Int64, seq: Int32, cy: int, *, loc=None, ip=None) -> None:
+    """Ring stamp now: address = base_p + ((seq % HK_N) * HK_CTAS + ctaid.x + cy * ctaid.y) * HK_PTS * 16."""
+    _fasm(None, [base_p.ir_value(loc=loc, ip=ip), seq.ir_value(loc=loc, ip=ip)],
+          _hk_addr_text(cy) + ".reg .u64 ht, hc;\nmov.u64 ht, %globaltimer;\nmov.u64 hc, %clock64;\n"
+          "st.global.v2.u64 [ha], {ht, hc};\n}\n", "l,r", loc, ip)
+
+
+@dsl_user_op
+def _hk_st_tc(base_p: Int64, seq: Int32, cy: int, t: Int64, c: Int64, *, loc=None, ip=None) -> None:
+    """Ring stamp of a (globaltimer, clock64) pair taken earlier."""
+    _fasm(None, [base_p.ir_value(loc=loc, ip=ip), seq.ir_value(loc=loc, ip=ip), t.ir_value(loc=loc, ip=ip),
+                 c.ir_value(loc=loc, ip=ip)],
+          _hk_addr_text(cy) + "st.global.v2.u64 [ha], {$2, $3};\n}\n", "l,r,l,l", loc, ip)
+
+
+@dsl_user_op
+def _hk_maxw(saddr: Int32, nw: int, base_p: Int64, seq: Int32, cy: int, *, loc=None, ip=None) -> None:
+    """Ring stamp of the (t, c) warp slot with the largest clock64 among nw smem slots at saddr."""
+    body = "".join(f"ld.shared.v2.u64 {{wt, wc}}, [$2+{16 * w}];\nsetp.gt.s64 wp, wc, mc;\n@wp mov.u64 mc, wc;\n"
+                   f"@wp mov.u64 mt, wt;\n" for w in range(nw))
+    _fasm(None, [base_p.ir_value(loc=loc, ip=ip), seq.ir_value(loc=loc, ip=ip), saddr.ir_value(loc=loc, ip=ip)],
+          _hk_addr_text(cy) + ".reg .pred wp;\n.reg .u64 wt, wc, mt, mc;\nmov.u64 mt, 0;\nmov.u64 mc, 0;\n" + body
+          + "st.global.v2.u64 [ha], {mt, mc};\n}\n", "l,r,r", loc, ip)
 
 
 #: HCK2 SGF: d below this takes the branch-free reciprocal (normal result, no rcp.rn slow path).
@@ -2617,6 +2700,9 @@ class SplitKArdKernel(SplitKDenseGemmKernel):
                     _st_f32(mPart.iterator.toint() + (Int64(row_s) * Int64(self.fold_slots * _FOLD_HC)
                                                       + Int64((split_rank // pair) * _FOLD_HC + lane % _FOLD_HC))
                             * Int64(4), r_s * d[0])
+        if cutlass.const_expr(getattr(self, "hk", 0) != 0):
+            if lane == 0:
+                self._st(12)
 
 
 # ------------------------------------------------------------------------------------------ HCK3 ARD v2 ---
@@ -2656,6 +2742,17 @@ class SplitKArd2Kernel(SplitKArdKernel):
         if self.num_ab_stage < _ARD_KT:
             raise ValueError("ARD v2: warp 0 issues every A stage before it produces (ab_stages >= 5)")
         self.threads_per_cta = 32 * warps
+        self.hk = HK_RING  # HCK4 ring stamps (0: off)
+        self.hk_ctr = HK_CTR
+        if self.hk:
+            self.stamp = 1
+
+    def _st(self, p):
+        """HCK4 ring stamp of point p (one thread calls it); the HCK2 rig form when the ring is off."""
+        if self.hk:
+            _hk_st(Int64(self.hk + p * 16), self._hk_seq, 5)
+        else:
+            super()._st(p)
 
     @cute.experimental.kernel
     def kernel(self, mA: cute.Tensor, mB: cute.Tensor, mC: cute.Tensor, mRstd: cute.Tensor, mInj: cute.Tensor,
@@ -2713,6 +2810,12 @@ class SplitKArd2Kernel(SplitKArdKernel):
         ssw = cute_ext.allocate(cutlass.Float32, cute.AddressSpace.smem, cute.make_layout(self.fold_rows * 16),
                                 alignment=16)
         bar_ss = _mbar(1)
+        if cutlass.const_expr(self.hk != 0):
+            # HCK4: this call's ring slot (used only at the stamps) and the CTA start time
+            self._hk_seq = _hk_ld_b32(Int64(self.hk_ctr))
+            self._hk_t0 = _hk_now()
+            hkw = cute_ext.allocate(cutlass.Int64, cute.AddressSpace.smem, cute.make_layout(64), alignment=16)
+            self._hkw = hkw.iterator.toint()
 
         if warp_idx == 0:
             with cute.arch.elect_one():
@@ -2777,6 +2880,11 @@ class SplitKArd2Kernel(SplitKArdKernel):
                 fold_tile,
                 fold_rstd,
             )
+            if cutlass.const_expr(self.hk != 0):
+                if bidx == 0:
+                    if split_rank == 0:
+                        if epi_tid == 0:
+                            _hk_red_add(Int64(self.hk_ctr), Int32(1))
 
     @cute.experimental.jit
     def ard2_tma_a(self, bar_full, bar_empty, g_tile: cute.Tensor, s_tile: cute.Tensor, cta_v_map: cute.Layout,
@@ -2822,6 +2930,8 @@ class SplitKArd2Kernel(SplitKArdKernel):
                 tcgen05.commit(bar_empty + k_tile, None, self.cta_group)
         with cute.arch.elect_one():
             tcgen05.commit(bar_mma_epilog, None, self.cta_group)
+            if cutlass.const_expr(self.hk != 0):
+                self._st(3)
         cute.arch.mbarrier_wait(bar_tmem_alloc, 0)
         cute.arch.mbarrier_arrive(bar_tmem_alloc)
         cute.arch.mbarrier_wait(bar_tmem_alloc, 1)
@@ -2873,6 +2983,8 @@ class SplitKArd2Kernel(SplitKArdKernel):
             cols.append(col)
             w1s.append(_ard_w1(w0, branch, col))
         cute.arch.griddepcontrol_wait()
+        if cutlass.const_expr(self.hk != 0):
+            hk_wt = _hk_now()
         owns, rvs, gs = [], [], []
         for i in cutlass.range_constexpr(nv):
             owns.append(_ard_own(x0, rws[i], cols[i]))
@@ -2890,6 +3002,8 @@ class SplitKArd2Kernel(SplitKArdKernel):
         for i in cutlass.range_constexpr(nv):
             addrs.append(_ard_addrs(self.peers, s0, rws[i], cols[i], oks[i], ready))
         got = _poll_lanes_v([a for ad in addrs for a in ad])  # all of this thread's vectors in one spin
+        if cutlass.const_expr(self.hk != 0):
+            _hk_warp_stamp(self._hkw + (tid // Int32(32)) * Int32(16))
         for i in cutlass.range_constexpr(nv):
             ys.append(_ard_sum(self.rank, self.peers, owns[i], got[12 * i:12 * i + 12]))
         if bidx == 0:
@@ -2919,6 +3033,11 @@ class SplitKArd2Kernel(SplitKArdKernel):
         if tid == Int32(0):
             for s in cutlass.range_constexpr(_ARD_KT):
                 cute.arch.mbarrier_arrive(bar_full + s)
+            if cutlass.const_expr(self.hk != 0):
+                self._st(2)
+                _hk_maxw(self._hkw, pt // 32, Int64(self.hk + 16), self._hk_seq, 5)
+                _hk_st_tc(Int64(self.hk), self._hk_seq, 5, hk_wt[0], hk_wt[1])
+                _hk_st_tc(Int64(self.hk + 15 * 16), self._hk_seq, 5, self._hk_t0[0], self._hk_t0[1])
 
     @cute.experimental.jit
     def ard2_counter(self, split_rank, mYw, dSlot, dCnt):
@@ -2967,6 +3086,9 @@ class SplitKArd2Kernel(SplitKArdKernel):
         if epi_tid == Int32(0):
             cute.arch.mbarrier_arrive_and_expect_tx(bar_ss, rows * Int32(3 * 80 * 4))  # 3 siblings x 80 leaves
         _mbarrier_wait_acquire_cluster(bar_ss, Int32(0))
+        if cutlass.const_expr(self.hk != 0):
+            if epi_tid == Int32(0):
+                self._st(4)
         if epi_tid < rows * Int32(10):
             tr = epi_tid // Int32(10)
             tp = epi_tid % Int32(10)
@@ -2979,6 +3101,9 @@ class SplitKArd2Kernel(SplitKArdKernel):
             tot = _ard_slot_sum(ss0 + rc * Int32(64), self.fold_npp)
             fold_rstd[epi_tid] = cutlass.select_(
                 row_ok, _rsqrt_f32(_div_rn(tot, Float32(_FOLD_HIDDEN)) + self.fold_eps), Float32(0.0))
+        if cutlass.const_expr(self.hk != 0):
+            if epi_tid == Int32(0):
+                self._st(5)
         if bidx == 0:
             _bar_arrive_g()
 
@@ -3035,7 +3160,8 @@ def run_splitk_dense_silu_ard(x, slot_buf, res, pprev, normw, b, out, tactic: Sp
     else:
         nw = int(os.environ.get("SGLANG_Q38_ARD_W", "0")) if warps is None else int(warps)
         nw, pr = nw or ard2_warps(rows), rows
-    key = (ver, nw, pr, rs, sgf, int(rank), npin, fr, x.dtype, tactic, float(scale), float(eps), cute_tensors[4])
+    key = (ver, nw, pr, rs, sgf, int(rank), npin, fr, x.dtype, tactic, float(scale), float(eps), cute_tensors[4],
+           HK_RING if ver != 1 else 0)
     compiled = _ARD_COMPILE_CACHE.get(key)
     if compiled is None:
         kw = dict(rank=int(rank), npin=npin, tactic=tactic, use_pdl=True, has_bias=False, epilogue_mode="silu",

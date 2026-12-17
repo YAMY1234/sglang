@@ -418,12 +418,32 @@ STAMP_PTS = 16
 STAMP_CTAS = 1280
 STAMP_UP_OFF = STAMP_CTAS * STAMP_PTS * 16
 
+#: HCK4 in-server ring (SGLANG_HCK4_STAMP, set by q38_hcpf before the first ARD-site up' compile): up' after an ARD
+#: down' stamps ring[seq % HK_N][cta][pt] (globaltimer, clock64); seq = int32 at HK_CTR_UP read at CTA start, bumped
+#: by CTA 0 after its stores. Points 0 (before the A TMAs) is skipped in ring mode (the counter load may be in flight).
+HK_UP = 0
+HK_CTR_UP = 0
+HK_N = 4096
+HK_PTS = 16
+HK_CTAS = 80
+
 
 @dsl_user_op
 def _stamp_at(addr: Int64, *, loc=None, ip=None) -> None:
     _fasm(None, [addr.ir_value(loc=loc, ip=ip)],
           "{\n.reg .u64 hk2t;\n.reg .u64 hk2c;\nmov.u64 hk2t, %globaltimer;\nmov.u64 hk2c, %clock64;\n"
           "st.global.v2.u64 [$0], {hk2t, hk2c};\n}\n", "l", loc, ip)
+
+
+@dsl_user_op
+def _hk_ld_b32(addr: Int64, *, loc=None, ip=None) -> Int32:
+    return Int32(_fasm(T.i32(), [addr.ir_value(loc=loc, ip=ip)], "ld.relaxed.gpu.global.b32 $0, [$1];", "=r,l", loc, ip))
+
+
+@dsl_user_op
+def _hk_red_add(addr: Int64, v: Int32, *, loc=None, ip=None) -> None:
+    _fasm(None, [addr.ir_value(loc=loc, ip=ip), v.ir_value(loc=loc, ip=ip)], "red.relaxed.gpu.global.add.u32 [$0], $1;",
+          "l,r", loc, ip)
 
 
 #: HCK2 SGF: d below this takes the branch-free reciprocal (normal result, no rcp.rn slow path).
@@ -474,11 +494,17 @@ class SplitKDenseGemmKernel:
         rs: int = 0,
         sgf: int = 0,
         stamp: int = 0,
+        hk: int = 0,
+        hk_ctr: int = 0,
     ) -> None:
         self.upf = upf
         self.rs = rs
         self.sgf = sgf
         self.stamp = (stamp + (0 if fold == "down" else STAMP_UP_OFF)) if stamp else 0
+        self.hk = hk
+        self.hk_ctr = hk_ctr
+        if hk:
+            self.stamp = 1
         if rs and (fold != "down" or tactic.mma_m != 64 or tactic.mma_n != 8):
             raise ValueError("HCK2 rs needs fold=down with mma_m 64, mma_n 8")
         self.fold = fold
@@ -617,6 +643,8 @@ class SplitKDenseGemmKernel:
         n_idx = block_idx[1] // self.split_k
         l_idx = block_idx[2]
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+        if cutlass.const_expr(self.hk != 0):
+            self._hk_seq = _hk_ld_b32(Int64(self.hk_ctr))
 
         sA = cute_ext.allocate(
             ab_dtype,
@@ -818,6 +846,10 @@ class SplitKDenseGemmKernel:
                 fold_tile,
                 fold_rstd,
             )
+            if cutlass.const_expr(self.hk != 0):
+                if bidx == 0:
+                    if cute.arch.thread_idx()[0] == 128:
+                        _hk_red_add(Int64(self.hk_ctr), Int32(1))
 
     @cute.experimental.jit
     def fold_gate_warp(
@@ -916,8 +948,15 @@ class SplitKDenseGemmKernel:
                 self._st(12)
 
     def _st(self, p):
-        """HCK2 rig: stamp point p of this CTA (one thread calls it)."""
-        if self.stamp:
+        """HCK2 rig: stamp point p of this CTA (one thread calls it). HCK4 ring mode: this call's ring record."""
+        if self.hk:
+            if p != 0:
+                bx, by, _ = cute.arch.block_idx()
+                cta = bx + by * Int32(80)
+                slot = self._hk_seq & Int32(HK_N - 1)
+                _stamp_at(Int64(self.hk) + ((Int64(slot) * Int64(HK_CTAS) + Int64(cta)) * Int64(HK_PTS) + Int64(p))
+                          * Int64(16))
+        elif self.stamp:
             bx, by, _ = cute.arch.block_idx()
             cta = bx + by * Int32(80)
             _stamp_at(Int64(self.stamp) + (Int64(cta) * Int64(STAMP_PTS) + Int64(p)) * Int64(16))
@@ -1734,6 +1773,7 @@ def _get_compiled_splitk_kernel(
     fold_eps: float = 1e-6,
     fold_slots: int = 16,
     fold_rows: int = 8,
+    hk: bool = False,
 ):
     # LLGF1: launch with the smem the kernel allocates (its own accounting + gate tile + 1 KB) instead of the whole
     # SM, so PDL successors can become resident beside it. Read per call (q38_ab key); same code and bits.
@@ -1744,7 +1784,9 @@ def _get_compiled_splitk_kernel(
     rs = int(os.environ.get("SGLANG_Q38_HC_RS", "0")) if fold == "down" else 0
     sgf = int(os.environ.get("SGLANG_Q38_HC_SGF", "0")) if (fold == "down" or epilogue_mode == "gate") else 0
     stamp = STAMP_BASE if fold in ("down", "up") else 0
+    hk_ring = HK_UP if (hk and fold == "up") else 0
     key = (
+        hk_ring,
         real_smem,
         upf,
         rs,
@@ -1789,6 +1831,8 @@ def _get_compiled_splitk_kernel(
         rs=rs,
         sgf=sgf,
         stamp=stamp,
+        hk=hk_ring,
+        hk_ctr=HK_CTR_UP if hk_ring else 0,
     )
     if real_smem:
         need = _smem_bytes(tactic, tactic.ab_stages)
@@ -2033,7 +2077,8 @@ def run_splitk_dense_silu_fold(a, b, out, pdl: bool, tactic: SplitKTactic, scale
     return out
 
 
-def run_splitk_dense_gate_fold(a, b, x, out, pdl: bool, tactic: SplitKTactic, scale: float, group: int, rstd):
+def run_splitk_dense_gate_fold(a, b, x, out, pdl: bool, tactic: SplitKTactic, scale: float, group: int, rstd,
+                               hk: bool = False):
     """LLHC2 fold up: run_splitk_dense_gate with ``xv = fp32(x[m, g * hs + j]) * rstd[m, g]`` (x = y_w)."""
     m, n, k = _validate_runtime_tensors(a, b, None, x)
     validate_tactic(tactic, m, n, k)
@@ -2050,6 +2095,7 @@ def run_splitk_dense_gate_fold(a, b, x, out, pdl: bool, tactic: SplitKTactic, sc
         epilogue_scale=scale,
         epilogue_group=group,
         fold="up",
+        hk=hk,
     )
     stream = _cuda.CUstream(_torch.cuda.current_stream(a.device).cuda_stream)
     compiled(*cute_tensors[:3], _from_dlpack_dynamic(x, 1), _from_dlpack_dynamic(out, 1),

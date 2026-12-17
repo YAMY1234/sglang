@@ -287,6 +287,20 @@ struct HcpfFold {
   bf16_t* combined;           // [T, 4 * 2560]
   bf16_t* yw;                 // [T, 4 * 2560] bf16(combined * (1 + w))
   float* ss;                  // [T, kNpp, 4] per-warp sums of combined^2
+  unsigned long long* hk_ring;  // HCK4 stamp ring [4096][48 CTAs][8 pts] x (globaltimer, clock64); kStamp only
+  unsigned int* hk_ctr;         // HCK4 call counter (read at CTA start, bumped by CTA (0, 0) at its end)
+};
+
+template <bool kStamp>
+struct HkStamp {
+  unsigned long long* rec = nullptr;
+  __device__ __forceinline__ static void now(unsigned long long& t, unsigned long long& c) {
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    asm volatile("mov.u64 %0, %%clock64;" : "=l"(c));
+  }
+  __device__ __forceinline__ void put(uint32_t pt, unsigned long long t, unsigned long long c) const {
+    asm volatile("st.global.v2.u64 [%0], {%1, %2};" ::"l"(rec + 2 * pt), "l"(t), "l"(c) : "memory");
+  }
 };
 
 template <uint32_t kWorldSize, typename WeightT>
@@ -305,7 +319,8 @@ template <
     bool kUsePDL,
     typename WeightT,
     uint32_t kNpin,
-    bool kGateEarly>
+    bool kGateEarly,
+    bool kStamp>
 __global__ __launch_bounds__(RowClusterTrait<kHiddenDim, kClusterSize>::kBlockSize)
     __cluster_dims__(1, kClusterSize, 1) void hcpf_finalize_kernel(
         const __grid_constant__ HcpfParams<kWorldSize, WeightT> p) {
@@ -321,6 +336,15 @@ __global__ __launch_bounds__(RowClusterTrait<kHiddenDim, kClusterSize>::kBlockSi
   const auto row_idx = blockIdx.x;
   const auto cluster_rank = blockIdx.y;
   const auto hvec = cluster_rank * kBlockSize + tx;
+  // HCK4 stamps (threads 0 and 32): the counter load and the start time; stored after the poll
+  uint32_t hk_seq = 0;
+  unsigned long long hk_t[8], hk_c[8];
+  if constexpr (kStamp) {
+    if (tx == 0 || tx == 32) {
+      asm volatile("ld.relaxed.gpu.global.b32 %0, [%1];" : "=r"(hk_seq) : "l"(p.hc.hk_ctr));
+      HkStamp<true>::now(hk_t[0], hk_c[0]);
+    }
+  }
 
   // A constant: (1 + w) of the next read's norm, read before the wait.
   float w1[kHc][8];
@@ -337,6 +361,7 @@ __global__ __launch_bounds__(RowClusterTrait<kHiddenDim, kClusterSize>::kBlockSi
   }
 
   PDLWaitPrimary<kUsePDL>();
+  if constexpr (kStamp) HkStamp<true>::now(hk_t[1], hk_c[1]);
 
   if (row_idx == params.num_tokens) {
     if (cluster_rank == 0) {
@@ -369,6 +394,7 @@ __global__ __launch_bounds__(RowClusterTrait<kHiddenDim, kClusterSize>::kBlockSi
   }
 
   StageVec staged = finalize_vec<kHiddenDim, kTopK, true, kUsePDL, kWorldSize, WeightT, true>(params, row_idx, hvec);
+  if constexpr (kStamp) HkStamp<true>::now(hk_t[2], hk_c[2]);
   // Early trigger: the down' prologue streams its weights under the exchange (its wait still covers this grid).
   PDLTriggerSecondary<kUsePDL>();
   Lamport::clear_pos_zero(staged.data());
@@ -377,6 +403,7 @@ __global__ __launch_bounds__(RowClusterTrait<kHiddenDim, kClusterSize>::kBlockSi
     ptx::st_relaxed_16B(staged, push_ptrs[i], vid);
   }
   barrier_cluster_arrive_relaxed();
+  if constexpr (kStamp) HkStamp<true>::now(hk_t[3], hk_c[3]);
 
   // HCK2 GE: the gate (the served arithmetic) while the peers' partials are in flight; the empty volatile asm keeps
   // it ahead of the poll.
@@ -413,6 +440,7 @@ __global__ __launch_bounds__(RowClusterTrait<kHiddenDim, kClusterSize>::kBlockSi
     for (uint32_t i = 0; i < kWorldSize; ++i) has_zero |= Lamport::has_pos_zero(vec[i].data());
     if (!has_zero) break;
   } while (true);
+  if constexpr (kStamp) HkStamp<true>::now(hk_t[4], hk_c[4]);
   StageVec red = reduce_vec(vec);
   ptx::st_global_16B(red, params.out, vid);
 
@@ -451,7 +479,25 @@ __global__ __launch_bounds__(RowClusterTrait<kHiddenDim, kClusterSize>::kBlockSi
     reinterpret_cast<fp32x4_t*>(p.hc.ss)[row_idx * kNpp + cluster_rank * kNumWarps + tx / kWarpThreads] =
         fp32x4_t{sq[0], sq[1], sq[2], sq[3]};
   }
+  if constexpr (kStamp) HkStamp<true>::now(hk_t[5], hk_c[5]);
   barrier_cluster_wait();
+  if constexpr (kStamp) {
+    if (tx == 0 || tx == 32) {
+      HkStamp<true>::now(hk_t[6], hk_c[6]);
+      HkStamp<true> hs;
+      // record [seq % 4096][cta = row * cluster + rank]: thread 0 points 0..6, thread 32 its poll return at 7
+      hs.rec = p.hc.hk_ring + 2ull * 8ull * ((hk_seq & 4095u) * 48ull + row_idx * kClusterSize + cluster_rank);
+      if (tx == 0) {
+#pragma unroll
+        for (uint32_t i = 0; i < 7; ++i) hs.put(i, hk_t[i], hk_c[i]);
+        if (row_idx == 0 && cluster_rank == 0) {
+          asm volatile("red.relaxed.gpu.global.add.u32 [%0], 1;" ::"l"(p.hc.hk_ctr) : "memory");
+        }
+      } else {
+        hs.put(7, hk_t[4], hk_c[4]);
+      }
+    }
+  }
 
   StageVec zero_vec;
   Lamport::fill_pos_zero(zero_vec.data());
@@ -468,7 +514,8 @@ template <
     bool kUsePDL,
     typename WeightT,
     uint32_t kNpin,
-    bool kGateEarly>
+    bool kGateEarly,
+    bool kStamp>
 struct HcpfFinalize {
   using TensorView = tvm::ffi::TensorView;
   using Params = MoeFinalizeAllReduceParams<kWorldSize, WeightT>;
@@ -488,7 +535,8 @@ struct HcpfFinalize {
       TensorView norm_weight,
       TensorView combined,
       TensorView yw,
-      TensorView ss) {
+      TensorView ss,
+      TensorView hk) {
     using namespace host;
     const auto& comm = *ref.get();
     const auto& push = comm.get_push_obj();
@@ -544,9 +592,11 @@ struct HcpfFinalize {
             static_cast<bf16_t*>(combined.data_ptr()),
             static_cast<bf16_t*>(yw.data_ptr()),
             static_cast<float*>(ss.data_ptr()),
+            kStamp ? reinterpret_cast<unsigned long long*>(static_cast<char*>(hk.data_ptr()) + 64) : nullptr,
+            kStamp ? static_cast<unsigned int*>(hk.data_ptr()) : nullptr,
         }};
     LaunchKernel(dim3(num_clusters, kClusterSize), Trait::kBlockSize, out.device())
-        .enable_pdl(kUsePDL)(hcpf_finalize_kernel<kWorldSize, kHiddenDim, kTopK, kClusterSize, kUsePDL, WeightT, kNpin, kGateEarly>, p);
+        .enable_pdl(kUsePDL)(hcpf_finalize_kernel<kWorldSize, kHiddenDim, kTopK, kClusterSize, kUsePDL, WeightT, kNpin, kGateEarly, kStamp>, p);
   }
 };
 
@@ -574,8 +624,9 @@ def _finalize_source_path() -> str:
 _FIN: dict = {}
 
 
-def _finalize_module(world: int, top_k: int, wdtype: torch.dtype, npin: int = NPIN, ge: bool = False):
-    key = (world, top_k, wdtype, npin, ge)
+def _finalize_module(world: int, top_k: int, wdtype: torch.dtype, npin: int = NPIN, ge: bool = False,
+                     stamp: bool = False):
+    key = (world, top_k, wdtype, npin, ge, stamp)
     mod = _FIN.get(key)
     if mod is None:
         from sglang.kernels.jit.utils import is_arch_support_pdl, load_jit, make_cpp_args
@@ -583,11 +634,15 @@ def _finalize_module(world: int, top_k: int, wdtype: torch.dtype, npin: int = NP
 
         cluster = default_cluster_size(H)
         assert cluster * 2 == NPP, cluster  # 64-thread blocks: 2 warps a block
-        args = make_cpp_args(world, H, top_k, cluster, is_arch_support_pdl(), wdtype, npin, ge)
+        args = make_cpp_args(world, H, top_k, cluster, is_arch_support_pdl(), wdtype, npin, ge, stamp)
         mod = load_jit("hcpf_finalize", *args, cuda_files=[_finalize_source_path()],
                        cuda_wrappers=[("run", f"HcpfFinalize<{args}>::run")])
         _FIN[key] = mod
     return mod
+
+
+#: HCK4 finalize stamp buffer (q38_hcpf sets it under SGLANG_HCK4_STAMP): uint8, [0:4) call counter, ring from 64.
+HK_FIN = None
 
 
 def finalize_fold(gemm2_out, idx, weights, shared, gate, comm, res, part, normw):
@@ -597,7 +652,8 @@ def finalize_fold(gemm2_out, idx, weights, shared, gate, comm, res, part, normw)
     comb = torch.empty((rows, HC * H), dtype=torch.bfloat16, device=shared.device)
     yw = torch.empty_like(comb)
     ss = torch.empty((rows, NPP * HC), dtype=torch.float32, device=shared.device)
+    hk = HK_FIN
     _finalize_module(comm.world_size, weights.shape[1], weights.dtype, part.shape[1] // HC,
-                     os.environ.get("SGLANG_Q38_HC_GE", "0") == "1").run(
-        comm, y, gemm2_out, idx, weights, shared, gate, res, part, normw, comb, yw, ss)
+                     os.environ.get("SGLANG_Q38_HC_GE", "0") == "1", hk is not None).run(
+        comm, y, gemm2_out, idx, weights, shared, gate, res, part, normw, comb, yw, ss, hk if hk is not None else ss)
     return y, comb, yw, ss
