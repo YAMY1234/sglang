@@ -504,15 +504,18 @@ class FceTep(itp.IslTep):
                 if pre != 0:
                     tma_prefetch_3d(tmap13, Int32(0), row0, Int32(5 * q))
                     bulk_prefetch(sfsrc + q * SFA_STAGE, Int32(SFA_STAGE))
-                elif cutlass.const_expr(self.sfh):
-                    bar = self._fb(base, BF1 + q)
-                    cute.arch.mbarrier_arrive_and_expect_tx(bar, A1_STAGE)
-                    tma_3d(base + self.L.a1 + q * A1_STAGE, tmap13, Int32(0), row0, Int32(5 * q), bar.toint(), True)
                 else:
                     bar = self._fb(base, BF1 + q)
-                    cute.arch.mbarrier_arrive_and_expect_tx(bar, A1_STAGE + SFA_STAGE)
-                    tma_3d(base + self.L.a1 + q * A1_STAGE, tmap13, Int32(0), row0, Int32(5 * q), bar.toint(), True)
-                    bulk_g2s(base + self.L.sfa1 + q * SFA_STAGE, sfsrc + q * SFA_STAGE, SFA_STAGE, bar.toint(), True)
+                    if cutlass.const_expr(self.sfh):
+                        cute.arch.mbarrier_arrive_and_expect_tx(bar, A1_STAGE)
+                        tma_3d(base + self.L.a1 + q * A1_STAGE, tmap13, Int32(0), row0, Int32(5 * q), bar.toint(),
+                               True)
+                    else:
+                        cute.arch.mbarrier_arrive_and_expect_tx(bar, A1_STAGE + SFA_STAGE)
+                        tma_3d(base + self.L.a1 + q * A1_STAGE, tmap13, Int32(0), row0, Int32(5 * q), bar.toint(),
+                               True)
+                        bulk_g2s(base + self.L.sfa1 + q * SFA_STAGE, sfsrc + q * SFA_STAGE, SFA_STAGE, bar.toint(),
+                                 True)
         cute.arch.sync_warp()
 
     @cute.jit
