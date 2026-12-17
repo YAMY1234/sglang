@@ -1,12 +1,12 @@
-"""Mooncake's Transport Ver 1 (tv1): the body each message type carries, the
-REGISTER export, which travels as its own blob frame, and the conversions
+"""Mooncake's versioned control protocol: the body each message type carries,
+the REGISTER export, which travels as its own blob frame, and the conversions
 between the ``Wire*`` bodies and what the handlers take (KVArgsRegisterInfo,
 TransferInfo, AuxData), as ``wire.legacy`` does for legacy frames.
 """
 
 from __future__ import annotations
 
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 import msgspec
 
@@ -26,11 +26,14 @@ from sglang.srt.disaggregation.mooncake.peer_info import (
 )
 from sglang.srt.disaggregation.mooncake.wire.legacy import AuxData
 
+# tv2 adds the decode instance id to the REGISTER export; every message body
+# and the tv1 export stay byte-compatible with tv1.
 TRANSPORT_VER = 1
-
 BODIES = {
     **common_v1.shared_bodies(TRANSPORT_VER),
     (MsgType.AUX_DATA, TRANSPORT_VER): WireAuxData,
+    **common_v1.shared_bodies(2),
+    (MsgType.AUX_DATA, 2): WireAuxData,
 }
 
 
@@ -49,17 +52,23 @@ class MooncakeExport(
     bases: List[int]
 
 
+class MooncakeExportV2(MooncakeExport):
+    decode_instance_id: Optional[str] = None
+
+
 _export_encoder = msgspec.msgpack.Encoder()
 _export_decoder = msgspec.msgpack.Decoder(MooncakeExport)
+_export_v2_decoder = msgspec.msgpack.Decoder(MooncakeExportV2)
 
 
 def encode_export(export: MooncakeExport) -> bytes:
     return _export_encoder.encode(export)
 
 
-def decode_export(buf: bytes) -> MooncakeExport:
+def decode_export(buf: bytes, transport_ver: int = 1) -> MooncakeExport:
     try:
-        return _export_decoder.decode(buf)
+        decoder = _export_v2_decoder if transport_ver == 2 else _export_decoder
+        return decoder.decode(buf)
     except ValueError as e:
         raise WireError(f"REGISTER export does not decode: {e}") from e
 
@@ -67,7 +76,9 @@ def decode_export(buf: bytes) -> MooncakeExport:
 # ======== REGISTER ========
 
 
-def encode_register(info: KVArgsRegisterInfo) -> Tuple[WireRegister, List[bytes]]:
+def encode_register(
+    info: KVArgsRegisterInfo, transport_ver: int = 1
+) -> Tuple[WireRegister, List[bytes]]:
     """The decode rank's own registration: the body and its export blob."""
     has_staging = info.staging_total_size > 0
     bases = [*info.dst_kv_ptrs, *info.dst_aux_ptrs]
@@ -75,7 +86,14 @@ def encode_register(info: KVArgsRegisterInfo) -> Tuple[WireRegister, List[bytes]
         bases.extend(ptrs)
     if has_staging:
         bases.append(info.staging_base_ptr)
-    export = MooncakeExport(session_id=info.mooncake_session_id, bases=bases)
+    if transport_ver == 2:
+        export = MooncakeExportV2(
+            session_id=info.mooncake_session_id,
+            bases=bases,
+            decode_instance_id=info.decode_instance_id,
+        )
+    else:
+        export = MooncakeExport(session_id=info.mooncake_session_id, bases=bases)
     register = WireRegister(
         host=info.endpoint,
         port=info.dst_port,
@@ -111,7 +129,7 @@ def parse_register(inbound: Inbound) -> KVArgsRegisterInfo:
     """Raises WireError when the export does not decode or its bases do not
     match the WireRegister's counts."""
     register: WireRegister = inbound.body
-    export = decode_export(inbound.blob(register.export))
+    export = decode_export(inbound.blob(register.export), inbound.version.transport_ver)
     bases = common_v1.split_register_bases(register, export.bases)
     staging = None
     if register.staging_total_size > 0:
@@ -146,6 +164,9 @@ def parse_register(inbound: Inbound) -> KVArgsRegisterInfo:
         num_draft_entries=register.num_draft_entries,
         dst_needs_full_draft_kv=register.needs_full_draft_kv,
         staging=staging,
+        decode_instance_id=(
+            export.decode_instance_id if isinstance(export, MooncakeExportV2) else None
+        ),
     )
 
 

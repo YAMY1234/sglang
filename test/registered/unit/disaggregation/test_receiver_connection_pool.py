@@ -215,6 +215,7 @@ class TestReceiverControlMessages(CustomTestCase):
             gpu_id=0,
             draft_rows_dcp_collapsed=True,
             num_draft_entries=0,
+            instance_id=None,
         )
         # The mori package imports conn.py, so this needs the stub of setUpClass.
         from sglang.srt.disaggregation.mori.buffers import BufferKeys, BufferKind
