@@ -591,7 +591,9 @@ class SplitKDenseGemmKernel:
         # fold_rows rstd-scaled values to rank 0 itself, skipping the fold tile smem stage + barrier 6 after the MMA
         # (the rstd barrier moves before the MMA wait); rank 0 sums the 15 peers in the served order. 2 = hand-built
         # SS MMA loop (8 tcgen05.mma per k-tile under one elect, precomputed SW128 descriptors) instead of the CuTe
-        # dot loop. 4 = A (weights) lands on its own barriers, bar_full counts B only.
+        # dot loop. 4 = A (weights) lands on its own barriers, bar_full counts B only. 8 = gate rows spread: warp 3 of
+        # CTA bx computes the gate partials of rows j = bx + 5 g (g < ceil(fold_rows / 5)) instead of bx 0 doing all
+        # fold_rows rows; per-output arithmetic and the XOR shuffle tree are unchanged, so bits match.
         self.dx = dx
         if dx and not (fold == "down" and tactic.mma_m == 64 and tactic.mma_n == 8 and tactic.split_k == 16
                        and rs == 1 and not ts and not bld and not padk):
@@ -938,10 +940,14 @@ class SplitKDenseGemmKernel:
                 k_tile_count,
             )
         elif warp_idx == 3:
-            if cutlass.const_expr(self.fold == "down" and not (self.ko & 4)):
+            if cutlass.const_expr(self.fold == "down" and not (self.ko & 4) and (self.dx & 8) != 0):
+                if bidx < Int32(min(self.fold_rows, 5)):
+                    self.fold_gate_warp(mSS, mRstd, mInj, mPart, mYw, split_rank, n_idx,
+                                        cute.size(mA, mode=[1]) // self.split_k, bidx)
+            elif cutlass.const_expr(self.fold == "down" and not (self.ko & 4)):
                 if bidx == 0:
                     self.fold_gate_warp(mSS, mRstd, mInj, mPart, mYw, split_rank, n_idx,
-                                        cute.size(mA, mode=[1]) // self.split_k)
+                                        cute.size(mA, mode=[1]) // self.split_k, bidx)
             if cutlass.const_expr(self.ko & 16):
                 cute.arch.griddepcontrol_wait()
         elif warp_idx >= 4:
@@ -981,6 +987,7 @@ class SplitKDenseGemmKernel:
         split_rank: cutlass.Int32,
         n_idx: cutlass.Int32,
         k_split: cutlass.Int32,
+        gbx: cutlass.Int32,
     ):
         """Next gate partials: slot q of [rows, slots, 4] = rstd[row, b] * sum_k y_w[row, k] * inject[c, k] over the
         slot's K span (slots 16: this split's 640 columns; slots 8: the even split's and its neighbour's 1280, the
@@ -1013,8 +1020,14 @@ class SplitKDenseGemmKernel:
         cute.arch.griddepcontrol_wait()
         yw_base = mYw.iterator.toint()
         yws = []
-        for j in cutlass.range_constexpr(self.fold_rows):
-            row_j = cutlass.select_(n_idx * self.cta_n + j < rows, n_idx * self.cta_n + j, rows - 1)
+        # HCX3 DX 8: this CTA's rows are j = gbx + 5 g (g < grows); served: all fold_rows rows (j = g).
+        grows = cutlass.const_expr((self.fold_rows + 4) // 5 if (self.dx & 8) != 0 else self.fold_rows)
+        for j in cutlass.range_constexpr(grows):
+            if cutlass.const_expr((self.dx & 8) != 0):
+                gj = gbx + Int32(5 * j)
+                row_j = cutlass.select_(n_idx * self.cta_n + gj < rows, n_idx * self.cta_n + gj, rows - 1)
+            else:
+                row_j = cutlass.select_(n_idx * self.cta_n + j < rows, n_idx * self.cta_n + j, rows - 1)
             for vi in cutlass.range_constexpr(nlv):
                 yws.append(_ld_v4_b32(yw_base + (Int64(row_j) * Int64(kdim) + Int64(k0 + vecs[vi] * 8)) * Int64(2)))
         row_l = n_idx * self.cta_n + lane % self.cta_n
@@ -1027,10 +1040,14 @@ class SplitKDenseGemmKernel:
         if split_rank % spb == 0:
             if lane < self.cta_n:
                 if row_ok:
-                    mRstd[row_l, branch] = rstd
-        live = cutlass.const_expr(self.fold_rows * _FOLD_HC)
+                    if cutlass.const_expr((self.dx & 8) != 0):
+                        if gbx == 0:
+                            mRstd[row_l, branch] = rstd
+                    else:
+                        mRstd[row_l, branch] = rstd
+        live = cutlass.const_expr(grows * _FOLD_HC)
         d = [Float32(0.0)] * live
-        for j in cutlass.range_constexpr(self.fold_rows):
+        for j in cutlass.range_constexpr(grows):
             for vi in cutlass.range_constexpr(nlv):
                 for q in cutlass.range_constexpr(4):
                     y_lo, y_hi = _bf16x2_f32(yws[j * nlv + vi][q])
@@ -1054,6 +1071,8 @@ class SplitKDenseGemmKernel:
                     keep = cutlass.select_(up, d[i + o], d[i])
                     d[i] = keep + cute.arch.shuffle_sync_bfly(send, offset=o)
         jl = (lane % live) // _FOLD_HC
+        if cutlass.const_expr((self.dx & 8) != 0):
+            jl = gbx + Int32(5) * jl
         row_s = n_idx * self.cta_n + jl
         r_s = cute.arch.shuffle_sync(rstd, jl)
         if split_rank % pair == 0:
