@@ -411,7 +411,13 @@ __global__ __launch_bounds__(128) void hcpf_finred_w_kernel(const __grid_constan
   if (lane == 0) p.hc.ss[(row * kNpp + g) * kHc + w] = sq;
   if constexpr (kFw == 4) {  // MOEC18 Lamport mock: the copies down' polls; no fence, counter or red
     StageVec lv = ywv;
-    Lamport::clear_pos_zero(lv.data());  // the data never holds the marker (-0.0 -> +0.0)
+    {  // MOEC21 lam2: -0.0 -> +0.0 so the data never holds this mock's marker (bf16 0x8000). Lamport::clear_pos_zero
+       // (lam1) does the opposite (+0.0 -> 0x8000, the served Lamport's marker being +0): every exact zero of y_w became
+       // a marker and down' polled it until the 2 s trap (lam1 CUDA 719).
+      auto* lh = reinterpret_cast<uint16_t*>(lv.data());
+#pragma unroll
+      for (uint32_t i = 0; i < sizeof(StageVec) / sizeof(uint16_t); ++i) lh[i] = lh[i] == 0x8000u ? uint16_t(0) : lh[i];
+    }
     lv.store(p.lw + (static_cast<int64_t>(row) * kHc + w) * kHiddenDim, hvec);
     if (lane == 0) p.lss[(row * kNpp + g) * kHc + w] = sq + 0.0f;  // a sum of squares; never -0.0f
   }
