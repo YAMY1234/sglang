@@ -274,6 +274,66 @@ class SendRecord:
         self.held: Optional[list] = None
 
 
+class PeerDisconnectWatcher:
+    """Reads the EVENT_DISCONNECTED monitors of a manager's PUSH sockets on a
+    thread of its own, as zmq sockets are not thread-safe: other threads only
+    hand monitors in and ask whether an endpoint dropped."""
+
+    # Arbitrary; bounds how long stop() and a newly handed-in monitor wait.
+    POLL_MS = 100
+
+    def __init__(self, *, on_disconnect: Callable[[str, float], None]):
+        # Runs on the watcher thread with the endpoint and the monotonic time of
+        # the drop; it must not block, as the other endpoints wait meanwhile.
+        self._on_disconnect = on_disconnect
+        self._lock = threading.Lock()
+        self._handed_in: Dict[str, zmq.Socket] = {}
+        self._dropped: Set[str] = set()
+        self._stop = threading.Event()
+        self.thread = threading.Thread(
+            target=self._run, name="KVPeerDisconnectWatcher", daemon=True
+        )
+
+    def watch(self, endpoint: str, monitor: zmq.Socket) -> None:
+        """Take over the monitor of endpoint's new socket; only the watcher
+        thread reads and closes it from here on."""
+        with self._lock:
+            self._handed_in[endpoint] = monitor
+
+    def pop_dropped(self, endpoint: str) -> bool:
+        with self._lock:
+            if endpoint not in self._dropped:
+                return False
+            self._dropped.remove(endpoint)
+            return True
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def _run(self) -> None:
+        poller = zmq.Poller()
+        endpoints: Dict[zmq.Socket, str] = {}
+        while not self._stop.is_set():
+            with self._lock:
+                handed_in, self._handed_in = self._handed_in, {}
+            for endpoint, monitor in handed_in.items():
+                poller.register(monitor, zmq.POLLIN)
+                endpoints[monitor] = endpoint
+            for monitor, _ in poller.poll(self.POLL_MS):
+                dropped_at = time.monotonic()
+                # DISCONNECTED is the only event subscribed, and the socket
+                # never reconnects (RECONNECT_IVL -1): the monitor is done.
+                monitor.recv_multipart()
+                poller.unregister(monitor)
+                monitor.close()
+                endpoint = endpoints.pop(monitor)
+                with self._lock:
+                    self._dropped.add(endpoint)
+                self._on_disconnect(endpoint, dropped_at)
+        for monitor in endpoints:
+            monitor.close()
+
+
 class CommonKVManager(BaseKVManager):
     # Header Ver -> inclusive (min, max) Transport Ver this transport speaks
     # under it; a transport adds Header Ver 1 (hv1) once it gains an hv1 codec.
@@ -458,6 +518,8 @@ class CommonKVManager(BaseKVManager):
         self._status_lock = threading.Lock()
         self._socket_cache: Dict[str, zmq.Socket] = {}
         self._monitor_cache: Dict[str, zmq.Socket] = {}
+        # When set, it owns the monitors and _monitor_cache stays empty.
+        self._disconnect_watcher: Optional[PeerDisconnectWatcher] = None
         self._socket_send_locks: Dict[str, threading.Lock] = {}
         self._socket_lock = threading.Lock()
         self.failure_records: Dict[int, str] = {}
@@ -2393,7 +2455,10 @@ class CommonKVManager(BaseKVManager):
             sock = self._socket_cache.get(endpoint)
             if sock is not None:
                 monitor = self._monitor_cache.get(endpoint)
-                disconnected = False
+                disconnected = (
+                    self._disconnect_watcher is not None
+                    and self._disconnect_watcher.pop_dropped(endpoint)
+                )
                 if monitor is not None:
                     try:
                         monitor.recv_multipart(zmq.NOBLOCK)
@@ -2427,9 +2492,11 @@ class CommonKVManager(BaseKVManager):
             sock.setsockopt(zmq.TCP_KEEPALIVE_CNT, 3)
             sock.connect(endpoint)
             self._socket_cache[endpoint] = sock
-            self._monitor_cache[endpoint] = sock.get_monitor_socket(
-                zmq.EVENT_DISCONNECTED
-            )
+            monitor = sock.get_monitor_socket(zmq.EVENT_DISCONNECTED)
+            if self._disconnect_watcher is not None:
+                self._disconnect_watcher.watch(endpoint, monitor)
+            else:
+                self._monitor_cache[endpoint] = monitor
             self._socket_send_locks.setdefault(endpoint, threading.Lock())
             return sock
 
