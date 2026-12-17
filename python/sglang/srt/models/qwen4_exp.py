@@ -425,12 +425,12 @@ def _breakable_commit_ple_batch(batch):
 
 def _glue8_side_stream(model):
     """The prefetch stream of the first PLE layer after layer 0 (GLUE8), or None."""
-    if not torch.cuda.is_current_stream_capturing():
+    if not torch.cuda.is_current_stream_capturing() or is_in_breakable_cuda_graph():
         return None
     for i in range(model.start_layer + 1, model.end_layer):
         ple = model.layers[i].ple
         if ple is not None:
-            return ple._prefetch_stream
+            return None if ple.ple_embedding.gather_dp_tokens else ple._prefetch_stream
     return None
 
 
@@ -3520,10 +3520,10 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
             )
         elif self.has_ple:
             side = _glue8_side_stream(self) if _GLUE8_PLE_EARLY else None
+            if side is not None:
+                side.wait_stream(torch.cuda.current_stream())  # fork before switching (the side joins the capture)
+                _glue8_say("layout", _GLUE8_PLE_EARLY)
             with (torch.cuda.stream(side) if side is not None else nullcontext()):
-                if side is not None:
-                    side.wait_stream(torch.cuda.current_stream())
-                    _glue8_say("layout", _GLUE8_PLE_EARLY)
                 ple_batch = _prepare_ple_batch(
                     input_ids=input_ids,
                     forward_batch=forward_batch,
