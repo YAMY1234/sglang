@@ -1,0 +1,1847 @@
+# Adapted from the DFlash reference implementation (HF) but implemented with
+# SGLang primitives (RadixAttention + SGLang KV cache). Most drafts borrow the
+# target embedding and LM head; Nemotron 3.5 drafts carry their own embedding.
+
+from __future__ import annotations
+
+import logging
+import os
+from contextlib import nullcontext
+from functools import partial
+from typing import Iterable, Optional, Tuple
+
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+from sglang.kernels.ops.communication import sp_collective
+from sglang.kernels.ops.speculative.dflash import (
+    dflash_grouped_conv,
+    selector_walk_triton,
+)
+from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
+from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
+from sglang.srt.configs.laguna import normalize_gating
+from sglang.srt.environ import envs
+from sglang.srt.layers.activation import SiluAndMul
+from sglang.srt.layers.communication import k3_ar_fusion
+from sglang.srt.layers.layer_boundary import AttentionInputs, get_attn_tp_context
+from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
+from sglang.srt.layers.linear import (
+    ColumnParallelLinear,
+    MergedColumnParallelLinear,
+    QKVParallelLinear,
+    ReplicatedLinear,
+    RowParallelLinear,
+)
+from sglang.srt.layers.logits_processor import (
+    LogitsProcessorOutput,
+    should_apply_lm_head_quant_method,
+)
+from sglang.srt.layers.radix_attention import RadixAttention
+from sglang.srt.layers.rotary_embedding import get_rope
+from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
+from sglang.srt.mem_cache.memory_pool import KVWriteLoc
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_loader.weight_utils import (
+    default_weight_loader,
+    sharded_weight_loader,
+)
+from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
+from sglang.srt.models.utils import apply_qk_norm
+from sglang.srt.runtime_context import get_forward, get_parallel, get_spec
+from sglang.srt.speculative import k31ht_draft_ar_site as k31ht_site
+from sglang.srt.speculative import k31ht_draft_arnorm as k31ht_arnorm  # K31HT_DRAFT_ARNORM (dv2)
+from sglang.kernels.ops.attention import dv2_l0hoist as _dv2_l0hoist  # dv2 L0HOIST (default off)
+from sglang.srt.speculative.dflash_utils import (
+    can_dflash_slice_qkv_weight,
+    get_dflash_attention_sliding_window_size,
+    get_dflash_layer_attention_params,
+    is_dense_head_weight,
+    is_dflash_mla_draft_config,
+    is_nemotron_35_draft_config,
+    parse_dflash_draft_config,
+)
+from sglang.srt.utils import BumpAllocator, bind_or_assign, is_npu, set_weight_attrs
+from sglang.srt.utils.common import get_compiler_backend
+from sglang.srt.utils.hf_transformers_utils import get_rope_config
+
+_is_npu = is_npu()
+if _is_npu:
+    from sgl_kernel_npu.norm.split_qkv_rmsnorm_rope import split_qkv_rmsnorm_rope
+logger = logging.getLogger(__name__)
+
+
+try:
+    from flashinfer import top_k as _flashinfer_top_k
+except ImportError:
+    _flashinfer_top_k = None
+
+
+def _k31ht_topk_gather_pack_requested() -> bool:
+    """K31HT_DRAFT_TOPK_GATHER_PACK (default off): fail-closed parse ('' / '0' off, '1' on, else ValueError)."""
+    v = os.environ.get("K31HT_DRAFT_TOPK_GATHER_PACK", "")
+    if v in ("", "0"):
+        return False
+    if v == "1":
+        return True
+    raise ValueError(f"K31HT_DRAFT_TOPK_GATHER_PACK must be unset, '', '0' or '1', got {v!r}")
+
+
+_K31HT_TOPK_GATHER_PACK = _k31ht_topk_gather_pack_requested()
+_K31HT_TOPK_GATHER_PACK_LOGGED = False
+
+
+def k31ht_topk_gather_packed(group, vals: torch.Tensor, global_ids: torch.Tensor):
+    """K31HT_DRAFT_TOPK_GATHER_PACK (sgl-project/sglang#50040): the vocab-sharded top-k values (fp32 bits) and ids
+    (int32) in ONE all-gather of an [N, K, 2] int32 tensor, rank-major along K like the two dim=-1 gathers; values
+    bit-identical, ids equal in value (int32, the caller widens the selected K)."""
+    packed = torch.stack(
+        (vals.float().contiguous().view(torch.int32), global_ids.to(torch.int32)), dim=-1
+    )
+    g = group.all_gather(packed, dim=-2)
+    global _K31HT_TOPK_GATHER_PACK_LOGGED
+    if not _K31HT_TOPK_GATHER_PACK_LOGGED:
+        _K31HT_TOPK_GATHER_PACK_LOGGED = True
+        logger.info(
+            "K31HT_DRAFT_TOPK_GATHER_PACK ENGAGED: candidate top-k values + ids in one all-gather (world %d, K %d)",
+            group.world_size,
+            int(vals.shape[-1]),
+        )
+    return g[..., 0].contiguous().view(torch.float32), g[..., 1]
+
+
+def _radix_topk(scores: torch.Tensor, k: int) -> Tuple[torch.Tensor, torch.Tensor]:
+    # The selector's largest single cost: it reads the whole logits tensor.
+    if _flashinfer_top_k is not None:
+        return _flashinfer_top_k(scores, k, sorted=True, deterministic=True)
+    return torch.topk(scores, k, dim=-1)
+
+
+def _logical_linear_weight_shape(
+    param: torch.Tensor,
+    loaded_weight: torch.Tensor,
+    *,
+    output_features: int,
+) -> Tuple[int, ...]:
+    """Return a checkpoint linear weight shape in logical elements."""
+    loaded_shape = tuple(loaded_weight.shape)
+    pack_factor = getattr(param, "pack_factor", None)
+    if pack_factor is None or loaded_shape != tuple(param.shape):
+        return loaded_shape
+
+    logical_numel = int(loaded_weight.numel() * pack_factor)
+    if logical_numel % output_features == 0:
+        return (output_features, logical_numel // output_features)
+    return (logical_numel,)
+
+
+def _project_candidate_logits(
+    hidden: torch.Tensor, lm_head: nn.Module, *, num_org: int, use_quant_head: bool
+) -> torch.Tensor:
+    """Project draft hiddens through the target head, restricted to the org vocab."""
+    if not use_quant_head:
+        weight = lm_head.weight
+        if getattr(lm_head, "_dgpin_head", None) is not None:
+            # dv2 DGPIN v1 (SGLANG_DV2_DGPIN=1): a pinned cuBLASLt algorithm, bitwise equal to the matmul below (checked
+            # at attach); None for rows without a pin.
+            from sglang.srt.models.dflash_dgpin import head_logits as _dgpin_head_logits
+
+            pinned = _dgpin_head_logits(lm_head, hidden.to(weight.dtype), num_org)
+            if pinned is not None:
+                return pinned
+        return torch.matmul(hidden.to(weight.dtype), weight[:num_org].T)
+    # A packed weight can't be row-sliced to the org vocab like the dense path,
+    # and flashinfer's radix top-k rejects the crop view (non-contiguous), so
+    # mask the padded tail out of the top-k instead.
+    logits = lm_head.quant_method.apply(lm_head, hidden, None).contiguous()
+    if logits.shape[-1] > num_org:
+        logits[:, num_org:] = float("-inf")
+    return logits
+
+
+# Symmetric-buffer name of the fused candidate all-gather's output.
+_CANDIDATE_AG_BUFFER = "dflash_candidate_ag"
+# None: not probed yet.
+_CANDIDATE_AG_READY: Optional[bool] = None
+
+
+def _candidate_ag_ready(group) -> bool:
+    """Whether the direct all-gather can run on ``group``; registers its comm once."""
+    global _CANDIDATE_AG_READY
+    if _CANDIDATE_AG_READY is None:
+        _CANDIDATE_AG_READY = _probe_candidate_ag(group)
+    return _CANDIDATE_AG_READY
+
+
+def _probe_candidate_ag(group) -> bool:
+    # The kernel barriers on k3_ar_fusion's communicator, so only the TP group works.
+    if (
+        not envs.SGLANG_OPT_DFLASH_FUSED_CANDIDATE_AG.get()
+        or not k3_ar_fusion.enabled()
+        or group is not get_parallel().tp_group
+    ):
+        return False
+
+    try:
+        sp_collective.register_comm(group.ca_comm.obj)
+    except AssertionError:
+        logger.warning(
+            "DFLASH fused candidate all-gather: another communicator owns "
+            "TP%d; using NCCL.",
+            group.world_size,
+        )
+        return False
+    logger.info(
+        "DFLASH fused candidate all-gather enabled (TP%d, one direct multicast "
+        "all-gather of the top-k values and ids)",
+        group.world_size,
+    )
+    return True
+
+
+def _fused_candidate_all_gather(
+    group, vals: torch.Tensor, global_ids: torch.Tensor
+) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+    """[N, K] vals/ids -> [N, tp*K] fp32 vals, int32 ids, rank-major; None for NCCL."""
+    if not _candidate_ag_ready(group):
+        return None
+
+    rows, k = vals.shape
+    tp = group.world_size
+    # Each rank's [N, 2K] int32 shard must be whole 16 B vectors.
+    if (rows * k) % 2 or rows > k3_ar_fusion._max_buffer_rows():
+        return None
+    payload = torch.empty((rows, 2 * k), dtype=torch.int32, device=vals.device)
+    payload[:, :k].view(torch.float32).copy_(vals)
+    # Global ids stay below the vocabulary size, so int32 carries them exactly.
+    payload[:, k:].copy_(global_ids)
+    # The kernel copies raw 16 B vectors; bf16 is only its host-side dtype check.
+    out = k3_ar_fusion.symm_buffer(
+        _CANDIDATE_AG_BUFFER,
+        rows,
+        tp * 4 * k,
+        torch.bfloat16,
+        group_name=group.cpu_group.group_name,
+    )
+    sp_collective.all_gather_direct(
+        tp,
+        payload.view(torch.bfloat16),
+        out,
+        output_mc_ptr=k3_ar_fusion.get_mc_ptr(out),
+        # One CTA covers the few hundred bytes each rank sends.
+        tuning=sp_collective.Tuning(num_blocks=1, block_size=128),
+    )
+    # [tp, N, 2K] rank-major -> [N, tp, 2K]; reshape copies each half contiguous.
+    gathered = out.view(torch.int32).view(tp, rows, 2 * k).transpose(0, 1)
+    gathered_vals = gathered[..., :k].view(torch.float32).reshape(rows, tp * k)
+    gathered_ids = gathered[..., k:].reshape(rows, tp * k)
+    return gathered_vals, gathered_ids
+
+
+def dgpin_head_num_org(lm_head: nn.Module) -> int:
+    """candidate_topk's org-vocab width of this rank's head shard (dv2 DGPIN v1 pins the head at this width)."""
+    parallel = get_parallel()
+    group = (
+        parallel.attn_tp_group
+        if getattr(lm_head, "use_attn_tp_group", False)
+        else parallel.tp_group
+    )
+    if group.world_size == 1:
+        return int(lm_head.org_vocab_size)
+    return int(lm_head.shard_indices.num_org_elements)
+
+
+def candidate_topk(
+    hidden: torch.Tensor,
+    lm_head: nn.Module,
+    k: int,
+    *,
+    with_partition: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    """Global top-k candidates from the target head: hidden [N, H] -> ids / vals [N, K].
+
+    Under TP (vocab-sharded lm_head): local top-k per shard, all-gather K logits/ids (not
+    the full vocab), then a global top-k -- identical candidates at O(tp*K) instead of
+    O(vocab) gather bandwidth. with_partition also returns the full-vocabulary lse [N] fp32.
+    """
+    # The worker screens the head before capture, but the eager fallbacks attach
+    # whatever the target has.
+    weight = getattr(lm_head, "weight", None)
+    quant_method = getattr(lm_head, "quant_method", None)
+    use_quant_head = should_apply_lm_head_quant_method(lm_head, quant_method)
+    if not use_quant_head and not is_dense_head_weight(weight):
+        raise RuntimeError(
+            "DFlash candidate top-k requires a dense FP16/BF16/FP32 target lm_head "
+            "or a supported lm_head.quant_method."
+        )
+    # Gather over the group the head is vocab-sharded on: under DP attention with
+    # --enable-dp-lm-head that is the attention-TP group, whose ranks share this
+    # DP rank's tokens (the full TP group mixes other DP ranks' rows).
+    parallel = get_parallel()
+    group = (
+        parallel.attn_tp_group
+        if getattr(lm_head, "use_attn_tp_group", False)
+        else parallel.tp_group
+    )
+    tp = group.world_size == 1
+    num_org = (
+        int(lm_head.org_vocab_size)
+        if tp
+        else int(lm_head.shard_indices.num_org_elements)
+    )
+    logits = _project_candidate_logits(
+        hidden, lm_head, num_org=num_org, use_quant_head=use_quant_head
+    )
+    lse = None
+    if with_partition:
+        vals, ids, lse = lilicorr_topk_lse(logits, k)
+    else:
+        vals, ids = _radix_topk(logits, k)
+    if tp:
+        return ids.long(), vals, lse
+    global_ids = ids.long() + int(lm_head.shard_indices.org_vocab_start_index)
+    gathered = _fused_candidate_all_gather(group, vals, global_ids)
+    if gathered is not None:
+        gathered_vals, gathered_ids = gathered
+    elif _K31HT_TOPK_GATHER_PACK:
+        gathered_vals, gathered_ids = k31ht_topk_gather_packed(group, vals, global_ids)
+    else:
+        gathered_vals = group.all_gather(vals.float(), dim=-1)
+        gathered_ids = group.all_gather(global_ids, dim=-1)
+    top_vals, sel = torch.topk(gathered_vals, k, dim=-1)
+    if lse is not None:
+        lse = torch.logsumexp(group.all_gather(lse.unsqueeze(-1), dim=-1), dim=-1)
+    return torch.gather(gathered_ids, -1, sel).long(), top_vals, lse
+
+
+_ROPE_DIM_SUPERSEDED_KEYS = frozenset(
+    {"rope_dim", "partial_rotary_factor", "mrope_section", "mrope_interleaved"}
+)
+
+
+class DFlashAttention(nn.Module):
+    def __init__(
+        self, config, layer_id: int, quant_config=None, prefix: str = ""
+    ) -> None:
+        super().__init__()
+        hidden_size = int(config.hidden_size)
+        tp_size = int(get_parallel().tp_size)
+        total_num_heads = int(config.num_attention_heads)
+        total_num_kv_heads = int(
+            getattr(config, "num_key_value_heads", total_num_heads)
+        )
+        head_dim = int(getattr(config, "head_dim", hidden_size // total_num_heads))
+
+        self.hidden_size = hidden_size
+        self.total_num_heads = total_num_heads
+        self.total_num_kv_heads = total_num_kv_heads
+        assert self.total_num_heads % tp_size == 0, (
+            f"DFlashAttention requires total_num_heads divisible by tp_size. "
+            f"total_num_heads={self.total_num_heads}, tp_size={tp_size}."
+        )
+        self.num_heads = self.total_num_heads // tp_size
+        if self.total_num_kv_heads >= tp_size:
+            assert self.total_num_kv_heads % tp_size == 0, (
+                f"DFlashAttention requires total_num_kv_heads divisible by tp_size when >= tp_size. "
+                f"total_num_kv_heads={self.total_num_kv_heads}, tp_size={tp_size}."
+            )
+        else:
+            assert tp_size % self.total_num_kv_heads == 0, (
+                f"DFlashAttention requires tp_size divisible by total_num_kv_heads when total_num_kv_heads < tp_size. "
+                f"total_num_kv_heads={self.total_num_kv_heads}, tp_size={tp_size}."
+            )
+        self.num_kv_heads = max(1, self.total_num_kv_heads // tp_size)
+        self.head_dim = head_dim
+        self.q_size = self.num_heads * head_dim
+        self.kv_size = self.num_kv_heads * head_dim
+
+        attention_bias = bool(getattr(config, "attention_bias", False))
+        rms_norm_eps = float(getattr(config, "rms_norm_eps", 1e-6))
+
+        self.qkv_proj = self._build_qkv_proj(attention_bias, quant_config, prefix)
+        self.o_proj = RowParallelLinear(
+            self.total_num_heads * head_dim,
+            hidden_size,
+            bias=attention_bias,
+            quant_config=quant_config,
+            prefix=f"{prefix}.o_proj" if prefix else "o_proj",
+        )
+
+        self.use_gemma_norm = bool(getattr(config, "use_gemma_norm", False))
+        norm_cls = GemmaRMSNorm if self.use_gemma_norm else RMSNorm
+        self.q_norm = norm_cls(head_dim, eps=rms_norm_eps)
+        self.k_norm = norm_cls(head_dim, eps=rms_norm_eps)
+
+        rope_theta, rope_scaling = get_rope_config(config)
+        rotary_dim = head_dim
+        partial_rotary_factor = float(getattr(config, "partial_rotary_factor", 1.0))
+        if rope_scaling is not None and "rope_dim" in rope_scaling:
+            # An explicit rope_dim is the trained rotary width (HF Qwen3 ignores the
+            # copied target partial/M-RoPE fields); drafts only see 1-D positions.
+            rotary_dim = int(rope_scaling["rope_dim"])
+            partial_rotary_factor = 1.0
+            rope_scaling = {
+                k: v
+                for k, v in rope_scaling.items()
+                if k not in _ROPE_DIM_SUPERSEDED_KEYS
+            }
+        rope_is_neox_style = bool(
+            getattr(
+                config, "rope_is_neox_style", getattr(config, "is_neox_style", True)
+            )
+        )
+        max_position_embeddings = int(getattr(config, "max_position_embeddings", 32768))
+        self.rotary_emb = get_rope(
+            head_dim,
+            rotary_dim=rotary_dim,
+            max_position=max_position_embeddings,
+            base=rope_theta,
+            rope_scaling=rope_scaling,
+            is_neox_style=rope_is_neox_style,
+            partial_rotary_factor=partial_rotary_factor,
+        )
+
+        self.scaling = head_dim**-0.5
+        rotary = self.rotary_emb
+        self.use_table_qk_norm_rope = (
+            not _is_npu
+            and not self.use_gemma_norm
+            and hasattr(rotary, "cos_sin_cache")
+            and getattr(rotary, "rotary_dim", None) == head_dim
+            and getattr(rotary, "is_neox_style", False)
+        )
+        self.sliding_window_size, self.attn_type = get_dflash_layer_attention_params(
+            config, layer_id
+        )
+        draft_cfg = parse_dflash_draft_config(draft_hf_config=config)
+        self.v_scale: Optional[float] = draft_cfg.attention_value_scale
+        self.attention_sink_bias = None
+        if is_nemotron_35_draft_config(config) and bool(
+            getattr(config, "attention_sink_bias", False)
+        ):
+            draft_attention_backend = get_spec().speculative_draft_attention_backend
+            if draft_attention_backend != "trtllm_mha":
+                raise ValueError(
+                    "Nemotron 3.5 DSpark attention sinks require "
+                    "--speculative-draft-attention-backend trtllm_mha, "
+                    f"got {draft_attention_backend!r}."
+                )
+            self.attention_sink_bias = nn.Parameter(
+                torch.empty(self.num_heads, dtype=torch.float32), requires_grad=False
+            )
+            set_weight_attrs(
+                self.attention_sink_bias,
+                {"weight_loader": sharded_weight_loader(0, parallel_group="tp")},
+            )
+        elif draft_cfg.attention_sink_bias:
+            # Per-head sink bias; each TP rank owns its slice of the
+            # all-heads checkpoint tensor.
+            self.attention_sink_bias = nn.Parameter(
+                torch.empty(self.num_heads, dtype=torch.float32 if _is_npu else None),
+                requires_grad=False,
+            )
+            set_weight_attrs(
+                self.attention_sink_bias,
+                {"weight_loader": sharded_weight_loader(0, parallel_group="tp")},
+            )
+        self.attn = RadixAttention(
+            num_heads=self.num_heads,
+            head_dim=head_dim,
+            scaling=self.scaling,
+            num_kv_heads=self.num_kv_heads,
+            layer_id=layer_id,
+            sliding_window_size=self.sliding_window_size,
+            attn_type=self.attn_type,
+            quant_config=quant_config,
+        )
+
+    def _build_qkv_proj(self, bias: bool, quant_config, prefix: str) -> nn.Module:
+        return QKVParallelLinear(
+            hidden_size=self.hidden_size,
+            head_size=self.head_dim,
+            total_num_heads=self.total_num_heads,
+            total_num_kv_heads=self.total_num_kv_heads,
+            bias=bias,
+            quant_config=quant_config,
+            prefix=f"{prefix}.qkv_proj" if prefix else "qkv_proj",
+        )
+
+    def forward_prepare_npu(self, positions, hidden_states):
+        qkv, _ = self.qkv_proj(hidden_states)
+
+        if self.use_gemma_norm:
+            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+            q, k = apply_qk_norm(
+                q, k, self.q_norm, self.k_norm, self.head_dim, allow_inplace=False
+            )
+            q, k = self.rotary_emb(positions, q, k)
+            return q, k, v
+
+        if self.attn.layer_id == 0:
+            self.rotary_emb.get_cos_sin_with_position(positions)
+        q, k, v = split_qkv_rmsnorm_rope(
+            qkv,
+            self.rotary_emb.position_sin,
+            self.rotary_emb.position_cos,
+            self.q_size,
+            self.kv_size,
+            self.head_dim,
+            eps=self.q_norm.variance_epsilon,
+            q_weight=self.q_norm.weight,
+            k_weight=self.k_norm.weight,
+            q_bias=getattr(self.q_norm, "bias", None),
+            k_bias=getattr(self.k_norm, "bias", None),
+        )
+        return q, k, v
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> torch.Tensor:
+        qkv, _ = self.qkv_proj(hidden_states)
+        if _is_npu:
+            q, k, v = self.forward_prepare_npu(positions, hidden_states)
+        elif self.use_table_qk_norm_rope and qkv.dtype == torch.bfloat16:
+            from sglang.kernels.ops.attention.table_qk_norm_rope import (
+                table_qk_norm_rope_,
+            )
+
+            table_qk_norm_rope_(
+                qkv,
+                positions,
+                self.q_norm.weight,
+                self.k_norm.weight,
+                self.rotary_emb.cos_sin_cache,
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_dim,
+                self.q_norm.variance_epsilon,
+            )
+            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        else:
+            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+            # In-place QK kernels use weight directly; Gemma requires 1 + weight.
+            q, k = apply_qk_norm(
+                q,
+                k,
+                self.q_norm,
+                self.k_norm,
+                self.head_dim,
+                allow_inplace=not self.use_gemma_norm,
+            )
+            q, k = self.rotary_emb(positions, q, k)
+        if self.v_scale is not None:
+            v = v * self.v_scale
+        if self.attention_sink_bias is None:
+            attn_output = self.attn(q, k, v, forward_batch)
+        else:
+            attn_output = self.attn(
+                q, k, v, forward_batch, sinks=self.attention_sink_bias
+            )
+        attn_output = self.apply_attention_output(attn_output, hidden_states)
+        output, _ = self.o_proj(attn_output)
+        return output
+
+    def apply_attention_output(
+        self, attn_output: torch.Tensor, hidden_states: torch.Tensor
+    ) -> torch.Tensor:
+        return attn_output
+
+    def kv_proj_only(
+        self, hidden_states: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Project hidden_states to K/V only (skip Q).
+
+        This is used by DFlash to materialize ctx tokens into the draft KV cache:
+        we only need K/V for the cached tokens; Q is never consumed.
+        """
+        # Fast path for unquantized weights: slice the fused QKV weight and run one GEMM.
+        can_slice_qkv_weight, _ = can_dflash_slice_qkv_weight(self.qkv_proj)
+        if can_slice_qkv_weight:
+            kv_slice = slice(self.q_size, self.q_size + 2 * self.kv_size)
+            weight = self.qkv_proj.weight[kv_slice]
+            bias = (
+                self.qkv_proj.bias[kv_slice] if self.qkv_proj.bias is not None else None
+            )
+            kv = F.linear(hidden_states, weight, bias)
+            k, v = kv.split([self.kv_size, self.kv_size], dim=-1)
+        else:
+            # Fallback: compute full QKV and discard Q (keeps compatibility with quantized weights).
+            qkv, _ = self.qkv_proj(hidden_states)
+            _, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        # Keep V scaling consistent with forward() so ctx and self-generated V
+        # align in the draft cache.
+        if self.v_scale is not None:
+            v = v * self.v_scale
+        return k, v
+
+    def apply_k_norm(self, k: torch.Tensor) -> torch.Tensor:
+        k_by_head = k.reshape(-1, self.head_dim)
+        k_by_head = self.k_norm(k_by_head)
+        return k_by_head.view_as(k)
+
+    def apply_k_rope(self, positions: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
+        # Match K shape so RoPE kernel head-count check passes on all backends.
+        dummy_q = k.new_empty(k.shape)
+        _, k = self.rotary_emb(positions, dummy_q, k)
+        return k
+
+
+# SGLANG_DV2_ZALLOC (dv2 DV2R129.11, default off): see DFlashMLAAttention.forward.
+_DV2_ZALLOC = os.environ.get("SGLANG_DV2_ZALLOC", "0") == "1"
+_DV2_ZALLOC_LOGGED = [False]
+
+
+class _DV2NoZeroAllocator:
+    """The bf16 draft's zero_allocator: holds no buffer, so no zeroed buffer (memset node) a layer."""
+
+    __slots__ = ()
+
+    def allocate(self, size: int):
+        raise RuntimeError(
+            "SGLANG_DV2_ZALLOC: the draft MLA zero_allocator was asked for "
+            f"{size} floats on a non-fp8 path; run with SGLANG_DV2_ZALLOC=0"
+        )
+
+
+_DV2_NO_ZERO_ALLOCATOR = _DV2NoZeroAllocator()
+
+
+class DFlashMLAAttention(DeepseekV2AttentionMLA):
+    """SpecForge MLA draft attention served by the target's absorbed MLA path.
+
+    SpecForge exports DeepSeek's MLA parameter names and RoPE conventions, so
+    only the DFlash layer causality, context-KV writes and loading differ.
+    """
+
+    def __init__(
+        self, config, layer_id: int, quant_config=None, prefix: str = ""
+    ) -> None:
+        if quant_config is not None:
+            raise ValueError("DFLASH mla drafts require unquantized draft weights.")
+        # Under DCP the draft pool keeps DCP owner rows like the target's
+        # (KVCacheConfigurator.draft_mla_rows_are_physical), so the layer runs
+        # the target's DCP decode path: gathered q, rank-local KV, LSE merge.
+        sliding_window_size, attn_type = get_dflash_layer_attention_params(
+            config, layer_id
+        )
+        rope_theta, rope_scaling = get_rope_config(config)
+        if rope_scaling is not None and rope_scaling.get(
+            "rope_type", rope_scaling.get("type")
+        ) in (None, "default"):
+            rope_scaling = None
+        super().__init__(
+            config=config,
+            hidden_size=config.hidden_size,
+            num_heads=config.num_attention_heads,
+            qk_nope_head_dim=config.qk_nope_head_dim,
+            qk_rope_head_dim=config.qk_rope_head_dim,
+            v_head_dim=config.v_head_dim,
+            # SpecForge omits q_lora_rank when Q has no low-rank path.
+            q_lora_rank=getattr(config, "q_lora_rank", None),
+            kv_lora_rank=config.kv_lora_rank,
+            rope_theta=rope_theta,
+            # The base class rewrites rope_type in place.
+            rope_scaling=dict(rope_scaling) if rope_scaling else None,
+            max_position_embeddings=config.max_position_embeddings,
+            layer_id=layer_id,
+            prefix=prefix,
+            attn_type=attn_type,
+            sliding_window_size=sliding_window_size,
+        )
+        if self.q_lora_rank is not None:
+            # SpecForge stores the two halves of the fused down projection.
+            self.fused_qkv_a_proj_with_mqa.weight.weight_loader = (
+                self._load_fused_a_proj_shard
+            )
+        kv_b_proj_loader = self.kv_b_proj.weight.weight_loader
+
+        def load_kv_b_proj(param: nn.Parameter, loaded_weight: torch.Tensor) -> None:
+            kv_b_proj_loader(param, loaded_weight)
+            self.absorb_kv_b_proj()
+
+        self.kv_b_proj.weight.weight_loader = load_kv_b_proj
+
+    def _load_fused_a_proj_shard(
+        self, param: nn.Parameter, loaded_weight: torch.Tensor, shard_id: int
+    ) -> None:
+        rows = param.data.split(
+            [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim]
+        )[shard_id]
+        if rows.shape != loaded_weight.shape:
+            raise ValueError(
+                f"DFLASH mla fused a_proj shard {shard_id} expects "
+                f"{tuple(rows.shape)}, got {tuple(loaded_weight.shape)}."
+            )
+        rows.copy_(loaded_weight)
+
+    def absorb_kv_b_proj(self) -> None:
+        """Split kv_b_proj into the per-head w_kc / w_vc the absorbed forward reads."""
+        w_kc, w_vc = self.kv_b_proj.weight.unflatten(
+            0, (-1, self.qk_nope_head_dim + self.v_head_dim)
+        ).split([self.qk_nope_head_dim, self.v_head_dim], dim=1)
+        self.w_kc = bind_or_assign(
+            self.w_kc, w_kc.transpose(1, 2).contiguous().transpose(1, 2)
+        )
+        self.w_vc = bind_or_assign(self.w_vc, w_vc.contiguous().transpose(1, 2))
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> torch.Tensor:
+        get_attn_tp_context().set_attn_inputs(
+            AttentionInputs(hidden_states, forward_batch, self.prepare_qkv_latent)
+        )
+        # Sized for the fp8 bmm scales, which unquantized drafts never take.
+        w_kc = getattr(self, "w_kc", None)
+        w_vc = getattr(self, "w_vc", None)
+        if (
+            _DV2_ZALLOC
+            and isinstance(w_kc, torch.Tensor)
+            and isinstance(w_vc, torch.Tensor)
+            and w_kc.dtype != torch.float8_e4m3fn
+            and w_vc.dtype != torch.float8_e4m3fn
+        ):
+            # SGLANG_DV2_ZALLOC: only the fp8 bmm paths read this buffer, so the bf16 draft takes none and its
+            # graph holds no memset node a layer (each left the GPU idle 5-13 us before the q_a + kv_a GEMM).
+            zero_allocator = _DV2_NO_ZERO_ALLOCATOR
+            if not _DV2_ZALLOC_LOGGED[0]:
+                _DV2_ZALLOC_LOGGED[0] = True
+                logger.info(
+                    "DV2_ZALLOC ENGAGED draft MLA layer %s w_kc %s w_vc %s",
+                    getattr(self, "layer_id", "?"),
+                    w_kc.dtype,
+                    w_vc.dtype,
+                )
+        else:
+            if _DV2_ZALLOC and not _DV2_ZALLOC_LOGGED[0]:
+                _DV2_ZALLOC_LOGGED[0] = True
+                logger.info(
+                    "DV2_ZALLOC DECLINED: w_kc %s w_vc %s",
+                    getattr(w_kc, "dtype", None),
+                    getattr(w_vc, "dtype", None),
+                )
+            zero_allocator = BumpAllocator(
+                buffer_size=2, dtype=torch.float32, device=hidden_states.device
+            )
+        output = super().forward(
+            positions=positions,
+            hidden_states=hidden_states,
+            forward_batch=forward_batch,
+            zero_allocator=zero_allocator,
+        )
+        get_attn_tp_context().clear_attn_inputs()
+        return output
+
+    def project_context_kv(
+        self, positions: torch.Tensor, hidden_states: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Cache rows of target-context tokens: normalized latent and rotated k_pe,
+        each [n, 1, dim]."""
+        if self.q_lora_rank is None:
+            latent, _ = self.kv_a_proj_with_mqa(hidden_states)
+        else:
+            latent = F.linear(
+                hidden_states,
+                self.fused_qkv_a_proj_with_mqa.weight[self.q_lora_rank :],
+            )
+        k_nope = self.kv_a_layernorm(latent[..., : self.kv_lora_rank]).unsqueeze(1)
+        k_pe = latent[..., self.kv_lora_rank :].unsqueeze(1)
+        _, k_pe = self.rotary_emb(positions, torch.empty_like(k_pe), k_pe)
+        return k_nope, k_pe
+
+    def write_context_kv(
+        self,
+        *,
+        pool,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        cache_loc: torch.Tensor,
+        cache_loc_2d: Optional[torch.Tensor] = None,
+        commit_lens: Optional[torch.Tensor] = None,
+    ) -> None:
+        """Write this layer's rows for target-context tokens; with cache_loc_2d,
+        only each request's first commit_lens rows."""
+        k_nope, k_pe = self.project_context_kv(positions, hidden_states)
+        if cache_loc_2d is None:
+            pool.set_mla_kv_buffer(
+                self.attn_mqa, KVWriteLoc(cache_loc, physical=True), k_nope, k_pe
+            )
+        else:
+            pool.set_mla_kv_buffer_prefix_valid(
+                self.attn_mqa, cache_loc_2d, commit_lens, k_nope, k_pe
+            )
+
+
+class DFlashMLP(nn.Module):
+    def __init__(self, config, quant_config=None, prefix: str = "") -> None:
+        super().__init__()
+        hidden_size = int(config.hidden_size)
+        intermediate_size = int(getattr(config, "intermediate_size", 0))
+        if intermediate_size <= 0:
+            raise ValueError(
+                f"Invalid intermediate_size={intermediate_size} for DFlash MLP."
+            )
+
+        self.gate_up_proj = MergedColumnParallelLinear(
+            hidden_size,
+            [intermediate_size] * 2,
+            bias=False,
+            quant_config=quant_config,
+            prefix="gate_up_proj" if not prefix else f"{prefix}.gate_up_proj",
+        )
+        self.down_proj = RowParallelLinear(
+            intermediate_size,
+            hidden_size,
+            bias=False,
+            quant_config=quant_config,
+            prefix="down_proj" if not prefix else f"{prefix}.down_proj",
+        )
+        hidden_act = getattr(config, "hidden_act", "silu")
+        if hidden_act == "silu":
+            self.act_fn = SiluAndMul()
+        elif hidden_act == "swigluoai":
+            from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import (
+                swiglu_no_interleaved_with_alpha_and_limit,
+            )
+
+            self.act_fn = partial(
+                swiglu_no_interleaved_with_alpha_and_limit,
+                gemm1_alpha=float(config.swiglu_alpha),
+                gemm1_limit=float(config.swiglu_limit),
+            )
+        else:
+            raise ValueError(
+                f"Unsupported DFlash activation: {hidden_act}. "
+                "Supported activations are silu and swigluoai."
+            )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        gate_up, _ = self.gate_up_proj(x)
+        x = self.act_fn(gate_up)
+        x, _ = self.down_proj(x)
+        return x
+
+
+@torch.compile(dynamic=True, backend=get_compiler_backend(), disable=_is_npu)
+def _grouped_conv(hidden_states, delta, base, block_size, num_groups, group_size, taps):
+    blocks = hidden_states.unflatten(-1, (num_groups, group_size))
+    coefficients = base.view(1, taps, num_groups, group_size) + delta.unsqueeze(-1)
+    out = coefficients[:, 0] * blocks
+    position = torch.arange(hidden_states.shape[0], device=hidden_states.device)
+    if block_size & (block_size - 1) == 0:
+        position = position & (block_size - 1)
+    else:
+        position = position % block_size
+    for tap in range(1, taps):
+        shifted = F.pad(blocks[:-tap], (0, 0, 0, 0, tap, 0))
+        shifted = torch.where((position >= tap).view(-1, 1, 1), shifted, 0)
+        out = out + coefficients[:, tap] * shifted
+    return out.flatten(-2)
+
+
+class DFlashGroupedConv(nn.Module):
+    """Grouped dynamic depthwise K-tap convolution across one DFlash block.
+
+    Each sublayer is wrapped: `prepare` convolves its input and returns the kernel
+    for `finish` to convolve its output, both from one projection of the input.
+    """
+
+    def __init__(
+        self, hidden_size: int, block_size: int, taps: int, group_size: int
+    ) -> None:
+        super().__init__()
+        if hidden_size % group_size:
+            raise ValueError(
+                f"DFLASH conv_group_size={group_size} must divide "
+                f"hidden_size={hidden_size}."
+            )
+        hidden_size = int(hidden_size)
+        self.block_size = int(block_size)
+        self.taps = int(taps)
+        self.group_size = int(group_size)
+        self.num_groups = hidden_size // self.group_size
+        # [input/output, tap, channel], the layout training exports.
+        base_kernel = torch.zeros(2, self.taps, hidden_size)
+        base_kernel[:, 0] = 1.0
+        self.base_kernel = nn.Parameter(base_kernel)
+        self.kernel_projection = nn.Linear(
+            hidden_size, 2 * self.taps * self.num_groups, bias=False
+        )
+
+    def _convolve(self, hidden_states, delta, side: int) -> torch.Tensor:
+        if hidden_states.is_cuda and hidden_states.dim() == 2:
+            return dflash_grouped_conv(
+                hidden_states,
+                delta,
+                self.base_kernel[side],
+                self.block_size,
+                self.group_size,
+                self.taps,
+            )
+        # Marked here, not inside: by the time the compiled function traces, the dim
+        # is symbolic and the group index costs an integer div and mod per element.
+        torch._dynamo.mark_static(hidden_states, 1)
+        torch._dynamo.mark_static(delta, 1)
+        torch._dynamo.mark_static(delta, 2)
+        return _grouped_conv(
+            hidden_states,
+            delta,
+            self.base_kernel[side],
+            self.block_size,
+            self.num_groups,
+            self.group_size,
+            self.taps,
+        )
+
+    def prepare(self, hidden_states: torch.Tensor):
+        coefficients = self.kernel_projection(hidden_states).reshape(
+            *hidden_states.shape[:-1], 2, self.taps, self.num_groups
+        )
+        return (
+            self._convolve(hidden_states, coefficients[..., 0, :, :], side=0),
+            coefficients[..., 1, :, :],
+        )
+
+    def finish(self, hidden_states: torch.Tensor, coefficients) -> torch.Tensor:
+        return self._convolve(hidden_states, coefficients, side=1)
+
+
+class DFlashDecoderLayer(nn.Module):
+    attention_cls = DFlashAttention
+
+    def __init__(
+        self,
+        config,
+        layer_id: int,
+        attention_conv: Optional[DFlashGroupedConv] = None,
+        mlp_conv: Optional[DFlashGroupedConv] = None,
+        quant_config=None,
+        prefix: str = "",
+    ) -> None:
+        super().__init__()
+        hidden_size = int(config.hidden_size)
+        rms_norm_eps = float(getattr(config, "rms_norm_eps", 1e-6))
+
+        norm_cls = GemmaRMSNorm if getattr(config, "use_gemma_norm", False) else RMSNorm
+        self.input_layernorm = norm_cls(hidden_size, eps=rms_norm_eps)
+        attention_prefix = f"{prefix}.self_attn" if prefix else ""
+        attention_cls = self.attention_cls
+        if is_dflash_mla_draft_config(config):
+            if attention_cls is not DFlashAttention:
+                raise ValueError(
+                    f"{type(self).__name__} does not support mla draft attention."
+                )
+            attention_cls = DFlashMLAAttention
+        self.self_attn = attention_cls(
+            config=config,
+            layer_id=layer_id,
+            quant_config=quant_config,
+            prefix=attention_prefix,
+        )
+        self.post_attention_layernorm = norm_cls(hidden_size, eps=rms_norm_eps)
+        mlp_prefix = f"{prefix}.mlp" if prefix else ""
+        self.mlp = DFlashMLP(
+            config=config, quant_config=quant_config, prefix=mlp_prefix
+        )
+
+        self.attention_conv = attention_conv
+        self.mlp_conv = mlp_conv
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        residual: Optional[torch.Tensor],
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if hidden_states.numel() == 0:
+            # Keep return types consistent for upstream callers.
+            if residual is None:
+                residual = hidden_states
+            return hidden_states, residual
+
+        # Pre-norm attention with fused residual+norm when possible (Qwen3-style).
+        if residual is None:
+            residual = hidden_states
+            hidden_states = self.input_layernorm(hidden_states)
+        else:
+            hidden_states, residual = self.input_layernorm(hidden_states, residual)
+
+        attention_kernel = None
+        if self.attention_conv is not None:
+            hidden_states, attention_kernel = self.attention_conv.prepare(hidden_states)
+
+        attn_out = self.self_attn(
+            positions=positions,
+            hidden_states=hidden_states,
+            forward_batch=forward_batch,
+        )
+        if attention_kernel is not None:
+            attn_out = self.attention_conv.finish(attn_out, attention_kernel)
+
+        hidden_states, residual = self.post_attention_layernorm(attn_out, residual)
+
+        mlp_kernel = None
+        if self.mlp_conv is not None:
+            hidden_states, mlp_kernel = self.mlp_conv.prepare(hidden_states)
+        hidden_states = self.mlp(hidden_states)
+        if mlp_kernel is not None:
+            hidden_states = self.mlp_conv.finish(hidden_states, mlp_kernel)
+        return hidden_states, residual
+
+
+class DFlashDraftModel(nn.Module):
+    """SGLang DFlash draft model with an optional Nemotron embedding.
+
+    The checkpoint provides:
+      - transformer weights for `layers.*`
+      - `fc.weight`, `hidden_norm.weight` for projecting target context features
+      - `norm.weight` for final normalization
+    """
+
+    draft_parallel_spec = DraftParallelSpec(tp_execution=DraftTPExecution.SINGLE_GROUP)
+
+    decoder_layer_cls = DFlashDecoderLayer
+    supports_fused_context_kv = True
+    # Layer prefixes and a quant_config-aware `fc`, for quantized checkpoints.
+    supports_quantization = False
+    # `project_target_hidden` gathers a TP-split `fc` (SGLANG_OPT_DFLASH_TP_AUX_FC).
+    supports_fc_tp_split = True
+
+    def __init__(self, config, quant_config=None, prefix: str = "") -> None:
+        super().__init__()
+        self.config = config
+
+        hidden_size = int(config.hidden_size)
+        num_layers = int(config.num_hidden_layers)
+        rms_norm_eps = float(getattr(config, "rms_norm_eps", 1e-6))
+        self.rms_norm_eps = rms_norm_eps
+        use_gemma_norm = bool(getattr(config, "use_gemma_norm", False))
+        norm_cls = GemmaRMSNorm if use_gemma_norm else RMSNorm
+        if use_gemma_norm or is_dflash_mla_draft_config(config):
+            # Fused context KV materialization assumes ordinary RMSNorm weights,
+            # and an MLA draft has no fused qkv_proj to slice (context KV goes
+            # through project_context_kv()).
+            self.supports_fused_context_kv = False
+        draft_config = self.draft_config = parse_dflash_draft_config(
+            draft_hf_config=config
+        )
+        self.block_size = draft_config.resolve_block_size(default=16)
+        self.candidate_selector: Optional[nn.Module] = None
+        self.lilicorr: Optional[nn.Module] = None
+        self.is_nemotron_35_draft = is_nemotron_35_draft_config(config)
+        self.quantizable = self.supports_quantization or self.is_nemotron_35_draft
+        self.embed_tokens: Optional[VocabParallelEmbedding] = None
+        if self.is_nemotron_35_draft:
+            embed_prefix = f"{prefix}.embed_tokens" if prefix else "embed_tokens"
+            self.embed_tokens = VocabParallelEmbedding(
+                config.vocab_size,
+                hidden_size,
+                quant_config=quant_config,
+                prefix=embed_prefix,
+            )
+
+        def grouped_conv():
+            if not draft_config.conv_kernel_size:
+                return None
+            return DFlashGroupedConv(
+                hidden_size,
+                self.block_size,
+                draft_config.conv_kernel_size,
+                draft_config.conv_group_size,
+            )
+
+        self.layers = nn.ModuleList(
+            [
+                self.decoder_layer_cls(
+                    config=config,
+                    layer_id=i,
+                    attention_conv=grouped_conv(),
+                    mlp_conv=grouped_conv(),
+                    quant_config=quant_config,
+                    prefix=(
+                        (f"{prefix}.layers.{i}" if prefix else f"layers.{i}")
+                        if self.quantizable
+                        else ""
+                    ),
+                )
+                for i in range(num_layers)
+            ]
+        )
+        self.norm = norm_cls(hidden_size, eps=rms_norm_eps)
+
+        # Project per-token target context features:
+        # concat(K * hidden_size) -> hidden_size, where K is the number of target-layer
+        # feature tensors concatenated per token (not necessarily equal to num_layers).
+        if draft_config.num_target_layers is not None:
+            target_num_layers = int(draft_config.num_target_layers)
+        elif draft_config.target_layer_ids is not None:
+            target_num_layers = max(draft_config.target_layer_ids) + 1
+        else:
+            target_num_layers = num_layers
+        target_layer_ids = draft_config.resolve_target_layer_ids(
+            target_num_layers=target_num_layers, draft_num_layers=num_layers
+        )
+        num_context_features = len(target_layer_ids)
+
+        self.num_context_features = int(num_context_features)
+        # [start, end) fc output columns this rank computes; None = replicated fc.
+        self.fc_tp_columns = self._fc_tp_columns(hidden_size)
+        if self.quantizable:
+            fc_prefix = f"{prefix}.fc" if prefix else "fc"
+            self.fc = ReplicatedLinear(
+                self.num_context_features * hidden_size,
+                hidden_size,
+                bias=False,
+                quant_config=quant_config,
+                prefix=fc_prefix,
+            )
+        elif self.fc_tp_columns is not None:
+            start, end = self.fc_tp_columns
+            self.fc = nn.Linear(
+                self.num_context_features * hidden_size, end - start, bias=False
+            )
+            logger.info(
+                "DFLASH aux fc split across TP: columns [%d, %d) of %d "
+                "(SGLANG_OPT_DFLASH_TP_AUX_FC)",
+                start,
+                end,
+                hidden_size,
+            )
+        else:
+            self.fc = nn.Linear(
+                self.num_context_features * hidden_size, hidden_size, bias=False
+            )
+        self.hidden_norm = norm_cls(hidden_size, eps=rms_norm_eps)
+
+        # The model loader calls load_weights() before set_block_size(). Build
+        # Domino projector modules here so their parameters are present while
+        # checkpoint weights are loaded.
+        self.projector_type = draft_config.projector_type
+        self.shift_label = draft_config.shift_label
+        self.corrector: Optional[nn.Module] = None
+        self.prefix_gru: Optional[nn.GRU] = None
+        self.embed_proj: Optional[nn.Sequential] = None
+        if draft_config.is_domino:
+            assert draft_config.emb_dim is not None
+            if draft_config.corrector is not None:
+                from sglang.srt.speculative.domino_corrector import TransformerCorrector
+
+                state_size = draft_config.corrector["d_model"]
+                self.corrector = TransformerCorrector(
+                    hidden_size, draft_config.corrector, rms_norm_eps
+                )
+            else:
+                state_size = draft_config.gru_hidden_dim
+                assert state_size is not None
+                self.prefix_gru = nn.GRU(
+                    input_size=hidden_size,
+                    hidden_size=state_size,
+                    num_layers=1,
+                    batch_first=True,
+                    bias=False,
+                )
+            self.embed_proj = nn.Sequential(
+                nn.Linear(
+                    hidden_size + state_size,
+                    int(draft_config.emb_dim),
+                    bias=False,
+                ),
+                nn.SiLU(),
+                nn.Linear(
+                    int(draft_config.emb_dim), int(config.vocab_size), bias=False
+                ),
+            )
+
+    def set_block_size(self, block_size: int) -> None:
+        """Adopt the block size the worker resolved.
+
+        The convolutions are built from the checkpoint's block_size, which
+        --speculative-num-draft-tokens may override; the layout they index
+        depends on it, so the resolved value has to reach them.
+        """
+        self.block_size = int(block_size)
+        for layer in self.layers:
+            for conv in (layer.attention_conv, layer.mlp_conv):
+                if conv is not None:
+                    conv.block_size = self.block_size
+
+    def get_attention_sliding_window_size(self) -> Optional[int]:
+        return get_dflash_attention_sliding_window_size(self.config)
+
+    def get_input_embeddings(self) -> Optional[VocabParallelEmbedding]:
+        return self.embed_tokens
+
+    def prepare_context_hidden_for_kv(
+        self, layer: DFlashDecoderLayer, ctx_hidden: torch.Tensor
+    ) -> torch.Tensor:
+        return ctx_hidden
+
+    def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
+        """Project concatenated target-layer hidden states into draft hidden_size."""
+        if (
+            getattr(self, "_dv2_fclocal_ok", False)
+            and target_hidden.ndim == 2
+            and int(target_hidden.shape[-1]) == int(self.config.hidden_size)
+        ):  # dv2 FCLOCAL v0.1 (SGLANG_DV2_FCLOCAL, default off): the target already applied fc to these rows
+            return self.hidden_norm(target_hidden)
+        expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
+        if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
+            raise ValueError(
+                "DFLASH target_hidden feature dim mismatch. "
+                f"Expected shape [N, {expected}] "
+                f"(num_context_features={self.num_context_features}, hidden_size={int(self.config.hidden_size)}), "
+                f"but got shape={tuple(target_hidden.shape)}. "
+                "This usually means the target model is capturing a different number of layer features than "
+                "the draft checkpoint/config expects."
+            )
+        _fk = getattr(self, "_dv2_fcks", None)  # dv2 DV2R334.8 FCKS v0.1 (SGLANG_DV2_FCKS, default off)
+        projected = _fk.run(target_hidden) if _fk is not None else None
+        _fh = getattr(self, "_dv2_fchalf", None)  # dv2 FCHALF v0.1 (SGLANG_DV2_FCHALF, default off)
+        if projected is None:
+            projected = _fh.run(target_hidden) if _fh is not None else None
+        if projected is None:
+            projected = self.fc(target_hidden)
+        if self.quantizable:
+            projected = projected[0]
+        elif self.fc_tp_columns is not None:
+            projected = self._gather_fc_columns(projected)
+        ctx_hidden = self.hidden_norm(projected)
+        return ctx_hidden
+
+    def _fc_tp_columns(self, hidden_size: int) -> Optional[Tuple[int, int]]:
+        parallel = get_parallel()
+        if (
+            not envs.SGLANG_OPT_DFLASH_TP_AUX_FC.get()
+            or not self.supports_fc_tp_split
+            or self.quantizable
+            or parallel.tp_size == 1
+            or hidden_size % parallel.tp_size != 0
+            # An attention-owning draft runs under a narrowed TP group (draft_tp_context).
+            or parallel.attn_dp_enabled
+            or parallel.attn_cp_size > 1
+        ):
+            return None
+        width = hidden_size // parallel.tp_size
+        return parallel.tp_rank * width, (parallel.tp_rank + 1) * width
+
+    def _gather_fc_columns(self, local: torch.Tensor) -> torch.Tensor:
+        # Each element is one rank's value plus zeros, so the all-reduce gathers
+        # exactly (a -0.0 comes back as +0.0).
+        start, end = self.fc_tp_columns
+        full = local.new_zeros(local.shape[0], int(self.config.hidden_size))
+        full[:, start:end] = local
+        return get_parallel().tp_group.all_reduce(full)
+
+    @torch.no_grad()
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        input_embeds: Optional[torch.Tensor] = None,
+        get_embedding: bool = False,
+        pp_proxy_tensors=None,
+    ) -> LogitsProcessorOutput:
+        # dv2 L0HOIST (SGLANG_DV2_L0HOIST=1, default off): ROPEKV's int32 write locations and the first sliding
+        # layer's window indices on a side stream beside the embed / norms / projections (dv2_l0hoist.py).
+        _l0h = _dv2_l0hoist.fork(self, forward_batch) if _dv2_l0hoist.ENABLED else None
+        if input_embeds is None:
+            if self.embed_tokens is not None:
+                input_embeds = self.embed_tokens(input_ids)
+            elif hasattr(self, "forward_embed"):
+                input_embeds = self.forward_embed(input_ids)
+            else:
+                raise ValueError(
+                    "DFlashDraftModel requires `input_embeds` (use the target "
+                    "embedding)."
+                )
+        hidden_states = input_embeds
+        residual: Optional[torch.Tensor] = None
+
+        if k31ht_site.k31ht_draft_site_epi_requested():
+            sited = self._k31ht_forward_ar_sites(positions, hidden_states, forward_batch)
+            if sited is not None:
+                _dv2_l0hoist.finish(_l0h)
+                return LogitsProcessorOutput(next_token_logits=None, hidden_states=sited)
+        for layer in self.layers:
+            hidden_states, residual = layer(
+                positions, hidden_states, forward_batch, residual
+            )
+
+        if hidden_states.numel() != 0:
+            if residual is None:
+                hidden_states = self.norm(hidden_states)
+            else:
+                hidden_states, _ = self.norm(hidden_states, residual)
+
+        _dv2_l0hoist.finish(_l0h)
+        return LogitsProcessorOutput(
+            next_token_logits=None,
+            hidden_states=hidden_states,
+        )
+
+    def _k31ht_site_layout_reason(self, hidden_states: torch.Tensor) -> Optional[str]:
+        """Why the K31HT_DRAFT_SITE_EPI layer loop cannot replace the stock one for this forward (None = it can)."""
+        if hidden_states.numel() == 0 or hidden_states.dim() != 2:
+            return f"hidden {tuple(hidden_states.shape)}"
+        if hidden_states.dtype != torch.bfloat16 or hidden_states.shape[1] != k31ht_site.HIDDEN:
+            return f"hidden dtype {hidden_states.dtype} width {hidden_states.shape[1]}"
+        if get_forward().sp_active:
+            return "sequence parallel active"
+        norms = [self.norm] + [n for l in self.layers for n in (l.input_layernorm, l.post_attention_layernorm)]
+        if any(type(n) is not RMSNorm or n.cast_x_before_out_mul or n.weight.dtype != torch.bfloat16 for n in norms):
+            return "norms are not plain bf16 RMSNorm"
+        for layer in self.layers:
+            for conv in (layer.attention_conv, layer.mlp_conv):
+                if conv is None or conv.taps != k31ht_site.TAPS or conv.group_size != k31ht_site.GROUP:
+                    return "draft conv missing or not 2-tap / 16-group"
+                if conv.base_kernel.dtype != torch.bfloat16:
+                    return f"conv base dtype {conv.base_kernel.dtype}"
+            for lin in (layer.self_attn.o_proj, layer.mlp.down_proj):
+                if not lin.reduce_results or getattr(lin, "use_decode_attn_tp", False):
+                    return "projection all-reduce is not the plain reduce_results path"
+        return None
+
+    def _k31ht_site(self, linear, partial, conv, kernel, residual, norm, lean=0):
+        """One site: ``partial`` is the projection output, already all-reduced by the stock path, or (``lean``,
+        K31HT_DRAFT_AR_LEAN) unreduced and reduced here by the stock 2shot_push kernel with ``lean`` threads per CTA; one
+        epilogue kernel then replaces conv finish + fused add-RMSNorm (same arithmetic)."""
+        if lean and k31ht_arnorm.requested():  # K31HT_DRAFT_ARNORM (dv2): one fused kernel a site, else the chain below
+            fused = k31ht_arnorm.site(k31ht_site, linear, partial, conv, kernel, residual, norm)
+            if fused is not None:
+                return fused
+        if lean:
+            partial = k31ht_site.lean_all_reduce(k31ht_site.stock_group_for(linear), partial, lean)
+        return k31ht_site.draft_site_epilogue(
+            partial, kernel, conv.base_kernel[1], residual, norm.weight, norm.variance_epsilon, conv.block_size
+        )
+
+    def _k31ht_forward_ar_sites(self, positions, hidden_states, forward_batch) -> Optional[torch.Tensor]:
+        """K31HT_DRAFT_SITE_EPI=1 (sgl-project/sglang#50040): the stock layer loop with each projection's conv finish and
+        the following add-RMSNorm (post-attention norm; next layer's input norm; the model norm after the last layer) done
+        by one epilogue kernel after the projection's all-reduce. Bit-identical to the stock loop; None runs the stock loop."""
+        reason = self._k31ht_site_layout_reason(hidden_states)
+        if reason is not None:
+            k31ht_site.decline(reason)
+            return None
+        n = len(self.layers)
+        h = hidden_states
+        residual = None
+        lean = k31ht_site.k31ht_draft_ar_lean_threads()  # K31HT_DRAFT_AR_LEAN
+        for i, layer in enumerate(self.layers):
+            if i == 0:
+                residual = h
+                x = layer.input_layernorm(h)
+            else:
+                x = h  # the previous MLP site applied this layer's input_layernorm
+            x, attention_kernel = layer.attention_conv.prepare(x)
+            with k31ht_site.no_reduce(layer.self_attn.o_proj) if lean else nullcontext():
+                partial = layer.self_attn(positions=positions, hidden_states=x, forward_batch=forward_batch)
+            h = self._k31ht_site(
+                layer.self_attn.o_proj, partial, layer.attention_conv, attention_kernel, residual,
+                layer.post_attention_layernorm, lean=lean,
+            )
+            x, mlp_kernel = layer.mlp_conv.prepare(h)
+            with k31ht_site.no_reduce(layer.mlp.down_proj) if lean else nullcontext():
+                partial = layer.mlp(x)
+            norm = self.layers[i + 1].input_layernorm if i + 1 < n else self.norm
+            h = self._k31ht_site(layer.mlp.down_proj, partial, layer.mlp_conv, mlp_kernel, residual, norm, lean=lean)
+        return h
+
+    def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+        stacked_params_mapping = [
+            # (param_name, weight_name, shard_id)
+            ("qkv_proj", "q_proj", "q"),
+            ("qkv_proj", "k_proj", "k"),
+            ("qkv_proj", "v_proj", "v"),
+            ("gate_up_proj", "gate_proj", 0),
+            ("gate_up_proj", "up_proj", 1),
+            ("fused_qkv_a_proj_with_mqa", "q_a_proj", 0),
+            ("fused_qkv_a_proj_with_mqa", "kv_a_proj_with_mqa", 1),
+        ]
+
+        params_dict = dict(self.named_parameters())
+        loaded_params = set()
+
+        # Alias the native export's "encoder." names.
+        _VENDOR_ENCODER_ALIASES = {
+            "encoder.fc.weight": "fc.weight",
+            "encoder.output_norm_enc.weight": "hidden_norm.weight",
+        }
+
+        def resolve_param_name(name: str) -> Optional[str]:
+            if name in params_dict:
+                return name
+            if name.startswith("model."):
+                stripped_name = name[len("model.") :]
+                if stripped_name in params_dict:
+                    return stripped_name
+            else:
+                prefixed_name = f"model.{name}"
+                if prefixed_name in params_dict:
+                    return prefixed_name
+            aliased_name = _VENDOR_ENCODER_ALIASES.get(name)
+            if aliased_name is not None and aliased_name in params_dict:
+                return aliased_name
+            return None
+
+        domino_weights = ("prefix_gru.", "corrector.", "embed_proj.")
+        for name, loaded_weight in weights:
+            unprefixed_name = name.removeprefix("model.")
+            if self.projector_type != "domino" and unprefixed_name.startswith(
+                domino_weights
+            ):
+                raise ValueError(
+                    "DFLASH checkpoint contains Domino projector weights but "
+                    f"projector_type={self.projector_type!r}."
+                )
+            for param_name, weight_name, shard_id in stacked_params_mapping:
+                if f".{weight_name}." not in name:
+                    continue
+                mapped_name = name.replace(weight_name, param_name)
+                resolved_name = resolve_param_name(mapped_name)
+                if resolved_name is None:
+                    continue
+                param = params_dict[resolved_name]
+                weight_loader = getattr(param, "weight_loader", default_weight_loader)
+                weight_loader(param, loaded_weight, shard_id)
+                loaded_params.add(resolved_name)
+                break
+            else:
+                resolved_name = resolve_param_name(name)
+                if resolved_name is None:
+                    # Ignore unexpected weights (e.g., HF rotary caches).
+                    continue
+                param = params_dict[resolved_name]
+                if resolved_name.endswith("fc.weight"):
+                    if self.is_nemotron_35_draft:
+                        expected_shape = (
+                            int(self.config.hidden_size),
+                            int(self.num_context_features * self.config.hidden_size),
+                        )
+                        loaded_shape = _logical_linear_weight_shape(
+                            param,
+                            loaded_weight,
+                            output_features=expected_shape[0],
+                        )
+                        shape_matches = loaded_shape == expected_shape or (
+                            getattr(param, "pack_factor", None) is None
+                            and tuple(loaded_weight.shape) == tuple(param.shape)
+                        )
+                    elif self.fc_tp_columns is not None:
+                        expected_shape = (
+                            int(self.config.hidden_size),
+                            int(self.num_context_features * self.config.hidden_size),
+                        )
+                        loaded_shape = tuple(loaded_weight.shape)
+                        shape_matches = loaded_shape == expected_shape
+                        if shape_matches:
+                            start, end = self.fc_tp_columns
+                            loaded_weight = loaded_weight[start:end]
+                    else:
+                        expected_shape = tuple(param.shape)
+                        loaded_shape = tuple(loaded_weight.shape)
+                        shape_matches = loaded_shape == expected_shape
+                    if not shape_matches:
+                        raise ValueError(
+                            "DFLASH fc.weight shape mismatch. This usually means the draft checkpoint's "
+                            "number of context features (K) does not match this config. "
+                            f"Expected fc.weight.shape={expected_shape} "
+                            f"(num_context_features={self.num_context_features}, hidden_size={int(self.config.hidden_size)}), "
+                            f"but got {loaded_shape} for weight '{name}'."
+                        )
+                if resolved_name.startswith(domino_weights) and tuple(
+                    loaded_weight.shape
+                ) != tuple(param.shape):
+                    raise ValueError(
+                        "DFLASH Domino projector weight shape mismatch: "
+                        f"expected {resolved_name}{tuple(param.shape)}, got "
+                        f"{tuple(loaded_weight.shape)} from {name!r}."
+                    )
+                weight_loader = getattr(param, "weight_loader", default_weight_loader)
+                weight_loader(param, loaded_weight)
+                loaded_params.add(resolved_name)
+
+        if self.projector_type == "domino":
+            required = {name for name in params_dict if name.startswith(domino_weights)}
+            missing = required - loaded_params
+            if missing:
+                raise ValueError(
+                    "DFLASH Domino checkpoint is missing required projector weights: "
+                    f"{sorted(missing)}."
+                )
+
+        # c1lat DGSKW v1 (default off): bitwise split-matched drafter GEMMs, calibrated here
+        # against F.linear on the loaded weights (dflash_dgskw.py).
+        if os.environ.get("SGLANG_C1_DGSKW", "0") == "1":
+            from sglang.srt.models.dflash_dgskw import install as dgskw_install
+
+            dgskw_install(self)
+
+        # dv2 DGPIN v1 (default off): pinned cuBLASLt algorithms for the drafter's BF16 GEMMs, each checked bitwise
+        # against F.linear on the loaded weights before it serves (dflash_dgpin.py).
+        if os.environ.get("SGLANG_DV2_DGPIN", "0") == "1":
+            from sglang.srt.models.dflash_dgpin import install as dgpin_install
+
+            dgpin_install(self)
+
+        # dv2 FCHALF v0.1 (default off): the replicated context fc as two column halves, each with the served cuBLASLt pick
+        # pinned, every row count checked bitwise against F.linear on the loaded weights before it serves (dv2_fchalf.py).
+        if os.environ.get("SGLANG_DV2_FCHALF", "0") == "1":
+            from sglang.srt.models.dv2_fchalf import install as fchalf_install
+
+            fchalf_install(self)
+
+        # dv2 DV2R334.8 FCKS v0.1 (default off): the context fc at its table rows as K-split TGV GEMMs into FP32 slabs plus one
+        # slab-sum kernel, each row checked bitwise against F.linear on the loaded weights before it serves (dv2_fcks.py).
+        # project_target_hidden tries it before FCHALF.
+        if os.environ.get("SGLANG_DV2_FCKS", "0") == "1":
+            from sglang.srt.models.dv2_fcks import install as fcks_install
+
+            fcks_install(self)
+
+        # dv2 KSFOLD v1 (default off): convp / qkv_a as a K-split TGV GEMM whose partial sum is folded into the grouped conv /
+        # the two MLA norms, at the drafter rows of its table; each row checked on the loaded weights first (dflash_ksfold.py).
+        if os.environ.get("SGLANG_DV2_KSFOLD", "0") == "1":
+            from sglang.srt.models.dflash_ksfold import install as ksfold_install
+
+            ksfold_install(self)
+
+
+class DFlashLagunaAttention(DFlashAttention):
+    """Laguna DFlash attention with the trained Laguna softplus gate."""
+
+    def __init__(
+        self, config, layer_id: int, quant_config=None, prefix: str = ""
+    ) -> None:
+        super().__init__(
+            config=config,
+            layer_id=layer_id,
+            quant_config=quant_config,
+            prefix=prefix,
+        )
+        hidden_size = int(config.hidden_size)
+        total_num_heads = self.total_num_heads
+        gating = normalize_gating(getattr(config, "gating", True))
+        self.gating = gating
+        self.gate_per_head = gating == "per-head"
+        if self.gating == "disabled":
+            self.g_proj = None
+        else:
+            g_out = (
+                total_num_heads
+                if self.gate_per_head
+                else total_num_heads * self.head_dim
+            )
+            self.g_proj = ColumnParallelLinear(
+                hidden_size,
+                g_out,
+                bias=False,
+                quant_config=quant_config,
+                prefix=f"{prefix}.g_proj" if prefix else "g_proj",
+            )
+
+    def apply_attention_output(
+        self, attn_output: torch.Tensor, hidden_states: torch.Tensor
+    ) -> torch.Tensor:
+        if self.g_proj is None:
+            return attn_output
+
+        gate, _ = self.g_proj(hidden_states)
+        gate = F.softplus(gate.float()).to(attn_output.dtype)
+        if self.gate_per_head:
+            attn_shape = attn_output.shape
+            return (
+                attn_output.view(*attn_shape[:-1], self.num_heads, self.head_dim)
+                * gate.unsqueeze(-1)
+            ).view(attn_shape)
+        else:
+            return attn_output * gate
+
+
+class DFlashLagunaDecoderLayer(DFlashDecoderLayer):
+    attention_cls = DFlashLagunaAttention
+
+
+class DFlashLagunaForCausalLM(DFlashDraftModel):
+    """Laguna DFlash draft model matching the exported Speculators checkpoint."""
+
+    decoder_layer_cls = DFlashLagunaDecoderLayer
+    supports_fused_context_kv = False
+    # Its own `project_target_hidden` reads the whole `fc` output.
+    supports_fc_tp_split = False
+
+    def __init__(self, config, quant_config=None, prefix: str = "") -> None:
+        super().__init__(config=config, quant_config=quant_config, prefix=prefix)
+        rms_norm_eps = float(getattr(config, "rms_norm_eps", 1e-6))
+        hidden_size = int(config.hidden_size)
+        self.aux_hidden_norms = nn.ModuleList(
+            [
+                RMSNorm(hidden_size, eps=rms_norm_eps)
+                for _ in range(self.num_context_features)
+            ]
+        )
+
+    def prepare_context_hidden_for_kv(
+        self, layer: DFlashLagunaDecoderLayer, ctx_hidden: torch.Tensor
+    ) -> torch.Tensor:
+        return layer.input_layernorm(ctx_hidden)
+
+    def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
+        expected = int(
+            self.fc.input_size if self.is_nemotron_35_draft else self.fc.in_features
+        )
+        if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
+            raise ValueError(
+                "Laguna DFLASH target_hidden feature dim mismatch. "
+                f"Expected shape [N, {expected}] "
+                f"(num_context_features={self.num_context_features}, hidden_size={int(self.config.hidden_size)}), "
+                f"but got shape={tuple(target_hidden.shape)}."
+            )
+
+        num_slices = int(self.num_context_features)
+        slice_size = int(target_hidden.shape[-1]) // num_slices
+        slices = target_hidden.view(target_hidden.shape[0], num_slices, slice_size)
+        compute_dtype = self.fc.weight.dtype
+        if slices.dtype != compute_dtype:
+            slices = slices.to(compute_dtype)
+        normed = torch.empty_like(slices)
+        for i, norm in enumerate(self.aux_hidden_norms):
+            normed[:, i, :] = norm(slices[:, i, :])
+        fused = normed.reshape(target_hidden.shape[0], -1)
+        projected = self.fc(fused)
+        if self.is_nemotron_35_draft:
+            projected = projected[0]
+        return self.hidden_norm(projected)
+
+
+@torch.compile(dynamic=True, backend=get_compiler_backend(), disable=_is_npu)
+def _score_edges(
+    *,
+    predecessor_table: torch.Tensor,
+    successor_table: torch.Tensor,
+    candidate_ids: torch.Tensor,
+    unary_logits: torch.Tensor,
+    hidden: torch.Tensor,
+    anchor_token_ids: torch.Tensor,
+    top_k: int,
+) -> torch.Tensor:
+    keys = successor_table[candidate_ids]
+    # Concatenate the ids and look them up once. Concatenating the looked-up rows
+    # instead moves a [b, slots, k, rank] float tensor where this moves one id per
+    # candidate, and it costs a second gather for the anchor.
+    predecessor_ids = torch.cat(
+        [anchor_token_ids[:, None, None].expand(-1, 1, top_k), candidate_ids[:, :-1]],
+        dim=1,
+    )
+    predecessors = predecessor_table[predecessor_ids]
+    return unary_logits[:, :, None] + torch.einsum(
+        "blpr,blcr->blpc", predecessors * hidden[:, :, None], keys
+    )
+
+
+@torch.compile(dynamic=True, backend=get_compiler_backend(), disable=_is_npu)
+def _follow_maps(maps, initial_indices, edges: int):
+    index = initial_indices
+    path = [index]
+    for edge in range(edges):
+        index = maps[:, edge].gather(-1, index[:, None])[:, 0]
+        path.append(index)
+    return torch.stack(path, dim=1)
+
+
+class CandidateSelector(nn.Module):
+    """Scores the K x K transitions between adjacent proposal slots, then walks them.
+
+    The [vocab, r] tables are replicated on every TP rank rather than sharded like
+    the LM head: candidate ids are gathered globally, so any rank can need any row.
+    """
+
+    def __init__(
+        self,
+        *,
+        hidden_size: int,
+        vocab_size: int,
+        state_rank: int,
+        top_k: int,
+    ) -> None:
+        super().__init__()
+        if _flashinfer_top_k is None:
+            logger.warning(
+                "flashinfer is unavailable; the DFlash2 selector falls back to "
+                "torch.topk, which roughly halves end-to-end throughput on a large "
+                "vocabulary."
+            )
+        state_rank = int(state_rank)
+        self.top_k = int(top_k)
+        self.predecessor_codebook = nn.Parameter(
+            torch.zeros(int(vocab_size), state_rank), requires_grad=False
+        )
+        self.successor_codebook = nn.Parameter(
+            torch.zeros(int(vocab_size), state_rank), requires_grad=False
+        )
+        self.hidden_projection = nn.Linear(hidden_size, state_rank, bias=False)
+
+    def build_lattice(
+        self,
+        *,
+        candidate_ids: torch.Tensor,
+        unary_logits: torch.Tensor,
+        hidden_states: torch.Tensor,
+        anchor_token_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        """score[b,e,p,c] = unary[b,e,c] + <A[pred[b,e,p]] * project(h[b,e]), B[c]>
+
+        pred is cand[b,e-1], and the verified anchor for slot 0.
+        """
+        # Everything but the batch is a model constant. Left symbolic, inductor
+        # recovers indices with an integer division per element instead of folding.
+        hidden = self.hidden_projection(hidden_states)
+        for tensor in (candidate_ids, unary_logits, hidden):
+            torch._dynamo.mark_static(tensor, 1)
+            torch._dynamo.mark_static(tensor, 2)
+        return _score_edges(
+            predecessor_table=self.predecessor_codebook,
+            successor_table=self.successor_codebook,
+            candidate_ids=candidate_ids,
+            unary_logits=unary_logits,
+            hidden=hidden,
+            anchor_token_ids=anchor_token_ids,
+            top_k=self.top_k,
+        )
+
+    def sample_path(
+        self,
+        *,
+        candidate_ids: torch.Tensor,
+        scores: torch.Tensor,
+        uniforms: torch.Tensor,
+        temperatures: torch.Tensor,
+        greedy_mask: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Walk one path, with q over the K candidates for the verify. greedy_mask
+        rows take the argmax, selected rather than branched, so one captured graph
+        serves greedy and sampling batches alike."""
+        if scores.is_cuda:
+            return selector_walk_triton(
+                candidate_ids=candidate_ids,
+                scores=scores,
+                uniforms=uniforms,
+                temperatures=temperatures,
+                greedy_mask=greedy_mask,
+            )
+        top_k = self.top_k
+        temps = temperatures.view(-1, 1)
+        initial_probs = torch.softmax(scores[:, 0, 0].float() / temps, dim=-1)
+        initial_indices = (
+            uniforms[:, :1]
+            .ge(initial_probs.cumsum(dim=-1))
+            .sum(dim=-1)
+            .clamp_max(top_k - 1)
+        )
+        transition_probs = torch.softmax(
+            scores[:, 1:].float() / temps[:, :, None, None], dim=-1
+        )
+        local_maps = (
+            uniforms[:, 1:, None, None]
+            .ge(transition_probs.cumsum(dim=-1))
+            .sum(dim=-1)
+            .clamp_max(top_k - 1)
+        )
+        initial_indices = torch.where(
+            greedy_mask, scores[:, 0, 0].argmax(dim=-1), initial_indices
+        )
+        local_maps = torch.where(
+            greedy_mask[:, None, None], scores[:, 1:].argmax(dim=-1), local_maps
+        )
+        torch._dynamo.mark_static(local_maps, 1)
+        torch._dynamo.mark_static(local_maps, 2)
+        path_indices = _follow_maps(
+            local_maps, initial_indices, int(scores.shape[1]) - 1
+        )
+        tokens = candidate_ids.gather(-1, path_indices.unsqueeze(-1))[:, :, 0]
+        realized_rows = transition_probs.gather(
+            2, path_indices[:, :-1, None, None].expand(-1, -1, 1, top_k)
+        )[:, :, 0]
+        q_rows = torch.cat((initial_probs.unsqueeze(1), realized_rows), dim=1)
+        # Greedy rows walk the argmax, so their q is the point mass there, not
+        # the temperature-1 softmax above. The triton walk stores the same.
+        q_rows = torch.where(
+            greedy_mask[:, None, None], F.one_hot(path_indices, top_k).float(), q_rows
+        )
+        return tokens, q_rows
+
+
+class DFlash2DraftModel(DFlashDraftModel):
+    """DFlash backbone + candidate selector. Reuses the DFLASH speculative worker."""
+
+    def __init__(self, config, quant_config=None, prefix: str = "") -> None:
+        super().__init__(config=config, quant_config=quant_config, prefix=prefix)
+        draft_config = self.draft_config
+        if not draft_config.selector_rank:
+            raise ValueError(
+                "DFlash selector draft requires dflash_config.selector_rank."
+            )
+        self.candidate_selector = CandidateSelector(
+            hidden_size=int(config.hidden_size),
+            vocab_size=int(config.vocab_size),
+            state_rank=draft_config.selector_rank,
+            top_k=draft_config.selector_top_k,
+        )
+        # The draft has no head of its own; the worker points this at the target's
+        # before capture.
+        self.lm_head: Optional[nn.Module] = None
+
+    def _transform_unary_logits(self, logits: torch.Tensor) -> torch.Tensor:
+        logits = logits.float()
+        if self.draft_config.output_multiplier != 1.0:
+            logits.mul_(self.draft_config.output_multiplier)
+        softcap = self.draft_config.final_logit_softcapping
+        if softcap is not None:
+            logits.div_(softcap).tanh_().mul_(softcap)
+        return logits
+
+    def compute_candidates(
+        self, hidden: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Top-k base candidates via the target lm_head: hidden [N, H] -> global
+        candidate_ids / unary_logits [N, K]."""
+        assert self.lm_head is not None, "draft_model.lm_head unset before capture"
+        ids, vals, _ = candidate_topk(
+            hidden, self.lm_head, self.candidate_selector.top_k
+        )
+        return ids, self._transform_unary_logits(vals)
+
+
+class DFlash2DominoDraftModel(DFlashDraftModel):
+    """DFlash backbone with a Domino conditional projection head."""
+
+
+class MiniMaxDFlash2DraftModel(DFlash2DraftModel):
+    """Compatibility alias for existing MiniMax DFlash2 checkpoint configs."""
+
+
+class MuseGlimmerAssistantModel(DFlashDraftModel):
+    """Alias for checkpoints declaring architectures=["MuseGlimmerAssistantModel"]."""
+
+
+class DFlash2BeamDraftModel(DFlash2DraftModel):
+    """Alias for checkpoints declaring architectures=["DFlash2BeamDraftModel"]."""
+
+
+EntryClass = [
+    DFlashDraftModel,
+    DFlashLagunaForCausalLM,
+    MuseGlimmerAssistantModel,
+    DFlash2DraftModel,
+    DFlash2DominoDraftModel,
+    DFlash2BeamDraftModel,
+    MiniMaxDFlash2DraftModel,
+]

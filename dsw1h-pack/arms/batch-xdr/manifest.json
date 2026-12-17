@@ -1,0 +1,46 @@
+{
+ "source_es": "HA-ES-hecate-xdr-config.yaml",
+ "source_es_sha": "17a1d78545f6c41173af201d84082fbd3b5708555644f9a30c3e57e866bee9ec",
+ "partition": "batch-xdr",
+ "image": "/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/image-cache/lmsysorg+sglang+dev-kimi-k31-pro-cu134-a42079a8d129.sqsh",
+ "weights": "/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/models-src/kimi-k3.1-pro-hf-d9e99b0",
+ "arms": {
+  "A": {
+   "env_keys": 342,
+   "switches": {}
+  },
+  "B": {
+   "env_keys": 347,
+   "switches": {
+    "SGLANG_K31_MOE_FRONT_MPREF": "1",
+    "SGLANG_K31_FRONT_GRAPH_HI": "1",
+    "SGLANG_K31_FRONT_GRAPH_MAXROWS": "128",
+    "SGLANG_K31_DSAMETA_HOIST": "1",
+    "SGLANG_DV2_DROPWIDE_TV": "4",
+    "SGLANG_DV2_DWIN16_ZERO_EMPTY": "1"
+   }
+  },
+  "C": {
+   "env_keys": 349,
+   "switches": {
+    "SGLANG_K31_MOE_FRONT_MPREF": "1",
+    "SGLANG_K31_FRONT_GRAPH_HI": "1",
+    "SGLANG_K31_FRONT_GRAPH_MAXROWS": "128",
+    "SGLANG_K31_DSAMETA_HOIST": "1",
+    "SGLANG_DV2_DROPWIDE_TV": "4",
+    "SGLANG_DV2_DWIN16_ZERO_EMPTY": "1",
+    "SGLANG_K31_WEXP_NSPLIT": "1",
+    "SGLANG_K31_WEXP_S4NS": "1"
+   }
+  }
+ },
+ "cap_delta": {
+  "args:cuda-graph-bs-decode": "list[77]..112",
+  "args:cuda-graph-max-bs-decode": 112,
+  "args:max-running-requests": 448,
+  "env:SGLANG_K31_DCP_VALUE_TC_CAP": "672"
+ },
+ "rig_args": {
+  "random-seed": 42
+ }
+}

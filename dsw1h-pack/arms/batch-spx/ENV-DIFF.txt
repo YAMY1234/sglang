@@ -1,0 +1,8 @@
+# env/args diff of every arm vs HA-ES decode (render/HA-ES-hecate-spx-config.yaml)
+ALL  args  cuda-graph-bs-decode: list..112 (HA-ES list..104) cuda-graph-max-bs-decode: 112 (HA-ES 104) max-running-requests: 448 (HA-ES 416)
+ALL  env   SGLANG_K31_DCP_VALUE_TC_CAP: 672 (HA-ES 640)
+ALL  args  +--disaggregation-mode decode (srtctl adds it for the decode role) +--random-seed 42 (rig: check determinism)
+ALL  launch python3 -m sglang.launch_server behind ARIA_WORKER_LAUNCHER (served: dynamo.sglang); fake KV transfer (bootstrap 2.2.2.2)
+A    env   (none)
+B    env   SGLANG_K31_MOE_FRONT_MPREF=1 SGLANG_K31_FRONT_GRAPH_HI=1 SGLANG_K31_FRONT_GRAPH_MAXROWS=128 (HA-ES 48) SGLANG_K31_DSAMETA_HOIST=1 SGLANG_DV2_DROPWIDE_TV=4 SGLANG_DV2_DWIN16_ZERO_EMPTY=1
+C    env   SGLANG_K31_MOE_FRONT_MPREF=1 SGLANG_K31_FRONT_GRAPH_HI=1 SGLANG_K31_FRONT_GRAPH_MAXROWS=128 (HA-ES 48) SGLANG_K31_DSAMETA_HOIST=1 SGLANG_DV2_DROPWIDE_TV=4 SGLANG_DV2_DWIN16_ZERO_EMPTY=1 SGLANG_K31_WEXP_NSPLIT=1 SGLANG_K31_WEXP_S4NS=1
