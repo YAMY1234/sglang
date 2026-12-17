@@ -154,6 +154,8 @@ KEYS = {
     # out of graph captures at the listed row counts
     "SGLANG_QSA10_NQ": [("sglang.kernels.ops.attention.fused_qk_rmsnorm_rope_gate", "_QSA10_NQ",
                          lambda v: frozenset(int(x) for x in (v or "").split(",") if x))],
+    "SGLANG_QSA10_QN2": [("sglang.kernels.ops.attention.fused_qk_rmsnorm_rope_gate", "_QSA10_QN2",
+                          lambda v: int(v or 0))],
     "SGLANG_QSA10_NM": [("sglang.srt.layers.attention.qsa.pool_decode_e4m3", "_QSA10_NM",
                          lambda v: frozenset(int(x) for x in (v or "").split(",") if x))],
     "SGLANG_Q38_MK_GDN_EARLY_HIST": [],

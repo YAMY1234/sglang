@@ -38,6 +38,10 @@ _QSA10_NQ = frozenset(int(x) for x in os.environ.get("SGLANG_QSA10_NQ", "").spli
 _NQ_FILL = bool(_QSA10_NQ) or "SGLANG_QSA10_NQ" in os.environ.get("SGLANG_Q38_AB_ARMS", "")
 _NQ_BUF: dict = {}
 _NQ_LOGGED: set = set()
+# QSA10 SGLANG_QSA10_QN2 (q38_ab key, read per call; PDL launches only): 1 = loads that are not GEMM output (weights,
+# positions, cos/sin, loc) issued before griddepcontrol.wait, the q/k row and gate right after it (bitwise); 2 = also
+# release the dependents right after the wait (K/V-writing calls only: their attention reads q after its own wait).
+_QSA10_QN2 = int(os.environ.get("SGLANG_QSA10_QN2", "0") or 0)
 
 
 @triton.jit
@@ -81,6 +85,8 @@ def _fused_qk_rmsnorm_rope_gate_kernel(
     v_ptr=None,
     loc_ptr=None,
     stride_v_t=0,
+    HOIST: tl.constexpr = False,
+    TRIG_EARLY: tl.constexpr = False,
 ):
     token = tl.program_id(0)
     head = tl.program_id(1)
@@ -91,16 +97,22 @@ def _fused_qk_rmsnorm_rope_gate_kernel(
         if head >= NUM_Q_HEADS + NUM_KV_HEADS:
             vh = head - NUM_Q_HEADS - NUM_KV_HEADS
             offs = tl.arange(0, HEAD_BLOCK)
+            if HOIST:
+                # QSA10: loc is not GEMM output; load it before the wait.
+                slot = tl.load(loc_ptr + token).to(tl.int64)
             if WAIT_PRIMARY:
                 tl.extra.cuda.gdc_wait()
-            slot = tl.load(loc_ptr + token).to(tl.int64)
+            if TRIG_EARLY:
+                tl.extra.cuda.gdc_launch_dependents()
+            if not HOIST:
+                slot = tl.load(loc_ptr + token).to(tl.int64)
             vv = tl.load(v_ptr + token * stride_v_t + vh * HEAD_DIM + offs, mask=offs < HEAD_DIM, other=0.0)
             tl.store(
                 vc_ptr + (slot * NUM_KV_HEADS + vh) * HEAD_DIM + offs,
                 vv.to(tl.float32).to(vc_ptr.dtype.element_ty),
                 mask=(offs < HEAD_DIM) & (slot != 0),
             )
-            if ENABLE_PDL:
+            if ENABLE_PDL and not TRIG_EARLY:
                 tl.extra.cuda.gdc_launch_dependents()
             return
     is_k = head >= NUM_Q_HEADS
@@ -122,11 +134,39 @@ def _fused_qk_rmsnorm_rope_gate_kernel(
     # Full load -> RMSNorm variance
     head_offs = tl.arange(0, HEAD_BLOCK)
     head_mask = head_offs < HEAD_DIM
+    if HOIST:
+        # QSA10: weights, positions, cos/sin and loc are not GEMM output: load them before the
+        # wait; after it only the q/k row and the gate (same values, same math).
+        rot_offs = tl.arange(0, ROT_HALF_BLOCK)
+        rot_mask = rot_offs < HALF_ROTARY
+        w = tl.load(w_ptr + head_offs, mask=head_mask, other=0.0).to(tl.float32)
+        wr1 = tl.load(w_ptr + rot_offs, mask=rot_mask, other=0.0).to(tl.float32)
+        wr2 = tl.load(w_ptr + HALF_ROTARY + rot_offs, mask=rot_mask, other=0.0).to(tl.float32)
+        if MROPE:
+            axis = tl.load(mrope_axis_map_ptr + rot_offs, mask=rot_mask, other=0)
+            pos = tl.load(positions_ptr + axis * stride_pos_axis + token, mask=rot_mask, other=0)
+        else:
+            pos = tl.load(positions_ptr + token)
+        cache_off = pos.to(tl.int64) * stride_cos_t
+        cos = tl.load(cos_sin_cache_ptr + cache_off + rot_offs, mask=rot_mask, other=0.0).to(tl.float32)
+        sin = tl.load(cos_sin_cache_ptr + cache_off + HALF_ROTARY + rot_offs, mask=rot_mask, other=0.0).to(tl.float32)
+        if KV_WRITE:
+            slot_k = tl.load(loc_ptr + token).to(tl.int64)
     if WAIT_PRIMARY:
         # QKV is dynamic producer output; an early PDL launch must wait for it.
         tl.extra.cuda.gdc_wait()
+    if TRIG_EARLY:
+        # QSA10: the dependent attention reads q after its own wait (q_post), so it may launch now.
+        tl.extra.cuda.gdc_launch_dependents()
     x = tl.load(in_base + head_offs, mask=head_mask, other=0.0).to(tl.float32)
-    w = tl.load(w_ptr + head_offs, mask=head_mask, other=0.0).to(tl.float32)
+    if HOIST:
+        xr1 = tl.load(in_base + rot_offs, mask=rot_mask, other=0.0).to(tl.float32)
+        xr2 = tl.load(in_base + HALF_ROTARY + rot_offs, mask=rot_mask, other=0.0).to(tl.float32)
+        if HAS_GATE:
+            g_mask = head_mask & (head < NUM_Q_HEADS)
+            g = tl.load(in_base + HEAD_DIM + head_offs, mask=g_mask, other=0.0)
+    else:
+        w = tl.load(w_ptr + head_offs, mask=head_mask, other=0.0).to(tl.float32)
     var = tl.sum(x * x, axis=0) / HEAD_DIM
     inv_rms = tl.rsqrt(var + EPS)
     x_norm = (x * inv_rms * (w + WEIGHT_SHIFT)).to(out_dtype).to(tl.float32)
@@ -136,7 +176,8 @@ def _fused_qk_rmsnorm_rope_gate_kernel(
         pass_mask = head_mask & (head_offs >= ROTARY_DIM)
         tl.store(out_base + head_offs, x_norm, mask=pass_mask)
     if KV_WRITE:
-        slot_k = tl.load(loc_ptr + token).to(tl.int64)
+        if not HOIST:
+            slot_k = tl.load(loc_ptr + token).to(tl.int64)
         kc_base = kc_ptr + (slot_k * NUM_KV_HEADS + local_head) * HEAD_DIM
         k_ok = is_k & (slot_k != 0)
         if HAS_PASS:
@@ -144,33 +185,35 @@ def _fused_qk_rmsnorm_rope_gate_kernel(
                      mask=pass_mask & k_ok)
 
     # Reload rotary portion from L1 -> re-norm -> RoPE
-    rot_offs = tl.arange(0, ROT_HALF_BLOCK)
-    rot_mask = rot_offs < HALF_ROTARY
-    xr1 = tl.load(in_base + rot_offs, mask=rot_mask, other=0.0).to(tl.float32)
-    xr2 = tl.load(in_base + HALF_ROTARY + rot_offs, mask=rot_mask, other=0.0).to(
-        tl.float32
-    )
-    wr1 = tl.load(w_ptr + rot_offs, mask=rot_mask, other=0.0).to(tl.float32)
-    wr2 = tl.load(w_ptr + HALF_ROTARY + rot_offs, mask=rot_mask, other=0.0).to(
-        tl.float32
-    )
+    if not HOIST:
+        rot_offs = tl.arange(0, ROT_HALF_BLOCK)
+        rot_mask = rot_offs < HALF_ROTARY
+        xr1 = tl.load(in_base + rot_offs, mask=rot_mask, other=0.0).to(tl.float32)
+        xr2 = tl.load(in_base + HALF_ROTARY + rot_offs, mask=rot_mask, other=0.0).to(
+            tl.float32
+        )
+        wr1 = tl.load(w_ptr + rot_offs, mask=rot_mask, other=0.0).to(tl.float32)
+        wr2 = tl.load(w_ptr + HALF_ROTARY + rot_offs, mask=rot_mask, other=0.0).to(
+            tl.float32
+        )
     xr1 = (xr1 * inv_rms * (wr1 + WEIGHT_SHIFT)).to(out_dtype).to(tl.float32)
     xr2 = (xr2 * inv_rms * (wr2 + WEIGHT_SHIFT)).to(out_dtype).to(tl.float32)
 
-    if MROPE:
-        axis = tl.load(mrope_axis_map_ptr + rot_offs, mask=rot_mask, other=0)
-        pos = tl.load(
-            positions_ptr + axis * stride_pos_axis + token, mask=rot_mask, other=0
-        )
-    else:
-        pos = tl.load(positions_ptr + token)
-    cache_off = pos.to(tl.int64) * stride_cos_t
-    cos = tl.load(
-        cos_sin_cache_ptr + cache_off + rot_offs, mask=rot_mask, other=0.0
-    ).to(tl.float32)
-    sin = tl.load(
-        cos_sin_cache_ptr + cache_off + HALF_ROTARY + rot_offs, mask=rot_mask, other=0.0
-    ).to(tl.float32)
+    if not HOIST:
+        if MROPE:
+            axis = tl.load(mrope_axis_map_ptr + rot_offs, mask=rot_mask, other=0)
+            pos = tl.load(
+                positions_ptr + axis * stride_pos_axis + token, mask=rot_mask, other=0
+            )
+        else:
+            pos = tl.load(positions_ptr + token)
+        cache_off = pos.to(tl.int64) * stride_cos_t
+        cos = tl.load(
+            cos_sin_cache_ptr + cache_off + rot_offs, mask=rot_mask, other=0.0
+        ).to(tl.float32)
+        sin = tl.load(
+            cos_sin_cache_ptr + cache_off + HALF_ROTARY + rot_offs, mask=rot_mask, other=0.0
+        ).to(tl.float32)
     if EXPLICIT_ROPE_FMA:
         first = tl.fma(xr1, cos, -libdevice.mul_rn(xr2, sin))
         second = tl.fma(xr2, cos, libdevice.mul_rn(xr1, sin))
@@ -187,7 +230,10 @@ def _fused_qk_rmsnorm_rope_gate_kernel(
                  second.to(out_dtype).to(tl.float32).to(kc_ptr.dtype.element_ty), mask=kq_mask)
 
     # Gate copy (Q heads only)
-    if HAS_GATE and not is_k:
+    if HOIST:
+        if HAS_GATE:
+            tl.store(gate_out_ptr + token * stride_gate_t + local_head * HEAD_DIM + head_offs, g, mask=g_mask)
+    elif HAS_GATE and not is_k:
         gate_in = in_base + HEAD_DIM
         gate_out = gate_out_ptr + token * stride_gate_t + local_head * HEAD_DIM
         g = tl.load(gate_in + head_offs, mask=head_mask, other=0.0)
@@ -195,7 +241,7 @@ def _fused_qk_rmsnorm_rope_gate_kernel(
 
     # PDL: signal dependent kernels (attention/allreduce) can start early.
     # Only available on NVIDIA Hopper+ (sm_90+); guarded for AMD/other backends.
-    if ENABLE_PDL:
+    if ENABLE_PDL and not TRIG_EARLY:
         tl.extra.cuda.gdc_launch_dependents()
 
 
@@ -311,6 +357,9 @@ def fused_qk_gemma_rmsnorm_rope_gate(
         and (head_dim, rotary_dim) == (256, 64)
         and has_gate
     )
+    qn2 = _QSA10_QN2 if pdl_fix else 0
+    if qn2:
+        kv_kw.update(HOIST=True, TRIG_EARLY=qn2 == 2 and kv_write is not None)
     _fused_qk_rmsnorm_rope_gate_kernel[grid](
         q_gate,
         k,
