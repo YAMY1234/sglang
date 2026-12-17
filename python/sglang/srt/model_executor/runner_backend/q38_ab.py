@@ -231,6 +231,7 @@ KEYS = {
     "SGLANG_Q38_FCE": [("sglang.srt.layers.moe.moe_runner.q38_fce", "_FCE", lambda v: v == "1")],
     # MOEC7 2a-LL: front -> FC engine hand-off through LL words (decode_front.run reads _LL per call via prepare)
     "SGLANG_Q38_FCE_LL": [("sglang.srt.layers.moe.moe_runner.q38_fce", "_LL", lambda v: v == "1")],
+    "SGLANG_Q38_FCE_BAL": [("sglang.srt.layers.moe.moe_runner.q38_fce", "_BAL", lambda v: v == "1")],
     "SGLANG_Q38_SHARED_GATE_EARLY": [("sglang.kernels.ops.moe.shared_expert_gate", "_EARLY", _b())],
     # GLUE2: L44 scalar cache (forward_batch_info imports scalar_cache only when booted at 1; both read per call)
     "SGLANG_Q38_SPEC_SCALAR_CACHE": [("sglang.srt.model_executor.forward_batch_info", "_L44_SC", _b()),

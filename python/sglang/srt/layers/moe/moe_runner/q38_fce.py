@@ -26,6 +26,11 @@ ENGINE_OPTS = ("tmpf", "w2mid", "xu", "pq")
 # and the engine polls them instead of its entry PDL wait (q38fce_front opt ll). Front and engine flags always pair:
 # prepare() decides before the front launch.
 _LL = os.environ.get("SGLANG_Q38_FCE_LL", "0") == "1"
+# MOEC6 (SGLANG_Q38_FCE_BAL=1, q38_ab key, read per call; default off): byte-balanced job map at nv 11-14 local experts
+# (FC1 in 32-row quarter pieces, late FC2 units on the heavy CTAs; q38fce_front.bal_jobmap). RESERVE: top CTAs kept
+# free of FC1 pieces (boot-only).
+_BAL = os.environ.get("SGLANG_Q38_FCE_BAL", "0") == "1"
+BAL_RESERVE = int(os.environ.get("SGLANG_Q38_FCE_BAL_RESERVE", "0"))
 _arm = None  # (wgu, wd, norm) for the next decode_front.run
 _out = None  # the engine's shared partial for the call that armed it
 _R: dict = {}
@@ -74,16 +79,16 @@ def disarm():
     return out
 
 
-def _opts(ll):
-    return ENGINE_OPTS + (("ll",) if ll else ())
+def _opts(ll, bal):
+    return ENGINE_OPTS + (("ll",) if ll else ()) + (("bal",) if bal else ())
 
 
-def _runner(dev, rows, maxt, ll):
-    key = (dev.index, rows, maxt, ll)
+def _runner(dev, rows, maxt, ll, bal):
+    key = (dev.index, rows, maxt, ll, bal)
     if key not in _R:
         from sglang.kernels.ops.moe.q38fce_front import FceFrontRunner
 
-        _R[key] = FceFrontRunner(dev, rows, maxt, opts=_opts(ll))
+        _R[key] = FceFrontRunner(dev, rows, maxt, opts=_opts(ll, bal), bal_reserve=BAL_RESERVE)
     return _R[key]
 
 
@@ -100,11 +105,11 @@ def prepare(*, rows, tile, maxt, quant_info, moe_kwargs, hidden_states):
     xq, xsf = moe_kwargs["hidden_states"], moe_kwargs["hidden_states_scale"]
     if xq.numel() != rows * 1280 or xsf.numel() != rows * 160 or not xq.is_contiguous() or not xsf.is_contiguous():
         return None
-    ll = _LL
-    r = _R.get((x.device.index, rows, maxt, ll))
+    ll, bal = _LL, _BAL
+    r = _R.get((x.device.index, rows, maxt, ll, bal))
     if (r is None or not r.ready(quant_info.w13_weight)) and torch.cuda.is_current_stream_capturing():
         return None  # buffers, compile and tensor maps outside any capture (the capture's warmup runs eagerly first)
-    return _runner(x.device, rows, maxt, ll), a, ll
+    return _runner(x.device, rows, maxt, ll, bal), a, ll
 
 
 def front_early(plan):
@@ -140,6 +145,9 @@ def q38_preflight():
 
     from sglang.kernels.ops.moe.q38fce_front import FceFront
 
-    k = FceFront(torch.cuda.get_device_properties(0).multi_processor_count, 4, 40, opts=_opts(_LL))
-    cute.compile(k, *([Int64(0)] * 22), Int32(2560), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
-    return k.L.smem
+    sm = []
+    for b in (False, True) if _BAL else (False,):
+        k = FceFront(torch.cuda.get_device_properties(0).multi_processor_count, 4, 40, opts=_opts(_LL, b))
+        cute.compile(k, *([Int64(0)] * 25), Int32(2560), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
+        sm.append(k.L.smem)
+    return sm
