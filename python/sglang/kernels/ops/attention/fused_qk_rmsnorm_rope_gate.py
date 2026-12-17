@@ -32,6 +32,12 @@ def _pdl_supported() -> bool:
 
 _ENABLE_PDL = _pdl_supported()
 _Q38C_QSA_PDL_FIX = os.environ.get("SGLANG_Q38C_QSA_PDL_FIX", "0") == "1"
+# QSA10 SGLANG_QSA10_NQ=<rows,..> (q38_ab key, read per capture; timing bound only, numerics wrong): graph captures of
+# calls with T in the set leave this kernel out and return the first eager outputs of that shape (no K/V pool write).
+_QSA10_NQ = frozenset(int(x) for x in os.environ.get("SGLANG_QSA10_NQ", "").split(",") if x)
+_NQ_FILL = bool(_QSA10_NQ) or "SGLANG_QSA10_NQ" in os.environ.get("SGLANG_Q38_AB_ARMS", "")
+_NQ_BUF: dict = {}
+_NQ_LOGGED: set = set()
 
 
 @triton.jit
@@ -275,6 +281,15 @@ def fused_qk_gemma_rmsnorm_rope_gate(
 
         return _qk_rows.checked(run_rows, run_stock, T)
 
+    nq_key = (T, num_q_heads, num_kv_heads, has_gate, kv_write is not None)
+    if _QSA10_NQ and T in _QSA10_NQ and nq_key in _NQ_BUF and torch.cuda.is_current_stream_capturing():
+        if nq_key not in _NQ_LOGGED:
+            _NQ_LOGGED.add(nq_key)
+            import logging
+
+            logging.getLogger(__name__).info("QSA10_NQ_ENGAGED key=%s", nq_key)
+        return _NQ_BUF[nq_key]
+
     half_rotary = rotary_dim // 2
     head_block = triton.next_power_of_2(head_dim)
     rot_half_block = triton.next_power_of_2(half_rotary)
@@ -332,4 +347,6 @@ def fused_qk_gemma_rmsnorm_rope_gate(
         **kv_kw,
     )
 
+    if _NQ_FILL and not torch.cuda.is_current_stream_capturing() and nq_key not in _NQ_BUF:
+        _NQ_BUF[nq_key] = (q_out.clone(), k_out.clone(), gate_out.clone() if has_gate else None)
     return q_out, k_out, gate_out if has_gate else None

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import functools
 import math
+import os
 
 import cuda.bindings.driver as cuda_drv
 import cutlass
@@ -70,6 +71,28 @@ MAX_TPS = 16
 #: threads that exist: with 2 or 3 splits (64 or 96 threads) it would leave 64 or 32 of every
 #: 128 elements unwritten. Four splits give it 128 threads.
 MIN_SPLITS = 4
+# QSA10 SGLANG_QSA10_NM=<rows,..> (q38_ab key, read per capture; timing bound only, numerics wrong): graph captures with
+# rows in the set leave the merge kernel out and return the first eager output of that shape.
+_QSA10_NM = frozenset(int(x) for x in os.environ.get("SGLANG_QSA10_NM", "").split(",") if x)
+_NM_FILL = bool(_QSA10_NM) or "SGLANG_QSA10_NM" in os.environ.get("SGLANG_Q38_AB_ARMS", "")
+_NM_BUF: dict = {}
+_NM_LOGGED: set = set()
+
+
+def _nm_merge(mfn, args, out, rows, heads):
+    """Runs the merge unless the QSA10_NM timing bound drops it from this capture."""
+    key = (rows, heads, out.dtype)
+    if _QSA10_NM and rows in _QSA10_NM and key in _NM_BUF and torch.cuda.is_current_stream_capturing():
+        if key not in _NM_LOGGED:
+            _NM_LOGGED.add(key)
+            import logging
+
+            logging.getLogger(__name__).info("QSA10_NM_ENGAGED key=%s", key)
+        return _NM_BUF[key]
+    mfn(*args)
+    if _NM_FILL and not torch.cuda.is_current_stream_capturing() and key not in _NM_BUF:
+        _NM_BUF[key] = out.clone()
+    return out
 
 
 
@@ -926,8 +949,8 @@ def sparse_decode_e4m3(q, k_cache, v_cache, req_to_token, row_requests, block_in
     gate2d = None if gate is None else gate.reshape(rows, heads * HEAD_DIM)
     mfn = _compiled_merge(rows, heads, HEAD_DIM, n_splits, None if gate2d is None else gate2d.stride(0),
                           q.dtype, bool(pdl))
-    mfn(_dl(part, 16), _dl(lse), _dl(out.view(rows, heads * HEAD_DIM) if gate2d is None else gate2d, 2),
-        _dl(out, 2), stream)
+    out = _nm_merge(mfn, (_dl(part, 16), _dl(lse), _dl(out.view(rows, heads * HEAD_DIM) if gate2d is None else gate2d, 2),
+                          _dl(out, 2), stream), out, rows, heads)
     return out.view(rows, heads * HEAD_DIM)
 
 
@@ -988,6 +1011,6 @@ def sparse_decode_e4m3_lookup(q, k_cache, v_cache, req_to_token, row_requests, l
     gate2d = None if gate is None else gate.reshape(rows, heads * HEAD_DIM)
     mfn = _compiled_merge(rows, heads, HEAD_DIM, n_splits, None if gate2d is None else gate2d.stride(0),
                           q.dtype, bool(pdl))
-    mfn(_dl(part, 16), _dl(lse), _dl(out.view(rows, heads * HEAD_DIM) if gate2d is None else gate2d, 2),
-        _dl(out, 2), stream)
+    out = _nm_merge(mfn, (_dl(part, 16), _dl(lse), _dl(out.view(rows, heads * HEAD_DIM) if gate2d is None else gate2d, 2),
+                          _dl(out, 2), stream), out, rows, heads)
     return out.view(rows, heads * HEAD_DIM)
