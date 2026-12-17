@@ -267,6 +267,8 @@ class FceTep(itp.IslTep):
         self.pg = "pg" in self.opts
         self.sfh = "sfh" in self.opts
         self.sf4 = "sf4" in self.opts   # sfh variant: the SFA atoms as four 5 KB bulks
+        self.sfb = "sfb" in self.opts and not self.sfh   # FC1: only the 4 stages' SFB cps once stage 0 lands
+        self.s2a = self.sfh or "s2a" in self.opts          # FC2: SFA cps once the W2 unit lands (sfh's FC2 half)
         self.L = _FceLayout(M, nb)
         if self.sfh:   # one extra mbarrier: the FC1 job's 4 SFA stages
             self.L.bsf = d3._round_up(self.L.smem, 8)
@@ -278,6 +280,7 @@ class FceTep(itp.IslTep):
         self.tcpa = _fce_stage_ptx(10, 4096, sfb=False, mma=False)       # sfh: 10 SFA cps (no commit: cbar 0)
         self.tcpb = _fce_stage_ptx(10, 4096, sfa=False, mma=False)       # sfh: 10 SFB cps
         self.t2b = _fce_stage_ptx(10, 8192, sfa=False)                   # sfh: FC2 SFB cps + UMMAs
+        self.t1a = _fce_stage_ptx(10, 4096, sfb=False)                   # sfb: FC1 SFA cps + UMMAs
         self.nu = NBLK * M                # LL lines per expert
         self.ku = (self.nu + 63) // 64    # lines per polling lane
 
@@ -699,6 +702,12 @@ class FceTep(itp.IslTep):
                            base + L.sfa1 + q * SFA_STAGE, Int32(0), base + L.sfb1 + q * 1280, Int32(0), text=self.tcpa)
             for q in cutlass.range_constexpr(4):
                 self._wait(self._fb(base, BF1 + q), i & 1)
+                if cutlass.const_expr(self.sfb and q == 0):   # stage 0 in => the previous job's UMMAs are done
+                    _fence_after()
+                    for qq in cutlass.range_constexpr(4):
+                        _issue(Int32(0), Int32(0), taddr + SF1 + 80 * qq, taddr + SF1 + 80 * qq + 40, Int32(0), idesc,
+                               base + L.sfa1 + qq * SFA_STAGE, Int32(0), base + L.sfb1 + qq * 1280, Int32(0),
+                               text=self.tcpb)
                 if cutlass.const_expr(self.ts):
                     if i == 0 and cute.arch.lane_idx() == 0:
                         if cutlass.const_expr(q == 0):
@@ -711,7 +720,7 @@ class FceTep(itp.IslTep):
                     cb = base + L.bar + (BAC1 + i) * 8
                 _issue(ab + q * A1_STAGE, taddr + ACC1 + 8 * i, taddr + SF1 + 80 * q, taddr + SF1 + 80 * q + 40,
                        Int32(1 if q > 0 else 0), idesc, base + L.sfa1 + q * SFA_STAGE, base + L.b1 + q * 2560,
-                       base + L.sfb1 + q * 1280, cb, text=self.t1m if self.sfh else self.t1)
+                       base + L.sfb1 + q * 1280, cb, text=self.t1m if self.sfh else (self.t1a if self.sfb else self.t1))
             i += 1
             j += self.G
         i = Int32(0)
@@ -722,7 +731,7 @@ class FceTep(itp.IslTep):
             if cutlass.const_expr(self.ts):
                 if i == 0 and cute.arch.lane_idx() == 0:
                     self._ts(tsb, TS_FC2W)
-            if cutlass.const_expr(self.sfh):   # the W2 unit's scale copies before its operand lines are in
+            if cutlass.const_expr(self.s2a):   # the W2 unit's scale copies before its operand lines are in
                 _fence_after()
                 _issue(Int32(0), Int32(0), taddr + SF2, taddr + SF2 + 40, Int32(0), idesc, base + L.sfa2, Int32(0),
                        Int32(0), Int32(0), text=self.tcpa)
@@ -734,7 +743,7 @@ class FceTep(itp.IslTep):
             b2s = base + L.b2 + slot * B2SLOT
             _issue(base + L.a2, taddr + ACC2 + 8 * i, taddr + SF2, taddr + SF2 + 40, Int32(0), idesc,
                    base + L.sfa2, b2s, b2s + B2_BYTES, base + L.bar + (BAC2 + i) * 8,
-                   text=self.t2b if self.sfh else self.t2)
+                   text=self.t2b if self.s2a else self.t2)
             i += 1
             j += self.G
 
