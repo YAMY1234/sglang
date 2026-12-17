@@ -19,8 +19,9 @@ Per loop iteration (slot s = iteration mod L), on every stage:
        of the previous iteration, no radix mutation) + admits; stage k>0
        adopts stage 0's order, admits on its own pool and checks the result
        against stage 0's
-    3. stage k>0: receive the proxy (activation) dict metadata, post the NCCL
-       recv
+    3. stage k>0: receive the proxy (activation) dict metadata over the shm
+       ring and post the NCCL recv on its edge's own group and stream, gated on
+       the sender's forward-done event (_ProxyEdges)
     4. launch the forward; send its proxy to the next stage at once; the last
        stage copies its output dict to host on its own stream and a sender
        thread writes it, when the copy is done, to a shm ring per other stage
@@ -39,8 +40,8 @@ Per loop iteration (slot s = iteration mod L), on every stage:
 
 Every cross-stage message keeps its (group, tag) channel and its per-channel
 program order on sender and receiver; only the interleaving between channels
-changes. Tensor dicts stay typed (proxy/output) and are demultiplexed by
-_pp_recv_typed_dict, which posts NCCL recvs in the sender's order.
+changes. Proxies use one NCCL group per edge (_ProxyEdges); outputs use the
+shm fan-out, so no NCCL message needs demultiplexing.
 
 Flag off: maybe_run_pp_executor_loop returns False and the stock loop runs.
 Unsupported configs (not shortest-prefill-first, load scaling, prefill
@@ -142,6 +143,7 @@ def maybe_run_pp_executor_loop(sched: "Scheduler") -> bool:
     from sglang.srt.managers.pp_shm_handoff import open_output_fanout
 
     sched._pp_out_fanout = open_output_fanout(sched, sched._pp_shm_handoff)
+    sched._pp_proxy_edges = _ProxyEdges(sched)
     logger.info(
         "PP executor mode on: pp_rank=%d loop slots=%d (pp %d + depth %d); stage 0 "
         "schedules, stages 1..%d replay; launch first, host work after",
@@ -153,6 +155,95 @@ def maybe_run_pp_executor_loop(sched: "Scheduler") -> bool:
     )
     _event_loop_pp_disagg_prefill_ex(sched)
     return True
+
+
+class _ProxyEdges:
+    """Proxy (activation) transfer, one 2-rank NCCL group per edge k-1 -> k.
+
+    A stage's receive from k-1 and its send to k+1 share no communicator, NCCL
+    stream or CUDA stream. The receive is posted ahead on its own stream, gated
+    by the sender's forward-done event (CUDA IPC, one per slot), so its kernel
+    starts when the data is ready instead of spinning on SMs through this
+    stage's forward. A proxy's tensors go as one NCCL group (one kernel per side).
+    """
+
+    def __init__(self, sched: "Scheduler"):
+        pg = sched.pp_group
+        k, n = pg.rank_in_group, pg.world_size
+        self.k, self.R = k, 2 * sched.pp_loop_size
+        self.src = pg.ranks[k - 1] if k > 0 else None
+        self.dst = pg.ranks[k + 1] if k < n - 1 else None
+        edge = lambda a, b: torch.distributed.new_group(
+            [pg.ranks[a], pg.ranks[b]], backend="nccl", use_local_synchronization=True
+        )
+        self.recv_pg = edge(k - 1, k) if k > 0 else None
+        self.send_pg = edge(k, k + 1) if k < n - 1 else None
+        self.ev = [
+            torch.cuda.Event(interprocess=True)
+            for _ in range(self.R if self.dst is not None else 0)
+        ]
+        handles = [None] * n
+        torch.distributed.all_gather_object(
+            handles, [e.ipc_handle() for e in self.ev], group=pg.cpu_group
+        )
+        self.peer_ev = (
+            [
+                torch.cuda.Event.from_ipc_handle(torch.cuda.current_device(), h)
+                for h in handles[k - 1]
+            ]
+            if k > 0
+            else []
+        )
+        self.recv_stream = sched.device_module.Stream() if k > 0 else None
+
+    def send(self, sched: "Scheduler", result, seq: int) -> None:
+        from sglang.srt.distributed.parallel_state import P2PWork, _split_tensor_dict
+
+        d = result.pp_hidden_states_proxy_tensors.tensors
+        d["__msg_type__"] = "proxy"
+        self.ev[seq % self.R].record(sched.forward_stream)  # before the metadata leaves
+        meta, tensors = _split_tensor_dict(d)
+        work = sched.pp_group.send_object(
+            meta, dst=sched.pp_group.rank_in_group + 1, async_send=True
+        )
+        tensors = [t for t in tensors if t.numel()]
+        with sched.pp_comm_stream_ctx:
+            sched.device_module.current_stream().wait_event(sched.launch_event)
+            ops = [
+                torch.distributed.P2POp(
+                    torch.distributed.isend, t, self.dst, group=self.send_pg
+                )
+                for t in tensors
+            ]
+            reqs = torch.distributed.batch_isend_irecv(ops) if ops else []
+        sched.send_proxy_work = list(work or []) + [P2PWork(r, tensors) for r in reqs]
+        sched.send_proxy_requires_forward_fence = result.can_run_cuda_graph
+
+    def recv(self, sched: "Scheduler", seq: int):
+        from sglang.srt.distributed.parallel_state import TensorMetadata
+        from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+
+        meta = sched.pp_group.recv_object(src=sched.pp_group.rank_in_group - 1)
+        d, ops = {}, []
+        with sched.device_module.stream(self.recv_stream):
+            self.recv_stream.wait_event(self.peer_ev[seq % self.R])
+            for key, v in meta:
+                if isinstance(v, TensorMetadata):
+                    d[key] = t = torch.empty(v.size, dtype=v.dtype, device=v.device)
+                    if t.numel():
+                        ops.append(
+                            torch.distributed.P2POp(
+                                torch.distributed.irecv, t, self.src, group=self.recv_pg
+                            )
+                        )
+                else:
+                    d[key] = v
+            for w in torch.distributed.batch_isend_irecv(ops) if ops else []:
+                w.wait()
+            done = sched.device_module.Event()
+            done.record(self.recv_stream)
+        sched.pp_proxy_recv_event = done
+        return PPProxyTensors(d)
 
 
 class _InFlight:
@@ -264,12 +355,14 @@ def _install_pre_subs(sched, tr) -> None:
         fn = getattr(obj, name, None)
         if fn is None:
             return
+
         def timed(*args, **kwargs):
             t = _time.monotonic_ns()
             try:
                 return fn(*args, **kwargs)
             finally:
                 tr.sub(key, _time.monotonic_ns() - t)
+
         setattr(obj, name, timed)
 
     for owner, name, key in _PRE_SUB_CALLS:
@@ -291,6 +384,7 @@ def _event_loop_pp_disagg_prefill_ex(self: "Scheduler") -> None:
     rp = self._pp_replay
     tr = self._pp_trace
     fo = self._pp_out_fanout
+    pe = self._pp_proxy_edges
     out_stream = self.device_module.Stream() if is_last else None
     st = _PhaseStats(pp.pp_rank)
     L = self.pp_loop_size
@@ -369,7 +463,8 @@ def _event_loop_pp_disagg_prefill_ex(self: "Scheduler") -> None:
             pp_proxy_tensors = None
             if cur_batch:
                 server_is_idle = False
-                pp_proxy_tensors = self._pp_recv_proxy_tensors()
+                if not is_first:
+                    pp_proxy_tensors = pe.recv(self, n_launched + 1)
             if tr is not None:
                 tr.mark("prx")
             st.lap("recv_proxy")
@@ -397,7 +492,7 @@ def _event_loop_pp_disagg_prefill_ex(self: "Scheduler") -> None:
                         )
                     fo.push(n_launched, copy_done, None if host is None else dict(host))
                 else:
-                    self._pp_send_proxy_to_next_stage(result)
+                    pe.send(self, result, n_launched)
                 inflight.append(_InFlight(n_launched, mb_id, host, copy_done))
             if tr is not None:
                 tr.mark("lau")
