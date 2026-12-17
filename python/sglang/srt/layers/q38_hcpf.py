@@ -170,6 +170,10 @@ def _ard_compile(R, hc):
 
     rows, dev = R.shape[0], R.device
     rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+    if os.environ.get("SGLANG_SKEW2_STAMP"):  # SKEW2 probe: rings before the first ARD compile (eager)
+        from sglang.srt.layers import q38_skew2
+
+        q38_skew2.setup(dev)
     if dev not in _ARD_CNT:
         _ARD_CNT[dev] = A.ard_counter(dev)
     td, _ = _tactics(hc, rows)
