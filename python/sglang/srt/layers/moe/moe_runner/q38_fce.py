@@ -28,6 +28,10 @@ ENGINE_OPTS = ("tmpf", "w2mid", "xu", "pq")
 # and the engine polls them instead of its entry PDL wait (q38fce_front opt ll). Front and engine flags always pair:
 # prepare() decides before the front launch.
 _LL = os.environ.get("SGLANG_Q38_FCE_LL", "0") == "1"
+# SHX1 (SGLANG_Q38_SHX=1, q38_ab key, read per call; needs ll): the engine's pair CTAs start their x copy at the front's
+# quant flag (x ready) instead of the tile words, and the shared down runs in the FC1 window (q38fce_front opt shx).
+# Same arithmetic, same CTAs: bitwise vs the served engine.
+_SHX = os.environ.get("SGLANG_Q38_SHX", "0") == "1"
 _arm = None  # (wgu, wd, norm) for the next decode_front.run
 _out = None  # the engine's shared partial for the call that armed it
 _R: dict = {}
@@ -76,16 +80,17 @@ def disarm():
     return out
 
 
-def _opts(ll, pub=False):
-    return ENGINE_OPTS + (("ll",) if ll else ()) + (("pub",) if pub else ())
+def _opts(ll, pub=False, shx=False):
+    return ENGINE_OPTS + (("ll",) if ll else ()) + (("pub",) if pub else ()) + (("shx",) if shx and ll else ())
 
 
-def _runner(dev, rows, maxt, ll, pub=False):
-    key = (dev.index, rows, maxt, ll, pub)
+def _runner(dev, rows, maxt, ll, pub=False, shx=False):
+    shx = shx and ll
+    key = (dev.index, rows, maxt, ll, pub, shx)
     if key not in _R:
         from sglang.kernels.ops.moe.q38fce_front import FceFrontRunner
 
-        _R[key] = FceFrontRunner(dev, rows, maxt, opts=_opts(ll, pub))
+        _R[key] = FceFrontRunner(dev, rows, maxt, opts=_opts(ll, pub, shx))
     return _R[key]
 
 
@@ -104,17 +109,19 @@ def prepare(*, rows, tile, maxt, quant_info, moe_kwargs, hidden_states):
     if xq.numel() != rows * 1280 or xsf.numel() != rows * 160 or not xq.is_contiguous() or not xsf.is_contiguous():
         return None
     ll = _LL
+    shx = ll and _SHX
     capturing = torch.cuda.is_current_stream_capturing()
-    r = _R.get((x.device.index, rows, maxt, ll, False))
+    r = _R.get((x.device.index, rows, maxt, ll, False, shx))
     if (r is None or not r.ready(quant_info.w13_weight)) and capturing:
         return None  # buffers, compile and tensor maps outside any capture (the capture's warmup runs eagerly first)
     pub = ll and q38_fin_f.prepare(rows, quant_info)
     if ll and q38_fin_f._F and not capturing:  # the publishing engine compiles in the warmup too
-        _runner(x.device, rows, maxt, ll, True).precompile(quant_info.w13_weight, quant_info.w2_weight, x.stride(0))
+        _runner(x.device, rows, maxt, ll, True, shx).precompile(quant_info.w13_weight, quant_info.w2_weight,
+                                                                x.stride(0))
     if pub:
-        rp = _R.get((x.device.index, rows, maxt, ll, True))
+        rp = _R.get((x.device.index, rows, maxt, ll, True, shx))
         pub = rp is not None and rp.ready(quant_info.w13_weight)
-    return _runner(x.device, rows, maxt, ll, pub), a, ll, pub
+    return _runner(x.device, rows, maxt, ll, pub, shx), a, ll, pub
 
 
 def front_early(plan):
@@ -140,10 +147,11 @@ def run(plan, *, rows, tile, maxt, p2t, cte, ctl, nct, quant_info, moe_kwargs, h
     _out = sh
     if pub:
         q38_fin_f.say(rows)
-    if (rows, ll) not in _seen and torch.cuda.is_current_stream_capturing():
-        _seen.add((rows, ll))
+    if (rows, ll, r.k.shx) not in _seen and torch.cuda.is_current_stream_capturing():
+        _seen.add((rows, ll, r.k.shx))
         rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
-        logger.info("Q38_FCE_ENGAGED rank=%d rows=%d tile=%d maxt=%d ll=%d %s", rank, rows, tile, maxt, ll, r.info())
+        logger.info("Q38_FCE_ENGAGED rank=%d rows=%d tile=%d maxt=%d ll=%d shx=%d %s", rank, rows, tile, maxt, ll,
+                    int("shx" in r.k.opts), r.info())
     return g2
 
 
@@ -155,6 +163,9 @@ def q38_preflight():
 
     from sglang.kernels.ops.moe.q38fce_front import FceFront
 
-    k = FceFront(torch.cuda.get_device_properties(0).multi_processor_count, 4, 40, opts=_opts(_LL))
-    cute.compile(k, *([Int64(0)] * 22), Int32(2560), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
-    return k.L.smem
+    out = []
+    for o in {_opts(_LL), _opts(_LL, shx=_SHX), _opts(_LL, pub=q38_fin_f._F and _LL, shx=_SHX)}:
+        k = FceFront(torch.cuda.get_device_properties(0).multi_processor_count, 4, 40, opts=o)
+        cute.compile(k, *([Int64(0)] * 22), Int32(2560), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
+        out.append((o, k.L.smem))
+    return out

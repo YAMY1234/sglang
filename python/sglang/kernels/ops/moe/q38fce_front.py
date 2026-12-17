@@ -106,11 +106,24 @@ def _ll_poll(addr, y0, y1, *, loc=None, ip=None):
 def _gdc_wait_asm(*, loc=None, ip=None):
     _asm(None, [], "griddepcontrol.wait;", "~{memory}", loc, ip)
 
+
+@dsl_user_op
+def _mbar_test(addr, parity, *, loc=None, ip=None):
+    """1 when the mbarrier at smem address addr has completed the phase of this parity (non-blocking)."""
+    return Int32(_asm(T.i32(), [Int32(addr).ir_value(loc=loc, ip=ip), Int32(parity).ir_value(loc=loc, ip=ip)],
+                      "{ .reg .pred p;\n mbarrier.test_wait.parity.shared::cta.b64 p, [$1], $2;\n selp.u32 $0, 1, 0, p; }",
+                      "=r,r,r,~{memory}", loc, ip))
+
 NPC = NPT // EPI_WARPS        # CTAs holding the shared gate_up pairs (40)
 TILE = 8                      # the front's tile (trtllm-gen t128x8: one tile per present local expert at M <= 8)
 OPTS = ("tmpf", "w2mid", "xu")
+_M_SHX = 6                    # misc word: SHX1 decision (0: shared down before the FC1 epilogues, 1: after)
 XOPTS = ("pl", "np", "ph", "pq", "ll", "llw", "wu",
-         "pub")                # ll: MOEC7 2a-LL hand-off (poll the front's LL words, PDL wait
+         "pub", "shx")         # shx: SHX1 (with ll, pq): the pair CTAs' x copy starts at the front's quant flag (x
+                              # ready), so the pairs run under the routing; on CTAs with two FC1 jobs the shared down
+                              # runs in the FC1 window once S is complete (else after the FC1 epilogues, as before);
+                              # same arithmetic
+                              # ll: MOEC7 2a-LL hand-off (poll the front's LL words, PDL wait
                               # at exit; implies wu); rig probes: llw = ll + the entry PDL wait kept, wu = warp-uniform
                               # role index without ll; pl: pairs after this CTA's FC1 epilogues; np: no shared expert (timing probe);
                               # ph: pairs on the last NPC CTAs; pq: one pair per CTA (0..159), K split over its 4
@@ -151,6 +164,8 @@ class FceFront(fe.FceTep):
             self.L.smem = d3._round_up(self.L.pubt + 5 * 8, 16)
             assert self.L.smem <= 232448, self.L.smem
         self.kw_off = self.L.kw if self.pub else self.L.vinfo  # _front_tables_ll's kws tensor (unused without pub)
+        self.shx = "shx" in self.opts
+        assert not self.shx or (self.ll and self.pq and not self.np and not self.pl and self.p0 == 0), self.opts
 
     @cute.jit
     def __call__(self, tmap13: Int64, w13_sf: Int64, tmap2: Int64, w2_sf: Int64, a1: Int64, a2: Int64, norm: Int64,
@@ -345,6 +360,22 @@ class FceFront(fe.FceTep):
             if cutlass.const_expr(self.nq < 2):
                 if lane == 31:
                     y1 = Int32(1000)
+            if cutlass.const_expr(self.shx):
+                if bidx < self.npc:
+                    # SHX1: x is ready once the quant CTAs' words are (each wrote them after its x reads, behind a
+                    # fence.acq_rel after its PDL wait), long before the tile words: start the pair CTAs' x copy there
+                    q0 = Int32(1000)
+                    q1 = Int32(1000)
+                    if lane == 31:
+                        q0 = y0
+                        q1 = y1
+                    _ll_poll(aux + Int64(lane) * 8, q0, q1)
+                    _fence_acq_rel()
+                    if lane == 0:
+                        _fence_proxy_async_global()
+                        cute.arch.mbarrier_arrive_and_expect_tx(xbar, self.M * H * 2)
+                        for m in cutlass.range_constexpr(self.M):
+                            d3.bulk_g2s(base + L.xs + m * (H * 2), x + Int64(xrow) * (2 * m), H * 2, xbar_a)
             w0, w1 = _ll_poll(aux + Int64(lane) * 8, y0, y1)
             _fence_acq_rel()
             nv = _shfl0(w0) & Int32(0x7F)
@@ -363,7 +394,7 @@ class FceFront(fe.FceTep):
             if lane == 0:
                 misc[d3._M_NV] = nv
                 misc[d3._M_TAG] = w1 & Int32(0x7FFFFFFF)
-                if cutlass.const_expr(not self.np):
+                if cutlass.const_expr(not self.np and not self.shx):
                     if bidx >= self.p0 and bidx < self.p0 + self.npc:
                         _fence_proxy_async_global()   # x (a prior grid's generic writes, acquired above) -> bulk copy
                         cute.arch.mbarrier_arrive_and_expect_tx(xbar, self.M * H * 2)
@@ -465,8 +496,38 @@ class FceFront(fe.FceTep):
                 isl.st_global_u16(act + (Int64(lane) * IS + j) * 2, d3.bf16_bits_from_f32(isl.silu_mul(gb, ub)))
 
     @cute.jit
-    def _sdown_f(self, dv, act, sh, ctrl, base, tag, tsb):
-        """FceTep._sdown with the act-ready counter over the NPC pair CTAs."""
+    def _shx_decide(self, base, ctrl, tag, tsb):
+        """SHX1, warps 0-3 of a CTA with two FC1 jobs, after the tables: tidx 0 polls S (acquire) and this CTA's first
+        FC1 accumulator (non-blocking test); 0 = S complete first (shared down now, in the FC1 window, off the second
+        job's epilogue -> FC2 path), 1 = FC1 first (shared down after the FC1 epilogues, the served order). Broadcast
+        through misc; bounded."""
+        tidx, _, _ = cute.arch.thread_idx()
+        misc = self._misc(base)
+        if tidx == 0:
+            target = tag * self.npc
+            bac1 = base + self.L.bar + BAC1 * 8
+            t0 = fe._gtimer()
+            res = Int32(-1)
+            while res < Int32(0):
+                v = cute.arch.load(gptr(ctrl + C_S * 4), Int32, sem="acquire", scope="gpu")
+                if v - target >= 0:
+                    res = Int32(0)
+                else:
+                    if _mbar_test(bac1, Int32(0)) != 0:
+                        res = Int32(1)
+                    if fe._gtimer() - t0 > Int32(SPIN_NS):
+                        _trap()
+            misc[_M_SHX] = res
+            if cutlass.const_expr(self.ts):
+                if res == Int32(0):
+                    self._ts(tsb, 10)
+        cute.arch.barrier(barrier_id=d3._EPI_BAR, number_of_threads=EPI_WARPS * 32)
+        return misc[_M_SHX]
+
+    @cute.jit
+    def _sdown_f(self, dv, act, sh, ctrl, base, tag, tsb, spin: cutlass.Constexpr = True):
+        """FceTep._sdown with the act-ready counter over the NPC pair CTAs (spin False: S already acquired by tidx 0 in
+        _shx_decide, ordered before the loads below by the barrier)."""
         L = self.L
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
@@ -474,11 +535,12 @@ class FceFront(fe.FceTep):
         warp = self._warp(tidx)
         h0 = bidx * H // self.G
         h1 = (bidx + 1) * H // self.G
-        if tidx == 0:
-            self._spin(ctrl + C_S * 4, tag * self.npc, ctrl)
-            if cutlass.const_expr(self.ts):
-                self._ts(tsb, 10)
-        cute.arch.barrier(barrier_id=d3._EPI_BAR, number_of_threads=EPI_WARPS * 32)
+        if cutlass.const_expr(spin):
+            if tidx == 0:
+                self._spin(ctrl + C_S * 4, tag * self.npc, ctrl)
+                if cutlass.const_expr(self.ts):
+                    self._ts(tsb, 10)
+            cute.arch.barrier(barrier_id=d3._EPI_BAR, number_of_threads=EPI_WARPS * 32)
         acts_t = _smem(base + L.acts, self.M * IS // 2)
         q = tidx
         while q < self.M * DCH_T:
@@ -555,6 +617,12 @@ class FceFront(fe.FceTep):
         mask = _smem(base + L.mask, E)
         j1n = nv * J1E
         j2n = nv * J2E
+        sdl = Int32(1)  # SHX1: 1 = shared down after the FC1 epilogues (0 / 1 FC1 jobs: the served order)
+        if cutlass.const_expr(self.shx):
+            if bidx + self.G < j1n:
+                sdl = self._shx_decide(base, ctrl, tag, tsb)
+                if sdl == Int32(0):
+                    self._sdown_f(dv, act, sh, ctrl, base, tag, tsb, spin=False)
         i = Int32(0)
         j = bidx
         while j < j1n:
@@ -577,7 +645,10 @@ class FceFront(fe.FceTep):
             j += self.G
         if cutlass.const_expr(self.pl and not self.np):
             self._pairs_f(wv, item, base, act, ctrl, xbar, tsb)
-        if cutlass.const_expr(not self.np):
+        if cutlass.const_expr(self.shx):
+            if sdl != Int32(0):
+                self._sdown_f(dv, act, sh, ctrl, base, tag, tsb)   # S not seen yet: spin as before
+        elif cutlass.const_expr(not self.np):
             self._sdown_f(dv, act, sh, ctrl, base, tag, tsb)
         i = Int32(0)
         j = self._f2(bidx)
