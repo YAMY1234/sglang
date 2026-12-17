@@ -3109,8 +3109,6 @@ class Qwen4ExpAttentionDecoderLayer(
                 attention_kwargs["q38_kv_prestored"] = True
         qkf = None
         qkf_mode = os.environ.get("SGLANG_QSA12_QKF", "0")
-        if os.environ.get("SGLANG_QKN1_EPI", "0") == "1":
-            qkf_mode = "0"  # QKN1 folds the norm into the qkv GEMM at every row count (rig: ddx r1 -1.9 vs QKF -0.86 us)
         if (kv_fold is not None and not _Q38_QSA_KV_PRESTORE
                 and (qkf_mode == "all" or (qkf_mode == "1" and forward_batch.forward_mode.is_decode()))):
             # QSA12 QKF: the attention's split-K does the q/k norm-rope and the new-K/V store (no separate launch).
