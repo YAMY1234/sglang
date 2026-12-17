@@ -501,19 +501,38 @@ def is_dp_attention_enabled() -> bool:
 
 def is_tep_layout() -> bool:
     """Attention TP over the whole TP group (no attention DP or CP) and MoE EP == TP > 1:
-    every rank holds every row and the block outputs are all-reduced over TP."""
+    every rank holds every row and the block outputs are all-reduced over TP. Also the TEP8H hybrid (is_tep8h)."""
     parallel = get_parallel()
     return (
         parallel.attn_dp_size == 1
-        and parallel.attn_cp_size == 1
+        and (parallel.attn_cp_size == 1 or is_tep8h())
         and parallel.moe_ep_size == parallel.tp_size > 1
     )
 
 
 @functools.lru_cache(maxsize=1)
+def is_tep8h() -> bool:
+    """TEP8H hybrid A4/E8 (SGLANG_Q38_TEP8H=1, default off): attention TP over attn_tp = tp / attn_cp, replicated
+    over attn_cp > 1 without prefill CP (every rank holds every row, attention sums over attn_tp), MoE EP == TP over
+    all replicas (MoE sums over TP). Target: tp 8 / attn_cp 2 over 2 nodes; tp 4 / attn_cp 2 is the 1-node mini form."""
+    if not envs.SGLANG_Q38_TEP8H.get():
+        return False
+    from sglang.srt.runtime_context import get_server_args
+
+    parallel = get_parallel()
+    return (
+        parallel.attn_dp_size == 1
+        and parallel.attn_cp_size > 1
+        and parallel.moe_ep_size == parallel.tp_size > 1
+        and not get_server_args().enable_prefill_cp
+    )
+
+
+@functools.lru_cache(maxsize=1)
 def is_sm103_tep() -> bool:
-    """GB300, or Rubin unless SGLANG_Q38_TEP_SM107=0, in the TEP layout: the gate of the TEP decode paths."""
-    return (is_sm103() or (is_sm107() and envs.SGLANG_Q38_TEP_SM107.get())) and is_tep_layout()
+    """GB300, or Rubin unless SGLANG_Q38_TEP_SM107=0, in the TEP layout: the gate of the TEP decode paths.
+    TEP8H M1: off in the hybrid (the TEP4 kernels assume a 4-rank world; their group-explicit ports come in M1.5)."""
+    return (is_sm103() or (is_sm107() and envs.SGLANG_Q38_TEP_SM107.get())) and is_tep_layout() and not is_tep8h()
 
 
 def get_dp_tp_group() -> GroupCoordinator:
@@ -1367,7 +1386,8 @@ def is_enable_moe_cp_allgather() -> bool:
     In that configuration ``initialize_model_parallel`` aliases ``_MOE_DP`` to
     ``_ATTN_CP``, so the two groups report equal widths.
     """
-    return get_parallel().attn_cp_size > get_parallel().moe_dp_size
+    # TEP8H: no CP extend ever runs (prefill CP off), every rank already holds every row: nothing to gather.
+    return get_parallel().attn_cp_size > get_parallel().moe_dp_size and not is_tep8h()
 
 
 def moe_cp_all_gather_into_tensor(output: torch.Tensor, input: torch.Tensor):

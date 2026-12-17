@@ -27,6 +27,7 @@ from sglang.srt.layers.dp_attention import (
     can_use_dp_reduce_scatter,
     is_dp_attention_enabled,
     is_enable_moe_cp_allgather,
+    is_tep8h,
 )
 from sglang.srt.layers.layer_boundary.contracts import (
     BatchVariant,
@@ -152,6 +153,10 @@ def _sum_deferral_allowed(plan, output, *, scattered: bool) -> bool:
     # Under the MoE-CP all-gather the fusion path would skip complete_now
     # and its MoE-CP scatter, leaving hidden_states longer than the residual.
     if is_enable_moe_cp_allgather() or output.group is None:
+        return False
+    # TEP8H M1: sums complete at their site (attention over attn_tp, MoE over the cross-node TP group); the fused
+    # consumer-side reductions are not validated across the two groups yet.
+    if is_tep8h():
         return False
 
     # The fused residual+LN reduces over a single group. Hybrid EP+TP spans

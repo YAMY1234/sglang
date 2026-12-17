@@ -345,6 +345,11 @@ class Envs:
     SGLANG_Q38C_MK_GDN = EnvBool(False)
     # Rubin (SM107) in the TEP layout takes the GB300 TEP decode paths (is_sm103_tep); 0 keeps them SM103-only.
     SGLANG_Q38_TEP_SM107 = EnvBool(True)
+    # TEP8H hybrid A4/E8 (default off): attention TP over attn_tp, replicated over attn_cp (no prefill CP; every rank
+    # holds every row), routed MoE / shared expert / lm_head over the whole TP group (EP == TP), dp_attention.is_tep8h.
+    SGLANG_Q38_TEP8H = EnvBool(False)
+    # TEP8H probe (eager forwards only, syncs): per-layer fingerprint of the MoE input, all-gathered over attn_cp.
+    SGLANG_Q38_TEP8H_REPCHECK = EnvBool(False)
     # Experimental FN target router + input NVFP4 quantization, SM103 TP1/EP1.
     SGLANG_Q38_ROUTER_FRONT = EnvBool(False)
     SGLANG_Q38_ROUTER_HYBRID = EnvBool(False)
