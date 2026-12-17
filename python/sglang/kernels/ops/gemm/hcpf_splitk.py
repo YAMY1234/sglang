@@ -440,6 +440,40 @@ def _rcp_nr(d: Float32, *, loc=None, ip=None) -> Float32:
         "=f,f", has_side_effects=False, is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip))
 
 
+#: FUSE2 rig oracle (SGLANG_FUSE2_UP, fold up only, timing): K of t (pad_lowrank(320)); bounded spin rounds.
+_F2_K = 384
+_F2_SPIN = 1 << 20
+
+
+@dsl_user_op
+def _f2_poll(addrs, tag: str, *, loc=None, ip=None):
+    """FUSE2: spin until no bf16 lane of the 16-byte vectors at addrs is the -0.0 marker (every load of a round issues
+    before any check; at most _F2_SPIN rounds). Returns the 4 * len(addrs) words."""
+    n = len(addrs)
+    loads = "".join(f"ld.volatile.global.v4.b32 {{${4 * i}, ${4 * i + 1}, ${4 * i + 2}, ${4 * i + 3}}}, [${4 * n + i}];\n"
+                    for i in range(n))
+    checks = "".join(
+        f"and.b32 t, ${w}, 0xFFFF0000;\nsetp.eq.u32 p, t, 0x80000000;\nselp.b32 t, 1, 0, p;\nor.b32 d, d, t;\n"
+        f"and.b32 t, ${w}, 0xFFFF;\nsetp.eq.u32 p, t, 0x8000;\nselp.b32 t, 1, 0, p;\nor.b32 d, d, t;\n"
+        for w in range(4 * n))
+    text = (f"{{\n.reg .pred p;\n.reg .b32 t, d, c;\nmov.b32 c, 0;\nF2POLL_{tag}:\nmov.b32 d, 0;\n" + loads + checks
+            + f"add.u32 c, c, 1;\nsetp.lt.u32 p, c, {_F2_SPIN};\nsetp.ne.and.u32 p, d, 0, p;\n@p bra F2POLL_{tag};\n}}\n")
+    res = _fasm(llvm.StructType.get_literal([T.i32()] * (4 * n)), [a.ir_value(loc=loc, ip=ip) for a in addrs], text,
+                ",".join(["=r"] * (4 * n) + ["l"] * n), loc, ip)
+    return [Int32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(4 * n)]
+
+
+@dsl_user_op
+def _f2_st_shared_v4(addr: Int32, a: Int32, b: Int32, c: Int32, d: Int32, *, loc=None, ip=None) -> None:
+    _fasm(None, [x.ir_value(loc=loc, ip=ip) for x in (addr, a, b, c, d)], "st.shared.v4.b32 [$0], {$1, $2, $3, $4};",
+          "r,r,r,r,r", loc, ip)
+
+
+@dsl_user_op
+def _f2_fence_async_smem(*, loc=None, ip=None) -> None:
+    _fasm(None, [], "fence.proxy.async.shared::cta;", "", loc, ip)
+
+
 #: Epilogue modes; "none" preserves the vendored store path byte-for-byte.
 _EPILOGUE_MODES = ("none", "silu", "silu_mask", "gate")
 
@@ -474,7 +508,13 @@ class SplitKDenseGemmKernel:
         rs: int = 0,
         sgf: int = 0,
         stamp: int = 0,
+        f2: int = 0,
     ) -> None:
+        # FUSE2 rig oracle (fold up; timing, not exact under u2/u3): 1 / 2 = warp 1 polls t itself and stages it into
+        # sB (1: the UPF loads wait for that), 3 = no wait before the B TMA / UPF loads; all: warp 3 waits at the end.
+        self.f2 = f2
+        if f2 and (fold != "up" or tactic.mma_n != 8 or tactic.split_k != 1 or tactic.ab_stages < _F2_K // _CTA_K):
+            raise ValueError("FUSE2 f2 needs fold=up, mma_n 8, split_k 1 and >= 3 stages")
         self.upf = upf
         self.rs = rs
         self.sgf = sgf
@@ -763,17 +803,20 @@ class SplitKDenseGemmKernel:
                 True,
             )
         elif warp_idx == 1:
-            self.dma_warp(
-                bar_full,
-                bar_empty,
-                bar_tma_epilog,
-                cute.local_tile(mB, (self.cta_n, self.cta_k), (n_idx, None, l_idx)),
-                sB,
-                cute_ext.get_cta_v_map_ab(mB, mnk_tiler, tiled_mma, "B"),
-                k_tile_start,
-                k_tile_count,
-                False,
-            )
+            if cutlass.const_expr(self.f2 in (1, 2)):
+                self.f2_b_warp(mB, sB, bar_full, bar_empty, bar_tma_epilog, k_tile_count)
+            else:
+                self.dma_warp(
+                    bar_full,
+                    bar_empty,
+                    bar_tma_epilog,
+                    cute.local_tile(mB, (self.cta_n, self.cta_k), (n_idx, None, l_idx)),
+                    sB,
+                    cute_ext.get_cta_v_map_ab(mB, mnk_tiler, tiled_mma, "B"),
+                    k_tile_start,
+                    k_tile_count,
+                    False,
+                )
         elif warp_idx == 2:
             self.mma_warp(
                 bar_full,
@@ -793,6 +836,9 @@ class SplitKDenseGemmKernel:
                 if bidx == 0:
                     self.fold_gate_warp(mSS, mRstd, mInj, mPart, mYw, split_rank, n_idx,
                                         cute.size(mA, mode=[1]) // self.split_k)
+            if cutlass.const_expr(self.f2 != 0):
+                # FUSE2: the CTA still ends after the producer grid completes (downstream PDL waits stay transitive)
+                cute.arch.griddepcontrol_wait()
         elif warp_idx >= 4:
             self.epilog_warp(
                 bar_tma_epilog,
@@ -936,7 +982,7 @@ class SplitKDenseGemmKernel:
         is_a: cutlass.Constexpr,
     ):
         stages = self.num_ab_stage
-        if cutlass.const_expr(not is_a and self.use_pdl):
+        if cutlass.const_expr(not is_a and self.use_pdl and self.f2 == 0):
             cute.arch.griddepcontrol_wait()
         if cutlass.const_expr(not is_a and self.stamp != 0):
             if cute.arch.lane_idx() == 0:
@@ -973,6 +1019,46 @@ class SplitKDenseGemmKernel:
         if cutlass.const_expr(not is_a and self.has_bias):
             cute.arch.mbarrier_arrive(bar_tma_epilog)
         self._drain_producer(bar_empty, empty_phase, k_tile_count)
+
+    @cute.experimental.jit
+    def f2_b_warp(self, mB: cute.Tensor, sB: cute.Tensor, bar_full, bar_empty, bar_tma_epilog,
+                  k_tile_count: cutlass.Int32):
+        """FUSE2 oracle B producer: no grid wait; poll t [rows, 384] (one marker vector per lane over the 5 owner
+        slices, then all 12 of the lane's vectors), stage it into the 3 B stages (8 rows x 128 bf16, 128B swizzle;
+        rows >= rows zero), then arrive on every stage and on bar_tma_epilog (u1: the UPF loads wait for it)."""
+        lane = cute.arch.lane_idx()
+        rows = cute.size(mB, mode=[0])
+        nkv = cutlass.const_expr(_F2_K // 8)
+        base = mB.iterator.toint()
+        sb0 = sB.iterator.toint()
+        p1 = base + Int64((lane % Int32(5)) * Int32(64) + ((lane // Int32(5)) % Int32(8)) * Int32(8)) * Int64(2)
+        _f2_poll([p1], "a")
+        addrs, rws, kvs = [], [], []
+        for i in cutlass.range_constexpr((8 * nkv) // 32):
+            v = lane + Int32(32 * i)
+            row = v // Int32(nkv)
+            kv = v % Int32(nkv)
+            rc = cutlass.select_(row < rows, row, rows - 1)
+            addrs.append(base + (Int64(rc) * Int64(_F2_K) + Int64(kv * Int32(8))) * Int64(2))
+            rws.append(row)
+            kvs.append(kv)
+        got = _f2_poll(addrs, "b")
+        zero = Int32(0)
+        for i in cutlass.range_constexpr((8 * nkv) // 32):
+            row, kv = rws[i], kvs[i]
+            ok = row < rows
+            kq = kv % Int32(16)
+            boff = ((kv // Int32(16)) * Int32(2048) + (kq // Int32(8)) * Int32(1024) + row * Int32(128)
+                    + ((kq % Int32(8)) ^ row) * Int32(16))
+            _f2_st_shared_v4(sb0 + boff, cutlass.select_(ok, got[4 * i], zero), cutlass.select_(ok, got[4 * i + 1], zero),
+                             cutlass.select_(ok, got[4 * i + 2], zero), cutlass.select_(ok, got[4 * i + 3], zero))
+        _f2_fence_async_smem()
+        cute.arch.sync_warp()
+        if lane == Int32(0):
+            for s in cutlass.range_constexpr(_F2_K // _CTA_K):
+                cute.arch.mbarrier_arrive(bar_full + s)
+        cute.arch.mbarrier_arrive(bar_tma_epilog)
+        self._drain_producer(bar_empty, Int32(1), k_tile_count)
 
     @cute.experimental.jit
     def _drain_producer(
@@ -1165,8 +1251,10 @@ class SplitKDenseGemmKernel:
         # overlapping the activation TMA and the MMA, instead of after the MMA + TMEM load + smem staging (same bits).
         pf_vals = []
         if cutlass.const_expr(self.upf and self.epilogue_mode == "gate"):
-            if cutlass.const_expr(self.use_pdl):
+            if cutlass.const_expr(self.use_pdl and self.f2 == 0):
                 cute.arch.griddepcontrol_wait()
+            if cutlass.const_expr(self.f2 == 1):
+                cute.arch.mbarrier_wait(bar_tma_epilog, 0)
             pf_rows = cute.size(mOut, mode=[0])
             pf_hs = cute.size(mOut, mode=[1])
             pf_jpt = self.cta_m // self.epilogue_group
@@ -1744,7 +1832,10 @@ def _get_compiled_splitk_kernel(
     rs = int(os.environ.get("SGLANG_Q38_HC_RS", "0")) if fold == "down" else 0
     sgf = int(os.environ.get("SGLANG_Q38_HC_SGF", "0")) if (fold == "down" or epilogue_mode == "gate") else 0
     stamp = STAMP_BASE if fold in ("down", "up") else 0
+    # FUSE2 rig oracle, read per call (fold up only); 0 = served code.
+    f2 = int(os.environ.get("SGLANG_FUSE2_UP", "0")) if fold == "up" else 0
     key = (
+        f2,
         real_smem,
         upf,
         rs,
@@ -1789,6 +1880,7 @@ def _get_compiled_splitk_kernel(
         rs=rs,
         sgf=sgf,
         stamp=stamp,
+        f2=f2,
     )
     if real_smem:
         need = _smem_bytes(tactic, tactic.ab_stages)
@@ -2039,6 +2131,8 @@ def run_splitk_dense_gate_fold(a, b, x, out, pdl: bool, tactic: SplitKTactic, sc
     validate_tactic(tactic, m, n, k)
     hs = n // group
     assert out.shape == (m, hs) and out.stride(1) == 1 and x.stride(1) == 1 and rstd.shape == (m, group)
+    if os.environ.get("SGLANG_FUSE2_UP", "0") != "0":
+        assert m <= 8 and k == _F2_K and a.stride(0) == _F2_K and a.stride(1) == 1, "FUSE2 oracle: t [<=8, 384]"
     cute_tensors = _to_cute_swap(a, b, x, None)
     compiled = _get_compiled_splitk_kernel(
         dtype=a.dtype,
