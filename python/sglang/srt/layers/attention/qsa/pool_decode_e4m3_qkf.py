@@ -392,8 +392,9 @@ class _SplitKFoldKernel(_SplitKKernel):
                 sTok[cl] = ent
 
     @cute.jit
-    def _issue_f(self, j, warp_i, lane, kvh, sTok, raw, k_base, v_base, nk, nv):
-        """_issue; a new token's entry stores its K/V chunk from shared memory (nk / nv) instead of the cp.async."""
+    def _issue_f(self, j, warp_i, lane, kvh, sTok, raw, k_base, v_base, nk, nv, defer: cutlass.Constexpr = False):
+        """_issue; a new token's entry stores its K/V chunk from shared memory (nk / nv) instead of the cp.async
+        (with defer, not yet: _patch0 stores it once the norm has written nk)."""
         ks0, ks1 = self.k_strides
         vs0, vs1 = self.v_strides
         tpw: cutlass.Constexpr = CAP // WARPS
@@ -405,11 +406,12 @@ class _SplitKFoldKernel(_SplitKKernel):
             ks = slot + t * RAW_PITCH + 16 * ch
             vs = slot + CAP * RAW_PITCH + t * RAW_PITCH + 16 * ch
             if ent <= PATCH:
-                src = (PATCH - ent) * HEAD_DIM + 16 * ch
-                kw = _lds128(nk + src)
-                _sts128(ks, kw[0], kw[1], kw[2], kw[3])
-                vw = _lds128(nv + src)
-                _sts128(vs, vw[0], vw[1], vw[2], vw[3])
+                if const_expr(not defer):
+                    src = (PATCH - ent) * HEAD_DIM + 16 * ch
+                    kw = _lds128(nk + src)
+                    _sts128(ks, kw[0], kw[1], kw[2], kw[3])
+                    vw = _lds128(nv + src)
+                    _sts128(vs, vw[0], vw[1], vw[2], vw[3])
             else:
                 n = cutlass.Int32(cutlass.select_(ent >= 0, cutlass.Int32(16), cutlass.Int32(0)))
                 e = cutlass.Int64(cutlass.max(ent, 0))
@@ -418,6 +420,21 @@ class _SplitKFoldKernel(_SplitKKernel):
                 _cp16z(ks, k_base + ko, n)
                 _cp16z(vs, v_base + vo, n)
         cute.arch.cp_async_commit_group()
+
+    @cute.jit
+    def _patch0(self, warp_i, lane, sTok, raw, nk, nv):
+        """Tile 0's new-token entries (skipped by _issue_f(0, defer=True)), by the threads _issue_f maps them to."""
+        tpw: cutlass.Constexpr = CAP // WARPS
+        ch = lane % 16
+        for i in cutlass.range_constexpr(tpw // 2):
+            t = warp_i * tpw + 2 * i + lane // 16
+            ent = sTok[t]
+            if ent <= PATCH:
+                src = (PATCH - ent) * HEAD_DIM + 16 * ch
+                kw = _lds128(nk + src)
+                _sts128(raw + t * RAW_PITCH + 16 * ch, kw[0], kw[1], kw[2], kw[3])
+                vw = _lds128(nv + src)
+                _sts128(raw + CAP * RAW_PITCH + t * RAW_PITCH + 16 * ch, vw[0], vw[1], vw[2], vw[3])
 
     @cute.kernel
     def kernel(self, mQG, mKR, mVR, mWq, mWk, mCS, mPos, mAx, pK, pV, mMap, mIdx, mReq, mLen, mQpos, mLoc, mLreq,
@@ -488,10 +505,13 @@ class _SplitKFoldKernel(_SplitKKernel):
 
         if const_expr(self.map_pf):
             self._prefetch_map(mMap, mReq, mLen, tidx, row, split)
-        # 0. Before the wait: the norm weights of this thread's segments (static), the zero MMA rows of q.
+        # 0. Before the wait: the norm weights of this thread's segments and the rotary lanes' position axes (both
+        # static), the zero MMA rows of q.
         # Segment s (warp s % 8, its (s // 8)-th) = norm row s % nr, quarter s // nr: the 64 elements a 32-lane warp
         # of the stock 128-thread program holds, lane l the elements 64 q + 2 l, + 1.
         wv = cute.make_rmem_tensor(cute.make_layout((2 * spw,), stride=(1,)), cutlass.Float32)
+        axv = cute.make_rmem_tensor(cute.make_layout((2 * spw,), stride=(1,)), cutlass.Int32)
+        axv.fill(0)
         for si in cutlass.range_constexpr(spw):
             s = warp_i + si * WARPS
             n = s % nr
@@ -502,6 +522,10 @@ class _SplitKFoldKernel(_SplitKKernel):
             wpair = _bf16x2_f32(_ldg_b32(wa))
             wv[2 * si] = wpair[0]
             wv[2 * si + 1] = wpair[1]
+            if const_expr(self.mrope):
+                if s < nr:
+                    for h in cutlass.range_constexpr(2):
+                        axv[2 * si + h] = cutlass.Int32(mAx[(2 * lane + h) % 32])
         for zi in cutlass.range_constexpr((M - group) * dim // THREADS):
             ze = tidx + zi * THREADS
             sQ[group + ze // dim, ze % dim] = cutlass.BFloat16(0.0)
@@ -509,9 +533,19 @@ class _SplitKFoldKernel(_SplitKKernel):
             cute.arch.griddepcontrol_launch_dependents()
             cute.arch.griddepcontrol_wait()
 
-        # 1. After the wait. Raw q heads of this row and k rows of every new token (GEMM b's output), the new
-        # tokens' write slots, and v of every new token cast to e4m3 into sNewV.
+        # 1. After the wait, every independent load first: the rotary lanes' positions, the raw q heads of this
+        # row and k / v rows of every new token (GEMM b's output), the new tokens' write slots.
+        posv = cute.make_rmem_tensor(cute.make_layout((2 * spw,), stride=(1,)), cutlass.Int32)
+        posv.fill(0)
+        for si in cutlass.range_constexpr(spw):
+            s = warp_i + si * WARPS
+            n = s % nr
+            if s < nr:  # quarter 0 = the rotary dims
+                tok = cutlass.select_(n < group, row, cutlass.min(cutlass.max(n - group, 0), rows - 1))
+                for h in cutlass.range_constexpr(2):
+                    posv[2 * si + h] = cutlass.Int32(_ldg_b64(_addr(mPos, (axv[2 * si + h], tok))))
         xv = cute.make_rmem_tensor(cute.make_layout((2 * spw,), stride=(1,)), cutlass.Float32)
+        xr = cute.make_rmem_tensor(cute.make_layout((spw,), stride=(1,)), cutlass.Int32)
         for si in cutlass.range_constexpr(spw):
             s = warp_i + si * WARPS
             n = s % nr
@@ -522,19 +556,19 @@ class _SplitKFoldKernel(_SplitKKernel):
             x2 = cutlass.Int32(0)
             if s < nseg:
                 x2 = _ldg_b32(xa)
-            xf = _bf16x2_f32(x2)
-            xv[2 * si] = xf[0]
-            xv[2 * si + 1] = xf[1]
-        locs = cute.make_rmem_tensor(cute.make_layout((rows,), stride=(1,)), cutlass.Int64)
-        for r in cutlass.range_constexpr(rows):
-            locs[r] = cutlass.Int64(mLoc[r])
+            xr[si] = x2
+        vr = cute.make_rmem_tensor(cute.make_layout((vpw,), stride=(1,)), cutlass.Int32)
         for si in cutlass.range_constexpr(vpw):
             s = warp_i + si * WARPS
             t = cutlass.min(s // 4, rows - 1)
             e = (s % 4) * 64 + 2 * lane
+            v2 = cutlass.Int32(0)
             if s < vseg:
-                v2 = _bf16x2_f32(_ldg_b32(_addr(mVR, (t, kvh * dim + e))))
-                _sts16(nv_addr + t * dim + e, _e4m3x2(v2[0], v2[1]))
+                v2 = _ldg_b32(_addr(mVR, (t, kvh * dim + e)))
+            vr[si] = v2
+        locs = cute.make_rmem_tensor(cute.make_layout((rows,), stride=(1,)), cutlass.Int64)
+        for r in cutlass.range_constexpr(rows):
+            locs[r] = cutlass.Int64(mLoc[r])
 
         # 2. The split's tokens (new tokens' slots marked), as the stock kernel resolves them.
         if const_expr(self.tail > 0):
@@ -543,13 +577,23 @@ class _SplitKFoldKernel(_SplitKKernel):
         else:
             self._resolve_blocks_f(mMap, mIdx, mReq, mLen, mQpos, mLoc, sTok, tidx, row, t0, locs)
 
-        # 3. Each segment's sum of squares (the stock lane tree), cos / sin of the rotary lanes.
+        # 3. cos / sin of the rotary lanes (in flight through the barrier and tile 0's issue), each segment's sum of
+        # squares (the stock lane tree), v of every new token cast to e4m3 into sNewV.
         cs = cute.make_rmem_tensor(cute.make_layout((4 * spw,), stride=(1,)), cutlass.Float32)
         cs.fill(0.0)
         for si in cutlass.range_constexpr(spw):
             s = warp_i + si * WARPS
-            n = s % nr
-            p = _sq2(xv[2 * si], xv[2 * si + 1])
+            if s < nr:
+                for h in cutlass.range_constexpr(2):
+                    ca = _addr(mCS, (posv[2 * si + h], (2 * lane + h) % 32))
+                    cs[4 * si + h] = _ldg_f32(ca)
+                    cs[4 * si + 2 + h] = _ldg_f32(ca + 4 * 32)
+        for si in cutlass.range_constexpr(spw):
+            s = warp_i + si * WARPS
+            xf = _bf16x2_f32(xr[si])
+            xv[2 * si] = xf[0]
+            xv[2 * si + 1] = xf[1]
+            p = _sq2(xf[0], xf[1])
             p = _bfly_add(p, 16)
             p = _bfly_add(p, 8)
             p = _bfly_add(p, 4)
@@ -557,20 +601,20 @@ class _SplitKFoldKernel(_SplitKKernel):
             p = _bfly_add(p, 1)
             if (lane == 0) & (s < nseg):
                 _stsf(part_addr + 4 * s, p)
-            if (s < nseg) & (s < nr):  # quarter 0 = the rotary dims
-                tok = cutlass.select_(n < group, row, cutlass.min(cutlass.max(n - group, 0), rows - 1))
-                for h in cutlass.range_constexpr(2):
-                    jj = (2 * lane + h) % 32
-                    ax = cutlass.Int32(0)
-                    if const_expr(self.mrope):
-                        ax = cutlass.Int32(mAx[jj])
-                    pos = cutlass.Int32(_ldg_b64(_addr(mPos, (ax, tok))))
-                    ca = _addr(mCS, (pos, jj))
-                    cs[4 * si + h] = _ldg_f32(ca)
-                    cs[4 * si + 2 + h] = _ldg_f32(ca + 4 * 32)
+        for si in cutlass.range_constexpr(vpw):
+            s = warp_i + si * WARPS
+            t = cutlass.min(s // 4, rows - 1)
+            e = (s % 4) * 64 + 2 * lane
+            if s < vseg:
+                vf = _bf16x2_f32(vr[si])
+                _sts16(nv_addr + t * dim + e, _e4m3x2(vf[0], vf[1]))
         cute.arch.sync_threads()
 
-        # 4. Normalize, RoPE, round; q heads into sQ, new k rows into sNewK (e4m3).
+        # 4. Tile 0's pool rows in flight (new-token entries deferred), then normalize, RoPE, round: q heads into sQ,
+        # new k rows into sNewK (e4m3).
+        k_base = pK.toint()
+        v_base = pV.toint()
+        self._issue_f(0, warp_i, lane, kvh, sTok, raw, k_base, v_base, nk_addr, nv_addr, True)
         for si in cutlass.range_constexpr(spw):
             s = warp_i + si * WARPS
             n = s % nr
@@ -602,7 +646,9 @@ class _SplitKFoldKernel(_SplitKKernel):
                     _sts16(nk_addr + (n - group) * dim + e, _e4m3x2(o0, o1))
         cute.arch.sync_threads()
 
-        # 5. Split 0 stores this row's new K/V (head kvh) at its write slot; nothing in this step reads it there.
+        # 5. Tile 0's new-token entries from sNewK / sNewV (the tile loop's first barrier publishes them); split 0
+        # stores this row's new K/V (head kvh) at its write slot (no entry of this launch reads it there).
+        self._patch0(warp_i, lane, sTok, raw, nk_addr, nv_addr)
         ks0, ks1 = self.k_strides
         vs0, vs1 = self.v_strides
         if (split == 0) & (tidx < 32):
@@ -612,14 +658,10 @@ class _SplitKFoldKernel(_SplitKKernel):
                 src = row * dim + 16 * c
                 if tidx < 16:
                     kq = _lds128(nk_addr + src)
-                    _stg128(pK.toint() + lr * ks0 + cutlass.Int64(kvh * ks1 + 16 * c), kq[0], kq[1], kq[2], kq[3])
+                    _stg128(k_base + lr * ks0 + cutlass.Int64(kvh * ks1 + 16 * c), kq[0], kq[1], kq[2], kq[3])
                 else:
                     vq = _lds128(nv_addr + src)
-                    _stg128(pV.toint() + lr * vs0 + cutlass.Int64(kvh * vs1 + 16 * c), vq[0], vq[1], vq[2], vq[3])
-
-        k_base = pK.toint()
-        v_base = pV.toint()
-        self._issue_f(0, warp_i, lane, kvh, sTok, raw, k_base, v_base, nk_addr, nv_addr)
+                    _stg128(v_base + lr * vs0 + cutlass.Int64(kvh * vs1 + 16 * c), vq[0], vq[1], vq[2], vq[3])
 
         # The rest is _SplitKKernel.kernel's steps 3..6 unchanged (scores, softmax, P V, partial store).
         accd = cute.make_rmem_tensor(cute.make_layout((16,), stride=(1,)), cutlass.Float32)
