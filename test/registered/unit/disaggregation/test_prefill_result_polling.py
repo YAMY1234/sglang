@@ -712,6 +712,7 @@ class TestPrefillResultPolling(CustomTestCase):
                         if scheduler.iteration >= 3
                         else KVPoll.Transferring
                     ),
+                    holds_dequeued_chunk=lambda: False,
                     clear=Mock(),
                 )
                 scheduler.disagg_prefill_transfer_queue = _sending([prior])
@@ -719,7 +720,8 @@ class TestPrefillResultPolling(CustomTestCase):
                 for req in (first.reqs[0], second.reqs[0]):
                     req.pending_bootstrap = False
                     req.disagg_kv_sender = SimpleNamespace(
-                        poll=lambda: KVPoll.Transferring
+                        poll=lambda: KVPoll.Transferring,
+                        holds_dequeued_chunk=lambda: False,
                     )
                 released = []
                 scheduler.request_retirer = leaving_retirer()

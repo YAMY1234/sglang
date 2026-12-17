@@ -24,6 +24,7 @@ from sglang.srt.disaggregation import utils  # noqa: E402
 from sglang.srt.disaggregation.base import KVPoll  # noqa: E402
 from sglang.srt.disaggregation.common.conn import (  # noqa: E402
     CommonKVManager,
+    CommonKVSender,
     _pp_held_key,
 )
 from sglang.srt.disaggregation.mode import DisaggregationMode  # noqa: E402
@@ -81,9 +82,12 @@ class _PPGroup:
 class _Sender:
     """Reads the stage's real store the way CommonKVSender does."""
 
+    holds_dequeued_chunk = CommonKVSender.holds_dequeued_chunk
+
     def __init__(self, kv_mgr, room):
         self.kv_mgr = kv_mgr
         self.bootstrap_room = room
+        self.held_since = None
         self.local_polls = 0
 
     def poll(self):
@@ -343,8 +347,10 @@ class TestPPPrefillReleaseConsensus(CustomTestCase):
         """Give a stage's manager the real staging counts and their PP sync."""
         mgr.defer_decode_allocation = False
         mgr._staging_outstanding = {}
+        mgr._deferred_ack_poisoned_rooms = set()
         mgr._staging_lock = threading.Lock()
         for name in (
+            "awaits_dequeued_chunk",
             "staging_holds_success",
             "_add_staging_outstanding",
             "_pop_staging_outstanding",
@@ -374,7 +380,33 @@ class TestPPPrefillReleaseConsensus(CustomTestCase):
             self.assertEqual(list(stage.disagg_prefill_transfer_queue), [])
             self.assertEqual([rid for rid, _ in stage.streamed], ["x"])
 
+    def test_aborted_room_waits_for_every_stage_to_drain(self):
+        # Both stages failed the room while PP1's worker still reads a chunk of
+        # it: no stage frees the KV until that chunk ends, then both do at once.
+        for stage in (self.pp0, self.pp1):
+            self._count_staging(stage.kv_mgr)
+        self._both("x", 50)
+        self.pp1.kv_mgr._add_staging_outstanding(50, 1)
+        for stage in (self.pp0, self.pp1):
+            stage.fail(50, ABORT_REASON_REQUEST)
+        self._replicated(_pp_held_key(50), [None, 2])
+        self._replicated(50, [KVPoll.Failed, KVPoll.Failed])
+
+        self._iterate()
+        for stage in (self.pp0, self.pp1):
+            self.assertEqual(len(stage.disagg_prefill_transfer_queue), 1)
+            self.assertEqual(stage.streamed, [])
+
+        self.pp1.kv_mgr._add_staging_outstanding(50, -1)
+        self._replicated(_pp_held_key(50), [None, 0])
+        self._iterate()
+        for stage in (self.pp0, self.pp1):
+            self.assertEqual(list(stage.disagg_prefill_transfer_queue), [])
+            self.assertEqual(stage.streamed, [("x", "abort")])
+
     def test_every_staging_count_change_syncs_the_held_flag(self):
+        # 2 while the worker reads a chunk, 1 while only deferred allocation's
+        # cleanup holds the Success, else 0.
         mgr = self.pp1.kv_mgr
         self._count_staging(mgr)
         self.pp1.store[41] = KVPoll.Transferring
@@ -383,9 +415,15 @@ class TestPPPrefillReleaseConsensus(CustomTestCase):
             lambda: mgr._pop_staging_outstanding(41),
         ):
             mgr._add_staging_outstanding(41, 1)
-            self.assertEqual(self.pp1.store[_pp_held_key(41)], 1)
+            self.assertEqual(self.pp1.store[_pp_held_key(41)], 2)
             release()
             self.assertEqual(self.pp1.store[_pp_held_key(41)], 0)
+        mgr.defer_decode_allocation = True
+        mgr._add_staging_outstanding(41, 1)
+        mgr._add_staging_outstanding(41, -1)
+        self.assertEqual(self.pp1.store[_pp_held_key(41)], 1)
+        mgr._pop_staging_outstanding(41)
+        self.assertEqual(self.pp1.store[_pp_held_key(41)], 0)
         # A guarded decrement of a room that is no longer counted leaves it
         # uncounted, instead of recording -1.
         mgr._pop_staging_outstanding(41)
@@ -394,15 +432,30 @@ class TestPPPrefillReleaseConsensus(CustomTestCase):
 
 
 class _LocalSender:
-    def __init__(self, poll, abort=False):
+    def __init__(self, poll, abort=False, held=False):
         self._poll = poll
         self._abort = abort
+        self._held = held
 
     def poll(self):
         return self._poll
 
+    def holds_dequeued_chunk(self):
+        return self._held
+
     def failed_by_requested_abort(self):
         return self._abort
+
+
+def _with_peer(peer_poll, peer_held):
+    """The TP/CP reduce with one peer rank whose own poll did not fail: it is
+    neutral in the abort reduce."""
+    peer = [peer_poll, -int(peer_held)]
+    return Mock(
+        side_effect=lambda flags, group: (
+            [min(f, p) for f, p in zip(flags, peer)] if len(flags) == 2 else flags
+        )
+    )
 
 
 class TestTransferReleaseClassification(CustomTestCase):
@@ -433,16 +486,49 @@ class TestTransferReleaseClassification(CustomTestCase):
 
     def test_no_failure_reduces_only_the_polls(self):
         """A step without a failed transfer must cost exactly main's two poll
-        reductions; the abort reduction only runs once a failure is agreed."""
+        reductions; the abort reduction only runs once a failure is agreed. A
+        held failure rides the poll reductions."""
         reduce = Mock(side_effect=lambda polls, group: polls)
         with patch.object(utils, "_all_reduce_polls", reduce):
-            _, requested_aborts = poll_and_all_reduce_transfer_release(
-                [_LocalSender(KVPoll.Success), _LocalSender(KVPoll.Transferring)],
+            polls, requested_aborts = poll_and_all_reduce_transfer_release(
+                [
+                    _LocalSender(KVPoll.Success),
+                    _LocalSender(KVPoll.Transferring),
+                    _LocalSender(KVPoll.Failed, abort=True, held=True),
+                ],
                 None,
                 None,
             )
+        self.assertEqual(polls, [KVPoll.Success, KVPoll.Transferring, KVPoll.Held])
         self.assertEqual(requested_aborts, frozenset())
         self.assertEqual(reduce.call_count, 2)
+
+    def test_failure_is_held_while_any_rank_reads_its_pages(self):
+        """A failure is held while this rank's or a peer's transfer worker still
+        reads a chunk of it, then concludes as an unheld one does."""
+        for local_held, peer_held in ((True, False), (False, True)):
+            with self.subTest(local_held=local_held):
+                with patch.object(
+                    utils,
+                    "_all_reduce_polls",
+                    _with_peer(KVPoll.Transferring, peer_held),
+                ):
+                    polls, requested_aborts = poll_and_all_reduce_transfer_release(
+                        [_LocalSender(KVPoll.Failed, abort=True, held=local_held)],
+                        None,
+                        None,
+                    )
+                self.assertEqual(polls, [KVPoll.Held])
+                self.assertEqual(requested_aborts, frozenset())
+
+        with patch.object(
+            utils, "_all_reduce_polls", _with_peer(KVPoll.Transferring, False)
+        ):
+            polls, requested_aborts = poll_and_all_reduce_transfer_release(
+                [_LocalSender(KVPoll.Failed, abort=True)], None, None
+            )
+        self.assertEqual(polls, [KVPoll.Failed])
+        self.assertEqual(requested_aborts, {0})
 
 
 if __name__ == "__main__":

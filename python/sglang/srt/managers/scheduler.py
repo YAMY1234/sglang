@@ -4933,12 +4933,18 @@ class Scheduler(
         prepare_abort(req, reason.message, reason.status_code)
         req.time_stats.trace_ctx.abort(abort_info={"reason": reason.message})
         req.clear_requested_finish()
-        if self.disaggregation_mode == DisaggregationMode.PREFILL:
-            self.release_prefill_sender(req, abort_sender=True)
-        # A client abort leaves the message to the tokenizer.
-        self.request_retirer.abort(
-            req, finished_reason=sent_reason and reason.to_json()
+        # A parked request is streamed and released by the transfer queue.
+        parked = (
+            self.disaggregation_mode == DisaggregationMode.PREFILL
+            and self.park_aborted_prefill(req)
         )
+        if not parked:
+            if self.disaggregation_mode == DisaggregationMode.PREFILL:
+                self.release_prefill_sender(req, abort_sender=True)
+            # A client abort leaves the message to the tokenizer.
+            self.request_retirer.abort(
+                req, finished_reason=sent_reason and reason.to_json()
+            )
 
         self._pending_chunked_abort_req = None
         logger.debug(f"Abort chunked prefill request. {req.rid=}")

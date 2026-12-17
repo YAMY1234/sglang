@@ -152,6 +152,11 @@ def _pp_held_key(bootstrap_room: int) -> str:
     return f"held:{bootstrap_room}"
 
 
+# A stage's held key while its transfer worker reads a chunk of the room; it is 1
+# while only the stage's Success waits for staging or cleanup, else 0.
+_PP_HELD_READING = 2
+
+
 class KVTransferError(Exception):
     def __init__(
         self,
@@ -909,13 +914,18 @@ class CommonKVManager(BaseKVManager):
 
     def _sync_staging_held(self, room: int) -> None:
         """PP only: PP0 decides the release for every stage, so each stage
-        replicates whether it holds the room's Success for staging."""
+        replicates whether its worker reads the room or it holds the room's
+        Success for staging."""
         store = self.request_status
         # Staging chunks are counted only after the room's status exists, and a
         # cleared room drops its held key with its status.
         if room not in store:
             return
-        held = int(self.staging_holds_success(room))
+        held = (
+            _PP_HELD_READING
+            if self.awaits_dequeued_chunk(room)
+            else int(self.staging_holds_success(room))
+        )
         if store.get(_pp_held_key(room)) != held:
             store[_pp_held_key(room)] = held
 
@@ -2850,6 +2860,10 @@ class CommonKVManager(BaseKVManager):
 
 
 class CommonKVSender(BaseKVSender):
+    # Set by the prefill scheduler when the release first holds the failed
+    # transfer for a chunk in flight (KVPoll.Held).
+    held_since: Optional[float] = None
+
     def __init__(
         self,
         mgr: CommonKVManager,
@@ -3104,6 +3118,21 @@ class CommonKVSender(BaseKVSender):
 
     def poll_pp_consensus(self) -> KVPoll:
         return self._poll_with_status(self.kv_mgr.check_status_pp_consensus)
+
+    def holds_dequeued_chunk(self) -> bool:
+        # Past the cap the rows are freed anyway: a send that never settles
+        # must not hold them for good.
+        if self.held_since is not None and (
+            time.monotonic() - self.held_since
+            >= envs.SGLANG_DISAGGREGATION_PREFILL_RELEASE_DRAIN_TIMEOUT.get()
+        ):
+            return False
+        if isinstance(self.kv_mgr.request_status, PPConsensusStore):
+            # PP0 decides for every stage, from their replicated held keys.
+            return _PP_HELD_READING in self.kv_mgr.request_status.collect(
+                _pp_held_key(self.bootstrap_room)
+            )
+        return self.kv_mgr.awaits_dequeued_chunk(self.bootstrap_room)
 
     def poll_pp_release(self) -> KVPoll:
         if (

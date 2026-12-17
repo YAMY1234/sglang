@@ -1,6 +1,6 @@
 from array import array
 from types import SimpleNamespace
-from unittest.mock import ANY, Mock, patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -510,8 +510,9 @@ class TestEarlySentLastChunkResult(CustomTestCase):
 
 
 class TestReleaseAfterSendsDrain(CustomTestCase):
-    """Failed or aborted rows always wait for the transfer worker to drain,
-    bounded by one shared timeout per scheduler pass."""
+    """A failed or aborted request stays in the transfer queue while a transfer
+    worker reads a chunk of it (KVPoll.Held), up to a cap; the scheduler never
+    waits for the chunk."""
 
     ROOM = 7
 
@@ -522,169 +523,164 @@ class TestReleaseAfterSendsDrain(CustomTestCase):
         )
         override.install()
         self.addCleanup(override.restore)
+        # Single rank: the TP/CP reduction is the identity.
+        reduce = patch(
+            "sglang.srt.disaggregation.utils._all_reduce_polls",
+            side_effect=lambda polls, group: polls,
+        )
+        reduce.start()
+        self.addCleanup(reduce.stop)
 
     def _scheduler_with_chunk_in_flight(self):
-        """A request whose room has one chunk dequeued by the transfer worker;
-        ``calls`` records the release steps and the chunk's end in order."""
+        """A request whose room failed while the transfer worker reads one chunk
+        of it; ``calls`` records the release steps in order."""
         calls = Mock()
         scheduler = _Scheduler()
         scheduler.tree_cache = calls.tree_cache
         scheduler.request_retirer = calls.retirer
         scheduler.req_to_metadata_buffer_idx_allocator = calls.metadata
-        scheduler.feed_watchdog = Mock()
-        scheduler.metrics_reporter.enable_metrics = True
-        scheduler.metrics_collector = Mock()
-        manager = CommonKVManager.__new__(CommonKVManager)
-        manager._staging_outstanding = {self.ROOM: 1}
-        manager._deferred_ack_poisoned_rooms = set()
-        req = _Req()
-        req.disagg_kv_sender = sender = CommonKVSender.__new__(CommonKVSender)
-        sender.kv_mgr, sender.bootstrap_room = manager, self.ROOM
-        sender.abort, sender.clear = calls.sender.abort, calls.sender.clear
-
-        def chunk_ends(_interval):
-            calls.chunk_ends()
-            manager._staging_outstanding[self.ROOM] = 0
-
-        return calls, scheduler, manager, req, chunk_ends
-
-    def test_failed_transfer_frees_after_the_chunk_in_flight(self):
-        calls, scheduler, manager, req, chunk_ends = (
-            self._scheduler_with_chunk_in_flight()
-        )
         scheduler.handle_inflight_transfer_failure = calls.failure
         scheduler._release_mm_inputs = Mock()
         scheduler.attn_cp_cpu_group = scheduler.attn_tp_cpu_group = object()
         scheduler.scheduler_stage_metrics = None
+        scheduler.feed_watchdog = Mock()
+        scheduler.metrics_reporter.enable_metrics = True
+        scheduler.metrics_collector = Mock()
+        manager = CommonKVManager.__new__(CommonKVManager)
+        manager.request_status = {}
+        manager.deferred_bootstrap = None
+        manager._staging_outstanding = {self.ROOM: 1}
+        manager._deferred_ack_poisoned_rooms = set()
+        req = _Req()
         req.pending_bootstrap = False
+        req.disagg_kv_sender = sender = CommonKVSender.__new__(CommonKVSender)
+        sender.kv_mgr, sender.bootstrap_room = manager, self.ROOM
+        sender.conclude_state = KVPoll.Failed
+        sender.abort, sender.clear = calls.sender.abort, calls.sender.clear
+        sender.failed_by_requested_abort = lambda: True
+        return calls, scheduler, manager, req
+
+    @staticmethod
+    def _streamed(scheduler):
+        calls = scheduler.output_streamer.stream_output.call_args_list
+        return [req for call in calls for req in call.args[0]]
+
+    def test_failed_transfer_is_held_until_the_chunk_in_flight_ends(self):
+        calls, scheduler, manager, req = self._scheduler_with_chunk_in_flight()
         req.finished_reason = FINISH_ABORT()
         frees = [FreeDeviceKV(indices=[torch.arange(4)])]
         scheduler.disagg_prefill_deferred_frees = {req: frees}
         move([req], scheduler.disagg_prefill_transfer_queue)
-        with (
-            patch(
-                "sglang.srt.disaggregation.prefill.poll_and_all_reduce_transfer_release",
-                return_value=([KVPoll.Failed], set()),
-            ),
-            patch(
-                "sglang.srt.disaggregation.prefill.time.sleep",
-                side_effect=chunk_ends,
-            ),
-        ):
-            self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [req])
-            # The failure clears the room, so no later chunk is read; the
-            # held frees are pages the chunk in flight may read.
-            self.assertEqual(
-                [c[0] for c in calls.mock_calls],
-                ["failure", "chunk_ends", "tree_cache.apply_deferred_frees"]
-                + ["retirer.release", "metadata.free"],
-            )
-            self.assertFalse(manager.awaits_dequeued_chunk(self.ROOM))
-            scheduler.feed_watchdog.assert_called()
-            observe = scheduler.metrics_collector.observe_prefill_release_drain
-            observe.assert_called_once_with(ANY, "drained")
-
-    def test_aborted_result_frees_after_the_chunk_in_flight(self):
-        calls, scheduler, manager, req, chunk_ends = (
-            self._scheduler_with_chunk_in_flight()
-        )
-        with (
-            patch(
-                "sglang.srt.disaggregation.prefill.time.sleep",
-                side_effect=chunk_ends,
-            ),
-        ):
-            self.assertTrue(scheduler._retire_aborted_prefill_result(req))
-            # The abort stops the chunks still queued; the metadata row and
-            # the KV go once the chunk in flight ended.
-            self.assertEqual(
-                [c[0] for c in calls.mock_calls],
-                [
-                    "sender.abort",
-                    "sender.clear",
-                    "chunk_ends",
-                    "metadata.free",
-                    "retirer.release",
-                ],
-            )
-            self.assertFalse(manager.awaits_dequeued_chunk(self.ROOM))
-
-    def test_waits_of_one_pass_share_the_timeout(self):
-        """Two rooms whose chunk never ends are released in one pass: the second
-        release must not stall the scheduler for a timeout of its own."""
-        calls, scheduler, manager, req, chunk_ends = (
-            self._scheduler_with_chunk_in_flight()
-        )
-        clock = [0.0]
-
-        def tick(_interval):
-            clock[0] += 1
-            self.assertLess(clock[0], 10, "waited past the timeout")
-
-        sleeps = Mock(side_effect=tick)
         observe = scheduler.metrics_collector.observe_prefill_release_drain
         with (
-            envs.SGLANG_DISAGGREGATION_PREFILL_RELEASE_DRAIN_TIMEOUT.override(3.0),
             patch(
-                "sglang.srt.disaggregation.prefill.time",
-                SimpleNamespace(monotonic=lambda: clock[0], sleep=sleeps),
+                "sglang.srt.disaggregation.prefill.time.sleep",
+                side_effect=AssertionError("the scheduler waited for the chunk"),
             ),
             self.assertLogs("sglang.srt.disaggregation.prefill", "WARNING") as logs,
         ):
             for _ in range(2):
-                req.metadata_buffer_index = 7
-                self.assertTrue(scheduler._retire_aborted_prefill_result(req))
-            self.assertEqual(sleeps.call_count, 3)
-            self.assertEqual(
-                [c.args for c in observe.call_args_list],
-                [(3.0, "timeout"), (0.0, "timeout")],
-            )
-            # The chunk never ended: the rows are freed as without the wait.
-            self.assertTrue(manager.awaits_dequeued_chunk(self.ROOM))
-            self.assertEqual(calls.retirer.release.call_count, 2)
+                # Held: neither concluded nor freed, and the pass returns.
+                self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [])
+                self.assertEqual(calls.mock_calls, [])
+                self.assertEqual(list(scheduler.disagg_prefill_transfer_queue), [req])
 
-            # The next poll of the transfer queue starts a new pass.
-            scheduler.scheduler_stage_metrics = None
-            scheduler.process_disagg_prefill_transfer_queue()
-            sleeps.side_effect = chunk_ends
-            req.metadata_buffer_index = 7
-            self.assertTrue(scheduler._retire_aborted_prefill_result(req))
-            self.assertEqual(observe.call_args.args, (0.0, "drained"))
-        self.assertEqual(len(logs.output), 2)
+            req.disagg_kv_sender.held_since -= 1.5
+            manager._staging_outstanding[self.ROOM] = 0
+            self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [req])
+        # The held frees are pages the chunk in flight may read.
+        self.assertEqual(
+            [c[0] for c in calls.mock_calls],
+            ["failure", "tree_cache.apply_deferred_frees"]
+            + ["retirer.release", "metadata.free"],
+        )
+        scheduler.feed_watchdog.assert_not_called()
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("was held 1.5", logs.output[0])
+        self.assertNotIn("in flight", logs.output[0])
+        (held, outcome), _ = observe.call_args
+        self.assertGreaterEqual(held, 1.5)
+        self.assertEqual(outcome, "drained")
+
+    def test_aborted_result_is_released_by_the_transfer_queue(self):
+        """An aborted result whose earlier chunk is still in flight leaves its
+        release and its one output to the transfer queue."""
+        calls, scheduler, manager, req = self._scheduler_with_chunk_in_flight()
+        sender = req.disagg_kv_sender
+        sender.conclude_state = None
+        calls.sender.abort.side_effect = lambda: setattr(
+            sender, "conclude_state", KVPoll.Failed
+        )
+        move([req], scheduler.prefill_launched_reqs)
+        scheduler.process_batch_result_disagg_prefill(_batch(req), _result())
+        self.assertEqual([c[0] for c in calls.mock_calls], ["sender.abort"])
+        self.assertEqual(list(scheduler.disagg_prefill_transfer_queue), [req])
+        self.assertEqual(self._streamed(scheduler), [])
+
+        self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [])
+        manager._staging_outstanding[self.ROOM] = 0
+        self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [req])
+        self.assertEqual(
+            [c[0] for c in calls.mock_calls],
+            ["sender.abort", "failure", "retirer.release", "metadata.free"],
+        )
+        self.assertEqual(self._streamed(scheduler), [req])
+
+    def test_hold_is_capped(self):
+        """A chunk that never ends holds the request only up to the cap; its
+        rows are then freed with the chunk still in flight."""
+        calls, scheduler, manager, req = self._scheduler_with_chunk_in_flight()
+        req.finished_reason = FINISH_ABORT()
+        move([req], scheduler.disagg_prefill_transfer_queue)
+        with (
+            envs.SGLANG_DISAGGREGATION_PREFILL_RELEASE_DRAIN_TIMEOUT.override(3.0),
+            self.assertLogs("sglang.srt.disaggregation.prefill", "WARNING") as logs,
+        ):
+            self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [])
+            req.disagg_kv_sender.held_since -= 2.5
+            self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [])
+            req.disagg_kv_sender.held_since -= 0.5
+            self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [req])
+        self.assertTrue(manager.awaits_dequeued_chunk(self.ROOM))
+        calls.retirer.release.assert_called_once_with(req, checkpoint=False)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("was held 3.0", logs.output[0])
         self.assertIn("with a chunk still in flight", logs.output[0])
+        (held, outcome), _ = (
+            scheduler.metrics_collector.observe_prefill_release_drain.call_args
+        )
+        self.assertGreaterEqual(held, 3.0)
+        self.assertEqual(outcome, "timeout")
 
-    def test_unsettled_send_is_not_waited_for(self):
-        calls, scheduler, manager, req, _ = self._scheduler_with_chunk_in_flight()
+    def test_unsettled_send_is_not_held(self):
+        calls, scheduler, manager, req = self._scheduler_with_chunk_in_flight()
+        req.finished_reason = FINISH_ABORT()
         # The backend could not tell when the room's send ends: its count stays.
         manager._deferred_ack_targets = {}
         manager.poison_deferred_ack_room(self.ROOM)
-        with (
-            patch(
-                "sglang.srt.disaggregation.prefill.time.sleep",
-                side_effect=AssertionError("waited for a count that never clears"),
-            ),
-            self.assertNoLogs("sglang.srt.disaggregation.prefill", "WARNING"),
-        ):
-            self.assertTrue(scheduler._retire_aborted_prefill_result(req))
+        move([req], scheduler.disagg_prefill_transfer_queue)
+        with self.assertNoLogs("sglang.srt.disaggregation.prefill", "WARNING"):
+            self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [req])
         calls.retirer.release.assert_called_once_with(req, checkpoint=False)
         scheduler.metrics_collector.observe_prefill_release_drain.assert_not_called()
 
-    def test_fake_sender_is_not_waited_for(self):
+    def test_request_no_worker_reads_is_released_in_place(self):
         """A warmup or health-check request has a fake sender, on the fake
         backend's manager or on a real one whose room number another request
-        may be sending under."""
-        _, scheduler, manager, req, _ = self._scheduler_with_chunk_in_flight()
-        for kv_mgr in (FakeKVManager.__new__(FakeKVManager), manager):
-            req.disagg_kv_sender = FakeKVSender(kv_mgr, "host:0", self.ROOM)
-            req.metadata_buffer_index = 7
-            with (
-                self.subTest(manager=type(kv_mgr).__name__),
-                patch(
-                    "sglang.srt.disaggregation.prefill.time.sleep",
-                    side_effect=AssertionError("waited for another sender's chunk"),
-                ),
-            ):
+        may be sending under; a pending request's sends wait for its bootstrap."""
+        _, scheduler, manager, req = self._scheduler_with_chunk_in_flight()
+        cases = [
+            (FakeKVSender(kv_mgr, "host:0", self.ROOM), False)
+            for kv_mgr in (FakeKVManager.__new__(FakeKVManager), manager)
+        ] + [(req.disagg_kv_sender, True)]
+        for sender, pending in cases:
+            with self.subTest(sender=type(sender).__name__, pending=pending):
+                req.disagg_kv_sender = sender
+                req.pending_bootstrap = pending
+                req.metadata_buffer_index = 7
                 self.assertTrue(scheduler._retire_aborted_prefill_result(req))
+                self.assertEqual(list(scheduler.disagg_prefill_transfer_queue), [])
+        self.assertFalse(cases[1][0].holds_dequeued_chunk())
 
 
 if __name__ == "__main__":
