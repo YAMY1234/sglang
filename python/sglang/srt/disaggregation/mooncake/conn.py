@@ -3527,7 +3527,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 if self.session_failures[req.mooncake_session_id] >= 1:
                                     self.failed_sessions.add(req.mooncake_session_id)
                                     logger.error(
-                                        f"Session {req.mooncake_session_id} failed."
+                                        f"Session {req.mooncake_session_id} failed. "
+                                        f"PROBE kv room={kv_chunk.room} q={worker_index} "
+                                        f"dt={time.perf_counter() - start_ts:.3f} wall={time.time():.3f}"
                                     )
                             self._poison_unsettled_send(kv_chunk.room)
                             self.conclude_failure(
@@ -3608,7 +3610,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                     self.session_failures[req.mooncake_session_id] += 1
                                     self.failed_sessions.add(req.mooncake_session_id)
                                     logger.error(
-                                        f"Session {req.mooncake_session_id} failed."
+                                        f"Session {req.mooncake_session_id} failed. "
+                                        f"PROBE aux room={req.room} q={worker_index} "
+                                        f"dt={time.perf_counter() - start_ts:.3f} wall={time.time():.3f}"
                                     )
                                 # The aux write targets decode's metadata
                                 # slot, which the deferred release also frees.
@@ -3877,7 +3881,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 layout_mismatch,
             )
         else:
-            logger.debug(f"Register KVArgs from {mooncake_session_id} successfully")
+            logger.info(f"Register KVArgs from {mooncake_session_id} successfully")
 
     def _on_transfer(self, info: TransferInfo) -> None:
         room = info.room
