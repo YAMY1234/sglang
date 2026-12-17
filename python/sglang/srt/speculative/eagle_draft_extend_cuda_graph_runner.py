@@ -769,12 +769,13 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             logger.warning("GLUE5 refused: draft extend metadata graph has %d nodes", n)
             return
         self._g5_meta, self._g6_meta_h, self._g6_dummy = graph, graph_h, dummy
+        cs = torch.cuda.graphs.graph.default_capture_stream
         logger.info(
             "GLUE5 captured the draft extend metadata graph (%d nodes); GLUE6 prios meta=%s meta_h=%s dummy=%s "
-            "streams: current=%d default_capture=%d high=%d range=%s",
+            "streams: current=%d default_capture=%s high=%d range=%s",
             n, g5_compose.node_prios(graph.raw_cuda_graph()), g5_compose.node_prios(graph_h.raw_cuda_graph()),
             g5_compose.node_prios(dummy.raw_cuda_graph()), torch.cuda.current_stream().priority,
-            torch.cuda.graphs.graph.default_capture_stream.priority, hs.priority, torch.cuda.Stream.priority_range(),
+            None if cs is None else cs.priority, hs.priority, torch.cuda.Stream.priority_range(),
         )
         gdump = os.environ.get("SGLANG_GLUE6_GDUMP", "") if get_parallel().tp_rank == 0 else ""
         if gdump:

@@ -48,12 +48,12 @@ def late_commit() -> bool:
 
 def node_prios(raw) -> dict:
     """{kernel-node priority attribute: count} of a cudaGraph_t (GLUE6 diagnostics; {"?": n} if unreadable)."""
-    from cuda.bindings import runtime as rt
-
-    g = rt.cudaGraph_t(init_value=int(raw))
-    n = int(rt.cudaGraphGetNodes(g, 0)[-1])
-    out = {}
+    out, n = {}, 0
     try:
+        from cuda.bindings import runtime as rt
+
+        g = rt.cudaGraph_t(init_value=int(raw))
+        n = int(rt.cudaGraphGetNodes(g, 0)[-1])
         for node in rt.cudaGraphGetNodes(g, n)[1]:
             t = int(_ok(rt.cudaGraphNodeGetType(node)))
             if t == int(rt.cudaGraphNodeType.cudaGraphNodeTypeKernel):

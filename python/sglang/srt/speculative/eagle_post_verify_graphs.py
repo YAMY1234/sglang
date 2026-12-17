@@ -573,6 +573,7 @@ class _PostVerifyGraphs:
 
             if g5_compose.late_commit():
                 # GLUE6 diagnostic: the commit leaves the post-verify -> draft extend window (launched at the join)
+                assert self._g6_late is None, "GLUE6 late commit: a round ran without a join"
                 self._g6_late = slot
                 return slot.outputs[:6]
             self._main_done.record()
