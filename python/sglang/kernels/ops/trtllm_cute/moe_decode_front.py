@@ -727,6 +727,8 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
         tk: bool = False,
         tkc: bool = False,
         tkr: int = 1,
+        carve: int | None = None,
+        mbp: int = 1,
     ) -> None:
         super().__init__(
             num_rows=num_rows,
@@ -784,6 +786,10 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
         # MOEC11 tkr: the GEMM CTAs also write replicas 1 .. tkr - 1 of their staging words (rows r * M + m of the
         # [32, E] buffer; the router keeps replica 0) so the FC engine's readers spread over tkr - 1 copies
         self.tkr = tkr
+        # MOEF1 fco / fcm: shared-memory carveout hint (100 = max smem, so an SM running a front CTA keeps room for an
+        # FCE CTA) and min blocks per SM (2 caps the registers); None / 1 = the stock launch.
+        self.carve = carve
+        self.mbp = mbp
         if tkr > 1 and not (tk and not tkc and tkr * num_rows <= 32):
             raise ValueError("tkr needs tk (not tkc) and tkr * rows <= 32")
         self.threads = threads
@@ -856,7 +862,8 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
             smem=smem,
             stream=stream,
             use_pdl=self.use_pdl,
-            min_blocks_per_mp=1,
+            min_blocks_per_mp=self.mbp,
+            preferred_smem_carveout=self.carve,
         )
 
     @cute.kernel
