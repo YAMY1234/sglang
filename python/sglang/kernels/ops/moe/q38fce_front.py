@@ -207,7 +207,7 @@ NPC = NPT // EPI_WARPS        # CTAs holding the shared gate_up pairs (40)
 TILE = 8                      # the front's tile (trtllm-gen t128x8: one tile per present local expert at M <= 8)
 OPTS = ("tmpf", "w2mid", "xu")
 XOPTS = ("pl", "np", "ph", "pq", "ll", "llw", "wu",
-         "pub", "tk", "tkb", "tkc", "tq", "tr", "g1", "vp", "vs", "shd", "shw", "sbo")                # ll: MOEC7 2a-LL hand-off (poll the front's LL words, PDL wait
+         "pub", "tk", "tkb", "tkc", "tq", "tr", "g1", "vp", "vs", "shd", "shw", "sbo", "tkw")                # ll: MOEC7 2a-LL hand-off (poll the front's LL words, PDL wait
                               # at exit; implies wu); rig probes: llw = ll + the entry PDL wait kept, wu = warp-uniform
                               # role index without ll; pl: pairs after this CTA's FC1 epilogues; np: no shared expert (timing probe);
                               # ph: pairs on the last NPC CTAs; pq: one pair per CTA (0..159), K split over its 4
@@ -295,6 +295,10 @@ class FceFront(fe.FceTep):
         # rig variants (bitwise; the tagged-word poll still validates): tkb = 200 ns backoff between staging polls;
         # tkc = warp 4 first waits for the front GEMM CTAs' done counter (LL word 2; front opt tkc), then one read
         self.tkb = 200 if "tkb" in self.opts else 0
+        # MOEC15 tkw (fob rig mock, needs tq): warps 4-7 wait for warp 0's quant acquire before polling the logits, so
+        # top-k / tables start no earlier than x is ready (as in the front-less MoE, where the logits follow HC up')
+        self.tkw = "tkw" in self.opts
+        assert not self.tkw or "tq" in self.opts, "tkw needs tq"
         # MOEC14 sbo (bitwise, poll timing only): 128 ns backoff in every CTA's shared-down spin on the act-ready counter
         # C_S (212 pollers on the line the 160 pair CTAs' release atomics hit)
         self.sbo = 128 if "sbo" in self.opts else 0
@@ -626,6 +630,8 @@ class FceFront(fe.FceTep):
         row = tok
         if cutlass.const_expr(self.tr):
             row = (Int32(1) + bidx % Int32(TK_REPS - 1)) * Int32(4) + tok
+        if cutlass.const_expr(self.tkw):
+            bar_sync(_QX_BAR, 160)
         wd = _tk_poll16(stage + Int64(row * 512 + lane * 16) * 4, self.tkb)
         if cutlass.const_expr(self.ts):
             if lane == 0:
@@ -681,7 +687,7 @@ class FceFront(fe.FceTep):
             if cutlass.const_expr(not self.tq):
                 if lane == 0:
                     misc[d3._M_TAG] = tg + 1
-        if cutlass.const_expr(self.tq):
+        if cutlass.const_expr(self.tq and not self.tkw):
             bar_sync(_QX_BAR, 160)   # warp 0's quant acquire / tag (and warp 5's tables) before any warp 4-7 reads them
         else:
             cute.arch.barrier(barrier_id=_RT_BAR, number_of_threads=128)
