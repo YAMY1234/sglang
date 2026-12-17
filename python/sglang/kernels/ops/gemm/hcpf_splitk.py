@@ -2196,6 +2196,7 @@ def _to_cute_swap(a, b, out, bias):
 # Tactic hashes all compile-time tile, split, and stage fields.
 _SPLITK_COMPILE_CACHE: dict = {}
 _GSH_LOGGED = []  # HCX2 GSH: non-empty once the ENGAGED line is logged
+_DX_LOGGED = []  # HCX3 DX: non-empty once the ENGAGED line is logged
 
 
 def _get_compiled_splitk_kernel(
@@ -2252,6 +2253,12 @@ def _get_compiled_splitk_kernel(
     dx = int(os.environ.get("SGLANG_HCX3_DX", "0")) if (
         fold == "down" and tactic.mma_m == 64 and tactic.mma_n == 8 and tactic.split_k == 16 and rs == 1
         and not ts and not bld and not padk) else 0
+    if dx and log_rows and not _DX_LOGGED:
+        _DX_LOGGED.append(1)  # once per process (rank), at the first launch or capture that selects DX
+        logging.getLogger(__name__).info(
+            "SGLANG_HCX3_DX ENGAGED rank=%d dx=%d rows=%d tactic=%d,%d,%d,%d", _torch.distributed.get_rank()
+            if _torch.distributed.is_initialized() else 0, dx, log_rows, tactic.mma_m, tactic.mma_n, tactic.split_k,
+            tactic.ab_stages)
     key = (
         dx,
         gsh,
@@ -2546,6 +2553,7 @@ def run_splitk_dense_silu_fold(a, b, out, pdl: bool, tactic: SplitKTactic, scale
         fold_eps=eps,
         fold_slots=slots,
         fold_rows=next(r for r in (1, 2, 4, 8) if r >= min(m, 8)),
+        log_rows=m,
         bld_ok=a.stride(0) == k and m <= 8 and k == tactic.split_k * 5 * _CTA_K,
     )
     stream = _cuda.CUstream(_torch.cuda.current_stream(a.device).cuda_stream)
