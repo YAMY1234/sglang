@@ -261,6 +261,9 @@ KEYS = {
     "SGLANG_HCX4_DLY_U": [],
     # HCX4 HDLY probe: tick() busy-waits this many us on the host before the target-verify replay (host slack test)
     "SGLANG_HCX4_HDLY_US": [],
+    # CPATH1 GDLY probe: SM-clock spin in q38_mkgdn_core before the PDL wait / after the first activation data (read per call)
+    "SGLANG_CPATH1_GDLY_PRE": [],
+    "SGLANG_CPATH1_GDLY_POST": [],
     # QSA12 QKF: the MTP draft-decode split-K folds the q/k norm-rope + new-K/V store (qwen4_exp reads it per call)
     "SGLANG_QSA12_QKF": [],
     # DRAFTS1: the MTP layer's HC fold (B+C), its first read (A), the target's terminal-mix fold (read per call)
