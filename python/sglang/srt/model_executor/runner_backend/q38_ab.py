@@ -147,6 +147,7 @@ KEYS = {
     # and of the GDN front (compile key in q38_mkgdn_front.run)
     "SGLANG_GDN3_OUT_B": [],
     "SGLANG_GDN3_FRONT_B": [],
+    "SGLANG_GDN3_MMA_U": [],  # GDN3: static MMA loops in both (compile keys)
     "SGLANG_Q38_MK_GDN_EARLY_HIST": [],
     "SGLANG_Q38_MK_GDN_NO_O": [],
     # LLGF1 FP8 front (llgf1/ovl): q38_mkgdn_front reads these per call; e4m3 weights from FP8DD1's gdn_in copies,

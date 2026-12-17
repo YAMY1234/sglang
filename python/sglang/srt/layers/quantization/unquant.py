@@ -477,7 +477,8 @@ def _tep_pub_peers(x_2d, weight, bias, out, tactic, key):
     mode = os.environ.get("SGLANG_Q38_TEP_PUB", "0")
     if bias is not None or key[1] != 2560 or key[0] > 16 or mode not in ("1", "2"):
         return None
-    rkey = key + (mode, os.environ.get("SGLANG_GDN3_OUT_B", "0"))  # GDN3 R4: each B loader compiled eagerly
+    # GDN3: each B loader / MMA loop form compiled eagerly
+    rkey = key + (mode, os.environ.get("SGLANG_GDN3_OUT_B", "0"), os.environ.get("SGLANG_GDN3_MMA_U", "0"))
     if not torch.cuda.is_current_stream_capturing():
         if rkey not in _TEP_PUB_READY:
             from sglang.kernels.ops.gemm.dense_bf16_gemm_sm100_splitk_pub import compile_pub

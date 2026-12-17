@@ -100,8 +100,8 @@ def run(dev: int = 0, launches: int = 4):
 
 def run_b(dev: int = 0):
     """GDN3 R4/R2 preflight ('sglang.kernels.ops.gemm.gdn3_selftest:run_b(0)'): out_proj publish GEMM with the
-    cp.async B loader (SGLANG_GDN3_OUT_B=1) at rows 4/5/6 and the front with it (SGLANG_GDN3_FRONT_B=1) at rows 4,
-    bitwise vs the TMA loader (outputs, peers, conv state and window)."""
+    cp.async B loader (SGLANG_GDN3_OUT_B=1) and/or static MMA loops (SGLANG_GDN3_MMA_U=1) at rows 4/5/6, and the
+    front with FRONT_B / MMA_U at rows 4, bitwise vs the served form (outputs, peers, conv state and window)."""
     import torch
 
     from sglang.kernels.ops.gemm.dense_bf16_gemm_sm100_splitk import SplitKTactic
@@ -111,7 +111,8 @@ def run_b(dev: int = 0):
     g = torch.Generator(device="cuda").manual_seed(5)
     bf = torch.bfloat16
     rn = lambda shape, s: (torch.randn(shape, device="cuda", generator=g) * s).to(bf)
-    keys = ("SGLANG_GDN3_OUT_B", "SGLANG_GDN3_FRONT_B")
+    keys = ("SGLANG_GDN3_OUT_B", "SGLANG_GDN3_FRONT_B", "SGLANG_GDN3_MMA_U")
+    forms = [("0", "0"), ("1", "0"), ("0", "1"), ("1", "1")]  # (B loader key, MMA_U)
     saved = {k: os.environ.get(k) for k in keys}
     ne = lambda u, v: int((u.view(torch.int16) != v.view(torch.int16)).sum())
     try:
@@ -120,16 +121,16 @@ def run_b(dev: int = 0):
         for rows in (4, 5, 6):
             a = rn((rows, 1536), 1.0)
             res = []
-            for v in ("0", "1"):
-                os.environ["SGLANG_GDN3_OUT_B"] = v
+            for v, u in forms:
+                os.environ["SGLANG_GDN3_OUT_B"], os.environ["SGLANG_GDN3_MMA_U"] = v, u
                 out = torch.full((rows, 2560), 7.0, device="cuda", dtype=bf)
                 peers = [torch.full_like(out, 3.0) for _ in range(3)]
                 run_splitk_dense_pub(a, w.T, out, True, t, peers)
                 torch.cuda.synchronize()
                 res.append([out] + peers)
-            bad = sum(ne(u, v) for u, v in zip(*res))
-            print(f"GDN3_SELFTEST_B out_proj rows={rows} bad_bits={bad}", flush=True)
-            assert bad == 0, "GDN3 OUT_B out_proj differs from the TMA loader"
+            bad = [sum(ne(u, v) for u, v in zip(res[0], r)) for r in res[1:]]
+            print(f"GDN3_SELFTEST_B out_proj rows={rows} bad_bits[OB,MU,OB+MU]={bad}", flush=True)
+            assert not any(bad), "GDN3 OUT_B / MMA_U out_proj differs from the served form"
 
         os.environ.update({"SGLANG_Q38_GDN_FRONT_SPLITK": "2", "SGLANG_Q38_GDN_FRONT_SPLITK_MIN_ROWS": "4",
                            "SGLANG_Q38_GDN_FRONT_SPLITK_STAGES": "10", "SGLANG_Q38_GDN_FRONT_CONV_PRE": "1"})
@@ -140,16 +141,16 @@ def run_b(dev: int = 0):
         sidx = torch.tensor([2], device="cuda", dtype=torch.int32)
         iidx = torch.tensor([1], device="cuda", dtype=torch.int32)
         res = []
-        for v in ("0", "1"):
-            os.environ["SGLANG_GDN3_FRONT_B"] = v
+        for v, u in forms:
+            os.environ["SGLANG_GDN3_FRONT_B"], os.environ["SGLANG_GDN3_MMA_U"] = v, u
             cs, ph = cs0.clone(), ph0.clone()
             win = ph.as_strided((4, 4, 2560, 3), (2560 * 6, 1, 6, 1))
             packed, conv = front.run(x, wp, cw, None, cs, sidx, win, iidx, pad_slot=-1)
             torch.cuda.synchronize()
             res.append([packed, conv, cs, ph])
-        bad = sum(ne(u, v) for u, v in zip(*res))
-        print(f"GDN3_SELFTEST_B front rows=4 bad_bits={bad}", flush=True)
-        assert bad == 0, "GDN3 FRONT_B front differs from the TMA loader"
+        bad = [sum(ne(u, v) for u, v in zip(res[0], r)) for r in res[1:]]
+        print(f"GDN3_SELFTEST_B front rows=4 bad_bits[FB,MU,FB+MU]={bad}", flush=True)
+        assert not any(bad), "GDN3 FRONT_B / MMA_U front differs from the served form"
     finally:
         for k, v in saved.items():
             if v is None:

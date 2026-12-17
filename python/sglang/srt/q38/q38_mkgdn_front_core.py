@@ -233,6 +233,9 @@ class MkGdnFront:
         # GDN3 R2 (SGLANG_GDN3_FRONT_B=1, set by the caller): B (x) by one warp's cp.async after the PDL wait, not
         # one TMA per k-tile stage; needs cta_n 8 and every k tile of the CTA resident (k tiles == stages, even).
         self.front_b = False
+        # GDN3 MU (SGLANG_GDN3_MMA_U=1, set by the caller): stage and k-block MMA loops unrolled at compile time (k tiles
+        # == stages); same tcgen05.mma sequence.
+        self.mma_u = False
         if split_k > 1:
             values_per_thread = cta_m * cta_n // 128
             if use_2cta or has_bias or values_per_thread % 4:
@@ -898,46 +901,59 @@ class MkGdnFront:
                 cute.arch.mbarrier_wait(bar_full, full_phase)
                 st_first = _gs.clk()
                 st_last = st_first
-            for k_tile in cutlass.range(k_tile_count, unroll=1):
-                stage = k_tile % DMA_Stage
-                cute.arch.mbarrier_wait(bar_full + stage, full_phase)
-                if cutlass.const_expr(self.stamp):
-                    st_last = _gs.clk()
-                _tcgen05_fence(before=False)
+            if cutlass.const_expr(self.mma_u):
+                for k_tile in cutlass.range_constexpr(DMA_Stage):
+                    cute.arch.mbarrier_wait(bar_full + k_tile, 0)
+                    if cutlass.const_expr(self.stamp):
+                        st_last = _gs.clk()
+                    _tcgen05_fence(before=False)
+                    for k_block in cutlass.range_constexpr(mma_inst_tile_k):
+                        mma_atom.set(tcgen05.Field.ACCUMULATE, k_tile != 0 or k_block != 0)
+                        cute_ext.dot(mma_atom, cute.append_ones(sA[None, None, k_block, k_tile], up_to_rank=3),
+                                     cute.append_ones(sB[None, None, k_block, k_tile], up_to_rank=3), acc_view)
+                    with cute.arch.elect_one():
+                        tcgen05.commit(bar_empty + k_tile, commit_mask, self.cta_group)
+            else:
+                for k_tile in cutlass.range(k_tile_count, unroll=1):
+                    stage = k_tile % DMA_Stage
+                    cute.arch.mbarrier_wait(bar_full + stage, full_phase)
+                    if cutlass.const_expr(self.stamp):
+                        st_last = _gs.clk()
+                    _tcgen05_fence(before=False)
 
-                # Inner-K loop: NumMma_K straight-line tcgen05.mma instructions.
-                # cute_ext.dot expects rank-3 operands in the MMA fragment
-                # profile (MMA_atom, REST_M, REST_K). Slicing
-                # `sA[None,None,k_block,stage]` leaves rank 2
-                # ((Mma_M, Mma_K), NumMma_M), so pad explicitly via
-                # cute.append_ones.
-                for k_block in range(mma_inst_tile_k):
-                    if k_block == 0:
-                        # First inst of the very first k_tile clears TMEM.
-                        mma_atom.set(tcgen05.Field.ACCUMULATE, k_tile != 0)
-                    else:
-                        mma_atom.set(tcgen05.Field.ACCUMULATE, True)
-                    a_frag = cute.append_ones(
-                        sA[None, None, k_block, stage],
-                        up_to_rank=3,
-                    )
-                    b_frag = cute.append_ones(
-                        sB[None, None, k_block, stage],
-                        up_to_rank=3,
-                    )
-                    cute_ext.dot(mma_atom, a_frag, b_frag, acc_view)
+                    # Inner-K loop: NumMma_K straight-line tcgen05.mma instructions.
+                    # cute_ext.dot expects rank-3 operands in the MMA fragment
+                    # profile (MMA_atom, REST_M, REST_K). Slicing
+                    # `sA[None,None,k_block,stage]` leaves rank 2
+                    # ((Mma_M, Mma_K), NumMma_M), so pad explicitly via
+                    # cute.append_ones.
+                    for k_block in range(mma_inst_tile_k):
+                        if k_block == 0:
+                            # First inst of the very first k_tile clears TMEM.
+                            mma_atom.set(tcgen05.Field.ACCUMULATE, k_tile != 0)
+                        else:
+                            mma_atom.set(tcgen05.Field.ACCUMULATE, True)
+                        a_frag = cute.append_ones(
+                            sA[None, None, k_block, stage],
+                            up_to_rank=3,
+                        )
+                        b_frag = cute.append_ones(
+                            sB[None, None, k_block, stage],
+                            up_to_rank=3,
+                        )
+                        cute_ext.dot(mma_atom, a_frag, b_frag, acc_view)
 
-                # CRITICAL: tcgen05.commit MUST be inside elect_one(). Unlike
-                # the C++ ``cutlass::arch::umma_arrive`` helper (which has an
-                # internal elect_one_sync), the DSL's tcgen05.commit has no
-                # guard — without this, all 32 lanes commit (32× redundant
-                # arrivals on bar_empty). This was a major perf bug encountered
-                # during development.
-                with cute.arch.elect_one():
-                    tcgen05.commit(bar_empty + stage, commit_mask, self.cta_group)
+                    # CRITICAL: tcgen05.commit MUST be inside elect_one(). Unlike
+                    # the C++ ``cutlass::arch::umma_arrive`` helper (which has an
+                    # internal elect_one_sync), the DSL's tcgen05.commit has no
+                    # guard — without this, all 32 lanes commit (32× redundant
+                    # arrivals on bar_empty). This was a major perf bug encountered
+                    # during development.
+                    with cute.arch.elect_one():
+                        tcgen05.commit(bar_empty + stage, commit_mask, self.cta_group)
 
-                if (k_tile % DMA_Stage) == (DMA_Stage - 1):
-                    full_phase = full_phase ^ 1
+                    if (k_tile % DMA_Stage) == (DMA_Stage - 1):
+                        full_phase = full_phase ^ 1
 
             # Wake the epilog (1-thread arrive on the 1-arrival barrier).
             with cute.arch.elect_one():
