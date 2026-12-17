@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
@@ -80,7 +81,7 @@ class EaglePostVerifyGraphs:
         self.g5_hook: Optional[Callable] = None
         # Q10H2 (worker-set): the draft graphs' static draft-probs buffer, which an RS batch's graphs read in place
         self.h2_probs: Optional[torch.Tensor] = None
-        self._h2_counts = [0, 0]
+        self._h2_counts: dict = {}  # q38_ab arm -> [graph rounds with draft probs, other graph rounds, eager]
         if _BONUS_DTYPE is torch.int64:
             logger.info(
                 "PERF-LL step5a: the post-verify graph writes the bonus tokens as int64"
@@ -276,10 +277,14 @@ class EaglePostVerifyGraphs:
         )
 
     def _h2_count(self, hit: bool, verify_input: Any, batch: ScheduleBatch) -> None:
-        """Q10H2 (RS servers): post-verify graph hits and eager rounds, with the first reason for each eager kind."""
-        self._h2_counts[0 if hit else 1] += 1
+        """Q10H2 (RS servers): post-verify graph rounds with / without draft probs and eager rounds per q38_ab arm,
+        with the first reason for each eager kind."""
+        ab = sys.modules.get("sglang.srt.model_executor.runner_backend.q38_ab")
+        arm = ab._cur if ab is not None else 0
+        c = self._h2_counts.setdefault(arm, [0, 0, 0])
+        dp = verify_input.draft_probs
+        c[2 if not hit else 0 if dp is not None else 1] += 1
         if not hit:
-            dp = verify_input.draft_probs
             why = (
                 "draft probs not in the static buffer (or SGLANG_Q10_H2 off for this arm)"
                 if dp is not None and not self._h2_takes(dp)
@@ -288,9 +293,9 @@ class EaglePostVerifyGraphs:
             if why not in _H2_WHY:
                 _H2_WHY.add(why)
                 logger.info("Q10H2 post-verify eager round: %s (all greedy %s)", why, batch.sampling_info.is_all_greedy)
-        n = sum(self._h2_counts)
-        if n in (1, 100) or n % 2000 == 0:
-            print(f"Q10H2_PV hit {self._h2_counts[0]} eager {self._h2_counts[1]}", flush=True)
+        n = sum(c)
+        if n in (1, 100) or n % 1000 == 0:
+            print(f"Q10H2_PV arm={arm} hit_rs {c[0]} hit {c[1]} eager {c[2]}", flush=True)
 
     def _make_slot(
         self,
