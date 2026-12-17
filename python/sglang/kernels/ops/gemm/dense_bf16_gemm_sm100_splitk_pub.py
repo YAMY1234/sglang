@@ -581,7 +581,7 @@ def _get_compiled_pub(
 
     with torch.cuda.device(device_index):
         if lmp2:
-            print(f"GDN5_LMP2_COMPILE tactic={tuple(tactic)} pdl={int(use_pdl)} trigger={early_trigger}", flush=True)
+            print(f"GDN5_LMP2_COMPILE tactic={tactic!r} pdl={int(use_pdl)} trigger={early_trigger}", flush=True)
         a, b, c, _ = _base._make_compile_repr_tensors(dtype, False, *leading_dims)
         ps = [_base._make_compile_repr_tensors(dtype, False, *leading_dims)[2] for _ in range(6)]
         return cute_ext.compile(
