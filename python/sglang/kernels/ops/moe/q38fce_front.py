@@ -512,7 +512,7 @@ class FceFront(fe.FceTep):
             if cutlass.const_expr(k < 9):
                 for j in cutlass.range_constexpr(9):
                     keys[j] = _sel_eq(head, g, keys[j + 1], keys[j])
-        _tk_pick(tkm, my_sel - Int32(lstart), lane, (Int32(1) << tok) | ((lane + 1) << (8 + 4 * tok)))
+        _tk_pick(tkm, my_sel - lstart.to(Int32), lane, (Int32(1) << tok) | ((lane + 1) << (8 + 4 * tok)))
         cute.arch.barrier(barrier_id=_RT_BAR, number_of_threads=128)
         if warp == STG_WARP:
             tk = _smem(tkm, NLOC)
