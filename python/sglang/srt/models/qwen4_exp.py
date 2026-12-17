@@ -3403,9 +3403,9 @@ class Qwen4ExpAttentionDecoderLayer(
         if dx1:  # the cut sits before o_proj: the armed attention fold follows the rows (TP sum at the kept rows)
             armed = _HCPF is not None and _HCPF.follow_rows(
                 "attn", rows, stream.residual, state.gate_partials, self.mlp_hyper_connection)
-            if _q38e._ON[0]:
-                _q38e.site("DRAFTX1_PRUNE", "cut", ctx="rows=%d kept=%d hcpf=%s" % (
-                    rows, select.numel(), "rearmed" if armed else "served"))
+            if _q38e._ON[0]:  # the HCPF state is a label, so each capture shape whose state differs prints its line
+                _q38e.site("DRAFTX1_PRUNE", "cut", "hcpf_rearmed" if armed else "hcpf_served",
+                           ctx="rows=%d kept=%d" % (rows, select.numel()))
         dp_note = ""
         if _L67_DRAFT_LAST and getattr(forward_batch, "global_dp_buffer_len", None):
             dp_note = self._l67_shrink_dp_gather(forward_batch, select.numel())
