@@ -265,9 +265,10 @@ def _fg_kernel(
                     xss.append(ldv4(qrow + I64(h * D + lane * 8) * 2, score_on & (lane < 16)))
             kr = ldv2(qrow + I64(4 * D + lane * 4) * 2, side)
             if score_on:
+                qc2, qs2 = qcc, qss
                 if cutlass.const_expr(DF):
-                    qcc = [rbf(v) for v in qcc]
-                    qss = [rbf(v) for v in qss]
+                    qc2 = [rbf(v) for v in qcc]
+                    qs2 = [rbf(v) for v in qss]
                 n0 = (warp - 4) * 4
                 for h in cutlass.range_constexpr(4):
                     if cutlass.const_expr(HQ):
@@ -277,7 +278,7 @@ def _fg_kernel(
                         xs = ldv4(qrow + I64(h * D + lane * 8) * 2, lane < 16)
                     sq = bsum8(xs, lane)
                     yq = norm_apply(bf4(xw), sq, qeps, qw)
-                    wq = rope_e4(yq, qcc, qss, lane)
+                    wq = rope_e4(yq, qc2, qs2, lane)
                     n = n0 + h
                     off = (n // 8) * 1024 + (n % 8) * 128 + (((lane // 4) ^ (n % 8)) * 16) + (lane % 4) * 4
                     sts32(bB + off, wq)
@@ -296,15 +297,17 @@ def _fg_kernel(
                     inss.append(ldv2(qk + (I64(cutlass.max(mr, I32(0))) * I64(qk_sr) + I64(4 * D + lane * 4)) * 2,
                                      mr >= 0))
                 if cutlass.const_expr(DF):  # k cos / sin loads in flight with the inserted rows
-                    pos0 = [sel(match[0] >= 0, pas[a], pbs[a]) for a in range(3)]
-                    kcc, kss = rope_cs_ax(cs, axc, pos0, lane, live_c & (lane < 16), False)
+                    pz = [sel(match[0] >= 0, pas[a], pbs[a]) for a in range(3)]
+                    kcr, ksr = rope_cs_ax(cs, axc, pz, lane, live_c & (lane < 16), False)
                 rv = []
                 for rr in cutlass.range_constexpr(RATIO):
                     mr = match[rr]
                     rv.append([sel(mr >= 0, inss[rr][0], rk[rr][0]), sel(mr >= 0, inss[rr][1], rk[rr][1])])
                 if cutlass.const_expr(DF):
-                    kcc = [rbf(v) for v in kcc]
-                    kss = [rbf(v) for v in kss]
+                    kc2 = [rbf(v) for v in kcr]
+                    ks2 = [rbf(v) for v in ksr]
+                else:
+                    kc2, ks2 = kcc, kss
                 acc = bf4(rv[0])
                 for rr in cutlass.range_constexpr(1, RATIO):
                     fk = bf4(rv[rr])
@@ -315,7 +318,7 @@ def _fg_kernel(
                 e = [shidx(mw0, src2), shidx(mw1, src2), shidx(mw0, src2 + 1), shidx(mw1, src2 + 1)]
                 sk = bsum8(e, lane)
                 yk = norm_apply(mf, sk, keps, kw)
-                wk = rope_e4(yk, kcc, kss, lane)
+                wk = rope_e4(yk, kc2, ks2, lane)
                 sts32(bC + warp * 128 + lane * 4, wk)
                 st32(ckb + I64(wlm) * D + I64(lane * 4), wk, side)
                 if cutlass.const_expr(DBG):
@@ -326,22 +329,23 @@ def _fg_kernel(
             fence_proxy_async()
             t_fence_before()
             if cutlass.const_expr(PS):
-                for f in cutlass.range_constexpr(NF):
-                    ph = I64(fpid[f]) * 16 + I64(fcol[f] % 16)
-                    pj = I32(-1)
-                    for q in cutlass.range_constexpr(4):
-                        hit = fown[f] & (wl[q] != 0) & (ph == I64(wl[q])) & (pj < 0)
-                        pj = sel(hit, I32(q), pj)
-                    take_b = (pj >= 0) & (pjA >= 0)
-                    take_a = (pj >= 0) & (pjA < 0)
-                    pjB = sel(take_b, pj, pjB)
-                    dB = sel(take_b, fdst[f], dB)
-                    pjA = sel(take_a, pj, pjA)
-                    dA = sel(take_a, fdst[f], dA)
-                tail = bar_or(pjA >= 0)
+                for f2 in cutlass.range_constexpr(NF):  # names unique to this branch (DSL joins by name)
+                    phf = I64(fpid[f2]) * 16 + I64(fcol[f2] % 16)
+                    pjf = I32(-1)
+                    for q2 in cutlass.range_constexpr(4):
+                        hitf = fown[f2] & (wl[q2] != 0) & (phf == I64(wl[q2])) & (pjf < 0)
+                        pjf = sel(hitf, I32(q2), pjf)
+                    tbf = (pjf >= 0) & (pjA >= 0)
+                    taf = (pjf >= 0) & (pjA < 0)
+                    pjB = sel(tbf, pjf, pjB)
+                    dB = sel(tbf, fdst[f2], dB)
+                    pjA = sel(taf, pjf, pjA)
+                    dA = sel(taf, fdst[f2], dA)
+                tail2 = bar_or(pjA >= 0)
             else:
                 bar()
-            if tail != 0:
+                tail2 = tail
+            if tail2 != 0:
                 if pjA >= 0:
                     stsv4(dA, ldsv4(bC + pjA * 128 + qc * 16))
                 if pjB >= 0:
