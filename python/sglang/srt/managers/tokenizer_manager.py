@@ -209,6 +209,7 @@ asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
 _REQUEST_STATE_WAIT_TIMEOUT = envs.SGLANG_REQUEST_STATE_WAIT_TIMEOUT.get()
 
 logger = logging.getLogger(__name__)
+_DEFER_REQ_FREE_S = float(os.environ.get("SGLANG_DEFER_REQ_FREE_MS", "0")) / 1000
 
 
 def _validate_watermark_request(sampling_params: SamplingParams) -> None:
@@ -957,6 +958,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     await self._send_one_request(tokenized_obj)
                     async for response in self._wait_one_response(obj, request):
                         yield response
+                    if _DEFER_REQ_FREE_S > 0:
+                        # RTAIL3 probe: free the prompt's per-token objects after the caller's stream closes.
+                        asyncio.get_running_loop().call_later(
+                            _DEFER_REQ_FREE_S, [obj, tokenized_obj, request_states].clear
+                        )
                 else:
                     async for response in self._handle_batch_request(
                         obj, request, request_states
