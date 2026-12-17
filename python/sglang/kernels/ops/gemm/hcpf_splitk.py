@@ -464,6 +464,17 @@ def _f2_poll(addrs, tag: str, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _f2_ld_cg(addrs, *, loc=None, ip=None):
+    """FUSE2 ldt: plain ld.global.cg of the 16-byte vectors at addrs (all issued before any use); 4 * len(addrs) words."""
+    n = len(addrs)
+    text = "".join(f"ld.global.cg.v4.b32 {{${4 * i}, ${4 * i + 1}, ${4 * i + 2}, ${4 * i + 3}}}, [${4 * n + i}];\n"
+                   for i in range(n))
+    res = _fasm(llvm.StructType.get_literal([T.i32()] * (4 * n)), [a.ir_value(loc=loc, ip=ip) for a in addrs], text,
+                ",".join(["=r"] * (4 * n) + ["l"] * n), loc, ip)
+    return [Int32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(4 * n)]
+
+
+@dsl_user_op
 def _f2_st_shared_v4(addr: Int32, a: Int32, b: Int32, c: Int32, d: Int32, *, loc=None, ip=None) -> None:
     _fasm(None, [x.ir_value(loc=loc, ip=ip) for x in (addr, a, b, c, d)], "st.shared.v4.b32 [$0], {$1, $2, $3, $4};",
           "r,r,r,r,r", loc, ip)
@@ -512,6 +523,7 @@ class SplitKDenseGemmKernel:
     ) -> None:
         # FUSE2 rig oracle (fold up; timing, not exact under u2/u3): 1 / 2 = warp 1 polls t itself and stages it into
         # sB (1: the UPF loads wait for that), 3 = no wait before the B TMA / UPF loads; all: warp 3 waits at the end.
+        # 4 (ldt, REV34; exact): keep the grid wait, then warp 1 loads t with ld.global.cg and stages it (no TMA).
         self.f2 = f2
         if f2 and (fold != "up" or tactic.mma_n != 8 or tactic.split_k != 1 or tactic.ab_stages < _F2_K // _CTA_K):
             raise ValueError("FUSE2 f2 needs fold=up, mma_n 8, split_k 1 and >= 3 stages")
@@ -803,7 +815,7 @@ class SplitKDenseGemmKernel:
                 True,
             )
         elif warp_idx == 1:
-            if cutlass.const_expr(self.f2 in (1, 2)):
+            if cutlass.const_expr(self.f2 in (1, 2, 4)):
                 self.f2_b_warp(mB, sB, bar_full, bar_empty, bar_tma_epilog, k_tile_count)
             else:
                 self.dma_warp(
@@ -1023,7 +1035,7 @@ class SplitKDenseGemmKernel:
     @cute.experimental.jit
     def f2_b_warp(self, mB: cute.Tensor, sB: cute.Tensor, bar_full, bar_empty, bar_tma_epilog,
                   k_tile_count: cutlass.Int32):
-        """FUSE2 oracle B producer: no grid wait; poll t [rows, 384] (one marker vector per lane over the 5 owner
+        """FUSE2 oracle B producer (mode 4 = ldt: grid wait, then plain ld.global.cg, no poll): no grid wait; poll t [rows, 384] (one marker vector per lane over the 5 owner
         slices, then all 12 of the lane's vectors), stage it into the 3 B stages (8 rows x 128 bf16, 128B swizzle;
         rows >= rows zero), then arrive on every stage and on bar_tma_epilog (u1: the UPF loads wait for it)."""
         lane = cute.arch.lane_idx()
@@ -1031,8 +1043,12 @@ class SplitKDenseGemmKernel:
         nkv = cutlass.const_expr(_F2_K // 8)
         base = mB.iterator.toint()
         sb0 = sB.iterator.toint()
-        p1 = base + Int64((lane % Int32(5)) * Int32(64) + ((lane // Int32(5)) % Int32(8)) * Int32(8)) * Int64(2)
-        _f2_poll([p1], "a")
+        if cutlass.const_expr(self.f2 == 4):
+            if cutlass.const_expr(self.use_pdl):
+                cute.arch.griddepcontrol_wait()
+        else:
+            p1 = base + Int64((lane % Int32(5)) * Int32(64) + ((lane // Int32(5)) % Int32(8)) * Int32(8)) * Int64(2)
+            _f2_poll([p1], "a")
         addrs, rws, kvs = [], [], []
         for i in cutlass.range_constexpr((8 * nkv) // 32):
             v = lane + Int32(32 * i)
@@ -1042,7 +1058,7 @@ class SplitKDenseGemmKernel:
             addrs.append(base + (Int64(rc) * Int64(_F2_K) + Int64(kv * Int32(8))) * Int64(2))
             rws.append(row)
             kvs.append(kv)
-        got = _f2_poll(addrs, "b")
+        got = _f2_ld_cg(addrs) if cutlass.const_expr(self.f2 == 4) else _f2_poll(addrs, "b")
         zero = Int32(0)
         for i in cutlass.range_constexpr((8 * nkv) // 32):
             row, kv = rws[i], kvs[i]
@@ -1251,7 +1267,7 @@ class SplitKDenseGemmKernel:
         # overlapping the activation TMA and the MMA, instead of after the MMA + TMEM load + smem staging (same bits).
         pf_vals = []
         if cutlass.const_expr(self.upf and self.epilogue_mode == "gate"):
-            if cutlass.const_expr(self.use_pdl and self.f2 == 0):
+            if cutlass.const_expr(self.use_pdl and self.f2 in (0, 4)):
                 cute.arch.griddepcontrol_wait()
             if cutlass.const_expr(self.f2 == 1):
                 cute.arch.mbarrier_wait(bar_tma_epilog, 0)
