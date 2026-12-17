@@ -158,6 +158,7 @@ KEYS = {
     "SGLANG_Q38_GDN_FRONT_SPLITK_STAGES": [],
     # GDN1: q38_mkgdn_front (CONV_PRE) and q38_mkgdn.core (EARLY_HIST, NO_O) read these per call, in their compile keys
     "SGLANG_Q38_GDN_FRONT_CONV_PRE": [],
+    "SGLANG_GDN5_LMP": [],  # GDN5: GDN front -> core by Lamport slots (gdn_backend, per call)
     "SGLANG_GDN3_OUT_TACTIC": [],  # GDN3: GDN out_proj split-K tactic (unquant dispatch, per call)
     # PDLR1: pub split-K GEMM releases its PDL dependents after its own griddepcontrol.wait (per call, compile key)
     "SGLANG_PDLR1_TAW": [],
