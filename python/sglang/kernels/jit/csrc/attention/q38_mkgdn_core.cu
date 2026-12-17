@@ -47,6 +47,30 @@ typedef unsigned int u32;
 #ifndef VROWS
 #define VROWS 128
 #endif
+#ifndef LMP
+#define LMP 0  // GDN5: the step's activations by Lamport polls (sentinel 0xFFFF), not after griddepcontrol.wait
+#endif
+#if LMP && !FUSED_NORM
+#error LMP needs the fused norm (z is one of the polled inputs)
+#endif
+#ifndef LMP_D
+#define LMP_D 0  // GDN6: LMP without the cluster; a per-key-head ticket picks the group's last CTA to reset q / k
+#endif
+#if LMP_D && !LMP
+#error LMP_D needs LMP
+#endif
+#ifndef LMP_R
+#define LMP_R 0  // GDN8: LMP without cluster, ticket or tail reset; the next GDN layer's core resets this layer's slots
+#endif
+#if LMP_R && (!LMP || LMP_D)
+#error LMP_R needs LMP and excludes LMP_D
+#endif
+#ifndef PRO2
+#define PRO2 0  // GDN8: the prologue in two dependent loads (indices, then every committed ring row); the same bits
+#endif
+#if PRO2 && (!EARLY_HIST || VROWS != 128 || NW != 4)
+#error PRO2 needs EARLY_HIST, VROWS 128 and 4 warps
+#endif
 #define MT (VROWS / (16 * NW))
 #if FUSED_NORM && VROWS != 128
 #error full-head RMS requires VROWS=128
@@ -92,6 +116,15 @@ struct Params {
   long long y_stride;
   u16* o_out;            // [rows, HV, V] replay output (STORE_O)
   long long* prof;       // PROF: clock64 stamps [cta][warp][8]
+#if LMP_D || LMP_R
+  unsigned* lmp_cnt;     // GDN6 LMP_D: one ticket counter per key head, 0 between launches (LMP_R: unused)
+#endif
+#if LMP_R
+  u16* px;               // GDN8 LMP_R: the previous GDN layer's slots (x, z, a, b with this layer's strides)
+  u16* pz;
+  u16* pa;
+  u16* pb;
+#endif
 };
 
 __device__ __forceinline__ float bflo(u32 x) { return __int_as_float(x << 16); }
@@ -144,8 +177,123 @@ __device__ __forceinline__ void kred(float (&acc)[4], const U4 (&A)[4], const U4
     for (int e = 0; e < 2; ++e)
       mma16816(acc, word(A[c], 2 * e), 0u, word(A[c], 2 * e + 1), 0u, word(B[c], 2 * e), word(B[c], 2 * e + 1));
 }
-__device__ __forceinline__ void pdl_wait() { asm volatile("griddepcontrol.wait;" ::: "memory"); }
-__device__ __forceinline__ void pdl_launch() { asm volatile("griddepcontrol.launch_dependents;" ::: "memory"); }
+// CPATH1 (measurement only, off unless the host passes CPATH1_BASE): profiler-off %globaltimer stamps, lane 0 of every
+// warp of the first and the last CTA only, into line (first: 0, last: 1) of this launch's cpath_stamp ring slot
+// (%gridid mod 2^CPATH1_LOG2N, 2 lines x 16 x u64; fields as cpath_stamp.py).
+#ifdef CPATH1_BASE
+template <int FMIN, int FMAX>
+__device__ __forceinline__ void cp1_stamp() {
+  const unsigned lin = blockIdx.x + gridDim.x * (blockIdx.y + gridDim.y * blockIdx.z);
+  if ((threadIdx.x & 31) != 0 || (lin != 0 && lin != gridDim.x * gridDim.y * gridDim.z - 1)) return;
+  const unsigned long long line = lin == 0 ? 0ull : 128ull;
+  asm volatile(
+      "{\n.reg .u64 cp1g, cp1e, cp1s, cp1t, cp1a, cp1v;\n"
+      "mov.u64 cp1g, %%gridid;\nmov.u64 cp1t, %%globaltimer;\n"
+      "and.b64 cp1t, cp1t, 1099511627775;\nshr.u64 cp1e, cp1g, %2;\nand.b64 cp1e, cp1e, 16777215;\n"
+      "shl.b64 cp1e, cp1e, 40;\nand.b64 cp1s, cp1g, %3;\nshl.b64 cp1s, cp1s, 8;\nadd.u64 cp1s, cp1s, %6;\n"
+      "add.u64 cp1a, %4, cp1s;\n"
+      "or.b64 cp1v, cp1e, cp1t;\nred.global.max.u64 [cp1a+%1], cp1v;\n"
+      "sub.u64 cp1v, 1099511627775, cp1t;\nor.b64 cp1v, cp1e, cp1v;\nred.global.max.u64 [cp1a+%0], cp1v;\n"
+      "or.b64 cp1v, cp1e, %5;\nred.global.max.u64 [cp1a+8], cp1v;\nred.global.max.u64 [cp1a], cp1g;\n}\n"
+      ::"n"(8 * FMIN), "n"(8 * FMAX), "n"(CPATH1_LOG2N), "n"((1 << CPATH1_LOG2N) - 1),
+      "l"((unsigned long long)CPATH1_BASE), "n"(CPATH1_CID), "l"(line)
+      : "memory");
+}
+#define CP1(a, b) cp1_stamp<a, b>()
+#define CP1D(a, b, dep) do { asm volatile("" ::"f"((float)(dep))); cp1_stamp<a, b>(); } while (0)
+struct Cp1Exit {
+  __device__ __forceinline__ ~Cp1Exit() { cp1_stamp<10, 11>(); }
+};
+#define CP1_ENTRY() cp1_stamp<8, 9>(); Cp1Exit cp1_exit_
+#else
+#define CP1(a, b) do { } while (0)
+#define CP1D(a, b, dep) do { } while (0)
+#define CP1_ENTRY() do { } while (0)
+#endif
+// CPATH1 GDLY probe (default 0 = no code): spin N SM clocks before the PDL wait (longer prologue) / after the first
+// activation data is used (later output); per-arm compile key from q38_mkgdn.core()
+#ifndef CPATH1_GDLY_PRE
+#define CPATH1_GDLY_PRE 0
+#endif
+#ifndef CPATH1_GDLY_POST
+#define CPATH1_GDLY_POST 0
+#endif
+__device__ __forceinline__ void cp1_spin(long long n) {
+  const long long t0 = clock64();
+  while (clock64() - t0 < n) {
+  }
+}
+__device__ __forceinline__ void pdl_wait() { CP1(2, 3); asm volatile("griddepcontrol.wait;" ::: "memory"); CP1(4, 5); }
+#if LMP
+// GDN5 LMP: the front stores BF16 with cvt.rn (NaN -> 0x7FFF), so 0xFFFF never is a stored value. Every polled
+// element is checked on its own, so the front's store width does not matter. The loads bypass L1.
+__device__ __forceinline__ U4 ldv16(const void* p) {
+  U4 v;
+  asm volatile("ld.volatile.global.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p)
+               : "memory");
+  return v;
+}
+__device__ __forceinline__ u16 ldv2(const void* p) {
+  u16 v;
+  asm volatile("ld.volatile.global.u16 %0, [%1];" : "=h"(v) : "l"(p) : "memory");
+  return v;
+}
+__device__ __forceinline__ bool sent32(u32 w) { return (w & 0xffffu) == 0xffffu || (w >> 16) == 0xffffu; }
+__device__ __forceinline__ bool sent16(const U4& v) { return sent32(v.x) | sent32(v.y) | sent32(v.z) | sent32(v.w); }
+// After the front's grid completed (griddepcontrol.wait: all its stores visible, including slots this CTA does not
+// poll) and every CTA of the value-head group loaded the shared q / k (cluster barrier), the slots go back to the
+// sentinel: v, z, a, b of this head; q and k of the key head by the group's first CTA.
+// GDN6 LMP_D: no cluster. Every CTA polled its own v / z / a / b, so it resets them without waiting; the CTA that drew
+// the group's last ticket (taken after its CTA barrier, so every CTA of the group has its q / k in registers) resets
+// q / k and the counter. The grid wait stays last so this grid still completes after the front's.
+__device__ __forceinline__ void lmp_tail(const Params& p, long long row0, int hv, int hk, int tid, unsigned tk) {
+#if LMP_D
+  const bool qk = tk % (HV / HK) == HV / HK - 1;
+#else
+  pdl_wait();
+  asm volatile("barrier.cluster.wait;" ::: "memory");
+  const bool qk = hv % (HV / HK) == 0;
+#endif
+  U4 S;
+  S.x = S.y = S.z = S.w = 0xffffffffu;
+  const int t = (tid & 63) >> 4, c = (tid & 15) * 8;
+  if (tid < 64)
+    st16(const_cast<u16*>(p.x) + (row0 + t) * p.x_stride + 2 * HK * KD + hv * VD + c, S);
+  else
+    st16(const_cast<u16*>(p.z) + (row0 + t) * p.z_stride + hv * VD + c, S);
+  if (qk)
+    st16(const_cast<u16*>(p.x) + (row0 + t) * p.x_stride + (tid < 64 ? 0 : HK * KD) + hk * KD + c, S);
+  if (tid < TT) {
+    const_cast<u16*>(p.a)[(row0 + tid) * p.ab_stride + hv] = 0xffff;
+    const_cast<u16*>(p.b)[(row0 + tid) * p.ab_stride + hv] = 0xffff;
+  }
+#if LMP_D
+  if (qk && tid == 0) p.lmp_cnt[hk] = 0u;
+  pdl_wait();
+#endif
+}
+#endif
+#if LMP_R
+// GDN8 LMP_R: this launch starts after the previous GDN layer's core completed (its out_proj triggers after its own
+// wait, PDLR1 TAW, which the host requires), so that core's polled regions go back to the sentinel here, off the
+// critical path; the next write to them (the previous layer's front, next step) follows this grid's completion.
+__device__ __forceinline__ void lmp_reset_prev(const Params& p, long long row0, int hv, int hk, int tid) {
+  U4 S;
+  S.x = S.y = S.z = S.w = 0xffffffffu;
+  const int t = (tid & 63) >> 4, c = (tid & 15) * 8;
+  if (tid < 64)
+    st16(p.px + (row0 + t) * p.x_stride + 2 * HK * KD + hv * VD + c, S);
+  else
+    st16(p.pz + (row0 + t) * p.z_stride + hv * VD + c, S);
+  if (hv % (HV / HK) == 0)
+    st16(p.px + (row0 + t) * p.x_stride + (tid < 64 ? 0 : HK * KD) + hk * KD + c, S);
+  if (tid < TT) {
+    p.pa[(row0 + tid) * p.ab_stride + hv] = 0xffff;
+    p.pb[(row0 + tid) * p.ab_stride + hv] = 0xffff;
+  }
+}
+#endif
+__device__ __forceinline__ void pdl_launch() { CP1(6, 7); asm volatile("griddepcontrol.launch_dependents;" ::: "memory"); }
 
 // Holds the loads that `dep` reads (one word of each) ahead of griddepcontrol.wait, which ptxas may otherwise sink
 // them below; `never` is a launch constant that is never 0.
@@ -212,7 +360,12 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
   __shared__ float s_F[8][8];    // F[s][t] = e^{G_t - G_s} k_s.q_t, s <= t
   __shared__ u32 s_sc[2][2][32]; // history scores (q / k, history tile) as BF16 B fragments
   __shared__ float s_norm[NW][8];
+#if LMP_D
+  __shared__ unsigned s_tk;
+  unsigned tk0 = 0u;
+#endif
 
+  CP1_ENTRY();
 #if PROF
   long long st_[8];
   st_[0] = prof_time();
@@ -220,6 +373,65 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
 #if TRIGGER == 2
   pdl_launch();
 #endif
+#if PRO2
+  // ---------------- before the wait (GDN8 PRO2): two dependent loads ----------------
+  // first the indices and the static data; then, by the state / replay index, the checkpoint rows, the ring cursors and
+  // every physical ring row of this head (warps 2 / 3: keys; log-decays; each warp's update-vector columns into its
+  // smem tile). The cursors then pick the committed history with shuffles and smem reads: the EARLY_HIST values.
+  const long long slot = load_index(p.state_indices, n, p.state_index64 != 0);
+  const long long rid = load_index(p.replay_indices, n, p.replay_index64 != 0);
+  const float alog = p.A_log[hv];
+#if DT_BF16
+  const float dtb = bf2f(reinterpret_cast<const u16*>(p.dt_bias)[hv]);
+#else
+  const float dtb = reinterpret_cast<const float*>(p.dt_bias)[hv];
+#endif
+#if FUSED_NORM
+  float nw[MT][2];
+#pragma unroll
+  for (int m = 0; m < MT; ++m)
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const int v = vb + 16 * m + 8 * h + r;
+#if NORM_F32
+      nw[m][h] = reinterpret_cast<const float*>(p.norm_w)[v];
+#else
+      nw[m][h] = bf2f(reinterpret_cast<const u16*>(p.norm_w)[v]);
+#endif
+    }
+#endif
+  bool live = slot >= 0;
+  const u16* sp = p.state + (live ? slot : 0) * p.state_slot + (long long)hv * VD * KD;
+  U4 H[MT][2][4];  // checkpoint rows v = vb + 16 m + 8 h + r: [m-tile][half][chunk]
+#pragma unroll
+  for (int m = 0; m < MT; ++m)
+#pragma unroll
+    for (int h = 0; h < 2; ++h)
+#pragma unroll
+      for (int c = 0; c < 4; ++c)
+        H[m][h][c] = live ? ld16(sp + (vb + 16 * m + 8 * h + r) * KD + 32 * c + 8 * q) : zero4();
+  int wp = 0, base = 0;
+  __shared__ __align__(16) u16 s_d[NW][RING][16 * MT + 8];  // physical ring rows x this warp's columns (+8: banks)
+  U4 KP[2][4];  // warps 2 / 3: physical key rows 8 jt + r
+  float gphys = 0.f;
+  if (live) {  // a live state slot: rid indexes the ring pool (the cursor loads; flush rows read and drop)
+    wp = p.write_pos[rid];
+    base = p.cache_base[rid];
+    live = p.is_flush[rid] == 0;
+    if (warp == 2 || warp == 3) {
+#pragma unroll
+      for (int jt = 0; jt < 2; ++jt)
+#pragma unroll
+        for (int c = 0; c < 4; ++c)
+          KP[jt][c] = ld16(p.ring_k + rid * p.k_slot + ((long long)hk * RING + 8 * jt + r) * KD + 32 * c + 8 * q);
+    }
+    if (lane < RING) gphys = p.ring_g[rid * p.g_slot + hv * RING + lane];
+    const u16* ds = p.ring_d + rid * p.d_slot + ((long long)hv * RING + (lane >> 1)) * VD + vb + (lane & 1) * 16;
+    const U4 d0 = ld16(ds), d1 = ld16(ds + 8);
+    st16(&s_d[warp][lane >> 1][(lane & 1) * 16], d0);
+    st16(&s_d[warp][lane >> 1][(lane & 1) * 16 + 8], d1);
+  }
+#else
   // ---------------- before the wait: earlier-step and static data ----------------
   const long long slot = load_index(p.state_indices, n, p.state_index64 != 0);
   bool live = slot >= 0;
@@ -241,8 +453,12 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
     base = p.cache_base[rid];
     live = p.is_flush[rid] == 0;
   }
+#endif
   if (!live) {
     // padding (or a flush row, which the verify never sees): zeros for out_proj
+#if LMP_R
+    lmp_reset_prev(p, row0, hv, hk, tid);
+#endif
     pdl_wait();
     for (int t = 0; t < TT && tid < VROWS; ++t) {
       p.y[(row0 + t) * p.y_stride + hv * VD + slice * VROWS + tid] = 0;
@@ -250,8 +466,19 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
       p.o_out[((row0 + t) * HV + hv) * VD + tid] = 0;
 #endif
     }
+#if LMP_D
+    if (tid == 0) s_tk = atomicAdd(p.lmp_cnt + hk, 1u);
+    __syncthreads();
+    lmp_tail(p, row0, hv, hk, tid, s_tk);
+#elif LMP && !LMP_R
+    asm volatile("barrier.cluster.arrive.relaxed;" ::: "memory");
+    lmp_tail(p, row0, hv, hk, tid, 0u);
+#endif
     return;
   }
+#if PRO2
+  const float negAexp = -__expf(alog);
+#else
   const float negAexp = -__expf(p.A_log[hv]);
 #if DT_BF16
   const float dtb = bf2f(reinterpret_cast<const u16*>(p.dt_bias)[hv]);
@@ -272,6 +499,7 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
 #endif
     }
 #endif
+#endif
   const float rscale = 1.f;
 #if EARLY_HIST
   // the committed history (ring entries j < wp, written by earlier steps; this step writes j >= wp): the history keys
@@ -285,6 +513,36 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
     for (int jt = 0; jt < 2; ++jt)
 #pragma unroll
       for (int c = 0; c < 4; ++c) KHe[jt][c] = zero4();
+#if PRO2
+    if ((warp == 2 || warp == 3) && wp > 0) {
+      // logical row j = 8 jt + r is physical (base + j) & 15, held by lane ((base + j) & 7, q) as its KP[0] or KP[1]:
+      // for one jt the 8 logical rows hold exactly one of the physical rows r', r' + 8, so the source lane selects
+#pragma unroll
+      for (int jt = 0; jt < 2; ++jt) {
+        const int j = 8 * jt + r;
+        const int src = (((base + j) & 7) << 2) | q;
+        const bool hi = ((r - base - 8 * jt) & (RING - 1)) >= 8;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+          U4 v;
+          v.x = __shfl_sync(FULL, hi ? KP[1][c].x : KP[0][c].x, src);
+          v.y = __shfl_sync(FULL, hi ? KP[1][c].y : KP[0][c].y, src);
+          v.z = __shfl_sync(FULL, hi ? KP[1][c].z : KP[0][c].z, src);
+          v.w = __shfl_sync(FULL, hi ? KP[1][c].w : KP[0][c].w, src);
+          KHe[jt][c] = j < wp ? v : zero4();
+        }
+      }
+    }
+#pragma unroll
+    for (int m = 0; m < MT; ++m)
+#pragma unroll
+      for (int i = 0; i < 4; ++i) hist_a[m][i] = 0u;
+    __syncwarp();
+    if (wp > 0) {
+      const float gsel = __shfl_sync(FULL, gphys, (base + lane) & (RING - 1));
+      float gj = 0.f;
+      if (lane < RING && lane < wp) gj = gsel;
+#else
     if ((warp == 2 || warp == 3) && wp > 0) {
 #pragma unroll
       for (int jt = 0; jt < 2; ++jt) {
@@ -301,6 +559,7 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
     if (wp > 0) {
       float gj = 0.f;
       if (lane < RING && lane < wp) gj = p.ring_g[rid * p.g_slot + hv * RING + ((base + lane) & (RING - 1))];
+#endif
 #pragma unroll
       for (int d = 1; d < 32; d <<= 1) {
         const float o = __shfl_up_sync(FULL, gj, d);
@@ -315,7 +574,9 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
         dec[i] = jj[i] < wp ? __expf(gtot - pj) : 0.f;
       }
       hist_td = __expf(gtot);
+#if !PRO2
       const u16* dp = p.ring_d + rid * p.d_slot + (long long)hv * RING * VD;
+#endif
 #pragma unroll
       for (int m = 0; m < MT; ++m) {
         float e[2][4];  // [half][j index i]
@@ -323,9 +584,13 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
         for (int h = 0; h < 2; ++h)
 #pragma unroll
           for (int i = 0; i < 4; ++i)
+#if PRO2
+            e[h][i] = jj[i] < wp ? bf2f(s_d[warp][(base + jj[i]) & (RING - 1)][16 * m + 8 * h + r]) * dec[i] : 0.f;
+#else
             e[h][i] = jj[i] < wp
                           ? bf2f(dp[((base + jj[i]) & (RING - 1)) * VD + vb + 16 * m + 8 * h + r]) * dec[i]
                           : 0.f;
+#endif
         hist_a[m][0] = pack2(e[0][0], e[0][1]);
         hist_a[m][1] = pack2(e[1][0], e[1][1]);
         hist_a[m][2] = pack2(e[0][2], e[0][3]);
@@ -346,6 +611,76 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
 #endif
 
   STAMP(1, bflo(H[1][1][3].w) + bflo(H[0][0][0].x) + rscale);
+  CP1D(12, 13, bflo(H[1][1][3].w) + bflo(H[0][0][0].x) + rscale);
+#if CPATH1_GDLY_PRE
+  cp1_spin(CPATH1_GDLY_PRE);
+#endif
+#if LMP
+  const u16* xr = p.x + (row0 + (r < TT ? r : 0)) * p.x_stride;
+  const bool rowok = r < TT;
+  const bool ok0 = t0 < TT, ok1 = t1 < TT;
+  U4 QN[4], KR[4];  // normalized q (BF16) and raw k rows; rows r >= TT zero
+  U4 QR[4];
+  // v / z of this lane's (v, t): [m][(h, t)] = (h0, t0), (h0, t1), (h1, t0), (h1, t1)
+  u16 vr[MT][4], zr[MT][4];
+  u16 ar = 0, br_ = 0;
+  // ---------------- no wait: poll the step's activations until no element holds the sentinel ----------------
+#if LMP_R
+  CP1(2, 3);  // CPATH1: the poll's start and end in the PDL wait's PRE / RET fields
+#endif
+  {
+    const long long t_lim = clock64();
+#if LMP_R
+    bool reset = false;  // the previous layer's slots go back to the sentinel in the first failed poll's spin
+#endif
+    for (;;) {
+      bool bad = false;
+#pragma unroll
+      for (int c = 0; c < 4; ++c) {
+        QR[c] = rowok ? ldv16(xr + hk * KD + 32 * c + 8 * q) : zero4();
+        KR[c] = rowok ? ldv16(xr + HK * KD + hk * KD + 32 * c + 8 * q) : zero4();
+      }
+#pragma unroll
+      for (int m = 0; m < MT; ++m)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          const int v = vb + 16 * m + 8 * h + r;
+          const u16* xv = p.x + 2 * HK * KD + hv * VD + v;
+          const u16* zv = p.z + hv * VD + v;
+          vr[m][2 * h] = ok0 ? ldv2(xv + (row0 + t0) * p.x_stride) : (u16)0;
+          vr[m][2 * h + 1] = ok1 ? ldv2(xv + (row0 + t1) * p.x_stride) : (u16)0;
+          zr[m][2 * h] = ok0 ? ldv2(zv + (row0 + t0) * p.z_stride) : (u16)0;
+          zr[m][2 * h + 1] = ok1 ? ldv2(zv + (row0 + t1) * p.z_stride) : (u16)0;
+        }
+      if (lane < TT) {
+        ar = ldv2(p.a + (row0 + lane) * p.ab_stride + hv);
+        br_ = ldv2(p.b + (row0 + lane) * p.ab_stride + hv);
+        bad |= ar == 0xffff || br_ == 0xffff;
+      }
+#pragma unroll
+      for (int c = 0; c < 4; ++c) bad |= sent16(QR[c]) || sent16(KR[c]);
+#pragma unroll
+      for (int m = 0; m < MT; ++m)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) bad |= vr[m][i] == 0xffff || zr[m][i] == 0xffff;
+      if (!bad) break;
+#if LMP_R
+      if (!reset) lmp_reset_prev(p, row0, hv, hk, tid);
+      reset = true;
+#endif
+      if (clock64() - t_lim > (1ll << 33)) __trap();  // ~3.5 s: a front that never stores is a bug, not a wait
+    }
+#if LMP_R
+    if (!reset) lmp_reset_prev(p, row0, hv, hk, tid);
+#endif
+  }
+#if LMP_R
+  CP1(4, 5);
+#elif !LMP_D
+  asm volatile("barrier.cluster.arrive.relaxed;" ::: "memory");
+#endif
+  STAMP(2, bflo(QR[0].x) + bflo(KR[3].w));
+#else
   // ---------------- the wait: the step's activations from here on ----------------
   pdl_wait();
   STAMP(2, 0.f);
@@ -383,6 +718,7 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
     ar = p.a[(row0 + lane) * p.ab_stride + hv];
     br_ = p.b[(row0 + lane) * p.ab_stride + hv];
   }
+#endif
   float kmul;       // 1 / |k_r|
   {
     float sq[4] = {0.f, 0.f, 0.f, 0.f}, sk[4] = {0.f, 0.f, 0.f, 0.f};
@@ -411,6 +747,10 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
   }
   const float km0 = __shfl_sync(FULL, kmul, 4 * t0), km1 = __shfl_sync(FULL, kmul, 4 * t1);
   STAMP(3, km0 + bflo(QN[3].w));
+  CP1D(14, 15, km0 + bflo(QN[3].w));
+#if CPATH1_GDLY_POST
+  { asm volatile("" ::"f"(km0 + bflo(QN[3].w))); cp1_spin(CPATH1_GDLY_POST); }
+#endif
   // gates of token = lane, cumulative log-decay by an 8-lane scan
   float gl = 0.f, beta = 0.f;
   if (lane < TT) {
@@ -555,6 +895,9 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
   }
   STAMP(4, HQ[MT - 1][3] + HKs[MT - 1][3]);
   __syncthreads();
+#if LMP_D
+  if (tid == 0) tk0 = atomicAdd(p.lmp_cnt + hk, 1u);  // the result is read only in the tail
+#endif
   STAMP(5, 0.f);
 
   if (wp > 0) {
@@ -821,6 +1164,15 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
     }
 #endif
 #endif  // FUSED_NORM
+#if LMP_D
+  if (tid == 0) s_tk = tk0;
+  __syncthreads();
+  lmp_tail(p, row0, hv, hk, tid, s_tk);
+#elif LMP_R
+  asm volatile("griddepcontrol.wait;" ::: "memory");  // satisfied long before: this grid still completes after the front
+#elif LMP
+  lmp_tail(p, row0, hv, hk, tid, 0u);
+#endif
 #if PROF
   if (lane == 0) {
     const long long end = prof_time();

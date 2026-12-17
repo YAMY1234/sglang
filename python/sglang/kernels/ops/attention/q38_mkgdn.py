@@ -54,6 +54,11 @@ class Params(ctypes.Structure):
         ("y_stride", ctypes.c_int64),
         ("o_out", ctypes.c_void_p),
         ("prof", ctypes.c_void_p),
+        ("lmp_cnt", ctypes.c_void_p),  # GDN6 LMP_D only (other builds end at prof and never read it)
+        ("px", ctypes.c_void_p),  # GDN8 LMP_R only: the previous GDN layer's slots
+        ("pz", ctypes.c_void_p),
+        ("pa", ctypes.c_void_p),
+        ("pb", ctypes.c_void_p),
     ]
 
 
@@ -64,13 +69,31 @@ def _check(result, what):
     return result[1] if len(result) == 2 else result[1:]
 
 @cache
-def _kernel(device, hk, hv, dt_bf16, fused_norm, norm_f32, vrows, variant=0, early_hist=0, store_o=1):
+def _kernel(device, hk, hv, dt_bf16, fused_norm, norm_f32, vrows, variant=0, early_hist=0, store_o=1, gdly=(0, 0), lmp=0, pro2=0):
     from cuda.bindings import driver as cu, nvrtc
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("prewarm MK_GDN before graph capture")
     defs = dict(TT=4, HK=hk, HV=hv, DT_BF16=int(dt_bf16),
                 FUSED_NORM=int(fused_norm), NORM_F32=int(norm_f32),
                 VROWS=vrows, STORE_O=store_o, TRIGGER=2, PROF=0, NW=4, MINB=1, EARLY_HIST=early_hist)
+    # CPATH1 probe (default off): profiler-off stamps into cpath_stamp's ring (measurement only)
+    from sglang.srt.model_executor.runner_backend import cpath_stamp
+    defs.update(cpath_stamp.cuda_defs("q38_mkgdn_core.cu", "hk=%d hv=%d vrows=%d fused=%d gdly=%d,%d" % (
+        hk, hv, vrows, int(fused_norm), gdly[0], gdly[1]) + (" lmp=%d" % lmp if lmp else "") + (" pro2" if pro2 else "")))
+    if gdly != (0, 0):
+        defs["CPATH1_GDLY_PRE"], defs["CPATH1_GDLY_POST"] = gdly
+        import logging
+        logging.getLogger(__name__).info("SGLANG_CPATH1_GDLY ENGAGED pre=%d post=%d hk=%d hv=%d", gdly[0], gdly[1], hk, hv)
+    if lmp:
+        defs["LMP"] = 1
+    if lmp == 2:
+        defs["LMP_D"] = 1  # GDN6: no cluster; per-key-head ticket for the q / k reset
+    if lmp == 5:
+        defs["LMP_R"] = 1  # GDN8: no cluster, ticket or tail reset; the next GDN layer's core resets the slots
+    if pro2:
+        defs["PRO2"] = 1  # GDN8: two dependent prologue loads; the same bits
+        import logging
+        logging.getLogger(__name__).info("GDN8_PRO_ENGAGED hk=%d hv=%d lmp=%d", hk, hv, lmp)
     if variant:
         defs["FLAT_STORES"] = 1
         import logging
@@ -98,11 +121,16 @@ def _kernel(device, hk, hv, dt_bf16, fused_norm, norm_f32, vrows, variant=0, ear
 def core(qkv, a, b, A_log, dt_bias, checkpoint, ring_d, ring_k, ring_g,
          ring_dlo, ring_klo, state_indices, replay_indices, write_pos,
          cache_base, is_flush, out, *, z=None, norm_weight=None,
-         normalized=None, eps=1e-6, vrows=128):
+         normalized=None, eps=1e-6, vrows=128, lmp=False, lmp_cnt=None, lmp_prev=None):
     """Write raw BF16 O; optionally write BF16 RMSNorm*sigmoid(z).
 
     qkv is convolved [M,(2*HK+HV)*128], a/b are packed-row-strided.
     Cursors/checkpoint belong to completed prior steps; caller must join commit.
+    lmp (GDN5): qkv / z / a / b are the front's Lamport slots (BF16 0xFFFF = not yet written); the core polls them
+    instead of waiting on the front's grid and puts them back to 0xFFFF when it ends. Rows 4, fused norm only.
+    lmp=2 (GDN6 LMP_D): the same without the cluster; lmp_cnt is an int32 [hk] counter, zero between launches.
+    lmp=5 (GDN8 LMP_R): no cluster and no reset at the end; lmp_prev = the previous GDN layer's (qkv, z, a, b) slots
+    (same strides), which this launch puts back to 0xFFFF at entry. Needs PDLR1 TAW on the out_proj in between.
     """
     from cuda.bindings import driver as cu
     hk, hv = ring_k.shape[1], checkpoint.shape[1]
@@ -133,6 +161,17 @@ def core(qkv, a, b, A_log, dt_bias, checkpoint, ring_d, ring_k, ring_g,
         raise ValueError("fused RMS requires a full-head owner")
     if fused and (z is None or norm_weight is None):
         raise ValueError("fused norm needs z and norm_weight")
+    if lmp and (not fused or rows != 4 or vrows != 128):
+        raise ValueError("GDN5 LMP needs rows 4 and the fused norm")
+    if (lmp == 2) != (lmp_cnt is not None) or (lmp_cnt is not None and lmp_cnt.numel() < hk):
+        raise ValueError("GDN6 LMP_D (lmp=2) needs an [hk] ticket counter, other modes none")
+    if (lmp == 5) != (lmp_prev is not None) or (lmp_prev is not None and (
+            tuple(t.stride(0) for t in lmp_prev) != (qkv.stride(0), z.stride(0), a.stride(0), b.stride(0))
+            or lmp_prev[0].data_ptr() == qkv.data_ptr())):
+        raise ValueError("GDN8 LMP_R (lmp=5) needs another layer's slots with these strides, other modes none")
+    if lmp == 5 and os.environ.get("SGLANG_PDLR1_TAW", "0") != "1":
+        raise ValueError("GDN8 LMP_R needs SGLANG_PDLR1_TAW=1 (the next core may start only after this one completed)")
+    px, pz, pa, pb = lmp_prev if lmp_prev is not None else (None,) * 4
     ptr = lambda t: 0 if t is None else t.data_ptr()
     stride = lambda t: 0 if t is None else t.stride(0)
     y = out if not fused else normalized
@@ -146,14 +185,21 @@ def core(qkv, a, b, A_log, dt_bias, checkpoint, ring_d, ring_k, ring_g,
         replay_index64=int(replay_indices.dtype==torch.int64), write_pos=ptr(write_pos),
         cache_base=ptr(cache_base), is_flush=ptr(is_flush), norm_w=ptr(norm_weight),
         scale=0, eps=eps, qscale=128**-0.5, y=ptr(y), y_stride=y.stride(0),
-        o_out=ptr(out), prof=0)
+        o_out=ptr(out), prof=0, lmp_cnt=ptr(lmp_cnt),
+        px=ptr(px), pz=ptr(pz), pa=ptr(pa), pb=ptr(pb))
     # GDN1 (read per call, in the compile key; same bits): EARLY_HIST loads the committed ring history before the PDL
     # wait; NO_O drops the raw o_out store, which nothing reads when the norm is fused.
     early_hist = int(os.environ.get("SGLANG_Q38_MK_GDN_EARLY_HIST", "0") == "1")
     store_o = int(not (fused and os.environ.get("SGLANG_Q38_MK_GDN_NO_O", "0") == "1"))
+    # CPATH1 GDLY probe (read per call, q38_ab keys; default 0 = served code): SM-clock spin before the PDL wait / after the
+    # first activation data, to price a longer prologue / a later output at the GDN core slot in-server
+    gdly = (int(os.environ.get("SGLANG_CPATH1_GDLY_PRE", "0")), int(os.environ.get("SGLANG_CPATH1_GDLY_POST", "0")))
+    # GDN8 PRO2 (read per call, q38_ab key; same bits): the EARLY_HIST prologue in two dependent loads
+    pro2 = int(early_hist and vrows == 128 and os.environ.get("SGLANG_GDN8_PRO", "0") == "1")
     _, fn = _kernel(qkv.device.index, hk, hv, dt_bias.dtype==torch.bfloat16,
                     fused, norm_weight is not None and norm_weight.dtype==torch.float32, vrows,
-                    int(_BS1_VARIANT and rows == 4 and hk == 4 and hv == 12 and fused), early_hist, store_o)
+                    int(_BS1_VARIANT and rows == 4 and hk == 4 and hv == 12 and fused), early_hist, store_o, gdly,
+                    int(lmp), pro2)
     cfg = cu.CUlaunchConfig()
     cfg.gridDimX, cfg.gridDimY, cfg.gridDimZ = rows//4*hv*(128//vrows), 1, 1
     cfg.blockDimX, cfg.blockDimY, cfg.blockDimZ = 128, 1, 1
@@ -162,7 +208,13 @@ def core(qkv, a, b, A_log, dt_bias, checkpoint, ring_d, ring_k, ring_g,
     attr = cu.CUlaunchAttribute()
     attr.id = cu.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION
     attr.value.programmaticStreamSerializationAllowed = 1
-    cfg.attrs, cfg.numAttrs = [attr], 1
+    attrs = [attr]
+    if lmp == 1:  # GDN5: one cluster per key head's value-head group (the q / k reset waits for the whole group)
+        cl = cu.CUlaunchAttribute()
+        cl.id = cu.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION
+        cl.value.clusterDim.x, cl.value.clusterDim.y, cl.value.clusterDim.z = hv // hk, 1, 1
+        attrs.append(cl)
+    cfg.attrs, cfg.numAttrs = attrs, len(attrs)
     args = (ctypes.c_void_p*1)(ctypes.addressof(p))
     _check(cu.cuLaunchKernelEx(cfg, fn, ctypes.addressof(args), 0), "launch")
     return out if not fused else normalized
