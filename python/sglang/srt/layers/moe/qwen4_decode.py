@@ -13,6 +13,7 @@ import torch
 from sglang.kernels.ops.communication.all_reduce_fusion import (
     moe_finalize_shared_gate_all_reduce,
 )
+from sglang.kernels.ops import q38_engaged as _q38e
 from sglang.kernels.ops.moe.shared_expert_gate import shared_expert_gate
 from sglang.srt.distributed.comm_cleanup import register_comm_cleanup
 from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
@@ -106,12 +107,11 @@ def qwen4_decode_moe(
         if shared is None:
             shared = mlp._forward_shared_experts(hidden, apply_gate=False)
     rows = hidden.shape[0]
-    if rows > 16 and rows not in _WIDE_LOGGED and torch.cuda.is_current_stream_capturing():
-        _WIDE_LOGGED.add(rows)
-        logger.info("Q38_TEP_WIDE_ENGAGED site=decode_moe rows=%d", rows)
-    if mlp._q38_d6 and -rows not in _WIDE_LOGGED and torch.cuda.is_current_stream_capturing():
-        _WIDE_LOGGED.add(-rows)  # AR1 D6: the draft's FP8 experts on the fused finalize all-reduce
-        logger.info("Q38_D6_ENGAGED rows=%d", rows)
+    if _q38e._ON[0]:  # TOOLS20: per-variant site counts at capture end (q38_engaged)
+        if rows > 16:
+            _q38e.site("Q38_TEP_WIDE", "decode_moe", ctx="rows=%d" % rows)
+        if mlp._q38_d6:  # AR1 D6: the draft's FP8 experts on the fused finalize all-reduce
+            _q38e.site("Q38_D6", "on", ctx="rows=%d" % rows)
     hcpf = sys.modules.get("sglang.srt.layers.q38_hcpf")
     if (fin := q38_fin_f.take()) is not None:  # MOEC8: the engine published into the finalize rings
         return hcpf.finalize_f(fin, deferred.expert_weights, gate)

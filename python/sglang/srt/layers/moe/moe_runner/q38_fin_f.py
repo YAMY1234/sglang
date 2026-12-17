@@ -14,6 +14,8 @@ import sys
 
 import torch
 
+from sglang.kernels.ops import q38_engaged as _q38e
+
 logger = logging.getLogger(__name__)
 
 _F = os.environ.get("SGLANG_Q38_FIN_F", "0") == "1"
@@ -75,6 +77,5 @@ def take():
 
 
 def say(rows):
-    if rows not in _seen and torch.cuda.is_current_stream_capturing():
-        _seen.add(rows)
-        logger.info("Q38_FIN_F_ENGAGED rank=%d rows=%d slots=%d", _ring.rank, rows, len(_slot))
+    if _q38e._ON[0]:  # TOOLS20: per-variant site counts at capture end (q38_engaged)
+        _q38e.site("Q38_FIN_F", "pub", ctx="rows=%d slots=%d" % (rows, len(_slot)))

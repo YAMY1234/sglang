@@ -12,7 +12,7 @@ import os
 
 import torch
 
-from sglang.kernels.ops.q38_engaged import log_captured
+from sglang.kernels.ops import q38_engaged as _q38e
 from sglang.srt.layers.moe.moe_runner import q38_fin_f
 
 logger = logging.getLogger(__name__)
@@ -189,13 +189,11 @@ def run(plan, *, rows, tile, maxt, p2t, cte, ctl, nct, quant_info, moe_kwargs, h
     _out = sh
     if pub:
         q38_fin_f.say(rows)
-    if (rows, ll, tk) not in _seen and torch.cuda.is_current_stream_capturing():
-        _seen.add((rows, ll, tk))
-        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
-        logger.info("Q38_FCE_ENGAGED rank=%d rows=%d tile=%d maxt=%d ll=%d tk=%d %s", rank, rows, tile, maxt, ll, tk,
-                    r.info())
-    if pub and _VP:
-        log_captured("SGLANG_Q38_FCE_VPUB", (rows, ll, tk), "rows=%d tk=%d opts=%s", rows, tk, ",".join(sorted(r.k.opts)))
+    if _q38e._ON[0]:  # TOOLS20: per-variant site counts at capture end (q38_engaged)
+        _q38e.site("Q38_FCE", "pub" if pub else "nonpub", *(("tk",) if tk else ()), *(("ll",) if ll else ()),
+                   ctx="rows=%d tile=%d maxt=%d %s" % (rows, tile, maxt, r.info()))
+        if pub and _VP:
+            _q38e.site("SGLANG_Q38_FCE_VPUB", "on", ctx="rows=%d tk=%d opts=%s" % (rows, tk, ",".join(sorted(r.k.opts))))
     return g2
 
 
