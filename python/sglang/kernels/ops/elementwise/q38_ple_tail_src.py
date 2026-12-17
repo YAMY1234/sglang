@@ -74,7 +74,7 @@ static_assert(kThreads * 16 == kGroupSize, "one 32-byte vector per thread covers
 static_assert(kState * 16 % 8 == 0, "a thread's [16, 9] state / window span is whole 16-byte vectors");
 
 using Float2 = packed_t<bf16_t>;
-using Storage = AlignedVector<Float2, 8>;  // 16 BF16, 32 bytes
+using Storage = device::AlignedVector<Float2, 8>;  // 16 BF16, 32 bytes
 
 // sglang.kernels.numerics.round_bf16_to_fp32 (the Triton kernels' explicit BF16 roundings).
 SGL_DEVICE float rne(float x) {
