@@ -445,6 +445,10 @@ def _bf16_splitk_gemm_out(
         _run_direct_dense(x_2d, weight.T, out, True, tactic)
     else:
         tactic = _splitk_tactic(*_BF16_SPLITK_TUNED_TACTICS[(m, n, k)])
+        # KAUD1 (read per call, q38_ab key): split-K tactic overrides "m,n,k=mma_m,mma_n,split_k,stages;..."
+        ov = os.environ.get("SGLANG_KAUD1_SK_TACTIC")
+        if ov:
+            tactic = _kaud1_tactic(ov, (m, n, k), tactic)
         views = _tep_pub_peers(x_2d, weight, bias, out, tactic, (m, n, k))
         if views is not None:
             from sglang.kernels.ops.gemm.dense_bf16_gemm_sm100_splitk_pub import run_splitk_dense_pub
@@ -465,6 +469,14 @@ def _bf16_splitk_gemm_out(
 _TEP_PUB_READY: set = set()
 
 
+def _kaud1_tactic(ov: str, key, tactic):
+    for item in ov.split(";"):
+        shape, _, tac = item.partition("=")
+        if tuple(int(v) for v in shape.split(",")) == key:
+            return _splitk_tactic(*(int(v) for v in tac.split(",")))
+    return tactic
+
+
 def _tep_rank() -> int:
     import torch.distributed as dist
 
@@ -477,7 +489,7 @@ def _tep_pub_peers(x_2d, weight, bias, out, tactic, key):
     mode = os.environ.get("SGLANG_Q38_TEP_PUB", "0")
     if bias is not None or key[1] != 2560 or key[0] > 16 or mode not in ("1", "2"):
         return None
-    rkey = key + (mode,)
+    rkey = key + (mode, tactic)
     if not torch.cuda.is_current_stream_capturing():
         if rkey not in _TEP_PUB_READY:
             from sglang.kernels.ops.gemm.dense_bf16_gemm_sm100_splitk_pub import compile_pub
