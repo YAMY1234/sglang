@@ -142,7 +142,8 @@ def run(pending, *, hidden_states, topk_output, quant_info, moe_kwargs):
     plan = q38_fce.prepare(rows=rows, tile=tile, maxt=maxt, quant_info=quant_info, moe_kwargs=moe_kwargs,
                            hidden_states=hidden_states) if q38_fce._arm is not None else None
     fn = _compile(rows, hidden_states.stride(0), nl, tile, early=q38_fce.front_early(plan),
-                  ll=bool(q38_fce.front_ctrl(plan)), tk=q38_fce.front_tk(plan))
+                  ll=bool(q38_fce.front_ctrl(plan)), tk=q38_fce.front_tk(plan),
+                  tkr=q38_fce.TK_REPS if q38_fce.front_tk(plan) else 1)
     if fn is None:
         return fallback()
     # Per layer (keyed by its expert weights): tables, ids, weights, staging buffer; the deferred finalize reads them later.
