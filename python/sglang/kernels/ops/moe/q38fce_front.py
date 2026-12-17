@@ -202,7 +202,7 @@ class FceFront(fe.FceTep):
                 cute.arch.mbarrier_init(self._bsf(base), 1)
             if cutlass.const_expr(self.fs):
                 for g in cutlass.range_constexpr(20):
-                    cute.arch.mbarrier_init(self._bg(base, g // 10, g % 10), 4 * self.M)
+                    cute.arch.mbarrier_init(self._bg(base, g // 10, g % 10), self.fsc[g % 10])
             cute.arch.mbarrier_init_fence()
         if warp == MMA_WARP:
             cute.arch.alloc_tmem(TMEM_COLS, misc.iterator + d3._M_TMEM)
