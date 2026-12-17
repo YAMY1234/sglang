@@ -41,7 +41,7 @@ _FW_PEND = None  # the counter of the finred_w whose y_w the next read's down' c
 # markers (bf16 0x8000 / -0.0f) until written; down' polls those words instead of a grid wait or a counter; up' writes
 # the markers back after its grid wait (down' is their only reader). One pair of copies per captured site, carved from
 # per-device pools built outside capture; a site whose copies reach no Lamport down' only rewrites its own, unread.
-_LAM_ELEMS = 16 << 20  # bf16 elements (32 MB): rows * 4 * 2560 per site
+_LAM_ELEMS = 32 << 20  # bf16 elements (64 MB): rows * 4 * 2560 per site (2 q38_ab arms x graphs bs 1, 2 ~ 12 M)
 _LAM_SSN = 1 << 18  # fp32 words: rows * 40 per site
 _LAM_BUF: dict = {}  # device -> [lw pool, lss pool, lw offset, lss offset]
 from sglang.kernels.ops.gemm import hcpf_splitk as FK
