@@ -127,7 +127,7 @@ def prefetch_tmap(tmap, *, loc=None, ip=None):
 
 
 @cute.jit
-def stage_x_unrolled(xq, xsf, b1, sfb1, M: cutlass.Constexpr):
+def stage_x_unrolled(xq, xsf, b1, sfb1, M: cutlass.Constexpr, PK: cutlass.Constexpr = False):
     """One warp: x rows m < M (NVFP4 [M][H / 2], linear scales [M][H / 16]) -> B operand [80 K columns][8 rows][16 B]
     and its scales [40][8 rows][16 B] (4 B used); all loads first, then the smem stores."""
     lane = cute.arch.lane_idx()
@@ -153,14 +153,20 @@ def stage_x_unrolled(xq, xsf, b1, sfb1, M: cutlass.Constexpr):
         k = lane + 32 * it
         if k < 40 * M:
             c = k // M
-            st_shared_u32(sfb1 + c * 128 + (k - c * M) * 16, ss[it])
+            if cutlass.const_expr(PK):   # MOEC14 pkb: stage q = c // 10, K step kk = c % 10 -> group kk // 4, word kk % 4
+                q = c // 10
+                kk = c - q * 10
+                st_shared_u32(sfb1 + q * 384 + (kk >> 2) * 128 + (k - c * M) * 16 + (kk & 3) * 4, ss[it])
+            else:
+                st_shared_u32(sfb1 + c * 128 + (k - c * M) * 16, ss[it])
 
 
-def _fce_stage_ptx(nkk: int, a_pitch: int, sfa: bool = True, sfb: bool = True, mma: bool = True) -> str:
+def _fce_stage_ptx(nkk: int, a_pitch: int, sfa: bool = True, sfb: bool = True, mma: bool = True, pk: bool = False) -> str:
     """One stage: nkk SFA + SFB scale copies, nkk UMMAs (M 128, N 8, K 64 each, K order), optional commit; one elected
     thread. Operands: A smem base, accumulator, SFA / SFB TMEM, first-UMMA accumulate flag, instruction descriptor,
     SFA smem (nkk x 512 B atoms), B smem ([16 B K column][8 rows][16 B]), SFB smem (nkk x 128 B), commit mbarrier
-    (0 = none). A: SW64 K-major, 64 B chunks `a_pitch` apart (8 rows per 512 B)."""
+    (0 = none). A: SW64 K-major, 64 B chunks `a_pitch` apart (8 rows per 512 B). pk (MOEC14 pkb): SFB packed, 4 K steps
+    per 128 B group (row m at m * 16, K step 4g + c at byte 4c): one SFB cp per 4 K steps, UMMA kk reads SFB column kk."""
     cpb = desc_bits(0, 128, SW_NONE)
     ab = desc_bits(16, 512, SW_64B)
     bb = desc_bits(16 * 8, 128, SW_NONE)
@@ -170,7 +176,12 @@ def _fce_stage_ptx(nkk: int, a_pitch: int, sfa: bool = True, sfb: bool = True, m
          "cvt.u64.u32 dB, $7; shr.u64 dB, dB, 4; cvt.u64.u32 dSB, $8; shr.u64 dSB, dSB, 4;"]
     cp = "tcgen05.cp.cta_group::1.32x128b.warpx4"
     for c in range(nkk):
-        if sfa and sfb:
+        if pk:
+            if sfa:
+                t.append(f"add.s64 da, dSA, {cpb + c * 512 // 16}; add.u32 ta, $2, {4 * c}; @e {cp} [ta], da;")
+            if sfb and c % 4 == 0:
+                t.append(f"add.s64 db, dSB, {cpb + (c // 4) * 128 // 16}; add.u32 tb, $3, {c}; @e {cp} [tb], db;")
+        elif sfa and sfb:
             t.append(f"add.s64 da, dSA, {cpb + c * 512 // 16}; add.u32 ta, $2, {4 * c}; @e {cp} [ta], da;"
                      f" add.s64 db, dSB, {cpb + c * 128 // 16}; add.u32 tb, $3, {4 * c}; @e {cp} [tb], db;")
         elif sfa:
@@ -181,7 +192,7 @@ def _fce_stage_ptx(nkk: int, a_pitch: int, sfa: bool = True, sfb: bool = True, m
     for kk in range(nkk if mma else 0):
         t.append(f"add.s64 da, dA, {ab + ((kk // 2) * a_pitch + (kk % 2) * 32) // 16};"
                  f" add.s64 db, dB, {bb + (kk * 256) // 16};"
-                 f" add.u32 ta, $2, {4 * kk}; add.u32 tb, $3, {4 * kk};"
+                 f" add.u32 ta, $2, {4 * kk}; add.u32 tb, $3, {kk if pk else 4 * kk};"
                  f" @e {mma} [$1], da, db, $5, [ta], [tb], {'p' if kk == 0 else 'q'};")
     commit = "tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64"
     t.append(f"@r {commit} [$9]; }}")
@@ -286,6 +297,10 @@ class FceTep(itp.IslTep):
         self.fs = "fs" in self.opts
         self.fsw = self.fs and "fsw" in self.opts   # probe: fs signalling, but every group waited before any UMMA
         self.fsn = not self.fs and "fsn" in self.opts   # probe: one BB2 wait, then the 10 single-K-group issues
+        # MOEC14 pkb: SFB (FC1 x scales, FC2 FC1-output scales) staged packed, 4 K steps per 32x128b cp: 3 SFB cps per
+        # FC1 stage / FC2 unit instead of 10 (the same bytes reach the same UMMAs: bitwise by construction)
+        self.pkb = "pkb" in self.opts
+        assert not (self.pkb and (self.sfh or self.sfb or self.sbx or self.fs or self.fsn)), self.opts
         self.L = _FceLayout(M, nb)
         if self.sfh:   # one extra mbarrier: the FC1 job's 4 SFA stages
             self.L.bsf = d3._round_up(self.L.smem, 8)
@@ -294,12 +309,12 @@ class FceTep(itp.IslTep):
             self.L.bbg = d3._round_up(self.L.smem, 8)
             self.L.smem = d3._round_up(self.L.bbg + 20 * 8, 16)
         assert self.L.smem <= smem_cap, (self.L.smem, smem_cap)
-        self.t1 = _fce_stage_ptx(10, 4096)
-        self.t2 = _fce_stage_ptx(10, 8192)
+        self.t1 = _fce_stage_ptx(10, 4096, pk=self.pkb)
+        self.t2 = _fce_stage_ptx(10, 8192, pk=self.pkb)
         self.t1m = _fce_stage_ptx(10, 4096, sfa=False, sfb=False)        # sfh: UMMAs only
         self.tcpa = _fce_stage_ptx(10, 4096, sfb=False, mma=False)       # sfh: 10 SFA cps (no commit: cbar 0)
         self.tcpb = _fce_stage_ptx(10, 4096, sfa=False, mma=False)       # sfh: 10 SFB cps
-        self.t2b = _fce_stage_ptx(10, 8192, sfa=False)                   # sfh: FC2 SFB cps + UMMAs
+        self.t2b = _fce_stage_ptx(10, 8192, sfa=False, pk=self.pkb)      # sfh: FC2 SFB cps + UMMAs
         self.t1a = _fce_stage_ptx(10, 4096, sfb=False)                   # sfb: FC1 SFA cps + UMMAs
         self.t2s = _fce_stage_ptx(1, 8192, sfa=not self.s2a)             # fs / fsn: one FC2 K group (cps + UMMA)
         self.nu = NBLK * M                # LL lines per expert
@@ -658,7 +673,7 @@ class FceTep(itp.IslTep):
         lane = cute.arch.lane_idx()
         if bidx < nv * J1E:
             if cutlass.const_expr(self.xu):
-                stage_x_unrolled(xq, xsf, base + self.L.b1, base + self.L.sfb1, self.M)
+                stage_x_unrolled(xq, xsf, base + self.L.b1, base + self.L.sfb1, self.M, self.pkb)
             else:
                 k = lane
                 while k < 80 * self.M:
@@ -671,8 +686,14 @@ class FceTep(itp.IslTep):
                 while k < 40 * self.M:
                     c = k // self.M
                     m = k - c * self.M
-                    st_shared_u32(base + self.L.sfb1 + c * 128 + m * 16,
-                                  ld_global_cg(xsf + Int64(m) * (H // 16) + c * 4))
+                    if cutlass.const_expr(self.pkb):
+                        q = c // 10
+                        kk = c - q * 10
+                        st_shared_u32(base + self.L.sfb1 + q * 384 + (kk >> 2) * 128 + m * 16 + (kk & 3) * 4,
+                                      ld_global_cg(xsf + Int64(m) * (H // 16) + c * 4))
+                    else:
+                        st_shared_u32(base + self.L.sfb1 + c * 128 + m * 16,
+                                      ld_global_cg(xsf + Int64(m) * (H // 16) + c * 4))
                     k += 32
             cute.arch.fence_proxy("async.shared", space="cta")
             cute.arch.sync_warp()
@@ -714,7 +735,10 @@ class FceTep(itp.IslTep):
                             blk = u // self.M
                             m = u - blk * self.M
                             st_shared_v2(b2s + (blk >> 1) * 128 + m * 16 + (blk & 1) * 8, d[0], d[1])
-                            st_shared_u8(sfs + (blk >> 2) * 128 + m * 16 + (blk & 3), d[2])
+                            if cutlass.const_expr(self.pkb):   # MOEC14: K step blk // 4 -> group blk // 16, byte blk % 16
+                                st_shared_u8(sfs + (blk >> 4) * 128 + m * 16 + (blk & 15), d[2])
+                            else:
+                                st_shared_u8(sfs + (blk >> 2) * 128 + m * 16 + (blk & 3), d[2])
                             pend = pend & Int32(~(1 << k))
                 if cutlass.const_expr(self.fs):   # K groups whose lines (of this warp) are all in: one fence, arrive
                     newg = Int32(0)
@@ -815,7 +839,7 @@ class FceTep(itp.IslTep):
                 else:
                     _issue(ab + q * A1_STAGE, taddr + ACC1 + 8 * i, taddr + SF1 + 80 * q, taddr + SF1 + 80 * q + 40,
                            Int32(1 if q > 0 else 0), idesc, base + L.sfa1 + q * SFA_STAGE, base + L.b1 + q * 2560,
-                           base + L.sfb1 + q * 1280, cb,
+                           base + L.sfb1 + q * (384 if self.pkb else 1280), cb,
                            text=self.t1m if self.sfh else (self.t1a if (self.sfb or self.sbx) else self.t1))
             i += 1
             j += self.G
