@@ -349,4 +349,12 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
         return logits_output
 
 
+    def load_weights(self, weights, is_mtp: bool = False):
+        if any(hasattr(m, "dep1") for m in self.modules()):  # DEP1: the MTP MoE's EP1 copy loads the same tensors
+            from sglang.srt.layers.moe import q38_dep1
+
+            weights = q38_dep1.dup_weights(weights)
+        return super().load_weights(weights, is_mtp=is_mtp)
+
+
 EntryClass = [Qwen4ExpForCausalLMMTP]

@@ -283,6 +283,18 @@ def finalize(gemm2_out, idx, weights, shared, gate, comm):
     return y
 
 
+def finalize_local(gemm2_out, idx, weights, shared, gate):
+    """DEP1: finalize() for a MoE whose experts are all local (the EP1 draft MoE): the same fold with no exchange."""
+    global _arm, _out
+    from sglang.kernels.ops.gemm import hcpf_local as KL
+
+    (_, rows, R, part, nxt), _arm = _arm, None
+    y, comb, yw, ss = KL.finalize_fold(gemm2_out, idx, weights, shared, gate, R, part, nxt.hc_norm.weight.data)
+    _out = (y, comb, yw, ss, nxt)
+    _say("ffn-dep1", rows)
+    return y
+
+
 def finalize_f(fin, weights, gate):
     """MOEC8 F form: the engine published its rows into the rings (q38_fin_f); the folded finalize is reduce-only."""
     global _arm, _out

@@ -1992,6 +1992,9 @@ _RS_INJECT = os.environ.get("SGLANG_Q38_DP_RS_INJECT", "0") == "1"  # arm C (nee
 _HC_FOLD = None
 if os.environ.get("SGLANG_Q38_HC_OUT_PROJ_FOLD", "0") == "1":  # L49: GDN out_proj + MoE-side HC site in 3 launches (TRT DP_OUT_PROJ_INJECT)
     from sglang.srt.layers.q38_dp import hc_fold as _HC_FOLD
+_DEP1_BOOT = os.environ.get("SGLANG_Q38_DEP1", "0") == "1"  # DEP1: build the MTP draft MoE's EP1 copy
+if _DEP1_BOOT:
+    from sglang.srt.layers.moe.q38_dep1 import run as _dep1_run, wants as _dep1_wants
 _HCPF = None
 if os.environ.get("SGLANG_Q38_HC_PFOLD", "0") == "1":  # LLHC2 form c: TEP4 decode HC write-back in the AR epilogues
     from sglang.srt.layers import q38_hcpf as _HCPF
@@ -2583,9 +2586,12 @@ class Qwen4ExpLayerExtensionMixin:
         ):
             from sglang.srt.layers.moe.qwen4_decode import qwen4_decode_moe
 
-            hidden_states = qwen4_decode_moe(
-                hidden_states, self.mlp, self._decode_moe_comm
-            )
+            if "dep1" in self._modules and _dep1_wants(self, hidden_states):  # DEP1: EP1 copy, nothing to reduce
+                hidden_states = _dep1_run(self, hidden_states)
+            else:
+                hidden_states = qwen4_decode_moe(
+                    hidden_states, self.mlp, self._decode_moe_comm
+                )
             return self.ffn_boundary.complete_now(
                 hidden_states, forward_batch, already_reduced=True
             )
@@ -2707,6 +2713,21 @@ class Qwen4ExpAttentionDecoderLayer(
                 rotary_emb=self.rotary_emb,
             )
         self._init_qwen4_exp_layer_extensions(config, layer_id, quant_config, prefix)
+        if is_nextn and _DEP1_BOOT:  # DEP1: the draft MoE's EP1 copy, built with the TP4 block's own arguments
+            from sglang.srt.layers.moe import q38_dep1
+            from sglang.srt.models.qwen3_5 import _disable_shared_experts_fusion, _is_cuda
+            from sglang.srt.utils import add_prefix
+
+            q38_dep1.maybe_build(self, lambda: Qwen2MoeSparseMoeBlock(
+                layer_id=layer_id,
+                config=config,
+                quant_config=quant_config,
+                alt_stream=alt_stream if (_is_cuda or _disable_shared_experts_fusion()) else None,
+                prefix=add_prefix("mlp", prefix.replace(".self_attn", "")),
+                is_nextn=is_nextn,
+                support_shared_expert_fusion=not _disable_shared_experts_fusion(),
+                reduce_results=False,
+            ))
 
     def _compute_qsa_topk_indices(
         self,

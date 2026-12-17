@@ -3215,6 +3215,28 @@ def patch_tensor_parallel_group(tp_group: GroupCoordinator, *, owns_attention: b
         _TP = old_tp_group
 
 
+_DRAFT_SOLO: Optional[GroupCoordinator] = None
+
+
+def get_draft_solo_group() -> GroupCoordinator:
+    """DRTP1 / DEP1: a size-1 group per rank, for draft modules replicated on every TP rank.
+    Collective on first call: every rank creates every size-1 subgroup in the same order."""
+    global _DRAFT_SOLO
+    if _DRAFT_SOLO is None:
+        world = torch.distributed.get_world_size()
+        _DRAFT_SOLO = init_model_parallel_group(
+            [[r] for r in range(world)],
+            get_world_group().local_rank,
+            torch.distributed.get_backend(get_world_group().device_group),
+            use_pynccl=False,
+            use_custom_allreduce=False,
+            use_mscclpp=False,
+            use_torch_symm_mem_allreduce=False,
+            group_name="draft_solo",
+        )
+    return _DRAFT_SOLO
+
+
 def get_world_size():
     """Return world size for the world group."""
     return get_world_group().world_size

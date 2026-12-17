@@ -121,7 +121,7 @@ def wants(hidden: torch.Tensor, mlp) -> bool:
             and hidden.stride(1) == 1 and hidden.stride(0) % 8 == 0
             and gw.dtype == torch.bfloat16 and tuple(gw.shape) == (E, H) and gw.is_contiguous()
             and w13 is not None and w13.dtype == torch.float8_e4m3fn
-            and ex.num_local_experts == NL and ex.num_experts == E
+            and ex.num_local_experts in (NL, E) and ex.num_experts == E  # E: the DEP1 EP1 draft MoE (q38_dep1)
             and not torch.compiler.is_compiling())
 
 
@@ -155,16 +155,16 @@ def _record_stock(hidden, mlp):
     return deferred
 
 
-def _default_tile(rows):
+def _default_tile(rows, nl=NL):
     """FlashInfer selectDefaultTileN for the fallback tactic (the stock call when the tuner has no entry for rows):
     the tile below the first supported tile >= rows * top_k / local experts; the launcher then picks its default config."""
     tiles = (8, 16, 32, 64, 128)
-    i = next((j for j, t in enumerate(tiles) if t >= rows * TOP_K / NL), len(tiles) - 1)
+    i = next((j for j, t in enumerate(tiles) if t >= rows * TOP_K / nl), len(tiles) - 1)
     return tiles[max(i - 1, 0)]
 
 
-def _front(rows, stride, tile):
-    key = ("fn", rows, stride, tile)
+def _front(rows, stride, tile, nl=NL):
+    key = ("fn", rows, stride, tile) + ((nl,) if nl != NL else ())
     if key in _STATE:
         return _STATE[key]
     if torch.cuda.is_current_stream_capturing():
@@ -177,7 +177,7 @@ def _front(rows, stride, tile):
     from sglang.kernels.ops.trtllm_cute.moe_decode_front import MoeDecodeFrontKernel
 
     kern = MoeDecodeFrontKernel(num_rows=rows, k_extent=H, k_warps=K_WARPS, use_pdl=True, num_experts=E, top_k=TOP_K,
-                                num_local=NL, tile=tile, a_stride=stride, fp8=True)
+                                num_local=nl, tile=tile, a_stride=stride, fp8=True)
     dev = torch.device("cuda", torch.cuda.current_device())
     a = torch.empty([rows, stride], dtype=torch.bfloat16, device=dev)[:, :H]
     w = torch.empty([E, H], dtype=torch.bfloat16, device=dev)
@@ -201,7 +201,7 @@ def _tables(ex, rows, tile, dev):
         return _STATE[key]
     if torch.cuda.is_current_stream_capturing():
         return None
-    sizes = dfm._table_sizes(rows, NL, tile)
+    sizes = dfm._table_sizes(rows, getattr(ex, "num_local_experts", NL), tile)
     tab = torch.zeros(sum(sizes) + dfm.AUX_PAD, dtype=torch.int32, device=dev)
     tw = torch.zeros((rows, TOP_K), dtype=torch.bfloat16, device=dev)
     tids = torch.zeros((rows, TOP_K), dtype=torch.int32, device=dev)
@@ -236,8 +236,9 @@ def run(hidden: torch.Tensor, mlp):
         _fallback("no_stock_record", rows)
         return stock if not cap else mlp._forward_router_experts(hidden, defer_finalize=True)
     runner, kw, tac = rec
-    tile = tac[0] if min(tac) >= 0 else _default_tile(rows)  # untuned rows: the launcher resolves [-1, -1] itself
-    fn = _front(rows, hidden.stride(0), tile)
+    nl = ex.num_local_experts
+    tile = tac[0] if min(tac) >= 0 else _default_tile(rows, nl)  # untuned rows: the launcher resolves [-1, -1] itself
+    fn = _front(rows, hidden.stride(0), tile, nl)
     tabs = _tables(ex, rows, tile, hidden.device)
     if fn is None or tabs is None:
         _fallback("compile", rows)
@@ -255,7 +256,7 @@ def run(hidden: torch.Tensor, mlp):
     P = lambda t: cutlass.Int64(t.data_ptr())  # noqa: E731
     fn(from_dlpack(hidden, assumed_align=16), from_dlpack(mlp.gate.weight, assumed_align=16),
        from_dlpack(logits, assumed_align=16), cutlass.Int64(0), P(xq), P(xsf), P(tids), P(tw), P(tab), P(stage),
-       cutlass.Int32(ex.moe_ep_rank * NL), cutlass.Int64(0), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
+       cutlass.Int32(ex.moe_ep_rank * nl), cutlass.Int64(0), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
     flat = MoeRunnerInputs(output=out, routing_logits=logits, topk_ids=tids, expert_weights=tw, hidden_states=xq,
                            hidden_states_scale=xsf, gemm1_lora_delta=None, per_token_scale=None).to_list()
     mdl = list(md.tensors())
@@ -278,8 +279,8 @@ def run(hidden: torch.Tensor, mlp):
     e2p = md.expanded_idx_to_permuted_idx
     if DEBUG[0] is not None:
         DEBUG[0].update(logits=logits, xq=xq, xsf=xsf, tids=tids, tw=tw, e2p=e2p, tac=tac, ws=ws)
-    _q38e.log_captured("MTPENG1_MOE", (m, rows, tile, str(tac)), "sites f%d_r%d=1 (tile=%d tactic=%s rank_off=%d)",
-                       m, rows, tile, tac, ex.moe_ep_rank * NL)
+    _q38e.log_captured("MTPENG1_MOE", (m, rows, tile, str(tac), nl), "sites f%d_r%d=1 (tile=%d tactic=%s rank_off=%d)"
+                       + (" local=%d" % nl if nl != NL else ""), m, rows, tile, tac, ex.moe_ep_rank * nl)
     if m == 2:  # FC2's permuted rows (DeepSeekFP8DABodyBuffers FFI[4]) into the unchanged top-k 10 finalize
         g2 = ws[4] if isinstance(ws[4], torch.Tensor) else torch.from_dlpack(ws[4])
         return types.SimpleNamespace(gemm2_out=g2, expanded_idx_to_permuted_idx=e2p, expert_weights=tw)
