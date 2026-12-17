@@ -935,6 +935,20 @@ _L17_FIX = os.environ.get("SGLANG_Q38_L17_TUNE_FIX", "").strip()
 # SGLANG_Q38_MOE_DEFAULT_TACTIC="fp8_block:1024": FlashInfer ops whose name contains the key use the C++ default
 # tactic (-1) instead of the autotune-cache tactic when the row count is <= the limit.
 _L17_DEF = [(kv.split(":")[0], int(kv.split(":")[1])) for kv in os.environ.get("SGLANG_Q38_MOE_DEFAULT_TACTIC", "").split(",") if kv]
+
+
+def _l17_pins(spec):
+    # "fp8_block:4=8.2": ops whose name contains the key run tactic [8, 2] at autotune bucket 4 (ATK1; pin only
+    # tactics validated at that shape). Checked before SGLANG_Q38_MOE_DEFAULT_TACTIC.
+    out = []
+    for kv in filter(None, spec.split(",")):
+        kb, t = kv.split("=")
+        k, b = kb.rsplit(":", 1)
+        out.append((k, int(b), [int(v) for v in t.split(".")]))
+    return out
+
+
+_L17_PIN = _l17_pins(os.environ.get("SGLANG_Q38_MOE_PIN_TACTIC", ""))
 _L17_SEEN = set()
 _L17_HOOK = [False]
 
@@ -943,7 +957,7 @@ def _l17_tune(rows, site):
     tune = next_power_of_2(rows)
     if _L17_FIX:
         tune = _l17_apply_fix(rows, tune)
-    if _L17_LOG or _L17_DEF:
+    if _L17_LOG or _L17_DEF or _L17_PIN:
         _l17_install()
     if _L17_LOG:
         k = (site, rows, tune)
@@ -967,9 +981,13 @@ def _l17_install():
 
     def choose_one(self, custom_op, runners, tuning_config, inputs, **kwargs):
         res = None
-        if _L17_DEF and len(runners) == 1 and not getattr(self, "is_tuning_mode", False):
+        if (_L17_DEF or _L17_PIN) and len(runners) == 1 and not getattr(self, "is_tuning_mode", False):
+            if _L17_PIN:
+                spec = tuning_config.dynamic_tensor_specs[0]
+                b = spec.map_to_tuning_buckets(int(inputs[spec.input_idx[0]].shape[spec.dim_idx[0]]))
+                res = next(((runners[0], t) for k, pb, t in _L17_PIN if k in custom_op and pb == b), None)
             for key, lim in _L17_DEF:
-                if key in custom_op and int(inputs[0].shape[0]) <= lim:
+                if res is None and key in custom_op and int(inputs[0].shape[0]) <= lim:
                     res = (runners[0], -1)
         if res is None:
             res = orig(self, custom_op, runners, tuning_config, inputs, **kwargs)
