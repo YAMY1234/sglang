@@ -873,13 +873,16 @@ class CommonKVManager(BaseKVManager):
     def wait_sends_settled(self, heartbeat: Callable[[], None]) -> None:
         """Block until no transfer worker of this rank can still access KV memory:
         no dequeued chunk is unfinished, and the last unsettled send has had one
-        more transfer timeout to end."""
+        more transfer timeout to end, or has drained (_poll_unsettled_sends)."""
         timeout_s = mooncake_transfer_timeout_ns() / 1e9
         # A send returns within one timeout and an unsettled one gets one more;
         # a chunk counted past both belongs to a stuck or dead worker.
         deadline = time.monotonic() + 2 * timeout_s
-        while any(count > 0 for count in list(self._staging_outstanding.values())) or (
-            time.monotonic() < self._unsettled_send_time + timeout_s
+        # Counts first: a worker parks an undrained send before its count drops.
+        while (
+            any(count > 0 for count in list(self._staging_outstanding.values()))
+            or time.monotonic() < self._unsettled_send_time + timeout_s
+            or self._poll_unsettled_sends()
         ):
             if time.monotonic() >= deadline:
                 logger.warning(
@@ -890,6 +893,11 @@ class CommonKVManager(BaseKVManager):
                 return
             heartbeat()
             time.sleep(0.01)
+
+    def _poll_unsettled_sends(self) -> bool:
+        """Check once whether a send that already returned may still access KV
+        memory, for a backend that can tell when such a send stops."""
+        return False
 
     def _failed_by_requested_abort_pp(self, bootstrap_room: int) -> bool:
         """PP0 only: whether every PP stage that failed the room recorded an abort."""

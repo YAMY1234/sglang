@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from typing import Dict, List, NamedTuple, Sequence, Tuple
 
 import msgspec
@@ -17,6 +18,13 @@ from sglang.srt.disaggregation.transport.base import (
 from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
     TransferIntent,
 )
+from sglang.srt.distributed.device_communicators.tent_transfer_engine import (
+    mooncake_transfer_timeout_ns,
+)
+
+# ScatterTransferCompletionStatus values of a drained ticket.
+_TICKET_COMPLETED = 0
+_TICKET_FAILED_DRAINED = -1
 
 
 class Registration(msgspec.Struct, frozen=True):
@@ -45,8 +53,12 @@ class MooncakeWrite(NamedTuple):
 
 
 class MooncakeHandle(Handle):
-    def __init__(self, result: Result):
+    def __init__(self, result: Result, ticket=None, deadline: float = 0.0):
         self.result = result
+        # A scatter write's ScatterTransferTicket; PENDING until it drains.
+        self.ticket = ticket
+        # time.monotonic() at which batch_transfer_sync would have given up.
+        self.deadline = deadline
 
 
 class MooncakeTransport(Transport):
@@ -56,11 +68,15 @@ class MooncakeTransport(Transport):
     DONE or FAILED; the binding's async batch status call (v0.3.13.post1) also
     blocks. A timeout can leave transfers running after FAILED, for T_err of
     about 5 s (ADR #44186). The protocol's worker threads supply concurrency.
+
+    With send_ticket, write_all() submits one scatter write and returns at once;
+    its handle is PENDING until the ticket drains, and FAILED means drained.
     """
 
-    def __init__(self, *, engine):
+    def __init__(self, *, engine, send_ticket: bool = False):
         # Shared with HiCache, the encoder and elastic EP: close() never destroys it.
         self._engine = engine
+        self.send_ticket = send_ticket and engine.supports_scatter_write
         # (ptr, length) each key is registered with. Keys sharing a region share
         # one engine registration: double registration fails in the engine.
         self._registrations: Dict[BufferKey, Tuple[int, int]] = {}
@@ -133,6 +149,8 @@ class MooncakeTransport(Transport):
         An empty copy list returns no handles."""
         if not copies:
             return []
+        if self.send_ticket:
+            return [self._submit_scatter(remote, copies)]
         return self.write_prepared(self.prepare_all(remote, copies))
 
     def prepare_all(
@@ -172,7 +190,48 @@ class MooncakeTransport(Transport):
             )
         ]
 
+    def _submit_scatter(
+        self, remote: MooncakeRemoteBuffers, copies: Sequence[Copy]
+    ) -> MooncakeHandle:
+        """One scatter write, one range per copy."""
+        copies = [c for c in copies if len(c.ranges)]
+        ticket = self._engine.submit_scatter_write(
+            remote.session_id,
+            local_bases=[self._registrations[c.src][0] for c in copies],
+            local_capacities=[self._registrations[c.src][1] for c in copies],
+            remote_bases=[remote.bases[c.dst] for c in copies],
+            # Decode registers no buffer lengths; the engine still rejects a
+            # write that no registered peer buffer covers.
+            remote_capacities=[
+                int((c.ranges[:, 1] + c.ranges[:, 2]).max()) for c in copies
+            ],
+            local_offsets=[c.ranges[:, 0].tolist() for c in copies],
+            remote_offsets=[c.ranges[:, 1].tolist() for c in copies],
+            lengths=[c.ranges[:, 2].tolist() for c in copies],
+        )
+        # batch_transfer_sync's budget: MC_TRANSFER_TIMEOUT plus 1 ns per byte.
+        budget_ns = mooncake_transfer_timeout_ns() + sum(
+            int(c.ranges[:, 2].sum()) for c in copies
+        )
+        return MooncakeHandle(
+            Result(Status.PENDING),
+            ticket=ticket,
+            deadline=time.monotonic() + budget_ns / 1e9,
+        )
+
     def status(self, handle: MooncakeHandle) -> Result:
+        return self.wait(handle, timeout_s=0)
+
+    def wait(self, handle: MooncakeHandle, *, timeout_s: float) -> Result:
+        """Drain a scatter write for up to timeout_s; other handles are final."""
+        if handle.result.status is Status.PENDING:
+            ret = int(handle.ticket.drain(int(timeout_s * 1000)))
+            if ret == _TICKET_COMPLETED:
+                handle.result = Result(Status.DONE)
+            elif ret == _TICKET_FAILED_DRAINED:
+                handle.result = Result(
+                    Status.FAILED, reason="scatter write failed; drained"
+                )
         return handle.result
 
     def send_probe(self, session_id: str) -> int:

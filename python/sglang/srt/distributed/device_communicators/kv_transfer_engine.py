@@ -27,6 +27,8 @@ class KVTransferEngine(ABC):
 
     session_id: str
     ib_device: Optional[str]
+    # Whether submit_scatter_write() returns a ticket that tells when the write stopped.
+    supports_scatter_write: bool = False
 
     @abstractmethod
     def register(self, ptr: int, length: int) -> None: ...
