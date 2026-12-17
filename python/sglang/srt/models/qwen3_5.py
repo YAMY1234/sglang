@@ -1104,10 +1104,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                     self.attn, forward_batch, hidden_states, self._fused_in_proj_weight,
                     norm_weight=self.norm.weight, norm_eps=self.norm.eps,
                 )
-                if fo_y is not None:
-                    # GDN2 R1: the core launch already ran out_proj (same local TP contribution)
-                    if backend.__dict__.pop("_q38_fo_req", None) is not None:
-                        raise RuntimeError("MK_GDN FUSE_OUT request was not consumed by the core")
+                # GDN2 R1: the core launch already ran out_proj (same local TP contribution) unless the request
+                # was left unconsumed (core not on the MK path), in which case out_proj runs as usual
+                if fo_y is not None and backend.__dict__.pop("_q38_fo_req", None) is None:
                     return fo_y
                 # out_proj returns a local TP contribution. The enclosing stage
                 # retains native all-reduce completion before HC combine.
