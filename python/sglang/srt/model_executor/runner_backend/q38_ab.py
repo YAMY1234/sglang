@@ -315,7 +315,8 @@ _BOOT_ON = {_EPI: "xsave rows and the backend's support check are made at boot",
             "SGLANG_Q38_HC_PFOLD": "q38_hcpf is imported at boot only when on",
             "SGLANG_Q38_FP8DD": "the FP8 copies are attached at load only when on",
             "SGLANG_Q38_SPEC_GLUE": "spec_glue and its constants import only when on at boot",
-            "SGLANG_Q38_SPEC_SCALAR_CACHE": "forward_batch_info imports scalar_cache only when on at boot"}
+            "SGLANG_Q38_SPEC_SCALAR_CACHE": "forward_batch_info imports scalar_cache only when on at boot",
+            "SGLANG_Q38_DEP1": "the MTP MoE's EP1 copy is built and loaded at boot only when on"}
 
 _cur = 0
 _round = 0
