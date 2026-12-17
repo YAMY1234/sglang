@@ -41,6 +41,10 @@ TK_REPS = 8
 # TEP8H vectorized pub (SGLANG_Q38_FCE_VPUB=1, q38_ab key, read per call): with pub, the engine stores FC2 rows 8 B per
 # lane per ring and the shared-down rows from an smem stage (q38fce_front opts vp, vs); the ring bits are the same.
 _VP = os.environ.get("SGLANG_Q38_FCE_VPUB", "0") == "1"
+# MOER1 SX (SGLANG_Q38_FCE_SX=1, q38_ab key, read per call; tk runners only, rows 4): the shared gate_up runs on
+# tensor cores in 10 dedicated engine CTAs, routed jobs on the other 202 (q38fce_front opt sx; accumulation reorder,
+# not bitwise: Q2)
+_SX = os.environ.get("SGLANG_Q38_FCE_SX", "0") == "1"
 _arm = None  # (wgu, wd, norm) for the next decode_front.run
 _out = None  # the engine's shared partial for the call that armed it
 _R: dict = {}
@@ -89,13 +93,14 @@ def disarm():
     return out
 
 
-def _opts(ll, pub=False, tk=False, vp=False):
+def _opts(ll, pub=False, tk=False, vp=False, sx=False):
     return (ENGINE_OPTS + (("ll",) if ll else ()) + (("pub",) if pub else ()) + (TK_OPTS if tk else ())
-            + (("vp", "vs") if pub and vp else ()))
+            + (("vp", "vs") if pub and vp else ()) + (("sx",) if tk and sx else ()))
 
 
 def _key(idx, rows, maxt, ll, pub, tk=False):
-    return (idx, rows, maxt, ll, pub) + (("tk",) if tk else ()) + (("vp",) if pub and _VP else ())
+    return ((idx, rows, maxt, ll, pub) + (("tk",) if tk else ()) + (("vp",) if pub and _VP else ())
+            + (("sx",) if tk and _SX else ()))
 
 
 def _runner(dev, rows, maxt, ll, pub=False, tk=False):
@@ -103,7 +108,7 @@ def _runner(dev, rows, maxt, ll, pub=False, tk=False):
     if key not in _R:
         from sglang.kernels.ops.moe.q38fce_front import FceFrontRunner
 
-        _R[key] = FceFrontRunner(dev, rows, maxt, opts=_opts(ll, pub, tk, "vp" in key))
+        _R[key] = FceFrontRunner(dev, rows, maxt, opts=_opts(ll, pub, tk, "vp" in key, "sx" in key))
     return _R[key]
 
 
@@ -141,14 +146,24 @@ def prepare(*, rows, tile, maxt, quant_info, moe_kwargs, hidden_states):
         for p_ in {False, bool(pub or (ll and q38_fin_f._F))}:
             _runner(x.device, rows, maxt, ll, p_, True).precompile(quant_info.w13_weight, quant_info.w2_weight,
                                                                    x.stride(0))
+        if _SX:  # the sx gate_up copy too (shared by both)
+            from sglang.kernels.ops.moe.q38fce_front import sx_prep
+
+            sx_prep(a[0])
     if tk:
         rt = _R.get(_key(x.device.index, rows, maxt, ll, pub, True))
         tk = _TK and rt is not None and rt.ready(quant_info.w13_weight)
     rs = _R.get(_key(x.device.index, rows, maxt, ll, pub, tk))
-    if (rs is None or not rs.ready(quant_info.w13_weight)) and capturing:
+    if (rs is None or not rs.ready(quant_info.w13_weight) or (rs.k.sx and not _sx_ready(a[0]))) and capturing:
         _miss(rows, ll, tk)
         return None  # the selected runner too: never built or compiled inside a capture
     return _runner(x.device, rows, maxt, ll, pub, tk), a, ll, pub, tk
+
+
+def _sx_ready(wgu):
+    from sglang.kernels.ops.moe.q38fce_front import _SXW
+
+    return wgu.data_ptr() in _SXW
 
 
 def _miss(rows, ll, tk):
@@ -196,6 +211,9 @@ def run(plan, *, rows, tile, maxt, p2t, cte, ctl, nct, quant_info, moe_kwargs, h
                     r.info())
     if pub and _VP:
         log_captured("SGLANG_Q38_FCE_VPUB", (rows, ll, tk), "rows=%d tk=%d opts=%s", rows, tk, ",".join(sorted(r.k.opts)))
+    if r.k.sx:
+        log_captured("SGLANG_Q38_FCE_SX", (rows, ll, tk, pub), "D=%d Gr=%d rows=%d tk=%d pub=%d", r.k.D, r.k.Gr, rows,
+                     tk, pub)
     return g2
 
 
@@ -207,7 +225,7 @@ def q38_preflight():
 
     from sglang.kernels.ops.moe.q38fce_front import FceFront
 
-    o = _opts(_LL, tk=_LL and _TK)
+    o = _opts(_LL, tk=_LL and _TK, sx=_SX)
     k = FceFront(torch.cuda.get_device_properties(0).multi_processor_count - (1 if "g1" in o else 0), 4, 40, opts=o)
     cute.compile(k, *([Int64(0)] * 22), Int32(2560), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
     return k.L.smem
