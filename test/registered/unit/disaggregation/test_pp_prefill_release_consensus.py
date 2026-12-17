@@ -83,6 +83,9 @@ class _Sender:
     """Reads the stage's real store the way CommonKVSender does."""
 
     holds_dequeued_chunk = CommonKVSender.holds_dequeued_chunk
+    hold = CommonKVSender.hold
+    failed_by_requested_abort = CommonKVSender.failed_by_requested_abort
+    held_requested_abort = False
 
     def __init__(self, kv_mgr, room):
         self.kv_mgr = kv_mgr
@@ -96,11 +99,6 @@ class _Sender:
 
     def poll_pp_release(self):
         return CommonKVManager.check_status_pp_release(self.kv_mgr, self.bootstrap_room)
-
-    def failed_by_requested_abort(self):
-        return CommonKVManager._failed_by_requested_abort_pp(
-            self.kv_mgr, self.bootstrap_room
-        )
 
     def clear(self):
         pass
@@ -125,9 +123,10 @@ class _Stage(SchedulerDisaggregationPrefillMixin):
             _status_lock=threading.Lock(),
             deferred_bootstrap=None,
         )
-        self.kv_mgr._room_awaits_release = partial(
-            CommonKVManager._room_awaits_release, self.kv_mgr
-        )
+        for name in ("_room_awaits_release", "_failed_by_requested_abort_pp"):
+            setattr(
+                self.kv_mgr, name, partial(getattr(CommonKVManager, name), self.kv_mgr)
+            )
         self.pp_group = SimpleNamespace(
             recv_object=pp_group.recv_object, send_object=pp_group.send_object
         )
@@ -432,10 +431,11 @@ class TestPPPrefillReleaseConsensus(CustomTestCase):
 
 
 class _LocalSender:
-    def __init__(self, poll, abort=False, held=False):
+    def __init__(self, poll, abort=False, held=False, held_since=None):
         self._poll = poll
         self._abort = abort
         self._held = held
+        self.held_since = held_since
 
     def poll(self):
         return self._poll
@@ -487,14 +487,14 @@ class TestTransferReleaseClassification(CustomTestCase):
     def test_no_failure_reduces_only_the_polls(self):
         """A step without a failed transfer must cost exactly main's two poll
         reductions; the abort reduction only runs once a failure is agreed. A
-        held failure rides the poll reductions."""
+        failure held since an earlier pass rides the poll reductions."""
         reduce = Mock(side_effect=lambda polls, group: polls)
         with patch.object(utils, "_all_reduce_polls", reduce):
             polls, requested_aborts = poll_and_all_reduce_transfer_release(
                 [
                     _LocalSender(KVPoll.Success),
                     _LocalSender(KVPoll.Transferring),
-                    _LocalSender(KVPoll.Failed, abort=True, held=True),
+                    _LocalSender(KVPoll.Failed, abort=True, held=True, held_since=0.0),
                 ],
                 None,
                 None,
@@ -505,7 +505,7 @@ class TestTransferReleaseClassification(CustomTestCase):
 
     def test_failure_is_held_while_any_rank_reads_its_pages(self):
         """A failure is held while this rank's or a peer's transfer worker still
-        reads a chunk of it, then concludes as an unheld one does."""
+        reads a chunk of it, and classified on the pass that first holds it."""
         for local_held, peer_held in ((True, False), (False, True)):
             with self.subTest(local_held=local_held):
                 with patch.object(
@@ -519,7 +519,7 @@ class TestTransferReleaseClassification(CustomTestCase):
                         None,
                     )
                 self.assertEqual(polls, [KVPoll.Held])
-                self.assertEqual(requested_aborts, frozenset())
+                self.assertEqual(requested_aborts, {0})
 
         with patch.object(
             utils, "_all_reduce_polls", _with_peer(KVPoll.Transferring, False)

@@ -1740,7 +1740,7 @@ class SchedulerDisaggregationPrefillMixin:
                 # Failed while a transfer worker still reads its pages: released on
                 # a later pass, at the latest once the hold's cap ends.
                 if req.disagg_kv_sender.held_since is None:
-                    req.disagg_kv_sender.held_since = time.monotonic()
+                    req.disagg_kv_sender.hold(requested_abort=i in requested_aborts)
                 continue
             if (
                 req.pending_bootstrap
