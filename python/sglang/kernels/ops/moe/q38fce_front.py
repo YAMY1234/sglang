@@ -231,7 +231,7 @@ class FceFront(fe.FceTep):
 
     def __init__(self, grid, M, maxt, ts=False, opts=OPTS):
         super().__init__(grid, 232448, M, nb=TILE, ts=ts, opts=[o for o in opts if o not in XOPTS])
-        assert NPC * EPI_WARPS == NPT and NPC <= grid and maxt <= NLOC and maxt * TILE <= PMAX_T * TILE
+        assert NPC * EPI_WARPS == NPT and NPC <= grid and maxt <= NLOC
         self.maxt = maxt
         self.opts = frozenset(opts)
         self.pl = "pl" in self.opts
@@ -251,8 +251,11 @@ class FceFront(fe.FceTep):
         # LL words: the front's aux area, (maxt + 1) * TILE + 2 maxt + 2 + 64 words past p2t; its quant CTAs
         self.aux_off = ((maxt + 1) * TILE + 2 * maxt + 2 + 64) * 4
         self.nq = -(-(M * (H // 16)) // 640)
-        assert not self.ll or (M <= 6 and maxt <= LL_QF - LL_TILE and self.nq <= LL_WORDS - LL_QF)
-        self.esh = 7  # LL word: token m's (k + 1) nibble at bit esh + 4 m
+        # ROWS8: above 6 rows ll only under tk (the engine routes itself; the front writes no tile words, whose (k + 1)
+        # nibbles fit 6 tokens), and kw is the tk nibble word (token m's (k + 1) at bit 4 m)
+        assert not self.ll or (M <= 6 and maxt <= LL_QF - LL_TILE and self.nq <= LL_WORDS - LL_QF) or (
+            M == 8 and "tk" in self.opts and self.nq <= LL_WORDS - LL_QF)
+        self.esh = 7 if M <= 6 else 0  # LL word: token m's (k + 1) nibble at bit esh + 4 m
         self.pub = "pub" in self.opts
         if self.pub:  # smem: the LL tile words (k of each row) and the pub table
             assert self.ll and not self.np and M <= RING_MAXR
@@ -272,9 +275,10 @@ class FceFront(fe.FceTep):
         self.kw_off = self.L.kw if self.pub else self.L.vinfo  # _front_tables_ll's kws tensor (unused without pub)
         self.tk = "tk" in self.opts
         if self.tk:  # smem: the raw local-expert masks the four token warps OR their picks into
-            assert self.ll and not self.llw and M == 4
+            assert self.ll and not self.llw and M in (4, 8)
             self.L.tkm = d3._round_up(self.L.smem, 16)
-            self.L.tkt = self.L.tkm + NLOC * 4   # stamped builds: 8 globaltimer words of the tk phase
+            self.L.tkn = self.L.tkm + NLOC * 4   # ROWS8 (M 8): the (k + 1) nibble words, token m at bit 4 m
+            self.L.tkt = self.L.tkn + (NLOC * 4 if M > 4 else 0)   # stamped builds: 8 globaltimer words of the tk phase
             self.L.smem = d3._round_up(self.L.tkt + 8 * 4, 16)
             assert self.L.smem <= 232448, self.L.smem
         # MOEC14 shd (bitwise vs pq): the 160 gate_up pairs only on CTAs 0 .. SHD - 1 (pairs bidx NPT / SHD ..), with pq's
@@ -304,6 +308,7 @@ class FceFront(fe.FceTep):
         # replica 1 + b % 7 (front tkr 8; the router keeps replica 0), the last reader clears all 8
         self.tq = "tq" in self.opts
         self.tr = "tr" in self.opts
+        self.tkr = min(TK_REPS, 32 // M)   # ROWS8: staging replicas of M rows in the front's [32, 512] buffer (4 at M 8)
         assert not (self.tq or self.tr) or (self.tk and not self.tkc)
 
     @cute.jit
@@ -336,7 +341,7 @@ class FceFront(fe.FceTep):
         xbar = sptr(base + L.xbar, Int64, 8)
         xbar_a = base + L.xbar
         if tidx == 0:
-            for i in cutlass.range_constexpr(NBAR):
+            for i in cutlass.range_constexpr(self.nbar):
                 cnt = 1
                 if i == BB2 or i == BB2 + 1:
                     cnt = 2
@@ -404,6 +409,10 @@ class FceFront(fe.FceTep):
             tkz = _smem(base + L.tkm, NLOC)
             if tidx >= 128:
                 tkz[tidx - 128] = Int32(0)
+            if cutlass.const_expr(self.M > 4):
+                tkz2 = _smem(base + L.tkn, NLOC)
+                if tidx >= 128:
+                    tkz2[tidx - 128] = Int32(0)
         _fence_before()
         cute.arch.barrier()
         _fence_after()
@@ -623,35 +632,41 @@ class FceFront(fe.FceTep):
             if warp == MMA_WARP:
                 _tk_poll_ge(aux + Int64(LL_TILE) * 4, 64, 64)
             cute.arch.barrier(barrier_id=_RT_BAR, number_of_threads=128)
-        row = tok
-        if cutlass.const_expr(self.tr):
-            row = (Int32(1) + bidx % Int32(TK_REPS - 1)) * Int32(4) + tok
-        wd = _tk_poll16(stage + Int64(row * 512 + lane * 16) * 4, self.tkb)
-        if cutlass.const_expr(self.ts):
-            if lane == 0:
-                tkt[1 + tok] = _gtimer()
-        keys = cute.make_rmem_tensor((16,), Int32)
-        for j in cutlass.range_constexpr(16):
-            keys[j] = _key1(wd[j], lane * 16 + j)
-        for pi in cutlass.range_constexpr(len(_SORT16)):
-            i, jj, imax = _SORT16[pi]
-            hi = _max_u32(keys[i], keys[jj])
-            lo = _min_u32(keys[i], keys[jj])
-            if cutlass.const_expr(imax):
-                keys[i] = hi
-                keys[jj] = lo
-            else:
-                keys[i] = lo
-                keys[jj] = hi
-        my_sel = Int32(0)
-        for k in cutlass.range_constexpr(10):
-            head = keys[0]
-            g = _redux_max_u32(head)
-            my_sel = _sel_eq(lane, Int32(k), Int32(65535) - (g & Int32(65535)), my_sel)
-            if cutlass.const_expr(k < 9):
-                for j in cutlass.range_constexpr(9):
-                    keys[j] = _sel_eq(head, g, keys[j + 1], keys[j])
-        _tk_pick(tkm, my_sel - lstart.to(Int32), lane, (Int32(1) << tok) | ((lane + 1) << (8 + 4 * tok)))
+        for h in cutlass.range_constexpr(self.M // 4):   # ROWS8: at M 8 each token warp routes tokens tok, tok + 4
+            tk_ = tok if h == 0 else tok + 4 * h
+            row = tk_
+            if cutlass.const_expr(self.tr):
+                row = (Int32(1) + bidx % Int32(self.tkr - 1)) * Int32(self.M) + tk_
+            wd = _tk_poll16(stage + Int64(row * 512 + lane * 16) * 4, self.tkb)
+            if cutlass.const_expr(self.ts and h == 0):
+                if lane == 0:
+                    tkt[1 + tok] = _gtimer()
+            keys = cute.make_rmem_tensor((16,), Int32)
+            for j in cutlass.range_constexpr(16):
+                keys[j] = _key1(wd[j], lane * 16 + j)
+            for pi in cutlass.range_constexpr(len(_SORT16)):
+                i, jj, imax = _SORT16[pi]
+                hi = _max_u32(keys[i], keys[jj])
+                lo = _min_u32(keys[i], keys[jj])
+                if cutlass.const_expr(imax):
+                    keys[i] = hi
+                    keys[jj] = lo
+                else:
+                    keys[i] = lo
+                    keys[jj] = hi
+            my_sel = Int32(0)
+            for k in cutlass.range_constexpr(10):
+                head = keys[0]
+                g = _redux_max_u32(head)
+                my_sel = _sel_eq(lane, Int32(k), Int32(65535) - (g & Int32(65535)), my_sel)
+                if cutlass.const_expr(k < 9):
+                    for j in cutlass.range_constexpr(9):
+                        keys[j] = _sel_eq(head, g, keys[j + 1], keys[j])
+            if cutlass.const_expr(self.M <= 4):
+                _tk_pick(tkm, my_sel - lstart.to(Int32), lane, (Int32(1) << tok) | ((lane + 1) << (8 + 4 * tok)))
+            else:   # ROWS8: presence bit m in tkm, (k + 1) nibble at 4 m in tkn
+                _tk_pick(tkm, my_sel - lstart.to(Int32), lane, Int32(1) << tk_)
+                _tk_pick(base + L.tkn, my_sel - lstart.to(Int32), lane, (lane + 1) << (4 * tk_))
         cute.arch.barrier(barrier_id=_RT_BAR, number_of_threads=128)
         if cutlass.const_expr(self.ts):
             if cute.arch.thread_idx()[0] == 128:
@@ -663,6 +678,9 @@ class FceFront(fe.FceTep):
             kws = _smem(base + self.kw_off, NLOC)
             e0 = lane * 4
             mw = [tk[e0 + j] for j in range(4)]
+            if cutlass.const_expr(self.M > 4):
+                tkn = _smem(base + L.tkn, NLOC)
+                nw = [tkn[e0 + j] for j in range(4)]
             pc = [cutlass.min(mw[j], Int32(1)) for j in range(4)]   # picks are non-zero, never negative
             tot = pc[0] + pc[1] + pc[2] + pc[3]
             incl = tot
@@ -673,8 +691,10 @@ class FceFront(fe.FceTep):
                 if mw[j] != Int32(0):
                     vinfo[y] = e0 + j
                     mask[e0 + j] = mw[j] & Int32(0xFF)
-                    if cutlass.const_expr(self.pub):
+                    if cutlass.const_expr(self.pub and self.M <= 4):
                         kws[y] = (e0 + j) | (((mw[j] >> 8) & Int32(0xFFFFFF)) << 7) | Int32(-(1 << 31))
+                    if cutlass.const_expr(self.pub and self.M > 4):
+                        kws[y] = nw[j]   # esh 0
                 y = y + pc[j]
             if lane == 31:
                 misc[d3._M_NV] = incl
@@ -734,7 +754,7 @@ class FceFront(fe.FceTep):
         if old == Int32(self.G - 1):
             isl.st_global_v2(aux + Int64(lane) * 8, Int32(0), Int32(0))
             z = Int32(0)
-            nrow = (TK_REPS if self.tr else 1) * self.M
+            nrow = (self.tkr if self.tr else 1) * self.M
             for i in cutlass.range_constexpr(nrow * 512 // 128):
                 _st_v4(stage + Int64(i * 128 + lane * 4) * 4, z, z, z, z)
             if lane == 0:
@@ -1104,12 +1124,12 @@ class FceFront(fe.FceTep):
             v = j // J2E
             u = j - v * J2E
             e = vinfo[v] & 511
-            self._wait(self._fb(base, BAC2 + i), 0)
+            self._wait(self._fb(base, self.bac2 + i), 0)
             _fence_after()
             if cutlass.const_expr(self.ts):
                 if i == 0 and tidx == 0:
                     self._ts(tsb, 8)
-            self._fc2_g2(tl + fe.ACC2 + 8 * i, u, _ldg(a2 + Int64(e) * 4, Float32), v, mask[e], g2)
+            self._fc2_g2(tl + self.acc2 + 8 * i, u, _ldg(a2 + Int64(e) * 4, Float32), v, mask[e], g2)
             i += 1
             j += self.Gr
         if cutlass.const_expr(self.ts):
@@ -1129,7 +1149,7 @@ class FceFrontRunner:
         self.k = FceFront(props.multi_processor_count - (1 if "g1" in opts else 0), M, maxt, ts=ts, opts=opts)
         self.M = M
         self.ctrl = torch.zeros(d3.C_WORDS, dtype=torch.int32, device=dev)
-        self.lines = torch.zeros(PMAX_T * NBLK * M * 4, dtype=torch.int64, device=dev)
+        self.lines = torch.zeros(max(PMAX_T, maxt) * NBLK * M * 4, dtype=torch.int64, device=dev)  # ROWS8: maxt 80 at M 8
         self.g2 = torch.zeros(maxt * TILE, H, dtype=torch.bfloat16, device=dev)
         self.act = torch.zeros(M, IS, dtype=torch.bfloat16, device=dev)
         self.sh = torch.zeros(M, H, dtype=torch.bfloat16, device=dev)
