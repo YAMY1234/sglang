@@ -251,7 +251,7 @@ def _uses_flat_entry_layout(
 
 class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     sender_trace_module = "mooncake"
-    supported_versions = {0: (0, 0), 1: (1, 1)}
+    supported_versions = {0: (0, 0), 1: (1, 2)}
     wire_bodies = mooncake_v1.BODIES
 
     # Implements teardown() below, so runtime PD role switching is supported.
@@ -4060,10 +4060,18 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         self._transfer_scheduler.put(kv_chunk)
 
     def _transfer_target(self, kv_chunk: TransferKVChunk) -> FrozenSet[str]:
-        """The decode sessions of the chunk's room, which the transfer scheduler
-        caps as one target. Complete once the room has left Bootstrapping, which
-        is before its first chunk is queued."""
-        return frozenset(self.transfer_infos.get(kv_chunk.room, ()))
+        """The decode instance of the chunk's room, which the transfer scheduler
+        caps as one target: the instance ids its sessions registered, or the
+        sessions themselves when one registered none. Complete once the room has
+        left Bootstrapping, which is before its first chunk is queued."""
+        sessions = frozenset(self.transfer_infos.get(kv_chunk.room, ()))
+        instance_ids = set()
+        for session in sessions:
+            peer = self.decode_kv_args_table.get(session)
+            if peer is None or not peer.decode_instance_id:
+                return sessions
+            instance_ids.add(peer.decode_instance_id)
+        return frozenset(instance_ids)
 
     def _num_transfer_workers(self) -> int:
         return len(self.executors)
@@ -4186,6 +4194,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             dst_draft_rows_dcp_collapsed=self.kv_args.draft_rows_dcp_collapsed,
             num_draft_entries=self.kv_args.num_draft_entries,
             dst_needs_full_draft_kv=self.decode_enable_radix_cache,
+            decode_instance_id=self.kv_args.instance_id,
             staging_base_ptr=staging_base_ptr,
             staging_total_size=staging_total_size,
             staging=StagingRegisterInfo(
@@ -4201,7 +4210,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     def build_registration_frames(self, *, version: WireVersion) -> List[bytes]:
         if version.header_ver == 0:
             return self.build_receiver_registration_message()
-        body, blobs = mooncake_v1.encode_register(self._registration())
+        body, blobs = mooncake_v1.encode_register(
+            self._registration(), version.transport_ver
+        )
         return self.wire_codec.encode(body, version=version, blobs=blobs)
 
     def build_transfer_frames(

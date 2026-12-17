@@ -39,7 +39,11 @@ from sglang.srt.disaggregation.common.messages import (
     StagingReq,
     WireAuxData,
 )
-from sglang.srt.disaggregation.common.negotiation import LEGACY_WIRE, WireVersion
+from sglang.srt.disaggregation.common.negotiation import (
+    LEGACY_WIRE,
+    WireVersion,
+    negotiate_versions,
+)
 from sglang.srt.disaggregation.common.staging_buffer import (
     StagingAllocator,
 )
@@ -68,7 +72,10 @@ from sglang.srt.disaggregation.mooncake.peer_info import (
 )
 from sglang.srt.disaggregation.mooncake.transport import MooncakeTransport
 from sglang.srt.disaggregation.mooncake.wire import legacy as mooncake_legacy
-from sglang.srt.disaggregation.mooncake.wire.v1 import MooncakeExport
+from sglang.srt.disaggregation.mooncake.wire.v1 import (
+    MooncakeExport,
+    MooncakeExportV2,
+)
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 from sglang.srt.disaggregation.nixl.peer_info import (
     KVArgsRegisterInfo as NixlKVArgsRegisterInfo,
@@ -2826,6 +2833,7 @@ class TestMooncakeRegistrationDraftCount(CustomTestCase):
             kv_item_lens=[64, 64],
             num_draft_entries=num_draft_entries,
             draft_rows_dcp_collapsed=False,
+            instance_id=None,
         )
         manager.attn_tp_size = 1
         manager.dcp_size = 1
@@ -2978,6 +2986,7 @@ class TestMooncakeWireHv1Tv1(CustomTestCase):
     """Mooncake's (hv1, tv1) frames parse to what its frozen legacy frames do."""
 
     HV1_TV1 = WireVersion(header_ver=1, transport_ver=1)
+    HV1_TV2 = WireVersion(header_ver=1, transport_ver=2)
 
     def _manager(self, staging: bool = False):
         manager = object.__new__(MooncakeKVManager)
@@ -2994,6 +3003,7 @@ class TestMooncakeWireHv1Tv1(CustomTestCase):
             kv_item_lens=[64, 64],
             num_draft_entries=0,
             draft_rows_dcp_collapsed=False,
+            instance_id="5f1c0e9a2b7d",
         )
         manager.attn_tp_size = 2
         manager.dcp_size = 1
@@ -3278,6 +3288,63 @@ class TestMooncakeWireHv1Tv1(CustomTestCase):
                     "bases: List[int]",
                 ],
             },
+        )
+
+    def test_only_tv2_carries_the_decode_instance_id(self):
+        """A decode's instance id reaches a prefill only over tv2, which differs
+        from tv1 in one trailing export field. Against a prefill that predates
+        tv2 the decode negotiates tv1, which that prefill's codec parses as
+        before; a legacy or tv1 REGISTER, as an older decode sends, parses with
+        no id, so prefill caps that decode per session set."""
+        old = {0: (0, 0), 1: (1, 1)}
+        new = MooncakeKVManager.supported_versions
+        self.assertEqual(
+            [
+                negotiate_versions(local=decode, remote=prefill)
+                for decode, prefill in ((new, old), (old, new), (new, new))
+            ],
+            [self.HV1_TV1, self.HV1_TV1, self.HV1_TV2],
+        )
+        manager = self._manager()
+        old_prefill_codec = WireCodec(
+            transport=TransportId.MOONCAKE,
+            versions=old,
+            bodies={
+                key: body
+                for key, body in MooncakeKVManager.wire_bodies.items()
+                if key[1] == 1
+            },
+        )
+        old_prefill_info = manager._from_versioned_to_prefill(
+            old_prefill_codec.decode(
+                manager.build_registration_frames(version=self.HV1_TV1)
+            )
+        )
+        for version, instance_id in (
+            (LEGACY_WIRE, None),
+            (self.HV1_TV1, None),
+            (self.HV1_TV2, "5f1c0e9a2b7d"),
+        ):
+            with self.subTest(version=version):
+                info = manager._parse_prefill_inbound(
+                    manager.build_registration_frames(version=version)
+                )
+                self.assertEqual(info.decode_instance_id, instance_id)
+                self.assertEqual(
+                    dataclasses.replace(info, decode_instance_id=None),
+                    old_prefill_info,
+                )
+
+        self.assertEqual(
+            {t: body for (t, v), body in manager.wire_bodies.items() if v == 2},
+            {t: body for (t, v), body in manager.wire_bodies.items() if v == 1},
+        )
+        self.assertEqual(
+            _describe_wire_struct(MooncakeExportV2),
+            [
+                *_describe_wire_struct(MooncakeExport),
+                "decode_instance_id: Optional[str] = None",
+            ],
         )
 
 

@@ -117,18 +117,55 @@ class TestMooncakeTransferScheduler(CustomTestCase):
     def test_a_hung_decode_holds_at_most_k_workers(self):
         """A decode whose sends never return ties up at most K of the 2K
         workers, however many of its rooms are queued; the other decode's rooms
-        all go out meanwhile."""
+        all go out meanwhile. An attention-DP decode sends each room to one DP
+        rank's session: its instance id caps those rooms together, where a cap
+        per session set would let them take every worker. A decode that
+        registers no instance id, as the healthy one here, is capped per
+        session set."""
+        cases = {
+            "decode without instance id": (["hung"], None, {"hung"}),
+            "attention-DP decode": (
+                ["dp0", "dp1", "dp2", "dp3"],
+                "hung-instance",
+                {"hung-instance"},
+            ),
+        }
+        for name, (hung_sessions, instance_id, hung_target) in cases.items():
+            with self.subTest(name):
+                self._check_hung_decode_holds_k_workers(
+                    hung_sessions=hung_sessions,
+                    instance_id=instance_id,
+                    hung_target=frozenset(hung_target),
+                )
+
+    def _check_hung_decode_holds_k_workers(
+        self, *, hung_sessions, instance_id, hung_target
+    ):
         k = 2
         hung, healthy = range(20), range(100, 105)
         manager, _ = TestMooncakeEarlySend._worker(None, rooms=(*hung, *healthy))
         peer = manager.transfer_infos[hung[0]]["peer"]
-        for room in healthy:
+        registration = manager.decode_kv_args_table["peer"]
+
+        def route(room, session, decode_instance_id):
             manager.transfer_infos[room] = {
-                "healthy": SimpleNamespace(
-                    **{**vars(peer), "mooncake_session_id": "healthy"}
+                session: SimpleNamespace(
+                    **{**vars(peer), "mooncake_session_id": session}
                 )
             }
-        manager.decode_kv_args_table["healthy"] = manager.decode_kv_args_table["peer"]
+            manager.decode_kv_args_table[session] = SimpleNamespace(
+                **{**vars(registration), "decode_instance_id": decode_instance_id}
+            )
+
+        for room in hung:
+            route(room, hung_sessions[room % len(hung_sessions)], instance_id)
+        for room in healthy:
+            route(room, "healthy", None)
+        target_of = partial(MooncakeKVManager._transfer_target, manager)
+        self.assertEqual(
+            [target_of(SimpleNamespace(room=room)) for room in (hung[0], healthy[0])],
+            [hung_target, frozenset(["healthy"])],
+        )
         lock, release = Lock(), Event()
         in_flight, most_in_flight, healthy_sent = [0], [0], [0]
 
@@ -145,10 +182,7 @@ class TestMooncakeTransferScheduler(CustomTestCase):
             return 0
 
         manager.send_kvcache.side_effect = send
-        queue = TransferScheduler(
-            max_inflight_per_target=k,
-            target_of=partial(MooncakeKVManager._transfer_target, manager),
-        )
+        queue = TransferScheduler(max_inflight_per_target=k, target_of=target_of)
         for room in (*hung, *healthy):
             queue.put(TransferKVChunk(room, [0], slice(0, 1), False, None, None))
         workers = _start_workers(manager, queue, 2 * k)
@@ -1124,6 +1158,7 @@ class TestMooncakeEarlySend(CustomTestCase):
             dst_aux_ptrs=[2000],
             dst_aux_item_lens=[16],
             num_draft_entries=None,
+            decode_instance_id=None,
         )
         manager = SimpleNamespace(
             enable_trace=False,
