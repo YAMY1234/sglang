@@ -98,6 +98,13 @@ def st_shared_u8(addr, a, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _ballot(x, *, loc=None, ip=None):
+    """Warp ballot of (x != 0) (full mask; the caller is warp-converged)."""
+    return Int32(_asm(T.i32(), [_i32(x, loc, ip)],
+                      "{ .reg .pred p; setp.ne.b32 p, $1, 0; vote.sync.ballot.b32 $0, p, 0xffffffff; }", "=r,r", loc, ip))
+
+
+@dsl_user_op
 def nanosleep(ns: int, *, loc=None, ip=None):
     _asm(None, [], f"nanosleep.u32 {ns};", "~{memory}", loc, ip)
 
@@ -149,7 +156,7 @@ def stage_x_unrolled(xq, xsf, b1, sfb1, M: cutlass.Constexpr):
             st_shared_u32(sfb1 + c * 128 + (k - c * M) * 16, ss[it])
 
 
-def _fce_stage_ptx(nkk: int, a_pitch: int) -> str:
+def _fce_stage_ptx(nkk: int, a_pitch: int, sfa: bool = True, sfb: bool = True, mma: bool = True) -> str:
     """One stage: nkk SFA + SFB scale copies, nkk UMMAs (M 128, N 8, K 64 each, K order), optional commit; one elected
     thread. Operands: A smem base, accumulator, SFA / SFB TMEM, first-UMMA accumulate flag, instruction descriptor,
     SFA smem (nkk x 512 B atoms), B smem ([16 B K column][8 rows][16 B]), SFB smem (nkk x 128 B), commit mbarrier
@@ -163,10 +170,15 @@ def _fce_stage_ptx(nkk: int, a_pitch: int) -> str:
          "cvt.u64.u32 dB, $7; shr.u64 dB, dB, 4; cvt.u64.u32 dSB, $8; shr.u64 dSB, dSB, 4;"]
     cp = "tcgen05.cp.cta_group::1.32x128b.warpx4"
     for c in range(nkk):
-        t.append(f"add.s64 da, dSA, {cpb + c * 512 // 16}; add.u32 ta, $2, {4 * c}; @e {cp} [ta], da;"
-                 f" add.s64 db, dSB, {cpb + c * 128 // 16}; add.u32 tb, $3, {4 * c}; @e {cp} [tb], db;")
+        if sfa and sfb:
+            t.append(f"add.s64 da, dSA, {cpb + c * 512 // 16}; add.u32 ta, $2, {4 * c}; @e {cp} [ta], da;"
+                     f" add.s64 db, dSB, {cpb + c * 128 // 16}; add.u32 tb, $3, {4 * c}; @e {cp} [tb], db;")
+        elif sfa:
+            t.append(f"add.s64 da, dSA, {cpb + c * 512 // 16}; add.u32 ta, $2, {4 * c}; @e {cp} [ta], da;")
+        elif sfb:
+            t.append(f"add.s64 db, dSB, {cpb + c * 128 // 16}; add.u32 tb, $3, {4 * c}; @e {cp} [tb], db;")
     mma = "tcgen05.mma.cta_group::1.kind::mxf4nvf4.block_scale.block16"
-    for kk in range(nkk):
+    for kk in range(nkk if mma else 0):
         t.append(f"add.s64 da, dA, {ab + ((kk // 2) * a_pitch + (kk % 2) * 32) // 16};"
                  f" add.s64 db, dB, {bb + (kk * 256) // 16};"
                  f" add.u32 ta, $2, {4 * kk}; add.u32 tb, $3, {4 * kk};"
@@ -256,12 +268,56 @@ class FceTep(itp.IslTep):
         self.tk = False   # MOEC10 TKE (q38fce_front opt tk): the PDL trigger moves to warp 6
         self.spread = "spread" in self.opts
         self.xu = "xu" in self.opts
+        # MOEC12 rig opts (bitwise by construction): pg = the FC1->FC2 line poll starts once this CTA's own first FC1
+        # accumulator is ready (its lines are among the 20 jobs its FC2 needs); sfh = scale-factor copies off the MMA
+        # tails (FC1: the 4 stages' SFA bulks first on their own mbarrier, SFB / SFA tcgen05.cp issued once x / SFA
+        # land, each stage then issues only its 10 UMMAs; FC2: SFA cps once the W2 unit lands, SFB cps + UMMAs at b2)
+        self.pg = "pg" in self.opts
+        self.sfh = "sfh" in self.opts
+        self.sf4 = "sf4" in self.opts   # sfh variant: the SFA atoms as four 5 KB bulks
+        self.sfb = "sfb" in self.opts and not self.sfh   # FC1: only the 4 stages' SFB cps once stage 0 lands
+        # sbx: FC1 SFB (x scales: the same for every job of the CTA) copied to TMEM once, right after x staging, before
+        # any FC1 stage lands; every stage then issues only its SFA cps + UMMAs (no SFB recopy for overflow jobs)
+        self.sbx = "sbx" in self.opts and not self.sfh and not self.sfb
+        self.sbxn = self.sbx and "sbxn" in self.opts   # probe: sbx only on CTAs without a shared pair (FceFront p0/npc)
+        self.s2a = self.sfh or "s2a" in self.opts          # FC2: SFA cps once the W2 unit lands (sfh's FC2 half)
+        # fs: FC2 UMMA kk (K 64 = FC1 blocks 4kk..4kk+3) issued, in K order, once its 4M LL lines are in (one mbarrier
+        # per slot and kk, one arrive per line), so the UMMA chain overlaps the hop instead of following it
+        self.fs = "fs" in self.opts
+        self.fsw = self.fs and "fsw" in self.opts   # probe: fs signalling, but every group waited before any UMMA
+        self.fsn = not self.fs and "fsn" in self.opts   # probe: one BB2 wait, then the 10 single-K-group issues
         self.L = _FceLayout(M, nb)
+        if self.sfh:   # one extra mbarrier: the FC1 job's 4 SFA stages
+            self.L.bsf = d3._round_up(self.L.smem, 8)
+            self.L.smem = d3._round_up(self.L.bsf + 8, 16)
+        if self.fs:    # 2 slots x 10 K groups
+            self.L.bbg = d3._round_up(self.L.smem, 8)
+            self.L.smem = d3._round_up(self.L.bbg + 20 * 8, 16)
         assert self.L.smem <= smem_cap, (self.L.smem, smem_cap)
         self.t1 = _fce_stage_ptx(10, 4096)
         self.t2 = _fce_stage_ptx(10, 8192)
+        self.t1m = _fce_stage_ptx(10, 4096, sfa=False, sfb=False)        # sfh: UMMAs only
+        self.tcpa = _fce_stage_ptx(10, 4096, sfb=False, mma=False)       # sfh: 10 SFA cps (no commit: cbar 0)
+        self.tcpb = _fce_stage_ptx(10, 4096, sfa=False, mma=False)       # sfh: 10 SFB cps
+        self.t2b = _fce_stage_ptx(10, 8192, sfa=False)                   # sfh: FC2 SFB cps + UMMAs
+        self.t1a = _fce_stage_ptx(10, 4096, sfb=False)                   # sfb: FC1 SFA cps + UMMAs
+        self.t2s = _fce_stage_ptx(1, 8192, sfa=not self.s2a)             # fs / fsn: one FC2 K group (cps + UMMA)
         self.nu = NBLK * M                # LL lines per expert
         self.ku = (self.nu + 63) // 64    # lines per polling lane
+        if self.fs:  # per poll warp w and round k: (K group, lane mask of its lines); per group: warps owning lines
+            own = {}
+            self.fsm = [[[] for _ in range(self.ku)] for _ in range(2)]
+            for w in range(2):
+                for k in range(self.ku):
+                    gm = {}
+                    for ln in range(32):
+                        u = 32 * w + ln + 64 * k
+                        if u < self.nu:
+                            g = (u // M) >> 2
+                            gm[g] = gm.get(g, 0) | (1 << ln)
+                            own.setdefault(g, set()).add(w)
+                    self.fsm[w][k] = [(g, m - (1 << 32) if m >= 1 << 31 else m) for g, m in sorted(gm.items())]
+            self.fsc = [len(own[g]) for g in range(10)]
 
     @cute.jit
     def __call__(self, tmap13: Int64, w13_sf: Int64, tmap2: Int64, w2_sf: Int64, a1: Int64, a2: Int64, norm: Int64,
@@ -275,6 +331,24 @@ class FceTep(itp.IslTep):
     @cute.jit
     def _fb(self, base, i):
         return sptr(base + self.L.bar + i * 8, Int64, 8)
+
+    @cute.jit
+    def _pany(self, pend):
+        """Poll loop condition: this lane's pending lines; fs: any lane's (the loop stays warp-converged)."""
+        r = pend
+        if cutlass.const_expr(self.fs):
+            r = _ballot(pend)
+        return r
+
+    @cute.jit
+    def _bg(self, base, slot, kk):
+        """fs: the mbarrier of FC2 K group kk in B operand slot `slot`."""
+        return sptr(base + self.L.bbg + (slot * 10 + kk) * 8, Int64, 8)
+
+    @cute.jit
+    def _bsf(self, base):
+        """sfh: the FC1 job's SFA mbarrier (one phase per job of this CTA)."""
+        return sptr(base + self.L.bsf, Int64, 8)
 
     # --------------------------------------------------------------------------------------------- kernel
     @cute.kernel
@@ -304,6 +378,11 @@ class FceTep(itp.IslTep):
                     cnt = 2
                 cute.arch.mbarrier_init(self._fb(base, i), cnt)
             cute.arch.mbarrier_init(xbar, 1)
+            if cutlass.const_expr(self.sfh):
+                cute.arch.mbarrier_init(self._bsf(base), 1)
+            if cutlass.const_expr(self.fs):
+                for g in cutlass.range_constexpr(20):
+                    cute.arch.mbarrier_init(self._bg(base, g // 10, g % 10), self.fsc[g % 10])
             cute.arch.mbarrier_init_fence()
         if warp == MMA_WARP:
             cute.arch.alloc_tmem(TMEM_COLS, misc.iterator + d3._M_TMEM)
@@ -471,15 +550,32 @@ class FceTep(itp.IslTep):
         row0 = blk0 + (r & 1) * 64
         sfsrc = w13_sf + Int64(blk0) * (H // 16)
         if cute.arch.lane_idx() == 0:
+            if cutlass.const_expr(self.sfh):
+                if pre == 0:   # the 4 stages' scale atoms (contiguous 20 KB both sides) ahead of the A stages
+                    bs = self._bsf(base)
+                    cute.arch.mbarrier_arrive_and_expect_tx(bs, 4 * SFA_STAGE)
+                    if cutlass.const_expr(self.sf4):   # four 5 KB bulks instead of one 20 KB bulk
+                        for q in cutlass.range_constexpr(4):
+                            bulk_g2s(base + self.L.sfa1 + q * SFA_STAGE, sfsrc + q * SFA_STAGE, SFA_STAGE, bs.toint(),
+                                     True)
+                    else:
+                        bulk_g2s(base + self.L.sfa1, sfsrc, 4 * SFA_STAGE, bs.toint(), True)
             for q in cutlass.range_constexpr(4):
                 if pre != 0:
                     tma_prefetch_3d(tmap13, Int32(0), row0, Int32(5 * q))
                     bulk_prefetch(sfsrc + q * SFA_STAGE, Int32(SFA_STAGE))
                 else:
                     bar = self._fb(base, BF1 + q)
-                    cute.arch.mbarrier_arrive_and_expect_tx(bar, A1_STAGE + SFA_STAGE)
-                    tma_3d(base + self.L.a1 + q * A1_STAGE, tmap13, Int32(0), row0, Int32(5 * q), bar.toint(), True)
-                    bulk_g2s(base + self.L.sfa1 + q * SFA_STAGE, sfsrc + q * SFA_STAGE, SFA_STAGE, bar.toint(), True)
+                    if cutlass.const_expr(self.sfh):
+                        cute.arch.mbarrier_arrive_and_expect_tx(bar, A1_STAGE)
+                        tma_3d(base + self.L.a1 + q * A1_STAGE, tmap13, Int32(0), row0, Int32(5 * q), bar.toint(),
+                               True)
+                    else:
+                        cute.arch.mbarrier_arrive_and_expect_tx(bar, A1_STAGE + SFA_STAGE)
+                        tma_3d(base + self.L.a1 + q * A1_STAGE, tmap13, Int32(0), row0, Int32(5 * q), bar.toint(),
+                               True)
+                        bulk_g2s(base + self.L.sfa1 + q * SFA_STAGE, sfsrc + q * SFA_STAGE, SFA_STAGE, bar.toint(),
+                                 True)
         cute.arch.sync_warp()
 
     @cute.jit
@@ -590,6 +686,9 @@ class FceTep(itp.IslTep):
         lane = cute.arch.lane_idx()
         pl = (cute.arch.thread_idx()[0] // 32 - STG_WARP) * 32 + lane
         j2n = nv * J2E
+        if cutlass.const_expr(self.pg):
+            if bidx < nv * J1E:
+                self._wait(self._fb(base, BAC1), 0)
         i = Int32(0)
         j = self._f2(bidx)
         while j < j2n:
@@ -605,7 +704,8 @@ class FceTep(itp.IslTep):
                 if pl + 64 * k < self.nu:
                     pend = pend | Int32(1 << k)
             t0 = _gtimer()
-            while pend != 0:
+            gdone = Int32(0)
+            while self._pany(pend) != 0:
                 for k in cutlass.range_constexpr(self.ku):
                     if ((pend >> k) & 1) != 0:
                         u = pl + 64 * k
@@ -616,15 +716,37 @@ class FceTep(itp.IslTep):
                             st_shared_v2(b2s + (blk >> 1) * 128 + m * 16 + (blk & 1) * 8, d[0], d[1])
                             st_shared_u8(sfs + (blk >> 2) * 128 + m * 16 + (blk & 3), d[2])
                             pend = pend & Int32(~(1 << k))
+                if cutlass.const_expr(self.fs):   # K groups whose lines (of this warp) are all in: one fence, arrive
+                    newg = Int32(0)
+                    for k in cutlass.range_constexpr(self.ku):
+                        b = _ballot(((pend >> k) & 1) ^ 1)
+                        if pl < 32:
+                            for t in cutlass.range_constexpr(len(self.fsm[0][k])):
+                                if (b & Int32(self.fsm[0][k][t][1])) == Int32(self.fsm[0][k][t][1]):
+                                    newg = newg | Int32(1 << self.fsm[0][k][t][0])
+                        else:
+                            for t in cutlass.range_constexpr(len(self.fsm[1][k])):
+                                if (b & Int32(self.fsm[1][k][t][1])) == Int32(self.fsm[1][k][t][1]):
+                                    newg = newg | Int32(1 << self.fsm[1][k][t][0])
+                    newg = newg & (gdone ^ Int32(-1))
+                    if newg != 0:
+                        cute.arch.fence_proxy("async.shared", space="cta")
+                        cute.arch.sync_warp()
+                        if lane == 0:
+                            for g in cutlass.range_constexpr(10):
+                                if ((newg >> g) & 1) != 0:
+                                    cute.arch.mbarrier_arrive(self._bg(base, slot, g))
+                        gdone = gdone | newg
                 if pend != 0:
                     if cutlass.const_expr(self.ps):
                         nanosleep(64)
                     if _gtimer() - t0 > Int32(SPIN_NS):
                         _trap()
-            cute.arch.fence_proxy("async.shared", space="cta")
-            cute.arch.sync_warp()
-            if lane == 0:
-                cute.arch.mbarrier_arrive(self._fb(base, BB2 + slot))
+            if cutlass.const_expr(not self.fs):
+                cute.arch.fence_proxy("async.shared", space="cta")
+                cute.arch.sync_warp()
+                if lane == 0:
+                    cute.arch.mbarrier_arrive(self._fb(base, BB2 + slot))
             i += 1
             j += self.G
 
@@ -639,13 +761,38 @@ class FceTep(itp.IslTep):
         j2n = nv * J2E
         if bidx < j1n:
             self._wait(self._fb(base, BBX), 0)
+            npair = Int32(1)
+            if cutlass.const_expr(self.sbxn):
+                if bidx >= self.p0 and bidx < self.p0 + self.npc:
+                    npair = Int32(0)
+            if cutlass.const_expr(self.sbx) and npair != 0:
+                _fence_after()
+                for qq in cutlass.range_constexpr(4):
+                    _issue(Int32(0), Int32(0), taddr + SF1 + 80 * qq, taddr + SF1 + 80 * qq + 40, Int32(0), idesc,
+                           base + L.sfa1 + qq * SFA_STAGE, Int32(0), base + L.sfb1 + qq * 1280, Int32(0),
+                           text=self.tcpb)
         i = Int32(0)
         j = bidx
         while j < j1n:
             r = j - (j // J1E) * J1E
             ab = base + L.a1 - (r & 1) * 4096
+            if cutlass.const_expr(self.sfh):   # every scale copy of this job before its first UMMA; after bsf, which
+                self._wait(self._bsf(base), i & 1)   # the producer arms only after the previous job's commit (TMEM WAR)
+                _fence_after()
+                for q in cutlass.range_constexpr(4):
+                    _issue(Int32(0), Int32(0), taddr + SF1 + 80 * q, taddr + SF1 + 80 * q + 40, Int32(0), idesc,
+                           base + L.sfa1 + q * SFA_STAGE, Int32(0), base + L.sfb1 + q * 1280, Int32(0), text=self.tcpb)
+                for q in cutlass.range_constexpr(4):
+                    _issue(Int32(0), Int32(0), taddr + SF1 + 80 * q, taddr + SF1 + 80 * q + 40, Int32(0), idesc,
+                           base + L.sfa1 + q * SFA_STAGE, Int32(0), base + L.sfb1 + q * 1280, Int32(0), text=self.tcpa)
             for q in cutlass.range_constexpr(4):
                 self._wait(self._fb(base, BF1 + q), i & 1)
+                if cutlass.const_expr(self.sfb and q == 0):   # stage 0 in => the previous job's UMMAs are done
+                    _fence_after()
+                    for qq in cutlass.range_constexpr(4):
+                        _issue(Int32(0), Int32(0), taddr + SF1 + 80 * qq, taddr + SF1 + 80 * qq + 40, Int32(0), idesc,
+                               base + L.sfa1 + qq * SFA_STAGE, Int32(0), base + L.sfb1 + qq * 1280, Int32(0),
+                               text=self.tcpb)
                 if cutlass.const_expr(self.ts):
                     if i == 0 and cute.arch.lane_idx() == 0:
                         if cutlass.const_expr(q == 0):
@@ -656,9 +803,20 @@ class FceTep(itp.IslTep):
                 cb = Int32(0)
                 if cutlass.const_expr(q == 3):
                     cb = base + L.bar + (BAC1 + i) * 8
-                _issue(ab + q * A1_STAGE, taddr + ACC1 + 8 * i, taddr + SF1 + 80 * q, taddr + SF1 + 80 * q + 40,
-                       Int32(1 if q > 0 else 0), idesc, base + L.sfa1 + q * SFA_STAGE, base + L.b1 + q * 2560,
-                       base + L.sfb1 + q * 1280, cb, text=self.t1)
+                if cutlass.const_expr(self.sbxn):
+                    if bidx >= self.p0 and bidx < self.p0 + self.npc:
+                        _issue(ab + q * A1_STAGE, taddr + ACC1 + 8 * i, taddr + SF1 + 80 * q, taddr + SF1 + 80 * q + 40,
+                               Int32(1 if q > 0 else 0), idesc, base + L.sfa1 + q * SFA_STAGE, base + L.b1 + q * 2560,
+                               base + L.sfb1 + q * 1280, cb, text=self.t1)
+                    else:
+                        _issue(ab + q * A1_STAGE, taddr + ACC1 + 8 * i, taddr + SF1 + 80 * q, taddr + SF1 + 80 * q + 40,
+                               Int32(1 if q > 0 else 0), idesc, base + L.sfa1 + q * SFA_STAGE, base + L.b1 + q * 2560,
+                               base + L.sfb1 + q * 1280, cb, text=self.t1a)
+                else:
+                    _issue(ab + q * A1_STAGE, taddr + ACC1 + 8 * i, taddr + SF1 + 80 * q, taddr + SF1 + 80 * q + 40,
+                           Int32(1 if q > 0 else 0), idesc, base + L.sfa1 + q * SFA_STAGE, base + L.b1 + q * 2560,
+                           base + L.sfb1 + q * 1280, cb,
+                           text=self.t1m if self.sfh else (self.t1a if (self.sfb or self.sbx) else self.t1))
             i += 1
             j += self.G
         i = Int32(0)
@@ -669,14 +827,39 @@ class FceTep(itp.IslTep):
             if cutlass.const_expr(self.ts):
                 if i == 0 and cute.arch.lane_idx() == 0:
                     self._ts(tsb, TS_FC2W)
-            self._wait(self._fb(base, BB2 + slot), (i >> 1) & 1)
-            if cutlass.const_expr(self.ts):
-                if i == 0 and cute.arch.lane_idx() == 0:
-                    self._ts(tsb, TS_POLL)
-            _fence_after()
+            if cutlass.const_expr(self.s2a):   # the W2 unit's scale copies before its operand lines are in
+                _fence_after()
+                _issue(Int32(0), Int32(0), taddr + SF2, taddr + SF2 + 40, Int32(0), idesc, base + L.sfa2, Int32(0),
+                       Int32(0), Int32(0), text=self.tcpa)
             b2s = base + L.b2 + slot * B2SLOT
-            _issue(base + L.a2, taddr + ACC2 + 8 * i, taddr + SF2, taddr + SF2 + 40, Int32(0), idesc,
-                   base + L.sfa2, b2s, b2s + B2_BYTES, base + L.bar + (BAC2 + i) * 8, text=self.t2)
+            if cutlass.const_expr(self.fsw):
+                for kk in cutlass.range_constexpr(10):
+                    self._wait(self._bg(base, slot, kk), (i >> 1) & 1)
+            if cutlass.const_expr(self.fsn):
+                self._wait(self._fb(base, BB2 + slot), (i >> 1) & 1)
+            if cutlass.const_expr(self.fs or self.fsn):
+                for kk in cutlass.range_constexpr(10):
+                    if cutlass.const_expr(self.fs and not self.fsw):
+                        self._wait(self._bg(base, slot, kk), (i >> 1) & 1)
+                    if cutlass.const_expr(self.ts and kk == 9):
+                        if i == 0 and cute.arch.lane_idx() == 0:
+                            self._ts(tsb, TS_POLL)
+                    _fence_after()
+                    cb = Int32(0)
+                    if cutlass.const_expr(kk == 9):
+                        cb = base + L.bar + (BAC2 + i) * 8
+                    _issue(base + L.a2 + (kk // 2) * 8192 + (kk % 2) * 32, taddr + ACC2 + 8 * i, taddr + SF2 + 4 * kk,
+                           taddr + SF2 + 40 + 4 * kk, Int32(1 if kk > 0 else 0), idesc, base + L.sfa2 + kk * 512,
+                           b2s + kk * 256, b2s + B2_BYTES + kk * 128, cb, text=self.t2s)
+            else:
+                self._wait(self._fb(base, BB2 + slot), (i >> 1) & 1)
+                if cutlass.const_expr(self.ts):
+                    if i == 0 and cute.arch.lane_idx() == 0:
+                        self._ts(tsb, TS_POLL)
+                _fence_after()
+                _issue(base + L.a2, taddr + ACC2 + 8 * i, taddr + SF2, taddr + SF2 + 40, Int32(0), idesc,
+                       base + L.sfa2, b2s, b2s + B2_BYTES, base + L.bar + (BAC2 + i) * 8,
+                       text=self.t2b if self.s2a else self.t2)
             i += 1
             j += self.G
 
