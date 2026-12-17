@@ -23,6 +23,7 @@ from sglang.srt.disaggregation.common.conn import (
     CommonKVManager,
     CommonKVReceiver,
     CommonKVSender,
+    PeerDisconnectWatcher,
 )
 from sglang.srt.disaggregation.common.head_slice_layout import (
     draft_window_chunk_start,
@@ -339,6 +340,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             # Peers already cleared at registration; skip the per-transfer check.
             self.state_strides_validated: Set[str] = set()
             self.session_lock = threading.Lock()
+            # Set before any thread here can call _connect, so it owns every monitor.
+            self._disconnect_watcher = PeerDisconnectWatcher(
+                on_disconnect=self._on_decode_disconnected
+            )
+            self._disconnect_watcher.thread.start()
+            self._worker_threads.append(self._disconnect_watcher.thread)
             self.start_prefill_thread()
             # Determine the number of threads to use for kv sender
             cpu_count = os.cpu_count()
@@ -463,6 +470,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         probe_shutdown = getattr(self, "_failed_session_probe_shutdown", None)
         if probe_shutdown is not None:
             probe_shutdown.set()
+        if self._disconnect_watcher is not None:
+            self._disconnect_watcher.stop()
 
         # Stop the heartbeat checker thread (DECODE role) if running.
         heartbeat_shutdown = getattr(self, "_heartbeat_shutdown", None)
@@ -4158,6 +4167,48 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 FAILED_SESSION_RECOVERIES.inc()
             elif rc != 0:
                 logger.debug("Probe still failing for %s (rc=%d)", session_id, rc)
+
+    def _on_decode_disconnected(self, endpoint: str, disconnected_at: float) -> None:
+        # A probe of a dead host waits out its connect timeout (5 s): keep it
+        # off the watcher thread, which must still see other decodes drop.
+        threading.Thread(
+            target=self._confirm_decode_dead,
+            args=(endpoint, disconnected_at),
+            name="MooncakeDisconnectProbe",
+            daemon=True,
+        ).start()
+
+    def _confirm_decode_dead(self, endpoint: str, disconnected_at: float) -> None:
+        """Blacklist the sessions of the decode rank at endpoint, so that its
+        queued sends fail at once, unless they still answer a probe: a dropped
+        connection alone may be a network blip."""
+        with self.session_lock:
+            sessions = [
+                session_id
+                for session_id, info in self.decode_kv_args_table.items()
+                if session_id not in self.failed_sessions
+                and NetworkAddress(info.endpoint, info.dst_port).to_tcp() == endpoint
+            ]
+        for session_id in sessions:
+            rc = self._send_probe(session_id)
+            if rc == 0:
+                logger.debug(
+                    "Decode %s disconnected, but session %s answers a probe",
+                    endpoint,
+                    session_id,
+                )
+                continue
+            with self.session_lock:
+                self.session_failures[session_id] += 1
+                self.failed_sessions.add(session_id)
+            logger.warning(
+                "Decode %s is dead: disconnected, and session %s failed a probe "
+                "(rc=%d) %.0f ms later; failing its queued sends",
+                endpoint,
+                session_id,
+                rc,
+                (time.monotonic() - disconnected_at) * 1000,
+            )
 
     def _failed_session_probe_loop(self) -> None:
         logger.info(
