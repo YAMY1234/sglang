@@ -32,9 +32,11 @@ def _topk1(logits, lens, k):
     out = torch.empty(logits.shape[0], k, dtype=torch.int32, device=logits.device)
     s1r = _SBI1R and _TOPK1_OPT == 2
     if s1r:
+        from sglang.kernels.ops.q38_engaged import log_captured
         from sglang.kernels.ops.trtllm_cute import qsa_topk_sbi1r
 
         qsa_topk_sbi1r.launch(logits, n, out)
+        log_captured("SGLANG_SBI1R", tuple(logits.shape), "rows=%d width=%d k=%d", logits.shape[0], logits.shape[1], k)
     else:
         _fast.launch(logits, n, out, opt=_TOPK1_OPT)
     key = (tuple(logits.shape), _TOPK1_OPT, s1r)
