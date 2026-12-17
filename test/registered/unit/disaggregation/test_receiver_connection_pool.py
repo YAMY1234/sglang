@@ -69,6 +69,7 @@ def _receiver(connection_pool, entries):
     receiver.kv_mgr = SimpleNamespace(
         connection_pool=connection_pool,
         connection_lock=threading.Lock(),
+        prefill_rank_refuses=lambda endpoint: False,
     )
     receiver._connection_pool_entries = entries
     return receiver
@@ -90,6 +91,7 @@ def _fetching_receiver(connection_pool):
     receiver.kv_mgr = SimpleNamespace(
         connection_pool=connection_pool,
         connection_lock=threading.Lock(),
+        prefill_info_table={"prefill:8998": object()},
         is_mla_backend=False,
         note_prefill_sessions=lambda bootstrap_infos: None,
     )
@@ -124,6 +126,23 @@ class TestReceiverConnectionPool(CustomTestCase):
             connection_pool["prefill:8998_0_0_0"],
             receiver._connection_pool_entries["prefill:8998_0_0_0"],
         )
+
+    def test_an_instance_dropped_during_the_fetch_is_not_cached(self):
+        """A rank's death proof can drop the prefill instance while a receiver
+        registers with its ranks; caching their infos after that would send
+        later rooms to dead ranks without a fetch."""
+        connection_pool = {}
+        receiver = _fetching_receiver(connection_pool)
+
+        def register_while_dropped():
+            receiver.kv_mgr.prefill_info_table.clear()
+            return True
+
+        receiver._register_kv_args = register_while_dropped
+        receiver._setup_bootstrap_infos()
+
+        self.assertEqual(receiver.bootstrap_infos[0]["rank_port"], 2001)
+        self.assertEqual(connection_pool, {})
 
     @patch("sglang.srt.disaggregation.common.conn.time.time", return_value=3.0)
     def test_waiting_timeout_invalidates_cached_generation(self, _mock_time):

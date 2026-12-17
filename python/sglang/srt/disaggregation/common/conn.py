@@ -290,6 +290,15 @@ def _prefill_rank_sessions(bootstrap_infos: Sequence[dict]) -> Dict[str, str]:
 PREFILL_PROBE_TIMEOUT_S = 5.0
 
 
+def _probe_endpoint(endpoint: str) -> None:
+    """Open and close one TCP connection to a tcp:// endpoint; raises
+    ConnectionRefusedError if nothing listens there."""
+    host, _, port = endpoint[len("tcp://") :].rpartition(":")
+    socket.create_connection(
+        (host.strip("[]"), int(port)), timeout=PREFILL_PROBE_TIMEOUT_S
+    ).close()
+
+
 class SendRecord:
     """A room's sends queued for the transfer worker and finished by it, so a
     page move can tell when the engine is done with one send's rows; and the
@@ -648,6 +657,10 @@ class CommonKVManager(BaseKVManager):
             self._prefill_connected_at: Dict[str, float] = {}
             # Prefill rank endpoint -> the session its bootstrap info names.
             self._prefill_sessions: Dict[str, str] = {}
+            # Prefill rank endpoints a connection was refused at, and bootstrap
+            # addr -> its rank proven dead, until its info is fetched again.
+            self._prefill_refused: Set[str] = set()
+            self._dead_prefill_instances: Dict[str, str] = {}
             # Heartbeat interval should be at least 2 seconds
             self.heartbeat_interval = max(
                 envs.SGLANG_DISAGGREGATION_HEARTBEAT_INTERVAL.get(), 2.0
@@ -2134,9 +2147,11 @@ class CommonKVManager(BaseKVManager):
                 logger.error(
                     f"Failed to get prefill server info: {response.status_code}, {response.text}"
                 )
+                self._fail_rooms_of_dead_prefill(bootstrap_addr)
                 return False
         except Exception as e:
             logger.error(f"Error fetching prefill server info from bootstrap: {e}")
+            self._fail_rooms_of_dead_prefill(bootstrap_addr)
             return False
 
         # Sanity checks
@@ -2305,6 +2320,7 @@ class CommonKVManager(BaseKVManager):
                 )
 
         self._resolve_rank_mapping(info)
+        self._dead_prefill_instances.pop(bootstrap_addr, None)
         self.prefill_info_table[bootstrap_addr] = info
         logger.debug(f"Prefill parallel info for [{bootstrap_addr}]: {info}")
         return True
@@ -3000,8 +3016,11 @@ class CommonKVManager(BaseKVManager):
         """Hook called on successful heartbeat. Override for backend-specific cleanup."""
         pass
 
-    def _handle_node_failure(self, failed_bootstrap_addr: str):
-        """Handle failure of a prefill node."""
+    def _handle_node_failure(
+        self, failed_bootstrap_addr: str, dead_rank: Optional[str] = None
+    ):
+        """Handle failure of a prefill node: its heartbeat failed, or its rank
+        at endpoint ``dead_rank`` was proven dead."""
         with self.connection_lock:
             keys_to_remove = [
                 k
@@ -3019,7 +3038,9 @@ class CommonKVManager(BaseKVManager):
                         stale_endpoints.add(na.to_tcp())
             for k in keys_to_remove:
                 del self.connection_pool[k]
-            self.prefill_info_table.pop(failed_bootstrap_addr, None)
+            was_known = (
+                self.prefill_info_table.pop(failed_bootstrap_addr, None) is not None
+            )
             # A prefill that a later request reaches again starts with no
             # misses; a kept count would drop it at its first missed heartbeat.
             self.heartbeat_failures.pop(failed_bootstrap_addr, None)
@@ -3028,9 +3049,17 @@ class CommonKVManager(BaseKVManager):
                 self.addr_to_rooms_tracker.get(failed_bootstrap_addr, [])
             )
             self.addr_to_rooms_tracker.pop(failed_bootstrap_addr, None)
+            if dead_rank is not None:
+                self._dead_prefill_instances[failed_bootstrap_addr] = dead_rank
 
-        for endpoint in stale_endpoints:
-            CommonKVReceiver.disconnect_endpoint(endpoint)
+        # After one rank's death, each other rank's socket must still report
+        # that rank's own drop: its held rooms free only on that proof.
+        if dead_rank is None:
+            for endpoint in stale_endpoints:
+                CommonKVReceiver.disconnect_endpoint(endpoint)
+        # The heartbeat and every dead rank's proof may report the same loss.
+        if not was_known and not possible_affected_rooms:
+            return
 
         affected_rooms = []
         for room in possible_affected_rooms:
@@ -3045,8 +3074,9 @@ class CommonKVManager(BaseKVManager):
                 self.update_status(room, KVPoll.Failed)
                 affected_rooms.append(room)
 
+        cause = "" if dead_rank is None else f", rank {dead_rank} is dead"
         logger.error(
-            f"Lost connection with prefill instance (bootstrap_addr: {failed_bootstrap_addr}), "
+            f"Lost connection with prefill instance (bootstrap_addr: {failed_bootstrap_addr}{cause}), "
             f"{len(affected_rooms)} requests affected"
         )
 
@@ -3068,17 +3098,57 @@ class CommonKVManager(BaseKVManager):
         decode: the connections retired, or -1 if this backend cannot fence."""
         return -1
 
+    def _prefill_instances_of(self, endpoint: str) -> List[str]:
+        """Bootstrap addrs whose cached bootstrap infos name the prefill rank at
+        endpoint."""
+        with self.connection_lock:
+            keys = [
+                key
+                for key, infos in self.connection_pool.items()
+                if any(
+                    NetworkAddress(info["rank_ip"], info["rank_port"]).to_tcp()
+                    == endpoint
+                    for info in infos
+                )
+            ]
+            return [
+                addr
+                for addr in self.prefill_info_table
+                if any(key.startswith(f"{addr}_") for key in keys)
+            ]
+
+    def prefill_rank_refuses(self, endpoint: str) -> bool:
+        """Whether the prefill rank at endpoint, refused before, still refuses a
+        connection, so bootstrap info naming it names a dead process."""
+        if endpoint not in self._prefill_refused:
+            return False
+        try:
+            _probe_endpoint(endpoint)
+        except ConnectionRefusedError:
+            return True
+        except OSError:
+            return False
+        self._prefill_refused.discard(endpoint)
+        return False
+
+    def _fail_rooms_of_dead_prefill(self, bootstrap_addr: str) -> None:
+        """Fail the rooms that came for a prefill instance proven dead since,
+        once its bootstrap server cannot be reached either: not after the
+        retries for a prefill that may still be starting."""
+        dead_rank = self._dead_prefill_instances.get(bootstrap_addr)
+        if dead_rank is not None:
+            self._handle_node_failure(bootstrap_addr, dead_rank=dead_rank)
+
     def _confirm_prefill_dead(self, endpoint: str, disconnected_at: float) -> None:
         """Mark the prefill rank at endpoint dead only if a fresh connection is
-        refused and its session is then fenced; a timeout or an unreachable
-        host may hide a rank still writing."""
-        host, _, port = endpoint[len("tcp://") :].rpartition(":")
+        refused and its session is then fenced, and fail its instance's rooms
+        on the refusal; a timeout or an unreachable host may hide a rank still
+        writing."""
         try:
-            socket.create_connection(
-                (host.strip("[]"), int(port)), timeout=PREFILL_PROBE_TIMEOUT_S
-            ).close()
+            _probe_endpoint(endpoint)
         except ConnectionRefusedError:
             refused_at = time.monotonic()
+            self._prefill_refused.add(endpoint)
             session = self._prefill_sessions.get(endpoint)
             # A dead rank's posted writes land until its QPs die; this decode's
             # fence of its own QPs to that session ends them when it returns.
@@ -3096,6 +3166,14 @@ class CommonKVManager(BaseKVManager):
                 fenced,
                 "release now" if fenced > 0 else "wait for acks or the deadline",
             )
+            # After the mark, so the first release check of a failed room sees
+            # it; a connect since the drop means some process listens there.
+            if (
+                self._prefill_connected_at.get(endpoint, float("-inf"))
+                < disconnected_at
+            ):
+                for bootstrap_addr in self._prefill_instances_of(endpoint):
+                    self._handle_node_failure(bootstrap_addr, dead_rank=endpoint)
         except OSError as e:
             logger.info(
                 "Prefill rank %s disconnected and a probe failed without a "
@@ -3603,7 +3681,9 @@ class CommonKVReceiver(BaseKVReceiver):
     def init(self, prefill_dp_rank: int):
         if self.conclude_state == KVPoll.Failed:
             return
-        if self.bootstrap_addr not in self.kv_mgr.prefill_info_table:
+        # Read once: a rank's death proof may drop the entry meanwhile.
+        info = self.kv_mgr.prefill_info_table.get(self.bootstrap_addr)
+        if info is None:
             self.kv_mgr.record_failure(
                 self.bootstrap_room,
                 f"Prefill server with bootstrap_addr: {self.bootstrap_addr} is healthy before, but now it is down. Request (bootstrap_room: {self.bootstrap_room}) has been marked as failed.",
@@ -3613,8 +3693,7 @@ class CommonKVReceiver(BaseKVReceiver):
             return
 
         # Read pre-computed rank mapping from prefill_info (computed in try_ensure_parallel_info)
-        self.prefill_info = self.kv_mgr.prefill_info_table[self.bootstrap_addr]
-        info = self.prefill_info
+        self.prefill_info = info
         policy = get_disagg().disaggregation_decode_allocation_policy
         reason = None
         if info.decode_allocation_policy != policy:
@@ -3782,9 +3861,14 @@ class CommonKVReceiver(BaseKVReceiver):
                     return
 
                 with self.kv_mgr.connection_lock:
-                    cached_bootstrap_infos = self.kv_mgr.connection_pool.setdefault(
-                        bootstrap_key, self.bootstrap_infos
-                    )
+                    # An instance dropped since the fetch (lost, or a rank proven
+                    # dead) is not cached again, or later rooms reuse dead ranks.
+                    if self.bootstrap_addr in self.kv_mgr.prefill_info_table:
+                        cached_bootstrap_infos = self.kv_mgr.connection_pool.setdefault(
+                            bootstrap_key, self.bootstrap_infos
+                        )
+                    else:
+                        cached_bootstrap_infos = self.bootstrap_infos
 
                 if cached_bootstrap_infos is not self.bootstrap_infos:
                     self.bootstrap_infos = cached_bootstrap_infos
@@ -3824,6 +3908,15 @@ class CommonKVReceiver(BaseKVReceiver):
                     )
                     return None
                 bootstrap_info["pp_rank"] = int(target_pp_rank)
+                endpoint = NetworkAddress(
+                    bootstrap_info["rank_ip"], bootstrap_info["rank_port"]
+                ).to_tcp()
+                if self.kv_mgr.prefill_rank_refuses(endpoint):
+                    logger.error(
+                        f"Prefill rank {endpoint} from {self.bootstrap_addr} still "
+                        "refuses connections: its bootstrap info is stale"
+                    )
+                    return None
                 return bootstrap_info
             else:
                 logger.error(
