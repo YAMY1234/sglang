@@ -114,6 +114,26 @@ def _l2_policy_evict_first(*, loc=None, ip=None):
 
 
 @dsl_user_op
+def _l2_policy_pin_range(base, primary_bytes, total_bytes, *, loc=None, ip=None):
+    """64-bit L2 range policy: evict_last on [base, base + primary_bytes), evict_first on the rest of total_bytes."""
+    return cutlass.Int64(
+        llvm.inline_asm(
+            cutlass.Int64.mlir_type,
+            [
+                base.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip),
+                cutlass.Int32(primary_bytes).ir_value(loc=loc, ip=ip),
+                cutlass.Int32(total_bytes).ir_value(loc=loc, ip=ip),
+            ],
+            "createpolicy.range.global.L2::evict_last.L2::evict_first.b64 $0, [$1], $2, $3;",
+            "=l,l,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+        )
+    )
+
+
+@dsl_user_op
 def _cp_async_16_with_policy(dst, src, policy, *, loc=None, ip=None):
     """16-byte cp.async.cg global->shared carrying an L2 cache-policy hint."""
     llvm.inline_asm(
@@ -451,7 +471,27 @@ def _make_smem_layout(dtype, rows: int, cols: int, stages: int):
 
 
 class CpAsyncWarpSplitKKernel:
-    def __init__(self, tactic: WarpSplitKTactic, use_pdl: bool, has_bias: bool) -> None:
+    def __init__(
+        self,
+        tactic: WarpSplitKTactic,
+        use_pdl: bool,
+        has_bias: bool,
+        l2_hint: str = "first",
+        l2_pin_bytes: int = 0,
+        l2_total_bytes: int = 0,
+        l2_tile0_hinted: bool = False,
+    ) -> None:
+        # Weight-load L2 hint. "first" (default): evict_first on K tiles 1.. (tile 0 plain, before the init barrier).
+        # "pin": evict_last on the weight's first l2_pin_bytes, evict_first on the rest of l2_total_bytes (range
+        # policy); l2_tile0_hinted also issues tile 0 hinted, after the barrier. "none": every tile plain.
+        if l2_hint not in ("first", "pin", "none"):
+            raise ValueError(f"unsupported l2_hint={l2_hint}")
+        if l2_hint == "pin" and not 0 < l2_pin_bytes <= l2_total_bytes < 2**31:
+            raise ValueError(f"bad pin range {l2_pin_bytes}/{l2_total_bytes}")
+        self.l2_hint = l2_hint
+        self.l2_pin_bytes = l2_pin_bytes
+        self.l2_total_bytes = l2_total_bytes
+        self.l2_tile0_hinted = l2_hint == "pin" and l2_tile0_hinted
         self.output_tile = tactic.output_tile
         self.token_tile = tactic.token_tile
         self.k_tile = tactic.k_tile
@@ -547,21 +587,23 @@ class CpAsyncWarpSplitKKernel:
 
         k_tile_count = cute.size(weight, mode=[1]) // self.k_tile
 
-        if warp_idx < _A_LOADER_WARPS:
-            # Tile 0 has no mbarrier dependency: issue it before the init handshake
-            # so its DRAM latency overlaps init and the CTA barrier.
-            _issue_weight_tile(
-                sA,
-                weight,
-                tidx,
-                output_tile_idx,
-                0,
-                0,
-                cutlass.Int64(0),
-                self.output_tile,
-                self.k_tile,
-                False,
-            )
+        first_tile = 0 if self.l2_tile0_hinted else 1
+        if const_expr(not self.l2_tile0_hinted):
+            if warp_idx < _A_LOADER_WARPS:
+                # Tile 0 has no mbarrier dependency: issue it before the init handshake
+                # so its DRAM latency overlaps init and the CTA barrier.
+                _issue_weight_tile(
+                    sA,
+                    weight,
+                    tidx,
+                    output_tile_idx,
+                    0,
+                    0,
+                    cutlass.Int64(0),
+                    self.output_tile,
+                    self.k_tile,
+                    False,
+                )
         bias_value = cutlass.Float32(0.0)
         if warp_idx == self.compute_warp_base:
             # The first compute warp is idle here; it initializes the mbarriers so
@@ -576,10 +618,16 @@ class CpAsyncWarpSplitKKernel:
         if warp_idx < _A_LOADER_WARPS:
             # Weights stream through L2 evict_first so the activation rows every
             # CTA re-reads stay resident. Only tile 0's arrive may follow the init.
-            weight_policy = _l2_policy_evict_first()
+            if const_expr(self.l2_hint == "pin"):
+                weight_policy = _l2_policy_pin_range(
+                    weight.iterator, self.l2_pin_bytes, self.l2_total_bytes
+                )
+            else:
+                weight_policy = _l2_policy_evict_first()
             empty_phase = cutlass.Int32(1)
-            prims.cp_async_mbarrier_arrive(bar_full.llvm_ptr, noinc=True)
-            for k_tile in cutlass.range(1, k_tile_count, unroll=1):
+            if const_expr(not self.l2_tile0_hinted):
+                prims.cp_async_mbarrier_arrive(bar_full.llvm_ptr, noinc=True)
+            for k_tile in cutlass.range(first_tile, k_tile_count, unroll=1):
                 stage = k_tile % self.stages
                 if const_expr(reuse_stages):
                     cute.arch.mbarrier_wait(bar_empty + stage, empty_phase)
@@ -593,7 +641,7 @@ class CpAsyncWarpSplitKKernel:
                     weight_policy,
                     self.output_tile,
                     self.k_tile,
-                    True,
+                    self.l2_hint != "none",
                 )
                 prims.cp_async_mbarrier_arrive((bar_full + stage).llvm_ptr, noinc=True)
                 if stage == self.stages - 1:

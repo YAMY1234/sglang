@@ -54,6 +54,8 @@ _EPI = "SGLANG_Q38_GDN_VERIFY_CONV_EPILOGUE"
 _HF = "sglang.srt.layers.q38_dp.hc_fold"
 _TF = f"{_MR}.hc_decode_tc_first"
 _FD = "sglang.srt.layers.quantization.q38_fp8d"
+_LMH = "SGLANG_Q38_LMHEAD_L2PIN_MB"
+_LMHM = "sglang.srt.layers.q38_lmhead_wsk"
 
 
 def _fold(v):
@@ -185,6 +187,9 @@ KEYS = {
     # AR1 PUB1 split-K GEMM publish + reduce-only TP sum (linear.py / unquant.py / tep_tp_sum.py read it per call;
     # compile happens at eager calls with the key on, so boot it at 1)
     "SGLANG_Q38_TEP_PUB": [],
+    # LMH1 lm_head L2 pin (q38_lmhead_wsk.matmul reads PIN_MB per call; the compile cache is keyed by the pin bytes).
+    # _set resets persisting lines per switch; SGLANG_Q38_LMHEAD_L2PIN_SETASIDE_MB=arm: the set-aside follows the arm.
+    _LMH: [(_LMHM, "PIN_MB", lambda v: float(v or 0))],
     # HCK2: hcpf_kern P' fold gate before the cluster poll (finalize) / branch-free after it (TP sum); bitwise
     "SGLANG_Q38_HC_GE": [],
     # AR1 D6: Qwen4 MTP draft FP8 block-scale experts on the fused finalize all-reduce (read per call)
@@ -357,6 +362,8 @@ def _set(key, value):
         sys.modules[_HC]._logged.clear()  # R1C_HC_ENGAGED logs once per rows: once per arm at its capture
     if key == "SGLANG_Q38_MID_ROWS_INPROJ_CTA2" and _MR in sys.modules:
         sys.modules[_MR]._INPROJ = _cta2(_in0) if value == "1" else _in0
+    if key == _LMH and _LMHM in sys.modules:
+        sys.modules[_LMHM].l2_reset()  # the previous arm's pinned lines must not serve the next one
 
 
 def prepare():
