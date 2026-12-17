@@ -40,6 +40,7 @@ _HINT = os.environ.get("SGLANG_Q38_LMHEAD_L2HINT", "")  # rig only: "none" = pla
 _split: dict[int, int] = {}  # data_ptr of a placed weight -> N0
 _keep: list = []
 _logged: set = set()
+_sa = [0]  # last set-aside request (bytes)
 
 
 def place_model(model) -> bool:
@@ -84,6 +85,7 @@ def set_persisting_l2(nbytes: int) -> int:
     err2, got = rt.cudaDeviceGetLimit(rt.cudaLimit.cudaLimitPersistingL2CacheSize)
     logger.info("Q38_LMHEAD_L2PIN setaside want=%d set=%d got=%d max=%d l2=%d window_max=%d (%s %s %s)", nbytes, want,
                 got, prop.persistingL2CacheMaxSize, prop.l2CacheSize, prop.accessPolicyMaxWindowSize, err, err1, err2)
+    _sa[0] = nbytes
     return int(got)
 
 
@@ -94,7 +96,7 @@ def l2_reset() -> None:
         from cuda.bindings import runtime as rt
 
         rt.cudaCtxResetPersistingL2Cache()
-        if _SETASIDE_MB == "arm":
+        if _SETASIDE_MB == "arm" and _sa[0] != int(PIN_MB * 1e6):
             set_persisting_l2(int(PIN_MB * 1e6))
 
 
