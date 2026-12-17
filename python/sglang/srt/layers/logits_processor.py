@@ -100,6 +100,7 @@ _LMHEAD_DIE_LOCAL = os.environ.get("SGLANG_Q38_LMHEAD_DIE_LOCAL", "0") == "1"
 
 
 _LMHEAD_WSK = os.environ.get("SGLANG_Q38_LMHEAD_WSK", "0") == "1"
+_SAMP1_FUSE = os.environ.get("SGLANG_SAMP1_FUSE", "0") in ("1", "2")  # TSEL2 fold_logits (SGLANG_TSEL2_FOLD per call)
 
 
 def _lm_head_matmul(hidden_states: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
@@ -793,8 +794,16 @@ class LogitsProcessor(nn.Module):
         if not logits_metadata.extend_return_logprob:
             vocab_shard = self._verify_vocab_shard(lm_head, logits_metadata)
             if vocab_shard is not None:
+                if _SAMP1_FUSE:
+                    from sglang.srt.speculative import sharded_topk_race
+
+                    logits = sharded_topk_race.fold_logits(
+                        self, pruned_states, lm_head, vocab_shard, get_parallel().tp_group
+                    )
+                else:
+                    logits = self._get_shard_logits(pruned_states, lm_head)
                 return LogitsProcessorOutput(
-                    next_token_logits=self._get_shard_logits(pruned_states, lm_head),
+                    next_token_logits=logits,
                     next_token_logits_vocab_shard=vocab_shard,
                     hidden_states=hidden_states_to_store,
                     mm_input_embeds=logits_metadata.mm_input_embeds,

@@ -558,7 +558,7 @@ def _s1_k1_kernel(
     retrieve_next_sibling,
     NRANKS: tl.constexpr, WORDS: tl.constexpr, BLOCK_M: tl.constexpr, G: tl.constexpr, NK: tl.constexpr,
     K: tl.constexpr, W: tl.constexpr, WB: tl.constexpr, BR: tl.constexpr, FLOOR: tl.constexpr, AMAX: tl.constexpr,
-    LINEAR: tl.constexpr, MERGE: tl.constexpr = False,
+    LINEAR: tl.constexpr, MERGE: tl.constexpr = False, tag_ptr=None, FOLD: tl.constexpr = False,
 ):
     # the accept's tree check, loaded before the poll (inputs of the round, not of the sample)
     acols = tl.arange(0, WB)
@@ -568,6 +568,12 @@ def _s1_k1_kernel(
     pv = tl.load(pv_ptr + tl.arange(0, NRANKS))
     epoch = tl.load(state_ptr, volatile=True)
     slot = (epoch & 1).to(tl.int64) * (NRANKS * WORDS)
+    want = epoch
+    if FOLD:
+        # TSEL2 A1: the lm_head fold pushed this round's words with its own tag (bit 31 set), into slot epoch & 1
+        want = tl.load(tag_ptr, volatile=True)
+        while want == 0:
+            want = tl.load(tag_ptr, volatile=True)
     words = tl.arange(0, BLOCK_M)
     ok = words < M
     lo_mask = tl.full([BLOCK_M], 0xFFFFFFFF, tl.int64)
@@ -577,17 +583,19 @@ def _s1_k1_kernel(
     mask = (ar[:, None] < NRANKS) & ok[None, :]
     g_lo = tl.load(mine + offs, mask=mask, other=0, volatile=True)
     g_hi = tl.load(mine + offs + 1, mask=mask, other=0, volatile=True)
-    stale = ((g_lo >> 32).to(tl.int32) != epoch) | ((g_hi >> 32).to(tl.int32) != epoch)
+    stale = ((g_lo >> 32).to(tl.int32) != want) | ((g_hi >> 32).to(tl.int32) != want)
     waiting = tl.sum((stale & mask).to(tl.int32))
     while waiting > 0:
         g_lo = tl.load(mine + offs, mask=mask, other=0, volatile=True)
         g_hi = tl.load(mine + offs + 1, mask=mask, other=0, volatile=True)
-        stale = ((g_lo >> 32).to(tl.int32) != epoch) | ((g_hi >> 32).to(tl.int32) != epoch)
+        stale = ((g_lo >> 32).to(tl.int32) != want) | ((g_hi >> 32).to(tl.int32) != want)
         waiting = tl.sum((stale & mask).to(tl.int32))
     keys = ((g_hi & lo_mask[None, :]) << 32) | (g_lo & lo_mask[None, :])
     r = words // 32
     kk = words % 32
     tl.store(gk_ptr + r[None, :] * (NRANKS * 32) + ar[:, None] * 32 + kk[None, :], keys, mask=mask)
+    if FOLD:
+        tl.store(tag_ptr, 0)  # a K1 FOLD with no fold before it spins instead of reading old words
     nxt = epoch + 1
     nxt = tl.where(nxt == 0, 2, nxt)
     tl.store(state_ptr, nxt)
@@ -854,6 +862,27 @@ _t1_check = [0, 0]  # SGLANG_TAIL1_TOP20_CHECK: calls, mismatches
 _state = None
 
 
+def ensure_gather(tp_group, device, rows):
+    """the key exchange (_gather, _state), created at the first call outside a graph capture; False when unavailable"""
+    global _gather, _state
+    if _gather is None:
+        if torch.cuda.is_current_stream_capturing():  # the gathered path would be baked into this graph
+            from sglang.srt.utils.common import print_warning_once
+
+            print_warning_once(f"Sharded top-k race sampling: first call under a graph capture (rows {rows}); gathered path captured")
+            return False
+        try:
+            _gather = KeyGather(tp_group.rank_in_group, tp_group.world_size, MAX_ROWS,
+                                tp_group.device_group, device, barrier_group=tp_group.cpu_group)
+            _state = new_state(device, MAX_ROWS)
+        except Exception as e:  # no symmetric memory: the gathered path
+            from sglang.srt.utils.common import print_info_once
+
+            print_info_once(f"Sharded top-k race sampling: key exchange unavailable ({e}); not used")
+            _gather = False
+    return _gather is not False
+
+
 def race_target_tokens(logits, shard, sampling_info, width, tp_group, amax=None):
     """[rows] target tokens sampled with every request's T / top_k (<= 20) / top_p from the vocabulary
     shards, the same on every rank (exchanged top-20 keys, one shared device seed); None when the
@@ -863,23 +892,7 @@ def race_target_tokens(logits, shard, sampling_info, width, tp_group, amax=None)
     rows, world = logits.shape[0], tp_group.world_size
     if not 0 < rows <= MAX_ROWS or world & (world - 1):
         return None
-    capturing = torch.cuda.is_current_stream_capturing()
-    if _gather is None:
-        if capturing:  # the gathered path would be baked into this graph
-            from sglang.srt.utils.common import print_warning_once
-
-            print_warning_once(f"Sharded top-k race sampling: first call under a graph capture (rows {rows}); gathered path captured")
-            return None
-        try:
-            _gather = KeyGather(tp_group.rank_in_group, tp_group.world_size, MAX_ROWS,
-                                tp_group.device_group, logits.device, barrier_group=tp_group.cpu_group)
-            _state = new_state(logits.device, MAX_ROWS)
-        except Exception as e:  # no symmetric memory: the gathered path
-            from sglang.srt.utils.common import print_info_once
-
-            print_info_once(f"Sharded top-k race sampling: key exchange unavailable ({e}); not used")
-            _gather = False
-    if _gather is False:
+    if not ensure_gather(tp_group, logits.device, rows):
         return None
     keys = None
     if os.environ.get("SGLANG_TAIL1_TOP20", "0") == "1":
@@ -916,6 +929,63 @@ def race_target_tokens(logits, shard, sampling_info, width, tp_group, amax=None)
 
 def samp1_on():
     return os.environ.get("SGLANG_SAMP1_FUSE", "0") in ("1", "2")  # 2: K2 v3 body
+
+
+def fold_on():
+    """TSEL2 A1 (SGLANG_TSEL2_FOLD, read per call: a q38_ab key): the verify lm_head's split-K epilogue selects and
+    pushes each row's top-20 keys (q38_lmhead_fold); K1 polls the fold's tag instead of tail1_top20's push."""
+    return os.environ.get("SGLANG_TSEL2_FOLD", "0") == "1"
+
+
+_fold = None  # {"bk", "cnt", "tag"}: the fold's persistent device buffers
+_fold_logged: set = set()
+FOLD_CHECK = os.environ.get("SGLANG_TSEL2_FOLD_CHECK", "0") == "1"
+
+
+def fold_applies(rows, valid):
+    """the fold's static predicate, the same at the lm_head and at K1: env, SAMP1 + TAIL1 on, decode rows, the shard
+    fits the bucket slots, the exchange exists (K1 never runs without it)"""
+    from sglang.srt.layers import q38_lmhead_wsk as WSK
+
+    return (fold_on() and samp1_on() and os.environ.get("SGLANG_TAIL1_TOP20", "0") == "1" and WSK.fold_ok(rows)
+            and valid <= 65536 and isinstance(_gather, KeyGather))
+
+
+def fold_logits(lp, hidden, lm_head, shard, tp_group):
+    """LogitsProcessor._get_shard_logits for a target verify, with the TSEL2 fold armed when it applies (the exchange
+    is created here at the first eager call, as race_target_tokens would)"""
+    global _fold
+    rows = hidden.shape[0]
+    if not (fold_on() and lp.logit_scale is None and ensure_gather(tp_group, hidden.device, rows)
+            and fold_applies(rows, shard.valid)):
+        return lp._get_shard_logits(hidden, lm_head)
+    from sglang.srt.layers import q38_lmhead_wsk as WSK
+
+    if _fold is None:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("TSEL2_FOLD: first fold under a graph capture")
+        dev = hidden.device
+        _fold = {"bk": torch.full((8 * 2048,), FLOOR, dtype=torch.int64, device=dev),
+                 "cnt": torch.zeros(1, dtype=torch.int64, device=dev),
+                 "tag": torch.zeros(1, dtype=torch.int32, device=dev)}
+    pk = _gather
+    WSK.fold_arm(dict(bk=_fold["bk"].data_ptr(), cnt=_fold["cnt"].data_ptr(), tag=_fold["tag"].data_ptr(),
+                      state=pk.state.data_ptr(), peers=tuple(int(p) for p in pk.hdl.buffer_ptrs), rank=pk.rank,
+                      words=pk.words, start=shard.start, valid=shard.valid))
+    try:
+        logits = lp._get_shard_logits(hidden, lm_head)
+    finally:
+        took = WSK.fold_disarm()
+    if not took:
+        raise RuntimeError(f"TSEL2_FOLD: the lm_head did not take the fold (rows {rows})")
+    key = (rows, torch.cuda.is_current_stream_capturing())
+    if key not in _fold_logged:
+        import logging
+
+        _fold_logged.add(key)
+        logging.getLogger(__name__).info("TSEL2_FOLD ENGAGED site=lmhead rows=%d capturing=%d rank=%d start=%d",
+                                         rows, int(key[1]), pk.rank, shard.start)
+    return logits
 
 
 SAMP1_CHECK = os.environ.get("SGLANG_SAMP1_CHECK", "0") == "1"
@@ -966,7 +1036,11 @@ def race_target_tokens_s1(logits, shard, sampling_info, width, tp_group, accept,
     pk = _gather
     if SAMP1_CHECK:
         seed0 = st["seed"].clone()
-    tail1_top20(x, shard.start, st, push=pk)
+    fold = fold_applies(rows, shard.valid)
+    if fold and _fold is None:
+        raise RuntimeError("TSEL2_FOLD: K1 FOLD before any lm_head fold")
+    if not fold:
+        tail1_top20(x, shard.start, st, push=pk)
     gk = torch.empty((rows, world * KP), dtype=torch.int64, device=logits.device)
     target = torch.empty(rows, dtype=torch.int64, device=logits.device)
     predict, accept_index, num, candidates, ri, rnt, rns = accept
@@ -976,9 +1050,23 @@ def race_target_tokens_s1(logits, shard, sampling_info, width, tp_group, accept,
         amax if amax is not None else target, predict, accept_index, num, candidates, ri, rnt, rns,
         NRANKS=world, WORDS=pk.words, BLOCK_M=triton.next_power_of_2(rows * KP), G=world, NK=nk, K=20, W=width,
         WB=triton.next_power_of_2(width), BR=br, FLOOR=FLOOR, AMAX=amax is not None, LINEAR=_LINEAR_ACCEPT,
-        MERGE=nk == world * KP and KP == 32, num_warps=4,
+        MERGE=nk == world * KP and KP == 32, tag_ptr=_fold["tag"] if fold else pk.state, FOLD=fold, num_warps=4,
     )
-    _s1_log("K1 ENGAGED", rows=rows)
+    _s1_log("K1 ENGAGED", rows=rows, fold=int(fold))
+    if fold:
+        if ("k1", rows, torch.cuda.is_current_stream_capturing()) not in _fold_logged:
+            import logging
+
+            _fold_logged.add(("k1", rows, torch.cuda.is_current_stream_capturing()))
+            logging.getLogger(__name__).info("TSEL2_FOLD ENGAGED site=k1 rows=%d capturing=%d rank=%d", rows,
+                                             int(torch.cuda.is_current_stream_capturing()), pk.rank)
+        if FOLD_CHECK:
+            # this rank's pushed words (as K1 gathered them) vs tail1_top20 on the served logits; device-side
+            ref = tail1_top20(x, shard.start, st)
+            mine = gk[:, pk.rank * KP: (pk.rank + 1) * KP]
+            if pk.nranks > 1 and pk.rank % 2 == 0:
+                mine = mine.flip(1)
+            _s1_count("fold", (mine != ref).any())
     if SAMP1_CHECK:
         # the served path on the same logits and seed, into its own outputs; device-side compare, no sync
         from sglang.kernels.ops.speculative.eagle import chain_accept
@@ -1001,6 +1089,92 @@ def race_target_tokens_s1(logits, shard, sampling_info, width, tp_group, accept,
     return target, True
 
 
+def _fold_special(V, dev, g):
+    """[V, 8] BF16 weight columns whose one-hot products are the selftest's logits rows (one kind per column)"""
+    c = torch.randn(8, V, device=dev, generator=g) * 3
+    c[1, ::997] = 9.0  # ties at the top
+    c[2, :] = float("-inf")  # 5 finite, the rest -inf (valid keys, not FLOOR)
+    c[2, 7:12] = 2.0
+    c[3, ::13] = float("nan")  # NaN, +-inf, -0 / +0, denormals mixed in
+    c[3, 5::101] = float("inf")
+    c[3, 6::103] = float("-inf")
+    c[3, 9::7] = -0.0
+    c[3, 10::11] = 0.0
+    c[3, 11::17] = 1e-40
+    c[4, 5000:5300] = 8 + torch.randn(300, device=dev, generator=g) * 1e-2  # dense top (10 buckets)
+    c[5, :] = 1.0  # all equal: the order is the column order
+    c[6, :] = float("nan")  # 3 non-NaN only
+    c[6, [3, 40000, V - 1]] = torch.tensor([1.0, -5.0, 2.0], device=dev)
+    c[7, 33] = 40.0
+    return c.to(torch.bfloat16).T.contiguous()
+
+
+def fold_selftest(dev, rows_list=(4,), ranks=(0, 1), modes=("onehot", "randn"), seed=7, weight=None, reps=1):
+    """TSEL2 A1 exactness on one GPU: the fold lm_head (both die-local halves) against the stock WSK halves +
+    tail1_top20(push): logits bitwise, and every peer's pushed words (keys bitwise, tags: stock epoch vs the fold tag).
+    The 4 peers are local buffers. Returns (cases, bad, details)."""
+    from types import SimpleNamespace
+
+    from sglang.srt.layers import q38_lmhead_wsk as WSK
+
+    V, KD, NR, N0 = 62080, 2560, 4, 30976
+    words = 2 * KP * triton.next_power_of_2(MAX_ROWS)
+    g = torch.Generator(device=dev).manual_seed(seed)
+    w = weight if weight is not None else (torch.randn(V, KD, device=dev, generator=g) * 0.02).to(torch.bfloat16)
+    w = w.clone()
+    w[:, :8] = _fold_special(V, dev, g)
+    st = new_state(dev, MAX_ROWS)
+    fb = {"bk": torch.full((8 * 2048,), FLOOR, dtype=torch.int64, device=dev),
+          "cnt": torch.zeros(1, dtype=torch.int64, device=dev), "tag": torch.zeros(1, dtype=torch.int32, device=dev)}
+    lo = 0xFFFFFFFF
+    cases = bad = 0
+    det = []
+    for rep in range(reps):
+        for rank in ranks:
+            for rows in rows_list:
+                for mode in modes:
+                    if mode == "onehot":
+                        x = torch.zeros(rows, KD, device=dev, dtype=torch.bfloat16)
+                        x[torch.arange(rows), (torch.arange(rows) + rep) % 8] = 1.0
+                    else:
+                        x = (torch.randn(rows, KD, device=dev, generator=g) * 3).to(torch.bfloat16)
+                    state = torch.full((1,), 1 + rep + 2 * rank, dtype=torch.int32, device=dev)
+                    rb = [torch.zeros(2 * NR * words, dtype=torch.int64, device=dev) for _ in range(NR)]
+                    fbufs = [torch.zeros_like(b) for b in rb]
+                    out_s = torch.empty(rows, V, dtype=torch.bfloat16, device=dev)
+                    WSK._run(x, w[:N0], out_s[:, :N0])
+                    WSK._run(x, w[N0:], out_s[:, N0:])
+                    pk = SimpleNamespace(peers=torch.tensor([b.data_ptr() for b in rb], dtype=torch.int64, device=dev),
+                                         state=state, rank=rank, nranks=NR, words=words)
+                    tail1_top20(out_s, rank * V, st, push=pk)
+                    args = dict(bk=fb["bk"].data_ptr(), cnt=fb["cnt"].data_ptr(), tag=fb["tag"].data_ptr(),
+                                state=state.data_ptr(), peers=tuple(b.data_ptr() for b in fbufs), rank=rank,
+                                words=words, start=rank * V, valid=V)
+                    out_f = torch.empty(rows, V, dtype=torch.bfloat16, device=dev)
+                    WSK._run(x, w[:N0], out_f[:, :N0], WSK._spec(args, rows, V, 0))
+                    WSK._run(x, w[N0:], out_f[:, N0:], WSK._spec(args, rows, V, N0))
+                    torch.cuda.synchronize(dev)
+                    tag = int(fb["tag"].item())
+                    gen = int(fb["cnt"].item()) // ((V + 31) // 32) - 1
+                    ok_l = torch.equal(out_s.view(torch.int16), out_f.view(torch.int16))
+                    a = (int(state.item()) & 1) * NR * words + rank * words
+                    ok_w = ok_t = True
+                    for p in range(NR):
+                        r_ = rb[p][a: a + 2 * rows * KP]
+                        f_ = fbufs[p][a: a + 2 * rows * KP]
+                        ok_w &= torch.equal(r_ & lo, f_ & lo)
+                        ok_t &= bool(((r_ >> 32) == int(state.item())).all()) and bool(((f_ >> 32) == tag).all())
+                        ok_w &= int(fbufs[p].count_nonzero()) == 2 * rows * KP
+                    ok_t &= tag == -(2**31) + (gen & 0x7FFFFFFF)
+                    cases += 1
+                    if not (ok_l and ok_w and ok_t):
+                        bad += 1
+                        if len(det) < 8:
+                            det.append(dict(rep=rep, rank=rank, rows=rows, mode=mode, logits=ok_l, words=ok_w,
+                                            tags=ok_t, tag=tag, gen=gen))
+    return cases, bad, det
+
+
 def q38_preflight():
     """ovlpre compile hook (TAIL1): tail1_top20 compiles and equals shard_top20 bit for bit at the served shape."""
     dev = torch.device("cuda", torch.cuda.current_device())
@@ -1011,3 +1185,8 @@ def q38_preflight():
         a, b = shard_top20(x, 124160, st), tail1_top20(x, 124160, st)
         assert b is not None and torch.equal(a, b), ("TAIL1 top20 differs from shard_top20", rows, S, dt)
     torch.cuda.synchronize(dev)
+    if fold_on():
+        # TSEL2 A1: the fold compiles and matches the stock lm_head + tail1 push bit for bit (rows 4 / 1 / 8)
+        cases, bad, det = fold_selftest(dev, rows_list=(4, 1, 8))
+        assert bad == 0, ("TSEL2_FOLD selftest", cases, bad, det)
+        print(f"TSEL2_FOLD preflight cases={cases} bad=0", flush=True)

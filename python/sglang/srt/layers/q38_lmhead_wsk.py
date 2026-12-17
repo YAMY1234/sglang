@@ -27,6 +27,8 @@ MAX_ROWS = int(os.environ.get("SGLANG_Q38_LMHEAD_WSK_MAX_ROWS", "8"))
 _TACTIC = tuple(int(v) for v in os.environ.get("SGLANG_Q38_LMHEAD_WSK_TACTIC", "32,8,128,4,2").split(","))
 _PDL = os.environ.get("SGLANG_Q38_LMHEAD_WSK_PDL", "1") == "1"
 _split: dict[int, int] = {}  # data_ptr of a placed weight -> N0
+_fold_args: Optional[dict] = None  # TSEL2 A1: the FoldSpec fields armed for the next matmul (fold_arm)
+_fold_done = False
 _keep: list = []
 _logged: set = set()
 
@@ -83,17 +85,70 @@ def _compiled(device_index: int, m: int, n: int, ldc: int, k: int, pdl: bool):
         return cute_ext.compile(W.CpAsyncWarpSplitKKernel(tactic, pdl, False), *args, stream)
 
 
-def _run(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> None:
+@functools.cache
+def _compiled_fold(device_index: int, m: int, n: int, ldc: int, k: int, pdl: bool, spec):
+    """_compiled with the TSEL2 fold epilogue (q38_lmhead_fold.WskFoldKernel) for FoldSpec spec."""
+    from cutlass.cute import experimental as cute_ext
+
+    from sglang.kernels.ops.gemm import dense_bf16_gemm_warp_splitk as W
+    from sglang.kernels.ops.gemm import q38_lmhead_fold as F
+
+    tactic = W.WarpSplitKTactic(*_TACTIC)
+    W.validate_tactic(tactic, m, n, k)
+    device = torch.device("cuda", device_index)
+    with torch.cuda.device(device):
+        out = torch.empty((m, ldc), device=device, dtype=torch.bfloat16)[:, :n]
+        args = (
+            W._from_dlpack(torch.empty((n, k), device=device, dtype=torch.bfloat16)),
+            W._from_dlpack(torch.empty((m, k), device=device, dtype=torch.bfloat16)),
+            W._from_dlpack(torch.empty((n,), device=device, dtype=torch.bfloat16)),
+            W._from_dlpack(out),
+        )
+        import cuda.bindings.driver as _cuda
+
+        stream = _cuda.CUstream(torch.cuda.current_stream(device).cuda_stream)
+        return cute_ext.compile(F.WskFoldKernel(tactic, pdl, spec), *args, stream)
+
+
+def fold_arm(args: dict) -> None:
+    """TSEL2 A1: the next matmul folds the top-20 select + push into its epilogue (FoldSpec fields but col_base,
+    total, rows, ld)."""
+    global _fold_args, _fold_done
+    _fold_args, _fold_done = args, False
+
+
+def fold_disarm() -> bool:
+    """clears the armed fold; True when a matmul took it"""
+    global _fold_args
+    _fold_args = None
+    return _fold_done
+
+
+def fold_ok(m: int) -> bool:
+    return ENABLED and 0 < m <= min(MAX_ROWS, _TACTIC[1]) and _TACTIC[0] == 32
+
+
+def _spec(fold: dict, m: int, v: int, col_base: int):
+    from sglang.kernels.ops.gemm import q38_lmhead_fold as F
+
+    return F.FoldSpec(col_base=col_base, total=(v + 31) // 32, rows=m, ld=v, **fold)
+
+
+def _run(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor, spec=None) -> None:
     import cuda.bindings.driver as _cuda
 
     from sglang.kernels.ops.gemm import dense_bf16_gemm_warp_splitk as W
 
-    c = _compiled(x.device.index, x.shape[0], w.shape[0], out.stride(0), x.shape[1], _PDL)
+    if spec is None:
+        c = _compiled(x.device.index, x.shape[0], w.shape[0], out.stride(0), x.shape[1], _PDL)
+    else:
+        c = _compiled_fold(x.device.index, x.shape[0], w.shape[0], out.stride(0), x.shape[1], _PDL, spec)
     c(W._from_dlpack(w), W._from_dlpack(x), W._from_dlpack(out[0]), W._from_dlpack(out),
       _cuda.CUstream(torch.cuda.current_stream().cuda_stream))
 
 
 def matmul(hidden_states: torch.Tensor, weight: torch.Tensor) -> Optional[torch.Tensor]:
+    global _fold_done
     m = hidden_states.shape[0]
     n0 = _split.get(weight.data_ptr())
     if hidden_states.dim() != 2 or m == 0 or weight.dtype != torch.bfloat16 or not weight.is_contiguous():
@@ -104,13 +159,16 @@ def matmul(hidden_states: torch.Tensor, weight: torch.Tensor) -> Optional[torch.
     x = hidden_states.to(weight.dtype).contiguous()
     v = weight.shape[0]
     out = torch.empty(m, v, dtype=weight.dtype, device=weight.device)
+    fold = _fold_args if small and m <= 8 else None
+    if fold is not None:
+        _fold_done = True
     key = (m, n0 is not None)
     if key not in _logged and not torch.cuda.is_current_stream_capturing():
         _logged.add(key)
         logger.info("Q38_LMHEAD_WSK_ENGAGED rows=%d vocab=%d die_local=%s kernel=%s tactic=%s pdl=%s", m, v,
                     n0 is not None, "wsk" if small else "torch.mm", _TACTIC, _PDL)
     if n0 is None:
-        _run(x, weight, out)
+        _run(x, weight, out, None if fold is None else _spec(fold, m, v, 0))
         return out
     from sglang.srt.layers.moe.moe_runner import k39_die_local as K
 
@@ -120,12 +178,12 @@ def matmul(hidden_states: torch.Tensor, weight: torch.Tensor) -> Optional[torch.
     s1.wait_stream(cur)
     with torch.cuda.stream(s0):
         if small:
-            _run(x, weight[:n0], out[:, :n0])
+            _run(x, weight[:n0], out[:, :n0], None if fold is None else _spec(fold, m, v, 0))
         else:
             torch.mm(x, weight[:n0].T, out=out[:, :n0])
     with torch.cuda.stream(s1):
         if small:
-            _run(x, weight[n0:], out[:, n0:])
+            _run(x, weight[n0:], out[:, n0:], None if fold is None else _spec(fold, m, v, n0))
         else:
             torch.mm(x, weight[n0:].T, out=out[:, n0:])
     cur.wait_stream(s0)

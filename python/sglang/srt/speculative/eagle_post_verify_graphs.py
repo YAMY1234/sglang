@@ -42,6 +42,7 @@ _STAGED_SEQ_LENS = envs.SGLANG_PERFLL_STEP5A_SEQ_LENS.get()
 # TOPX1 hang hunt (k3 real-verify warmup hang): log each new post-verify key state and each capture per rank
 _PV_DEBUG = os.environ.get("SGLANG_Q38_PV_DEBUG", "0") == "1"
 _S1_CHECK = os.environ.get("SGLANG_SAMP1_CHECK", "0") == "1"
+_FOLD_CHECK = os.environ.get("SGLANG_TSEL2_FOLD_CHECK", "0") == "1"
 
 
 def simulated_acc_len_generator(seed: int) -> torch.Generator:
@@ -245,6 +246,7 @@ class EaglePostVerifyGraphs:
             # GLUE5: "0" = this arm's graphs leave the draft extend inputs to its runner (stock)
             os.environ.get("SGLANG_GLUE5_RSD1", "1"),
             os.environ.get("SGLANG_SAMP1_FUSE", "0"),
+            os.environ.get("SGLANG_TSEL2_FOLD", "0"),  # TSEL2 A1: K1 FOLD polls the lm_head fold's tag
         )
 
     def _make_slot(
@@ -655,7 +657,7 @@ class _PostVerifyGraphs:
             composed.launch()
         if host_trace.ENABLED:
             host_trace.gpu_mark(host_trace.PE)
-        if _S1_CHECK:
+        if _S1_CHECK or _FOLD_CHECK:
             self._s1_n = getattr(self, "_s1_n", 0) + 1
             if self._s1_n % 256 == 1:
                 from sglang.srt.speculative.sharded_topk_race import s1_check
