@@ -28,6 +28,8 @@ Knobs (read once at import):
 - ``SGLANG_PREFILL_FMK_EXP_F16X2`` (default 1): softmax exponent as ex2.approx.f16x2 (lossy-small;
   precedent TRT-LLM 74957 ``MUSESPARK_OPEN_FMK_EXP_F16X2=1``).
 - ``SGLANG_PREFILL_FMK_DYNAMIC`` (default 0): dynamic unit fetch (see above).
+- ``SGLANG_PREFILL_FMK_SELF_ISSUE`` (default 0): each softmax warpgroup issues its own P.V and next
+  QK instead of the one MMA warp (bitwise = off; needs EARLY_QK off).
 Defaults reproduce the 74957 prefill config.
 """
 
@@ -60,6 +62,7 @@ ENABLED = _env_bool("SGLANG_PREFILL_FMK", False)
 EARLY_QK = _env_bool("SGLANG_PREFILL_FMK_EARLY_QK", True)
 EXP_F16X2 = _env_bool("SGLANG_PREFILL_FMK_EXP_F16X2", True)
 DYNAMIC = _env_bool("SGLANG_PREFILL_FMK_DYNAMIC", False)
+SELF_ISSUE = _env_bool("SGLANG_PREFILL_FMK_SELF_ISSUE", False)
 
 
 def fmk_prefill_enabled() -> bool:
@@ -127,7 +130,8 @@ class FmkPrefill:
     per forward on the backend's forward metadata."""
 
     def __init__(
-        self, device, page_size: int, early_qk: bool = EARLY_QK, exp_f16x2: bool = EXP_F16X2, dynamic: bool = DYNAMIC
+        self, device, page_size: int, early_qk: bool = EARLY_QK, exp_f16x2: bool = EXP_F16X2, dynamic: bool = DYNAMIC,
+        self_issue: bool = SELF_ISSUE,
     ):
         from sglang.srt.layers.attention import fmk_context_fmha as F
         from sglang.srt.layers.attention import fmk_context_fmha_kernel as fk
@@ -141,6 +145,7 @@ class FmkPrefill:
         self.early_qk = bool(early_qk)
         self.exp_f16x2 = bool(exp_f16x2)
         self.dynamic = bool(dynamic)
+        self.self_issue = bool(self_issue) and not self.early_qk
         # w12: SGLANG_PREFILL_FMK_SM_RESERVE=N plans the persistent stream-K grid over (SMs - N) CTAs, leaving N SMs
         # free for concurrent PP NCCL SendRecv kernels (grid 1-16). With every SM holding one FMK CTA, a concurrent
         # NCCL kernel pushes FMK CTAs into a second wave (measured 1.8-1.9x per call, EA 8928). Default 0 = unchanged.
@@ -183,11 +188,12 @@ class FmkPrefill:
             install_bf16_moe_tile_pin()
         logger.info(
             "SGLANG_PREFILL_FMK on: FMK context FMHA for full-attention FP8 prefill "
-            "(%s, early QK %s, fp16 exponent %s, dynamic fetch %s, %d CTAs)",
+            "(%s, early QK %s, fp16 exponent %s, dynamic fetch %s, self issue %s, %d CTAs)",
             fk.PagedContextFmhaFmk.arch_str,
             "on" if self.early_qk else "off",
             "on" if self.exp_f16x2 else "off",
             "on" if self.dynamic else "off",
+            "on" if self.self_issue else "off",
             self.num_ctas,
         )
 
@@ -385,6 +391,7 @@ class FmkPrefill:
                 workspace=self.workspace,
                 p_smem=self.early_qk,
                 exp_f16x2=self.exp_f16x2,
+                self_issue=self.self_issue,
                 nhd_pool=True,
                 num_kv_heads=kv_heads,
                 num_blocks=nblk,

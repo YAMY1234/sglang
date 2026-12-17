@@ -92,6 +92,10 @@ EARLY_QK = os.environ.get(EARLY_QK_ENV, "").strip() == "1"
 EXP_F16X2_ENV = "MUSESPARK_OPEN_FMK_EXP_F16X2"
 #: Whether calls run the ``exp_f16x2`` build unless a call says otherwise.
 EXP_F16X2 = os.environ.get(EXP_F16X2_ENV, "").strip() == "1"
+#: The environment variable that selects the kernel's ``self_issue`` build (each softmax
+#: warpgroup issues its own P.V and next QK) for every call it applies to.
+SELF_ISSUE_ENV = "MUSESPARK_OPEN_FMK_SELF_ISSUE"
+SELF_ISSUE = os.environ.get(SELF_ISSUE_ENV, "").strip() == "1"
 
 
 def build_note() -> str:
@@ -424,6 +428,7 @@ def _compiled_kernel(
     exp_f16x2: bool = False,
     nhd_pool: bool = False,
     dynamic: bool = False,
+    self_issue: bool = False,
 ):
     """The compiled kernel of one build on one device (every size is a runtime argument)."""
     import cuda.bindings.driver as cuda
@@ -447,6 +452,7 @@ def _compiled_kernel(
         exp_f16x2=exp_f16x2,
         nhd_pool=nhd_pool,
         dynamic=dynamic,
+        self_issue=self_issue,
     )
     gmem = cute.AddressSpace.gmem
     ptrs = [
@@ -609,6 +615,7 @@ def paged_context_fmha_fmk(
     nhd_pool: bool = False,
     num_kv_heads: Optional[int] = None,
     num_blocks: Optional[int] = None,
+    self_issue: Optional[bool] = None,
 ) -> torch.Tensor:
     """Causal (bottom-right) attention of the packed new rows ``q`` over their paged contexts.
 
@@ -622,7 +629,9 @@ def paged_context_fmha_fmk(
     TRACE_FIELDS + TRACE_STEP_WORDS`` words (``context_fmha_fmk_kernel``) selects the trace build.
     ``s_stages`` 2 (with ``plan.tile_n`` 32) double-buffers S per instance. ``p_smem`` selects the
     kernel's build with P in shared memory (``EARLY_QK`` when None; one S stage only), ``exp_f16x2``
-    the build with the fp16 exponent (``EXP_F16X2`` when None; not with ``ablate_mufu``). No host
+    the build with the fp16 exponent (``EXP_F16X2`` when None; not with ``ablate_mufu``),
+    ``self_issue`` the build whose softmax warpgroups issue their own MMAs (``SELF_ISSUE`` when
+    None; one S stage, P in TMEM; output bitwise equal to the MMA-warp build). No host
     synchronisation: every input is read on the device, in stream order.
     ``nhd_pool`` (SGLang port): ``kv_pool`` is any tensor at the pool base of a token-major buffer
     of rows ``num_kv_heads x 64`` E4M3; ``num_blocks`` 32-token blocks are addressable from it and
@@ -639,6 +648,8 @@ def paged_context_fmha_fmk(
         p_smem = EARLY_QK and int(s_stages) == 1
     if exp_f16x2 is None:
         exp_f16x2 = EXP_F16X2 and not ablate_mufu
+    if self_issue is None:
+        self_issue = SELF_ISSUE and not p_smem and int(s_stages) == 1
     if plan.dynamic and plan.num_units == 0:
         return out
     compiled = _compiled_kernel(
@@ -656,6 +667,7 @@ def paged_context_fmha_fmk(
         bool(exp_f16x2),
         bool(nhd_pool),
         bool(plan.dynamic),
+        bool(self_issue),
     )
     ws = workspace if workspace is not None else _WORKSPACE
     part_o, part_ml = ws.get(plan.num_slots, plan.num_inst, dev)
