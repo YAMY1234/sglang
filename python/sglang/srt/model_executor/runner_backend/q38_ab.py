@@ -254,6 +254,8 @@ KEYS = {
     # HCX4 DLY probe: spin N SM clocks before the fold down owner's t stores / the up gate stores (read per call)
     "SGLANG_HCX4_DLY_D": [],
     "SGLANG_HCX4_DLY_U": [],
+    # HCX4 HDLY probe: tick() busy-waits this many us on the host before the target-verify replay (host slack test)
+    "SGLANG_HCX4_HDLY_US": [],
     # QSA12 QKF: the MTP draft-decode split-K folds the q/k norm-rope + new-K/V store (qwen4_exp reads it per call)
     "SGLANG_QSA12_QKF": [],
     # DRAFTS1: the MTP layer's HC fold (B+C), its first read (A), the target's terminal-mix fold (read per call)
@@ -465,6 +467,11 @@ def tick(bs: int) -> None:
     if want != _cur:
         apply(want)
         _switch_round = _round
+    hd = os.environ.get("SGLANG_HCX4_HDLY_US")
+    if hd:  # HCX4 HDLY probe: host busy-wait before this round's replay
+        t_end = time.perf_counter() + float(hd) * 1e-6
+        while time.perf_counter() < t_end:
+            pass
     if _blk is None:
         _blk = [_cur, bs, _round // BLOCK, 0, t, t, 0, _round]
         return
