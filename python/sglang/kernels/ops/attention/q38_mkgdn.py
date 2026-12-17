@@ -234,6 +234,7 @@ def core(qkv, a, b, A_log, dt_bias, checkpoint, ring_d, ring_k, ring_g,
 def max_active_clusters(device, hk, hv, fo_g):
     """Clusters of the FUSE_OUT build that fit at once on an idle GPU (cuOccupancyMaxActiveClusters)."""
     from cuda.bindings import driver as cu
+    torch.zeros(1, device=f"cuda:{device}")  # the primary context, current (preflight hooks run before any CUDA use)
     _, fn = _kernel(device, hk, hv, True, True, False, 128, 0, 1, 0, fo_g, 0, 0)
     cfg = cu.CUlaunchConfig()
     cfg.gridDimX, cfg.gridDimY, cfg.gridDimZ = hv * fo_g, 1, 1
