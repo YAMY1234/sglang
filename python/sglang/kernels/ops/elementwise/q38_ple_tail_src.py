@@ -28,12 +28,12 @@ namespace sglang {
  *   hidden = residual + out                                      (torch BF16 add)
  *   normed = grouped_gemma_rmsnorm(hidden, hc_norm_w)            (the next read's hc_norm)
  *
- * One 160-thread CTA per (request, branch, verify row); the 4 rows of a (request, branch) form a
- * cluster. Thread t owns columns [16 t, 16 t + 16) of its branch, as grouped_gemma_rmsnorm does.
- * The gate dot is reduced in the Triton kernel's order: threads 0..127 take its layout (8 columns at
- * 1024 rep + 8 t, reps 0..3), sum their 16 (lo, hi) pairs as the same f32x2 tree, then lanes 16..1,
- * then warps (0 + 2) + (1 + 3). Conv taps from earlier rows (dilation 3 < 4 rows) are read from the
- * row CTA's shared memory over DSMEM; each row CTA writes its own intermediate window.
+ * One 640-thread CTA per (request, branch, verify row); the 4 rows of a (request, branch) form a
+ * cluster. Thread t owns columns [4 t, 4 t + 4) of its branch. Every reduction keeps the stock
+ * kernel's order: the gate dot as the Triton kernel's f32x2 tree, lanes 16..1 and warps (0 + 2) + (1 + 3);
+ * both grouped norms as grouped_gemma_rmsnorm's 160 threads of 16 columns (gathered per 4 threads).
+ * Conv taps from earlier rows (dilation 3 < 4 rows) are read from the row CTA's shared memory over
+ * DSMEM; each row CTA writes its own intermediate window.
  */
 struct Q38PleTailParams {
   const bf16_t* key;          // [T, 4 * 2560]
@@ -67,14 +67,14 @@ constexpr uint32_t kWidth = 4;
 constexpr uint32_t kKsize = 4;
 constexpr uint32_t kDil = 3;
 constexpr uint32_t kState = (kKsize - 1) * kDil;
-constexpr uint32_t kThreads = 160;
-constexpr uint32_t kNumWarps = kThreads / 32;
+constexpr uint32_t kThreads = 640;  // 4 columns per thread
+constexpr uint32_t kVThreads = 160;  // grouped_gemma_rmsnorm's threads (16 columns each)
+constexpr uint32_t kVWarps = kVThreads / 32;
 constexpr uint32_t kGateThreads = 128;
-static_assert(kThreads * 16 == kGroupSize, "one 32-byte vector per thread covers a branch");
-static_assert(kState * 16 % 8 == 0, "a thread's [16, 9] state / window span is whole 16-byte vectors");
+static_assert(kThreads * 4 == kGroupSize, "4 columns per thread cover a branch");
+static_assert(kVThreads * 16 == kGroupSize, "the stock norm's 16 columns per thread");
 
 using Float2 = packed_t<bf16_t>;
-using Storage = device::AlignedVector<Float2, 8>;  // 16 BF16, 32 bytes
 
 // sglang.kernels.numerics.round_bf16_to_fp32 (the Triton kernels' explicit BF16 roundings).
 SGL_DEVICE float rne(float x) {
@@ -109,58 +109,6 @@ SGL_DEVICE float triton_sigmoid(float x) {
 
 SGL_DEVICE float bf(bf16_t x) { return __bfloat162float(x); }
 
-SGL_DEVICE Storage load32(const bf16_t* p) {
-  Storage v;
-  v.load(p);
-  return v;
-}
-
-SGL_DEVICE uint4 ld_dsmem_v4(const void* local, uint32_t rank) {
-  uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(local));
-  uint32_t remote;
-  asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(remote) : "r"(addr), "r"(rank));
-  uint4 v;
-  asm volatile("ld.shared::cluster.v4.u32 {%0, %1, %2, %3}, [%4];"
-               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-               : "r"(remote)
-               : "memory");
-  return v;
-}
-
-// grouped_gemma_rmsnorm_kernel<2560, true, bf16> for this thread's 16 values (Blackwell: one
-// 32-byte vector per thread); the arithmetic below is that kernel's source, so nvcc lowers it the same.
-SGL_DEVICE Storage gemma_group_norm(const Storage& input_vec, const Storage& weight_vec, float eps, float* smem) {
-  using namespace device;
-  float sum_of_squares = 0.0f;
-#pragma unroll
-  for (uint32_t i = 0; i < 8; ++i) {
-    const auto [x, y] = cast<fp32x2_t>(input_vec[i]);
-    sum_of_squares += x * x + y * y;
-  }
-  sum_of_squares = warp::reduce_sum(sum_of_squares);
-  float norm_factor;
-  const auto warp_id = threadIdx.x / kWarpThreads;
-  smem[warp_id] = sum_of_squares;
-  __syncthreads();
-  if (warp_id == 0) {
-    const auto tx = threadIdx.x;
-    const auto local_sum = tx < kNumWarps ? smem[tx] : 0.0f;
-    sum_of_squares = warp::reduce_sum(local_sum);
-    smem[tx] = math::rsqrt(sum_of_squares / kGroupSize + eps);
-  }
-  __syncthreads();
-  norm_factor = smem[warp_id];
-  Storage output_vec;
-#pragma unroll
-  for (uint32_t i = 0; i < 8; ++i) {
-    const auto [ix, iy] = cast<fp32x2_t>(input_vec[i]);
-    const auto [wx, wy] = cast<fp32x2_t>(weight_vec[i]);
-    output_vec[i] = cast<Float2>(fp32x2_t{ix * norm_factor * (1.0f + wx), iy * norm_factor * (1.0f + wy)});
-  }
-  return output_vec;
-}
-
-// Element e of a packed BF16 pair array.
 SGL_DEVICE bf16_t at(const uint32_t* w, uint32_t e) {
   return __ushort_as_bfloat16(static_cast<unsigned short>(w[e >> 1] >> ((e & 1) * 16)));
 }
@@ -169,9 +117,72 @@ SGL_DEVICE uint32_t pack(bf16_t lo, bf16_t hi) {
   return static_cast<uint32_t>(__bfloat16_as_ushort(lo)) | (static_cast<uint32_t>(__bfloat16_as_ushort(hi)) << 16);
 }
 
-SGL_DEVICE void unpack(const Storage& v, uint32_t (&w)[8]) {
+SGL_DEVICE uint32_t word(Float2 v) { return pack(v.x, v.y); }
+
+SGL_DEVICE Float2 pair(uint32_t w) { return Float2{at(&w, 0), at(&w, 1)}; }
+
+SGL_DEVICE void load4(const bf16_t* p, Float2 (&v)[2]) {
+  const uint2 w = *reinterpret_cast<const uint2*>(p);
+  v[0] = pair(w.x);
+  v[1] = pair(w.y);
+}
+
+SGL_DEVICE void store4(bf16_t* p, const Float2 (&v)[2]) {
+  *reinterpret_cast<uint2*>(p) = make_uint2(word(v[0]), word(v[1]));
+}
+
+SGL_DEVICE uint2 ld_dsmem_v2(const void* local, uint32_t rank) {
+  uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(local));
+  uint32_t remote;
+  asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(remote) : "r"(addr), "r"(rank));
+  uint2 v;
+  asm volatile("ld.shared::cluster.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "r"(remote) : "memory");
+  return v;
+}
+
+// grouped_gemma_rmsnorm_kernel<2560, true, bf16>'s norm factor. Its thread v (16 columns) is this CTA's threads
+// 4v..4v+3: their columns go to lane 4v % 32, which sums them in that kernel's source order; the stock warp and
+// cross-warp reductions then run on threads 0..159 exactly as there (same source, same nvcc lowering).
+SGL_DEVICE float gemma_norm_factor(const Float2 (&own)[2], float eps, float* vsum, float* wsum) {
+  using namespace device;
+  const uint32_t tid = threadIdx.x;
+  const int base = static_cast<int>(tid & 28u);
+  Float2 input_vec[8];
 #pragma unroll
-  for (uint32_t i = 0; i < 8; ++i) w[i] = pack(v[i].x, v[i].y);
+  for (int s = 0; s < 4; ++s) {
+    input_vec[2 * s] = __shfl_sync(0xffffffffu, own[0], base + s);
+    input_vec[2 * s + 1] = __shfl_sync(0xffffffffu, own[1], base + s);
+  }
+  float sum_of_squares = 0.0f;
+#pragma unroll
+  for (uint32_t i = 0; i < 8; ++i) {
+    const auto [x, y] = cast<fp32x2_t>(input_vec[i]);
+    sum_of_squares += x * x + y * y;
+  }
+  if ((tid & 3u) == 0) vsum[tid >> 2] = sum_of_squares;
+  __syncthreads();
+  if (tid < kVThreads) {
+    const float s = warp::reduce_sum(vsum[tid]);
+    if ((tid & 31u) == 0) wsum[tid / kWarpThreads] = s;
+  }
+  __syncthreads();
+  if (tid < kWarpThreads) {
+    const float local_sum = tid < kVWarps ? wsum[tid] : 0.0f;
+    const float total = warp::reduce_sum(local_sum);
+    if (tid == 0) wsum[kWarpThreads] = math::rsqrt(total / kGroupSize + eps);
+  }
+  __syncthreads();
+  return wsum[kWarpThreads];
+}
+
+SGL_DEVICE void gemma_apply(const Float2 (&in)[2], const Float2 (&w)[2], float norm_factor, Float2 (&out)[2]) {
+  using namespace device;
+#pragma unroll
+  for (uint32_t i = 0; i < 2; ++i) {
+    const auto [ix, iy] = cast<fp32x2_t>(in[i]);
+    const auto [wx, wy] = cast<fp32x2_t>(w[i]);
+    out[i] = cast<Float2>(fp32x2_t{ix * norm_factor * (1.0f + wx), iy * norm_factor * (1.0f + wy)});
+  }
 }
 
 // One verify row's conv, residual add, next norm and window. kR (the row = cluster rank) is static
@@ -179,35 +190,36 @@ SGL_DEVICE void unpack(const Storage& v, uint32_t (&w)[8]) {
 template <uint32_t kR>
 SGL_DEVICE void row_tail(
     const Q38PleTailParams& params,
-    const Storage& gated,
-    const Storage& x_own,
+    const Float2 (&gated)[2],
+    const Float2 (&x_own)[2],
     const bf16_t* x_smem,
-    const Storage& residual_vec,
-    const Storage& hc_w,
-    const uint32_t (&conv_w)[32],
-    const uint32_t (&st)[8 * kState],
+    const Float2 (&residual)[2],
+    const Float2 (&hc_w)[2],
+    const uint32_t (&conv_w)[8],
+    const uint32_t (&st)[2 * kState],
     bool valid,
     int64_t req,
     int64_t token,
     int64_t column0,
-    float* smem) {
+    float* vsum,
+    float* wsum) {
   using namespace device;
   // x of rows 0..kR (row kR is this CTA's own; earlier rows over DSMEM).
-  uint32_t xr[kR + 1][8];
-  unpack(x_own, xr[kR]);
+  uint32_t xr[kR + 1][2];
+  xr[kR][0] = word(x_own[0]);
+  xr[kR][1] = word(x_own[1]);
 #pragma unroll
   for (uint32_t r = 0; r < kR; ++r) {
-    const uint4 a = ld_dsmem_v4(x_smem + threadIdx.x * 16, r);
-    const uint4 b = ld_dsmem_v4(x_smem + threadIdx.x * 16 + 8, r);
-    xr[r][0] = a.x; xr[r][1] = a.y; xr[r][2] = a.z; xr[r][3] = a.w;
-    xr[r][4] = b.x; xr[r][5] = b.y; xr[r][6] = b.z; xr[r][7] = b.w;
+    const uint2 a = ld_dsmem_v2(x_smem + threadIdx.x * 4, r);
+    xr[r][0] = a.x;
+    xr[r][1] = a.y;
   }
   // Remote reads are done: release this CTA's slot in the closing cluster barrier.
   asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
 
-  Storage hidden;
+  Float2 hidden[2];
 #pragma unroll
-  for (uint32_t h = 0; h < 8; ++h) {
+  for (uint32_t h = 0; h < 2; ++h) {
     float outs[2];
 #pragma unroll
     for (uint32_t e = 0; e < 2; ++e) {
@@ -225,20 +237,21 @@ SGL_DEVICE void row_tail(
       const float res = bf(e ? gated[h].y : gated[h].x);
       const bf16_t out = valid ? __float2bfloat16_rn(__fadd_rn(activated, res)) : __float2bfloat16_rn(0.0f);
       // torch's BF16 add (opmath FP32, one rounding).
-      outs[e] = __fadd_rn(bf(e ? residual_vec[h].y : residual_vec[h].x), bf(out));
+      outs[e] = __fadd_rn(bf(e ? residual[h].y : residual[h].x), bf(out));
     }
     hidden[h] = cast<Float2>(fp32x2_t{outs[0], outs[1]});
   }
-  const Storage normed = gemma_group_norm(hidden, hc_w, params.hc_eps, smem);
-  hidden.store(params.hidden_out + token * kRow + column0);
-  normed.store(params.normed_out + token * kRow + column0);
+  Float2 normed[2];
+  gemma_apply(hidden, hc_w, gemma_norm_factor(hidden, params.hc_eps, vsum, wsum), normed);
+  store4(params.hidden_out + token * kRow + column0, hidden);
+  store4(params.normed_out + token * kRow + column0, normed);
 
   if (params.intermediate != nullptr) {
     // Window of step kR: column kR + 1 + j of [state (9 columns), x rows 0..3], zeros for an invalid row.
-    uint32_t win[8 * kState];
+    uint32_t win[2 * kState];
     const bf16_t zero = __float2bfloat16_rn(0.0f);
 #pragma unroll
-    for (uint32_t q = 0; q < 8 * kState; ++q) {
+    for (uint32_t q = 0; q < 2 * kState; ++q) {
       bf16_t v2[2];
 #pragma unroll
       for (uint32_t e = 0; e < 2; ++e) {
@@ -249,18 +262,17 @@ SGL_DEVICE void row_tail(
       }
       win[q] = pack(v2[0], v2[1]);
     }
-    bf16_t* dst = params.intermediate + req * params.cache_stride0 + static_cast<int64_t>(kR) * params.cache_stride1 +
-                  column0 * kState;
+    uint2* dst = reinterpret_cast<uint2*>(
+        params.intermediate + req * params.cache_stride0 + static_cast<int64_t>(kR) * params.cache_stride1 +
+        column0 * kState);
 #pragma unroll
-    for (uint32_t q = 0; q < 2 * kState; ++q) {
-      reinterpret_cast<uint4*>(dst)[q] = make_uint4(win[4 * q], win[4 * q + 1], win[4 * q + 2], win[4 * q + 3]);
-    }
+    for (uint32_t q = 0; q < kState; ++q) dst[q] = make_uint2(win[2 * q], win[2 * q + 1]);
   }
 }
 
 }  // namespace q38_ple_tail_detail
 
-__global__ __launch_bounds__(q38_ple_tail_detail::kThreads) void q38_ple_tail_kernel(
+__global__ __launch_bounds__(q38_ple_tail_detail::kThreads, 1) void q38_ple_tail_kernel(
     const Q38PleTailParams __grid_constant__ params) {
   using namespace device;
   using namespace q38_ple_tail_detail;
@@ -271,18 +283,20 @@ __global__ __launch_bounds__(q38_ple_tail_detail::kThreads) void q38_ple_tail_ke
   const uint32_t branch = cluster % kHc;
   const int64_t token = req * kWidth + rank;
   const uint32_t tid = threadIdx.x;
-  const int64_t column0 = static_cast<int64_t>(branch) * kGroupSize + tid * 16;
-  const auto gmem = tile::Memory<Storage>::cta(kThreads);
+  const int64_t column0 = static_cast<int64_t>(branch) * kGroupSize + tid * 4;
+  __shared__ float gate_part[2][3][kGateThreads];
   __shared__ float gate_sums[4];
-  __shared__ float norm_smem[2][kWarpThreads];
-  __shared__ __align__(32) bf16_t x_smem[kGroupSize];
+  __shared__ float vsum[2][kVThreads];
+  __shared__ float wsum[2][kWarpThreads + 1];
+  __shared__ __align__(16) bf16_t x_smem[kGroupSize];
 
   // Constants: independent of the producer, so they load before the wait.
-  const Storage conv_norm_w = gmem.load(params.conv_norm_w + branch * kGroupSize, 0);
-  const Storage hc_w = gmem.load(params.hc_norm_w + branch * kGroupSize, 0);
-  uint32_t conv_w[32];  // 16 channels x 4 taps
+  Float2 conv_norm_w[2], hc_w[2];
+  load4(params.conv_norm_w + column0, conv_norm_w);
+  load4(params.hc_norm_w + column0, hc_w);
+  uint32_t conv_w[8];  // 4 channels x 4 taps
 #pragma unroll
-  for (uint32_t q = 0; q < 8; ++q) {
+  for (uint32_t q = 0; q < 2; ++q) {
     const uint4 v = reinterpret_cast<const uint4*>(params.conv_w + column0 * kKsize)[q];
     conv_w[4 * q] = v.x; conv_w[4 * q + 1] = v.y; conv_w[4 * q + 2] = v.z; conv_w[4 * q + 3] = v.w;
   }
@@ -295,48 +309,52 @@ __global__ __launch_bounds__(q38_ple_tail_detail::kThreads) void q38_ple_tail_ke
                            ? static_cast<const int64_t*>(params.state_indices)[req * params.index_stride]
                            : static_cast<const int32_t*>(params.state_indices)[req * params.index_stride];
   const bool valid = params.valid[token] != 0;
-  const Storage value = gmem.load(params.value + token * kGroupSize, 0);
-  const Storage residual_vec = gmem.load(params.residual + row_offset + branch * kGroupSize, 0);
-  uint32_t st[8 * kState];  // 16 channels x 9 state columns
+  Float2 value[2], residual[2];
+  load4(params.value + token * kGroupSize + tid * 4, value);
+  load4(params.residual + row_offset + column0, residual);
+  uint32_t st[2 * kState];  // 4 channels x 9 state columns
   {
-    const uint4* src = reinterpret_cast<const uint4*>(params.state + slot * params.state_stride0 + column0 * kState);
+    const uint2* src = reinterpret_cast<const uint2*>(params.state + slot * params.state_stride0 + column0 * kState);
 #pragma unroll
-    for (uint32_t q = 0; q < 2 * kState; ++q) {
-      const uint4 v = src[q];
-      st[4 * q] = v.x; st[4 * q + 1] = v.y; st[4 * q + 2] = v.z; st[4 * q + 3] = v.w;
+    for (uint32_t q = 0; q < kState; ++q) {
+      const uint2 v = src[q];
+      st[2 * q] = v.x; st[2 * q + 1] = v.y;
     }
   }
 
   // ---- gate: _qwen4_gate_reduce_kernel's reduction order ----
+  // Its thread g (of 128) holds 8 columns at 1024 rep + 8 g for reps 0..3 (rep 2 live for g < 64, rep 3 never);
+  // here thread 128 rep + g takes rep rep of thread g and sums its 4 (lo, hi) pairs as that kernel's first two
+  // tree levels; threads 0..127 add the rep sums in the tree's order, then lanes 16..1, then warps (0+2)+(1+3).
+  if (tid < 3 * kGateThreads) {
+    const uint32_t rep = tid / kGateThreads;
+    const uint32_t g = tid % kGateThreads;
+    uint4 kw = make_uint4(0, 0, 0, 0), qw = make_uint4(0, 0, 0, 0);
+    if (rep < 2 || g * 8 < 512) {
+      const int64_t off = row_offset + branch * kGroupSize + rep * 1024 + g * 8;
+      kw = *reinterpret_cast<const uint4*>(params.key + off);
+      qw = *reinterpret_cast<const uint4*>(params.query + off);
+    }
+    const uint32_t words_k[4] = {kw.x, kw.y, kw.z, kw.w};
+    const uint32_t words_q[4] = {qw.x, qw.y, qw.z, qw.w};
+    float lo[4], hi[4];
+#pragma unroll
+    for (uint32_t w = 0; w < 4; ++w) {
+      lo[w] = rne(__fmul_rn(bf(at(&words_k[w], 0)), bf(at(&words_q[w], 0))));
+      hi[w] = rne(__fmul_rn(bf(at(&words_k[w], 1)), bf(at(&words_q[w], 1))));
+    }
+    gate_part[0][rep][g] = __fadd_rn(__fadd_rn(lo[0], lo[1]), __fadd_rn(lo[2], lo[3]));
+    gate_part[1][rep][g] = __fadd_rn(__fadd_rn(hi[0], hi[1]), __fadd_rn(hi[2], hi[3]));
+  }
+  __syncthreads();
   if (tid < kGateThreads) {
-    const bf16_t* key = params.key + row_offset + branch * kGroupSize + tid * 8;
-    const bf16_t* query = params.query + row_offset + branch * kGroupSize + tid * 8;
-    float lo[16], hi[16];
-#pragma unroll
-    for (uint32_t rep = 0; rep < 4; ++rep) {
-      const bool live = rep < 2 || (rep == 2 && tid * 8 < 512);
-      uint4 kw = make_uint4(0, 0, 0, 0), qw = make_uint4(0, 0, 0, 0);
-      if (live) {
-        kw = *reinterpret_cast<const uint4*>(key + rep * 1024);
-        qw = *reinterpret_cast<const uint4*>(query + rep * 1024);
-      }
-      const uint32_t words_k[4] = {kw.x, kw.y, kw.z, kw.w};
-      const uint32_t words_q[4] = {qw.x, qw.y, qw.z, qw.w};
-#pragma unroll
-      for (uint32_t w = 0; w < 4; ++w) {
-        lo[rep * 4 + w] = rne(__fmul_rn(bf(at(&words_k[w], 0)), bf(at(&words_q[w], 0))));
-        hi[rep * 4 + w] = rne(__fmul_rn(bf(at(&words_k[w], 1)), bf(at(&words_q[w], 1))));
-      }
-    }
-#pragma unroll
-    for (uint32_t n = 8; n >= 1; n >>= 1) {
-#pragma unroll
-      for (uint32_t j = 0; j < n; ++j) {
-        lo[j] = __fadd_rn(lo[2 * j], lo[2 * j + 1]);
-        hi[j] = __fadd_rn(hi[2 * j], hi[2 * j + 1]);
-      }
-    }
-    float s = __fadd_rn(lo[0], hi[0]);
+    // Rep 3 is masked in the Triton kernel: products of zeros, level sums (0 + 0) + (0 + 0) = +0.
+    const float rep3 = __fadd_rn(__fadd_rn(0.0f, 0.0f), __fadd_rn(0.0f, 0.0f));
+    const float lo = __fadd_rn(__fadd_rn(gate_part[0][0][tid], gate_part[0][1][tid]),
+                               __fadd_rn(gate_part[0][2][tid], rep3));
+    const float hi = __fadd_rn(__fadd_rn(gate_part[1][0][tid], gate_part[1][1][tid]),
+                               __fadd_rn(gate_part[1][2][tid], rep3));
+    float s = __fadd_rn(lo, hi);
 #pragma unroll
     for (uint32_t m = 16; m >= 1; m >>= 1) {
       s = __fadd_rn(s, __shfl_xor_sync(0xffffffffu, s, m));
@@ -352,29 +370,30 @@ __global__ __launch_bounds__(q38_ple_tail_detail::kThreads) void q38_ple_tail_ke
   const float sign = gate > 0.0f ? 1.0f : (gate < 0.0f ? -1.0f : 0.0f);
   const float activated = rne(triton_sigmoid(rne(__fmul_rn(sign, root))));
 
-  Storage gated;
+  Float2 gated[2];
 #pragma unroll
-  for (uint32_t i = 0; i < 8; ++i) {
+  for (uint32_t i = 0; i < 2; ++i) {
     const auto [vx, vy] = cast<fp32x2_t>(value[i]);
     gated[i] = cast<Float2>(fp32x2_t{__fmul_rn(activated, vx), __fmul_rn(activated, vy)});
   }
-  const Storage x = gemma_group_norm(gated, conv_norm_w, params.conv_eps, norm_smem[0]);
-  x.store(x_smem + tid * 16);
+  Float2 x[2];
+  gemma_apply(gated, conv_norm_w, gemma_norm_factor(gated, params.conv_eps, vsum[0], wsum[0]), x);
+  store4(x_smem + tid * 4, x);
   asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
   asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
 
   switch (rank) {
     case 0:
-      row_tail<0>(params, gated, x, x_smem, residual_vec, hc_w, conv_w, st, valid, req, token, column0, norm_smem[1]);
+      row_tail<0>(params, gated, x, x_smem, residual, hc_w, conv_w, st, valid, req, token, column0, vsum[1], wsum[1]);
       break;
     case 1:
-      row_tail<1>(params, gated, x, x_smem, residual_vec, hc_w, conv_w, st, valid, req, token, column0, norm_smem[1]);
+      row_tail<1>(params, gated, x, x_smem, residual, hc_w, conv_w, st, valid, req, token, column0, vsum[1], wsum[1]);
       break;
     case 2:
-      row_tail<2>(params, gated, x, x_smem, residual_vec, hc_w, conv_w, st, valid, req, token, column0, norm_smem[1]);
+      row_tail<2>(params, gated, x, x_smem, residual, hc_w, conv_w, st, valid, req, token, column0, vsum[1], wsum[1]);
       break;
     default:
-      row_tail<3>(params, gated, x, x_smem, residual_vec, hc_w, conv_w, st, valid, req, token, column0, norm_smem[1]);
+      row_tail<3>(params, gated, x, x_smem, residual, hc_w, conv_w, st, valid, req, token, column0, vsum[1], wsum[1]);
       break;
   }
   // No CTA leaves while a later row may still read its x over DSMEM.
