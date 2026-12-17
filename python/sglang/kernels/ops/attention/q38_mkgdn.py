@@ -64,7 +64,7 @@ def _check(result, what):
     return result[1] if len(result) == 2 else result[1:]
 
 @cache
-def _kernel(device, hk, hv, dt_bf16, fused_norm, norm_f32, vrows, variant=0, early_hist=0, store_o=1, gdly=(0, 0)):
+def _kernel(device, hk, hv, dt_bf16, fused_norm, norm_f32, vrows, variant=0, early_hist=0, store_o=1, gdly=(0, 0), lmp=0):
     from cuda.bindings import driver as cu, nvrtc
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("prewarm MK_GDN before graph capture")
@@ -74,11 +74,13 @@ def _kernel(device, hk, hv, dt_bf16, fused_norm, norm_f32, vrows, variant=0, ear
     # CPATH1 probe (default off): profiler-off stamps into cpath_stamp's ring (measurement only)
     from sglang.srt.model_executor.runner_backend import cpath_stamp
     defs.update(cpath_stamp.cuda_defs("q38_mkgdn_core.cu", "hk=%d hv=%d vrows=%d fused=%d gdly=%d,%d" % (
-        hk, hv, vrows, int(fused_norm), gdly[0], gdly[1])))
+        hk, hv, vrows, int(fused_norm), gdly[0], gdly[1]) + (" lmp=%d" % lmp if lmp else "")))
     if gdly != (0, 0):
         defs["CPATH1_GDLY_PRE"], defs["CPATH1_GDLY_POST"] = gdly
         import logging
         logging.getLogger(__name__).info("SGLANG_CPATH1_GDLY ENGAGED pre=%d post=%d hk=%d hv=%d", gdly[0], gdly[1], hk, hv)
+    if lmp:
+        defs["LMP"] = 1
     if variant:
         defs["FLAT_STORES"] = 1
         import logging
@@ -106,11 +108,13 @@ def _kernel(device, hk, hv, dt_bf16, fused_norm, norm_f32, vrows, variant=0, ear
 def core(qkv, a, b, A_log, dt_bias, checkpoint, ring_d, ring_k, ring_g,
          ring_dlo, ring_klo, state_indices, replay_indices, write_pos,
          cache_base, is_flush, out, *, z=None, norm_weight=None,
-         normalized=None, eps=1e-6, vrows=128):
+         normalized=None, eps=1e-6, vrows=128, lmp=False):
     """Write raw BF16 O; optionally write BF16 RMSNorm*sigmoid(z).
 
     qkv is convolved [M,(2*HK+HV)*128], a/b are packed-row-strided.
     Cursors/checkpoint belong to completed prior steps; caller must join commit.
+    lmp (GDN5): qkv / z / a / b are the front's Lamport slots (BF16 0xFFFF = not yet written); the core polls them
+    instead of waiting on the front's grid and puts them back to 0xFFFF when it ends. Rows 4, fused norm only.
     """
     from cuda.bindings import driver as cu
     hk, hv = ring_k.shape[1], checkpoint.shape[1]
@@ -141,6 +145,8 @@ def core(qkv, a, b, A_log, dt_bias, checkpoint, ring_d, ring_k, ring_g,
         raise ValueError("fused RMS requires a full-head owner")
     if fused and (z is None or norm_weight is None):
         raise ValueError("fused norm needs z and norm_weight")
+    if lmp and (not fused or rows != 4 or vrows != 128):
+        raise ValueError("GDN5 LMP needs rows 4 and the fused norm")
     ptr = lambda t: 0 if t is None else t.data_ptr()
     stride = lambda t: 0 if t is None else t.stride(0)
     y = out if not fused else normalized
@@ -164,7 +170,8 @@ def core(qkv, a, b, A_log, dt_bias, checkpoint, ring_d, ring_k, ring_g,
     gdly = (int(os.environ.get("SGLANG_CPATH1_GDLY_PRE", "0")), int(os.environ.get("SGLANG_CPATH1_GDLY_POST", "0")))
     _, fn = _kernel(qkv.device.index, hk, hv, dt_bias.dtype==torch.bfloat16,
                     fused, norm_weight is not None and norm_weight.dtype==torch.float32, vrows,
-                    int(_BS1_VARIANT and rows == 4 and hk == 4 and hv == 12 and fused), early_hist, store_o, gdly)
+                    int(_BS1_VARIANT and rows == 4 and hk == 4 and hv == 12 and fused), early_hist, store_o, gdly,
+                    int(bool(lmp)))
     cfg = cu.CUlaunchConfig()
     cfg.gridDimX, cfg.gridDimY, cfg.gridDimZ = rows//4*hv*(128//vrows), 1, 1
     cfg.blockDimX, cfg.blockDimY, cfg.blockDimZ = 128, 1, 1
@@ -173,7 +180,13 @@ def core(qkv, a, b, A_log, dt_bias, checkpoint, ring_d, ring_k, ring_g,
     attr = cu.CUlaunchAttribute()
     attr.id = cu.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION
     attr.value.programmaticStreamSerializationAllowed = 1
-    cfg.attrs, cfg.numAttrs = [attr], 1
+    attrs = [attr]
+    if lmp:  # GDN5: one cluster per key head's value-head group (the q / k reset waits for the whole group)
+        cl = cu.CUlaunchAttribute()
+        cl.id = cu.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION
+        cl.value.clusterDim.x, cl.value.clusterDim.y, cl.value.clusterDim.z = hv // hk, 1, 1
+        attrs.append(cl)
+    cfg.attrs, cfg.numAttrs = attrs, len(attrs)
     args = (ctypes.c_void_p*1)(ctypes.addressof(p))
     _check(cu.cuLaunchKernelEx(cfg, fn, ctypes.addressof(args), 0), "launch")
     return out if not fused else normalized
