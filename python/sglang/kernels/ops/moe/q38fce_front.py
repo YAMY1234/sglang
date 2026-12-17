@@ -117,7 +117,9 @@ XOPTS = ("pl", "np", "ph", "pq", "ll", "llw", "wu",
                               # epilogue warps (a warp's dot chain is ~4x shorter; partials summed in smem);
                               # pub: MOEC8 F form (see the module docstring)
 RING_MAXR = 8                 # hcpf_finred ring: rows per source
-M12OPTS = ("pg", "sfh")       # MOEC12 rig opts handled by q38fce_tep.FceTep (pass through to it)
+M12OPTS = ("pg", "sfh", "ps",  # MOEC12 rig opts handled by q38fce_tep.FceTep (pass through to it)
+           "xsd", "xpb")      # MOEC12 timing probes (outputs not valid): xsd = no shared down at all (no S spin, act
+                              # load, dot or store); xpb = shared down computed, its stores skipped
 KQ = H * 2 // 16 // EPI_WARPS  # 16 B chunks of a pair row per warp in pq (80)
 QPL = (KQ + 31) // 32         # chunk slots per lane in pq (3)
 
@@ -139,6 +141,8 @@ class FceFront(fe.FceTep):
         self.ll = "ll" in self.opts
         self.llw = self.ll and "llw" in self.opts
         self.wu = "wu" in self.opts
+        self.xsd = "xsd" in self.opts
+        self.xpb = "xpb" in self.opts
         # LL words: the front's aux area, (maxt + 1) * TILE + 2 maxt + 2 + 64 words past p2t; its quant CTAs
         self.aux_off = ((maxt + 1) * TILE + 2 * maxt + 2 + 64) * 4
         self.nq = -(-(M * (H // 16)) // 640)
@@ -506,7 +510,8 @@ class FceFront(fe.FceTep):
                     sel = fe.sel_eq(lane, Int32(m), fe.f32_bits(self._wsum(acc[m])), sel)
                 sel = fe.as_f32(sel)
                 if lane < self.M:
-                    self._pub_sh(base, lane, hr, fe.bf16_bits_from_f32(sel), sh)
+                    if cutlass.const_expr(not self.xpb):
+                        self._pub_sh(base, lane, hr, fe.bf16_bits_from_f32(sel), sh)
         if cutlass.const_expr(self.ts):
             if tidx == 0:
                 self._tsv(tsb, TS_SLOTS + 15, fe._gtimer())
@@ -580,7 +585,7 @@ class FceFront(fe.FceTep):
             j += self.G
         if cutlass.const_expr(self.pl and not self.np):
             self._pairs_f(wv, item, base, act, ctrl, xbar, tsb)
-        if cutlass.const_expr(not self.np):
+        if cutlass.const_expr(not self.np and not self.xsd):
             self._sdown_f(dv, act, sh, ctrl, base, tag, tsb)
         i = Int32(0)
         j = self._f2(bidx)
