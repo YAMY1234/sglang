@@ -11,7 +11,8 @@ attr. `maybe_external_dp_rank_routing` is exercised as the real method, no mock.
 refresh-throttle tests inject `load_snapshot_reader` and `_last_refresh_time` on top of
 those. The abort-route test also sets `control_message_step` and builds the real
 dispatch table with `init_dispatcher`. The bind-at-landing tests also set `landing`,
-`context`, `_prefill_sockets` and `recv_from_prefill`.
+`context`, `_prefill_sockets` and `recv_from_prefill`; their count test runs
+`Scheduler.process_input_requests` on a stub scheduler with a no-op dispatcher.
 """
 
 import importlib
@@ -31,6 +32,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
 from sglang.srt.managers import io_struct
 from sglang.srt.managers.data_parallel_controller import (
     DataParallelController,
@@ -57,6 +59,7 @@ from sglang.srt.managers.io_struct import (
     msgpack_encode,
 )
 from sglang.srt.managers.load_snapshot import LoadSnapshot
+from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.request_receiver import (
     SchedulerRequestReceiver,
 )
@@ -869,7 +872,118 @@ class TestDecodeBindAtLanding(CustomTestCase):
         self.assertEqual(budget.place_at_landing([0, 1], 50), 0)
         self.assertEqual(budget.place_at_landing([0, 1], 50), 1)
         self.assertEqual((budget.reqs, budget.tokens), ([1, 1], [50, 50]))
-        self.assertEqual(list(budget.inflight[1]), [(10.0, 50)])
+        self.assertEqual(list(budget.inflight[1]), [(10.0, 50, 1)])
+
+    def test_snapshot_drops_exactly_the_ledger_entries_its_rank_counted(self):
+        budget = TestDecodeRebind._placement(2, [10.0])
+        for tokens in (10, 20, 30):
+            budget.record(0, tokens)
+
+        def snapshot(timestamp, held, counted):
+            budget.update_budget(
+                [
+                    _load(
+                        dp_rank=0,
+                        timestamp=timestamp,
+                        num_running_reqs=len(held),
+                        num_context_tokens=sum(held),
+                        num_dispatched=counted,
+                    )
+                ]
+            )
+            seqs = [seq for _, _, seq in budget.inflight[0]]
+            return seqs, budget.reqs[0], budget.tokens[0]
+
+        # 60 ms on, the rank holds the first two: counted once, not again in the ledger.
+        self.assertEqual(snapshot(10.06, [10, 20], 2), ([3], 3, 60))
+        # The count, not the clock, says what the loads hold.
+        self.assertEqual(snapshot(99.0, [10, 20], 2), ([3], 3, 60))
+        self.assertEqual(snapshot(99.5, [10, 20, 30], 3), ([], 3, 60))
+        self.assertEqual((budget.reqs[1], budget.tokens[1]), (0, 0))
+
+    def test_snapshot_without_a_count_expires_the_ledger_after_the_margin(self):
+        """A scheduler that reports no count (an older one): by time, as before."""
+        budget = TestDecodeRebind._placement(2, [10.0])
+        budget.record(0, 10)
+        held = dict(dp_rank=0, num_running_reqs=1, num_context_tokens=10)
+        budget.update_budget([_load(timestamp=10.0 + budget.margin_s - 0.01, **held)])
+        self.assertEqual((budget.reqs[0], budget.tokens[0]), (2, 20))
+        budget.update_budget([_load(timestamp=10.0 + budget.margin_s, **held)])
+        self.assertEqual((budget.reqs[0], budget.tokens[0]), (1, 10))
+        self.assertEqual(list(budget.inflight[0]), [])
+
+    @staticmethod
+    def _rank_count(received):
+        """The count a decode rank reports once its scheduler took ``received`` in."""
+        scheduler = object.__new__(Scheduler)
+        scheduler.scheduler_stage_metrics = None
+        scheduler.session_controller = SimpleNamespace(maybe_reap=MagicMock())
+        scheduler._request_dispatcher = MagicMock(return_value=None)
+        scheduler.flush_wrapper = SimpleNamespace(check_pending=MagicMock())
+        scheduler.external_corpus_manager = None
+        # Busy: it skips health checks without running them.
+        scheduler.is_fully_idle = MagicMock(return_value=False)
+        scheduler.return_health_check_ipcs = []
+        with get_context().override_server_args():
+            scheduler.process_input_requests(received)
+        return scheduler.num_dispatched_reqs
+
+    def test_ranks_count_exactly_the_requests_the_controller_numbers(self):
+        """Every path that sends a rank a request numbers it for that rank, and the
+        rank's count of what it received names the same requests: health checks,
+        relays and aborts are neither numbered nor counted."""
+        now = [100.0]
+        ctl = self._controller(now)
+        ctl.control_message_step = 1
+        ctl.init_dispatcher()
+        for room in (7, 9, 11, 13):
+            ctl.landing.hold(self._gen(room, rid=f"held-{room}"))
+        # Placed at arrival: no rank has told prefill DP rank 0's endpoints.
+        ctl.total_tokens_scheduler(self._gen(8))
+        # A held request goes to a rank ahead of its abort.
+        ctl._request_dispatcher(AbortReq(rid="held-13"))
+        now[0] = 130.0  # room 11 times out
+        ctl.recv_from_prefill.recv_multipart.side_effect = [
+            [b"7", b"2", b"0"],  # lands
+            [b"9", b"0", b"0", b"boom"],  # bootstrapped, the failure relayed behind
+            [b"7", b"4", b"0"],  # relayed to room 7's rank
+            zmq.Again(),
+        ]
+        ctl.poll_prefill_messages()
+        # Without the binder: the frontend's pin, a placement and a re-bind.
+        ctl.landing = None
+        ctl.total_tokens_scheduler(self._gen(20, routed_dp_rank=1))
+        ctl.total_tokens_scheduler(self._gen(21))
+        rebound = self._gen(22, disagg_rebound_from=0, disagg_rebound_loads=[900, 100])
+        ctl.dispatch_rebound(rebound)
+        for i in range(2):
+            health = self._gen(None, rid=f"{HEALTH_CHECK_RID_PREFIX}-{i}")
+            ctl.dispatch_health_check(health)
+
+        budget = ctl.decode_placement
+        received = [
+            [c.args[0] for c in w.send_pyobj.call_args_list] for w in ctl.workers
+        ]
+        kinds = [type(m).__name__ for msgs in received for m in msgs]
+        # 8 placed requests, 2 health checks, 2 relays and the abort on each rank.
+        self.assertEqual(
+            (len(kinds), kinds.count("DecodeRoomRelayReq"), kinds.count("AbortReq")),
+            (14, 2, 2),
+        )
+        self.assertEqual(sum(budget.dispatched), 8)
+        for rank, msgs in enumerate(received):
+            count = self._rank_count(msgs)
+            with self.subTest(rank=rank):
+                self.assertEqual(count, budget.dispatched[rank])
+                self.assertEqual(
+                    [seq for _, _, seq in budget.inflight[rank]],
+                    list(range(1, count + 1)),
+                )
+            budget.update_budget(
+                [_load(dp_rank=rank, timestamp=now[0], num_dispatched=count)]
+            )
+        self.assertEqual(budget.inflight_tokens, [0, 0])
+        self.assertEqual([len(ledger) for ledger in budget.inflight], [0, 0])
 
     def test_hold_waits_until_a_rank_told_the_prefills_endpoints(self):
         binder = self._binder([100.0])

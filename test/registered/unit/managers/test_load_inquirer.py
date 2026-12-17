@@ -56,6 +56,7 @@ class TestSchedulerLoadInquirer(unittest.TestCase):
             get_total_prefill_uncached_tokens=None,
             get_total_prefill_busy_us=None,
             get_decode_moment_totals=None,
+            get_num_dispatched=None,
             get_waiting_storage_span=Mock(return_value=storage_span),
         )
 
@@ -129,6 +130,7 @@ class TestSchedulerLoadInquirer(unittest.TestCase):
             get_total_prefill_uncached_tokens=lambda: 0,
             get_total_prefill_busy_us=lambda: 0,
             get_decode_moment_totals=lambda: (0,),
+            get_num_dispatched=lambda: 7,
         )
         module = "sglang.srt.managers.scheduler_components.load_inquirer"
         with (
@@ -138,6 +140,16 @@ class TestSchedulerLoadInquirer(unittest.TestCase):
             patch(f"{module}.get_parallel", return_value=SimpleNamespace(dp_rank=0)),
         ):
             return inquirer.get_loads()
+
+    def test_decode_loads_carry_the_received_count_for_the_dp_placement(self):
+        """Read in the get_loads that sums the queues: one instant for both."""
+        loads = self.decode_loads()
+        self.assertEqual((loads.num_context_tokens, loads.num_dispatched), (None, None))
+        module = "sglang.srt.managers.scheduler_components.load_inquirer"
+        with patch(f"{module}._REPORT_PLACEMENT_LOADS", True):
+            loads = self.decode_loads()
+        # Waiting 100 + preallocated 30 + 70.
+        self.assertEqual((loads.num_context_tokens, loads.num_dispatched), (200, 7))
 
     def test_decode_loads_count_prealloc_requests_waiting_for_input(self):
         """A preallocated request whose input has arrived is ready, with its tokens."""

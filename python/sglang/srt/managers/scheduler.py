@@ -554,6 +554,9 @@ class Scheduler(
     _last_empty_schedule_decision: Optional[Tuple[int, ...]] = None
     # Decode DP re-bind (dp_decode_placement), set by init_disaggregation.
     disagg_rebind: bool = False
+    # Requests received from the DP controller, health checks aside: the decode DP
+    # placement's acknowledgement (LoadSnapshot.num_dispatched).
+    num_dispatched_reqs: int = 0
 
     def __init__(
         self,
@@ -2528,7 +2531,8 @@ class Scheduler(
 
         for recv_req in recv_reqs:
             # Before any early exit, so every request releases its CUDA IPC pool slot.
-            for tokenized_req in self._tokenized_requests(recv_req):
+            tokenized_reqs = self._tokenized_requests(recv_req)
+            for tokenized_req in tokenized_reqs:
                 if tokenized_req.positional_embed_overrides is not None:
                     tokenized_req.positional_embed_overrides.reconstruct(
                         get_device().gpu_id
@@ -2538,10 +2542,12 @@ class Scheduler(
             if get_mm().mm_feature_transport == "cuda_vmm":
                 vmm_errors = self._materialize_cuda_vmm_inputs(recv_req)
 
+            if not is_health_check_generate_req(recv_req):
+                # Counted as received, admitted or rejected: the DP controller
+                # numbers every request it places alike (dp_decode_placement).
+                self.num_dispatched_reqs += len(tokenized_reqs)
             # Skip health check when server is busy — ongoing requests already carry health info.
-            if is_health_check_generate_req(recv_req) and not self.is_fully_idle(
-                for_health_check=True
-            ):
+            elif not self.is_fully_idle(for_health_check=True):
                 self.return_health_check_ipcs.append(
                     getattr(recv_req, "http_worker_ipc", None)
                 )
@@ -3110,6 +3116,7 @@ class Scheduler(
             ),
             get_total_prefill_busy_us=lambda: self._get_total_prefill_busy_us(),
             get_decode_moment_totals=lambda: self.decode_moment_totals,
+            get_num_dispatched=lambda: self.num_dispatched_reqs,
             get_waiting_storage_span=self.tree_cache.waiting_storage_span,
             get_storage_metrics_collector=lambda: (
                 self.tree_cache.storage_metrics_collector
