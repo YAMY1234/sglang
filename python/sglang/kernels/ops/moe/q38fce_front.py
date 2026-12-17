@@ -36,8 +36,8 @@ from .q38fce_tep import (BAC1, BAC2, BB2, J1E, J2E, NBAR, NBLK, TS_FC2W, prefetc
 from .q38fce_isl_tep import _trap
 from .q38fce_island import SPIN_NS
 from .q38fce_tcg_moe import _asm, _gtimer
-from ..trtllm_cute.moe_decode_front import (_SORT16, _key1, _max_u32, _min_u32, _redux_max_u32, _scan_add, _sel_eq,
-                                            _st_v4)
+from ..trtllm_cute.moe_decode_front import (_SORT16, _key1, _max_u32, _min_u32, _popc, _redux_max_u32, _scan_add,
+                                            _sel_eq, _sel_lt, _st_v4)
 
 # MOEC7 2a-LL: the front's LL words (sglang.kernels.ops.trtllm_cute.moe_decode_front LL_*), at the table buffer's
 # aux offset: [0] tiles | V, [1] launch tag | V, [2 + y] local expert | (k + 1) of token m << (7 + 4 m) | V (0: not
@@ -200,6 +200,25 @@ def _tk_pick(tkm, lid, lane, v, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _tk_pick_ub(tkm, bm, sel, lane, v, *, loc=None, ip=None):
+    """MOEC17 ub: every pick (lane < 10) ORs v into tkm[sel] (512 global experts) and sets bit sel of the 512-bit union
+    bitmap bm[16]."""
+    _asm(None, [Int32(x).ir_value(loc=loc, ip=ip) for x in (tkm, bm, sel, lane, v)],
+         "{ .reg .pred q; .reg .b32 a, w, b, one;\n setp.lt.u32 q, $3, 10;\n shl.b32 a, $2, 2;\n add.u32 a, a, $0;\n"
+         " @q red.shared.or.b32 [a], $4;\n shr.u32 w, $2, 5;\n shl.b32 w, w, 2;\n add.u32 w, w, $1;\n"
+         " and.b32 b, $2, 31;\n mov.b32 one, 1;\n shl.b32 b, one, b;\n @q red.shared.or.b32 [w], b; }",
+         "r,r,r,r,r,~{memory}", loc, ip)
+
+
+@dsl_user_op
+def _lsb(x, *, loc=None, ip=None):
+    """Index of the lowest set bit of x (x != 0)."""
+    return Int32(_asm(T.i32(), [Int32(x).ir_value(loc=loc, ip=ip)],
+                      "{ .reg .b32 n, t;\n neg.s32 n, $1;\n and.b32 t, $1, n;\n bfind.u32 $0, t; }", "=r,r", loc, ip,
+                      side=False))
+
+
+@dsl_user_op
 def _gdc_wait_asm(*, loc=None, ip=None):
     _asm(None, [], "griddepcontrol.wait;", "~{memory}", loc, ip)
 
@@ -207,7 +226,7 @@ NPC = NPT // EPI_WARPS        # CTAs holding the shared gate_up pairs (40)
 TILE = 8                      # the front's tile (trtllm-gen t128x8: one tile per present local expert at M <= 8)
 OPTS = ("tmpf", "w2mid", "xu")
 XOPTS = ("pl", "np", "ph", "pq", "ll", "llw", "wu",
-         "pub", "tk", "tkb", "tkc", "tq", "tr", "g1", "vp", "vs", "shd", "shw", "sbo", "tkw")                # ll: MOEC7 2a-LL hand-off (poll the front's LL words, PDL wait
+         "pub", "tk", "tkb", "tkc", "tq", "tr", "g1", "vp", "vs", "shd", "shw", "sbo", "tkw", "ub")                # ll: MOEC7 2a-LL hand-off (poll the front's LL words, PDL wait
                               # at exit; implies wu); rig probes: llw = ll + the entry PDL wait kept, wu = warp-uniform
                               # role index without ll; pl: pairs after this CTA's FC1 epilogues; np: no shared expert (timing probe);
                               # ph: pairs on the last NPC CTAs; pq: one pair per CTA (0..159), K split over its 4
@@ -271,12 +290,21 @@ class FceFront(fe.FceTep):
             assert self.L.smem <= 232448, self.L.smem
         self.kw_off = self.L.kw if self.pub else self.L.vinfo  # _front_tables_ll's kws tensor (unused without pub)
         self.tk = "tk" in self.opts
+        # MOEC17 ub (S2 union-front rig for MOETP1 / RB, bitwise vs tk): the token warps OR every pick into a 512-entry
+        # mask array and a 512-bit union bitmap; warp 5 popc-scans the 16 bitmap words, walks every set bit (the whole
+        # union, as the TP front must) and keeps the union segment of this rank's id range, so the tables equal tk's
+        self.ub = "ub" in self.opts
+        self.ntk = 4 * NLOC if self.ub else NLOC
         if self.tk:  # smem: the raw local-expert masks the four token warps OR their picks into
             assert self.ll and not self.llw and M == 4
             self.L.tkm = d3._round_up(self.L.smem, 16)
-            self.L.tkt = self.L.tkm + NLOC * 4   # stamped builds: 8 globaltimer words of the tk phase
+            self.L.tkt = self.L.tkm + self.ntk * 4   # stamped builds: 8 globaltimer words of the tk phase
             self.L.smem = d3._round_up(self.L.tkt + 8 * 4, 16)
+            if self.ub:
+                self.L.tkb = self.L.smem
+                self.L.smem = d3._round_up(self.L.tkb + 16 * 4, 16)
             assert self.L.smem <= 232448, self.L.smem
+        assert self.tk or not self.ub, "ub needs tk"
         # MOEC14 shd (bitwise vs pq): the 160 gate_up pairs only on CTAs 0 .. SHD - 1 (pairs bidx NPT / SHD ..), with pq's
         # per-pair arithmetic (4-warp K split, _wsum, warp-order sum); their gate / up rows bulk-copied at entry into the
         # routed operand region (a1 .. b2, unused there), x from the pair x copy; routed jobs on CTAs SHD .. G - 1
@@ -405,9 +433,15 @@ class FceFront(fe.FceTep):
             if tidx < 5:  # host-written at setup: safe before any wait
                 pts[tidx] = cute.arch.load(gptr(g2 + Int64(tidx) * 8, Int64, 8), Int64)
         if cutlass.const_expr(self.tk):
-            tkz = _smem(base + L.tkm, NLOC)
+            tkz = _smem(base + L.tkm, self.ntk)
             if tidx >= 128:
                 tkz[tidx - 128] = Int32(0)
+                if cutlass.const_expr(self.ub):
+                    for i in cutlass.range_constexpr(1, self.ntk // 128):
+                        tkz[tidx + (128 * i - 128)] = Int32(0)
+                    if tidx < 144:
+                        tkbz = _smem(base + L.tkb, 16)
+                        tkbz[tidx - 128] = Int32(0)
         _fence_before()
         cute.arch.barrier()
         _fence_after()
@@ -657,40 +691,92 @@ class FceFront(fe.FceTep):
             if cutlass.const_expr(k < 9):
                 for j in cutlass.range_constexpr(9):
                     keys[j] = _sel_eq(head, g, keys[j + 1], keys[j])
-        _tk_pick(tkm, my_sel - lstart.to(Int32), lane, (Int32(1) << tok) | ((lane + 1) << (8 + 4 * tok)))
+        if cutlass.const_expr(self.ub):
+            _tk_pick_ub(tkm, base + L.tkb, my_sel, lane, (Int32(1) << tok) | ((lane + 1) << (8 + 4 * tok)))
+        else:
+            _tk_pick(tkm, my_sel - lstart.to(Int32), lane, (Int32(1) << tok) | ((lane + 1) << (8 + 4 * tok)))
         cute.arch.barrier(barrier_id=_RT_BAR, number_of_threads=128)
         if cutlass.const_expr(self.ts):
             if cute.arch.thread_idx()[0] == 128:
                 tkt[5] = _gtimer()
-        if warp == STG_WARP:
-            tk = _smem(tkm, NLOC)
-            mask = _smem(base + L.mask, E)
-            vinfo = _smem(base + L.vinfo, NLOC)
-            kws = _smem(base + self.kw_off, NLOC)
-            e0 = lane * 4
-            mw = [tk[e0 + j] for j in range(4)]
-            pc = [cutlass.min(mw[j], Int32(1)) for j in range(4)]   # picks are non-zero, never negative
-            tot = pc[0] + pc[1] + pc[2] + pc[3]
-            incl = tot
-            for d in cutlass.range_constexpr(5):
-                incl = _scan_add(incl, 1 << d)
-            y = incl - tot
-            for j in cutlass.range_constexpr(4):
-                if mw[j] != Int32(0):
-                    vinfo[y] = e0 + j
-                    mask[e0 + j] = mw[j] & Int32(0xFF)
-                    if cutlass.const_expr(self.pub):
-                        kws[y] = (e0 + j) | (((mw[j] >> 8) & Int32(0xFFFFFF)) << 7) | Int32(-(1 << 31))
-                y = y + pc[j]
-            if lane == 31:
-                misc[d3._M_NV] = incl
-            if cutlass.const_expr(not self.tq):
-                if lane == 0:
-                    misc[d3._M_TAG] = tg + 1
+        if cutlass.const_expr(self.ub):
+            if warp == STG_WARP:
+                self._tables_ub(tkm, base, lstart)
+                if cutlass.const_expr(not self.tq):
+                    if lane == 0:
+                        misc[d3._M_TAG] = tg + 1
+        else:
+            if warp == STG_WARP:
+                tk = _smem(tkm, NLOC)
+                mask = _smem(base + L.mask, E)
+                vinfo = _smem(base + L.vinfo, NLOC)
+                kws = _smem(base + self.kw_off, NLOC)
+                e0 = lane * 4
+                mw = [tk[e0 + j] for j in range(4)]
+                pc = [cutlass.min(mw[j], Int32(1)) for j in range(4)]   # picks are non-zero, never negative
+                tot = pc[0] + pc[1] + pc[2] + pc[3]
+                incl = tot
+                for d in cutlass.range_constexpr(5):
+                    incl = _scan_add(incl, 1 << d)
+                y = incl - tot
+                for j in cutlass.range_constexpr(4):
+                    if mw[j] != Int32(0):
+                        vinfo[y] = e0 + j
+                        mask[e0 + j] = mw[j] & Int32(0xFF)
+                        if cutlass.const_expr(self.pub):
+                            kws[y] = (e0 + j) | (((mw[j] >> 8) & Int32(0xFFFFFF)) << 7) | Int32(-(1 << 31))
+                    y = y + pc[j]
+                if lane == 31:
+                    misc[d3._M_NV] = incl
+                if cutlass.const_expr(not self.tq):
+                    if lane == 0:
+                        misc[d3._M_TAG] = tg + 1
         if cutlass.const_expr(self.tq and not self.tkw):
             bar_sync(_QX_BAR, 160)   # warp 0's quant acquire / tag (and warp 5's tables) before any warp 4-7 reads them
         else:
             cute.arch.barrier(barrier_id=_RT_BAR, number_of_threads=128)
+
+    @cute.jit
+    def _tables_ub(self, tkm, base, lstart):
+        """MOEC17 ub, warp 5: union tables from the 512-bit bitmap. Lanes 0-15 own one bitmap word each: popc, warp
+        scan (union position of the word's first expert), then each lane walks all its set bits in id order. The
+        union members of this rank's id range [lstart, lstart + 128) are a contiguous segment [lo, hi) of the union,
+        so slot y - lo, the mask and the pub word equal tk's (bitwise tables). RB would cut the segment by count
+        instead (lo = r U / 4) and TP keeps every member; both walk the same bits."""
+        L = self.L
+        lane = cute.arch.lane_idx()
+        ls = lstart.to(Int32)
+        tk = _smem(tkm, self.ntk)
+        bmt = _smem(base + L.tkb, 16)
+        mask = _smem(base + L.mask, E)
+        vinfo = _smem(base + L.vinfo, NLOC)
+        kws = _smem(base + self.kw_off, NLOC)
+        misc = self._misc(base)
+        wv = bmt[lane & Int32(15)]
+        wv = _sel_lt(lane, Int32(16), wv, Int32(0))
+        c = _popc(wv)
+        incl = c
+        for d in cutlass.range_constexpr(5):
+            incl = _scan_add(incl, 1 << d)
+        y = incl - c
+        w0 = ls >> 5
+        lo = cute.arch.shuffle_sync(y, w0)
+        hi = cute.arch.shuffle_sync(incl, w0 + Int32(3))
+        n = hi - lo
+        while wv != Int32(0):
+            b = _lsb(wv)
+            el = lane * 32 + b - ls
+            if _sel_lt(y - lo, n, Int32(1), Int32(0)) != Int32(0):
+                s = y - lo
+                mw = tk[lane * 32 + b]
+                vinfo[s] = el
+                mask[el] = mw & Int32(0xFF)
+                if cutlass.const_expr(self.pub):
+                    kws[s] = el | (((mw >> 8) & Int32(0xFFFFFF)) << 7) | Int32(-(1 << 31))
+            wv = wv & (wv - Int32(1))
+            y = y + Int32(1)
+        if lane == 0:
+            misc[d3._M_NV] = n
 
     @cute.jit
     def _tq_quant(self, p2t, ctrl, x, xrow, base, xbar, xbar_a):
