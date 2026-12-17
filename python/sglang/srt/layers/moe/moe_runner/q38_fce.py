@@ -111,8 +111,8 @@ def prepare(*, rows, tile, maxt, quant_info, moe_kwargs, hidden_states):
         from sglang.srt.layers.moe.moe_runner import q38_rb
 
         rep = q38_rb.get(quant_info.w13_weight)
-        if rep is None or rows > 5:  # rb: LL words carry M <= 5 tokens; not booted with rb: no copies
-            return None
+        if rows > 5:  # rb: LL words carry M <= 5 tokens; rows 6 (and layers without copies) keep the EP engine
+            rep = None
     rb = rep is not None
     w1 = rep[0] if rb else quant_info.w13_weight
     r = _R.get((x.device.index, rows, maxt, ll, rb))
