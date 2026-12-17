@@ -152,6 +152,7 @@ def _qkf_materialize(qkf):
     """QSA12 QKF fallback: the stock q/k norm-rope launch into the model's placeholders."""
     from sglang.srt.layers.attention.qsa import pool_decode_e4m3_qkf
 
+    _log_qsa_mtp_batched_once("QSA12 QKF materialize (stock launch)", qkf.q_gate.shape[0])
     pool_decode_e4m3_qkf.materialize(qkf)
 
 
@@ -2088,8 +2089,9 @@ class QwenSparseAttnBackend(AttentionBackend):
                     indexer.decode_logical_positions, loc.to(torch.int64), layer.scaling,
                     ratio=self.compress_ratio, token_indices=tok_in, map_pf=_QSA5_MAPPF,
                 )
+                _log_qsa_mtp_batched_once("QSA12 QKF fold %s tok_in=%s" % (forward_batch.forward_mode, tok_in), rows)
                 return output, True
-            pool_decode_e4m3_qkf.materialize(qkf)
+            _qkf_materialize(qkf)
         if pool_decode_e4m3.supports(q3, kc, rows, self.compress_ratio, ib):
             if write_new:
                 k3 = k.reshape(rows, -1)
@@ -2429,9 +2431,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 logger.warning("QSA4_DDX fallback rows=%d: stock pack + trtllm (kc %s k %s seqlens %s loc %s)", rows,
                                kc.dtype, k.dtype, metadata.sequence_lengths.dtype, loc.dtype)
             if qkf is not None:
-                from sglang.srt.layers.attention.qsa import pool_decode_e4m3_qkf
-
-                pool_decode_e4m3_qkf.materialize(qkf)
+                _qkf_materialize(qkf)
             return None
         row_requests = metadata.row_req_pool_indices
         if row_requests is None:
@@ -2453,8 +2453,9 @@ class QwenSparseAttnBackend(AttentionBackend):
                     qkf, kc, vc, self.req_to_token_pool.req_to_token, row_requests, indices,
                     metadata.sequence_lengths, loc, layer.scaling, map_pf=_QSA5_MAPPF,
                 )
+                _log_qsa_mtp_batched_once("QSA12 QKF fold draft decode", rows)
                 return output, True
-            pool_decode_e4m3_qkf.materialize(qkf)
+            _qkf_materialize(qkf)
         k2, v2 = k.reshape(rows, -1), v.reshape(rows, -1)
         if prestored:  # QSA5 DDXF: the rope launch stored the new K/V
             pass
