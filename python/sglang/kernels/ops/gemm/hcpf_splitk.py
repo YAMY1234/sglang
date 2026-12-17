@@ -425,6 +425,21 @@ def _fence_async_smem(*, loc=None, ip=None) -> None:
     _fasm(None, [], "fence.proxy.async.shared::cta;", "", loc, ip)
 
 
+@dsl_user_op
+def _tc_cp_a(taddr: Int32, desc: Int64, *, loc=None, ip=None) -> None:
+    """HCX1 TS: one M128 x K16 bf16 slice of A (128 rows x 32 B, SW128 K-major descriptor) smem -> TMEM (8 columns)."""
+    _fasm(None, [taddr.ir_value(loc=loc, ip=ip), desc.ir_value(loc=loc, ip=ip)],
+          "tcgen05.cp.cta_group::1.128x256b [$0], $1;", "r,l", loc, ip)
+
+
+@dsl_user_op
+def _tc_mma_ts(d: Int32, a: Int32, bdesc: Int64, idesc: Int32, acc: Int32, *, loc=None, ip=None) -> None:
+    """HCX1 TS: tcgen05.mma kind::f16 with A from TMEM, B from smem."""
+    _fasm(None, [x.ir_value(loc=loc, ip=ip) for x in (d, a, bdesc, idesc, acc)],
+          "{\n.reg .pred p;\nsetp.ne.b32 p, $4, 0;\ntcgen05.mma.cta_group::1.kind::f16 [$0], [$1], $2, $3, p;\n}",
+          "r,r,l,r,r", loc, ip)
+
+
 #: HCX1 BLD: B stage bytes (8 rows x 128 bf16, two 128B-swizzle atoms along K; the ARD v2 sB layout)
 _BLD_STAGE_BYTES = 2048
 
@@ -507,6 +522,7 @@ class SplitKDenseGemmKernel:
         ko: int = 0,
         bld: int = 0,
         padk: int = 0,
+        ts: int = 0,
     ) -> None:
         # HCX1 BLD (bitwise): warp 1 loads the B operand (the activation: y_w for down', t for up') with plain L2
         # loads after the grid wait and writes the B stages itself (ARD v2's swizzled layout) instead of the TMA.
@@ -518,6 +534,13 @@ class SplitKDenseGemmKernel:
         # HCX1 PADK (bitwise: the pad columns of t and of the up weight are zero): the last k-tile issues only its
         # first padk MMAs (K real = 320 -> 4 of 8); 0 = all.
         self.padk = padk
+        # HCX1 TS (fold up, M128 N8, split_k 1): the MMA warp copies each A (weight) K16 slice to TMEM with tcgen05.cp
+        # as soon as its TMA lands (before the grid wait), then issues A-from-TMEM MMAs, so the post-wait MMAs stop
+        # re-reading 4 KB of weights from smem per MMA. A lands on its own barriers (bar_a); bar_full counts B only.
+        self.ts = ts
+        if ts and not (fold == "up" and tactic.mma_m == 128 and tactic.mma_n == 8 and tactic.split_k == 1
+                       and tactic.ab_stages >= 3):
+            raise ValueError("HCX1 ts needs fold up, mma 128 x 8, split_k 1, >= 3 stages")
         # HCX1 rig knockouts (timing only, results wrong; 0 = served code): 1 no tcgen05 MMA; 16 no grid wait before
         # the activation TMA / epilogue loads (warp 3 waits instead); down: 2 no DSMEM exchange, 4 no gate-partial warp,
         # 8 no rstd (ss) loads, 32 no TMEM load; up: 2 no gate math (sigmoid, staging, barrier 7, dot), 4 no TMEM
@@ -698,6 +721,15 @@ class SplitKDenseGemmKernel:
             cute.make_layout(stages),
             alignment=_MBARRIER_BYTES,
         ).iterator
+        if cutlass.const_expr(self.ts != 0):
+            bar_a = cute_ext.allocate(
+                cutlass.Int64,
+                cute.AddressSpace.smem,
+                cute.make_layout(stages),
+                alignment=_MBARRIER_BYTES,
+            ).iterator
+        else:
+            bar_a = bar_full
         bar_tma_epilog = cute_ext.allocate(
             cutlass.Int64,
             cute.AddressSpace.smem,
@@ -771,7 +803,11 @@ class SplitKDenseGemmKernel:
         if warp_idx == 0:
             with cute.arch.elect_one():
                 for i in range(stages):
-                    cute.arch.mbarrier_init(bar_full + i, 2)
+                    if cutlass.const_expr(self.ts != 0):
+                        cute.arch.mbarrier_init(bar_full + i, 1)
+                        cute.arch.mbarrier_init(bar_a + i, 1)
+                    else:
+                        cute.arch.mbarrier_init(bar_full + i, 2)
                     cute.arch.mbarrier_init(bar_empty + i, 1)
                 cute.arch.mbarrier_init(bar_tma_epilog, 32)
                 cute.arch.mbarrier_init(bar_mma_epilog, 1)
@@ -802,7 +838,7 @@ class SplitKDenseGemmKernel:
         # Warp 3 is idle (fold down: the bidx-0 CTAs' warp 3 forms the next gate partials); warps 4-7 run the epilogue.
         if warp_idx == 0:
             self.dma_warp(
-                bar_full,
+                bar_a,
                 bar_empty,
                 bar_tma_epilog,
                 cute.local_tile(mA, (self.cta_m, self.cta_k), (bidx, None, l_idx)),
@@ -830,6 +866,7 @@ class SplitKDenseGemmKernel:
         elif warp_idx == 2:
             self.mma_warp(
                 bar_full,
+                bar_a,
                 bar_empty,
                 bar_mma_epilog,
                 bar_tmem_alloc,
@@ -1089,6 +1126,7 @@ class SplitKDenseGemmKernel:
     def mma_warp(
         self,
         bar_full,
+        bar_a,
         bar_empty,
         bar_mma_epilog,
         bar_tmem_alloc,
@@ -1109,6 +1147,27 @@ class SplitKDenseGemmKernel:
         tmem_ptr = cute.arch.retrieve_tmem_ptr(self.acc_dtype, 16, tmem_base_ptr)
         accumulator = cute.make_tensor(tmem_ptr, acc_layout)[None, None, None, 0]
         mma_atom = cute.make_mma_atom(tiled_mma.op)
+        if cutlass.const_expr(self.ts != 0):
+            # SW128 K-major descriptors as the served MMA builds them: A stage 32 KB (two 16 KB atoms), B stage 2 KB
+            tb = tmem_ptr.toint()
+            a_lo = ((sA.iterator.toint() >> 4) & Int32(0x3FFF)) | Int32(0x10000)
+            b_lo = ((sB.iterator.toint() >> 4) & Int32(0x3FFF)) | Int32(0x10000)
+            a_hi = Int64(0x40004040) << Int64(32)
+            b_hi = Int64(0x40004000) << Int64(32)
+            idesc = Int32((1 << 4) | (1 << 7) | (1 << 10) | ((self.cta_n >> 3) << 17) | ((self.cta_m >> 4) << 24))
+            for k_tile in cutlass.range(k_tile_count, unroll=1):
+                stage = k_tile % self.num_ab_stage
+                cute.arch.mbarrier_wait(bar_a + stage, 0)
+                _tcgen05_fence(before=False)
+                with cute.arch.elect_one():
+                    for kb in cutlass.range_constexpr(mma_inst_tile_k):
+                        ta = tb + Int32(32 + 8 * kb) + k_tile * Int32(8 * mma_inst_tile_k)
+                        ad = a_hi | Int64(a_lo + stage * Int32(2048) + Int32((kb // 4) * 1024 + (kb % 4) * 2))
+                        if cutlass.const_expr(self.padk != 0 and kb >= self.padk):
+                            if k_tile != k_tile_count - 1:
+                                _tc_cp_a(ta, ad)
+                        else:
+                            _tc_cp_a(ta, ad)
         full_phase = cutlass.Int32(0)
         for k_tile in cutlass.range(k_tile_count, unroll=1):
             stage = k_tile % self.num_ab_stage
@@ -1119,7 +1178,18 @@ class SplitKDenseGemmKernel:
                     if k_tile == 0:
                         self._st(15)
             _tcgen05_fence(before=False)
-            if cutlass.const_expr(not (self.ko & 1)):
+            if cutlass.const_expr(self.ts != 0):
+                with cute.arch.elect_one():
+                    for kb in cutlass.range_constexpr(mma_inst_tile_k):
+                        ta = tb + Int32(32 + 8 * kb) + k_tile * Int32(8 * mma_inst_tile_k)
+                        bd = b_hi | Int64(b_lo + stage * Int32(128) + Int32((kb // 4) * 64 + (kb % 4) * 2))
+                        acc = Int32(1) if kb > 0 else cutlass.select_(k_tile != 0, Int32(1), Int32(0))
+                        if cutlass.const_expr(self.padk != 0 and kb >= self.padk):
+                            if k_tile != k_tile_count - 1:
+                                _tc_mma_ts(tb, ta, bd, idesc, acc)
+                        else:
+                            _tc_mma_ts(tb, ta, bd, idesc, acc)
+            elif cutlass.const_expr(not (self.ko & 1)):
                 for k_block in range(mma_inst_tile_k):
                     if k_block == 0:
                         mma_atom.set(tcgen05.Field.ACCUMULATE, k_tile != 0)
@@ -1894,10 +1964,14 @@ def _get_compiled_splitk_kernel(
     # HCX1 PADK: the up wrapper passes fold_kreal (the real K, pad columns zero) when only the last k-tile is padded.
     padk = (fold_kreal % _CTA_K) // 16 if (fold == "up" and fold_kreal and fold_kreal % 16 == 0
                                            and os.environ.get("SGLANG_HCX1_PADK", "0") != "0") else 0
+    # HCX1 TS: up' weights to TMEM before the grid wait, A-from-TMEM MMAs (read per call; fold up M128 N8 only).
+    ts = int(os.environ.get("SGLANG_HCX1_TS", "0")) if (fold == "up" and tactic.mma_m == 128 and tactic.mma_n == 8
+                                                         and tactic.split_k == 1 and tactic.ab_stages >= 3) else 0
     key = (
         ko,
         bld,
         padk,
+        ts,
         real_smem,
         upf,
         rs,
@@ -1945,6 +2019,7 @@ def _get_compiled_splitk_kernel(
         ko=ko,
         bld=bld,
         padk=padk,
+        ts=ts,
     )
     if real_smem:
         need = _smem_bytes(tactic, tactic.ab_stages)
