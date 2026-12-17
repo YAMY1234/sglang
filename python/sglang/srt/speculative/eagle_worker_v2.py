@@ -170,6 +170,8 @@ logger = logging.getLogger(__name__)
 _G3_LOGGED: set = set()
 _Q38C_LOOP_GLUE = os.environ.get("SGLANG_Q38C_LOOP_GLUE", "0") == "1"
 _Q38C_DRAFT_BF16_TOP1 = os.environ.get("SGLANG_Q38C_DRAFT_BF16_TOP1", "0") == "1"
+# Q10B1 capture probe of the SDS rig's draft logits (SGLANG_Q10_SDS_DUMP=<dir>; measurement only)
+_Q10_SDS_DUMP = os.environ.get("SGLANG_Q10_SDS_DUMP", "")
 # SGLANG_Q38_DRAFT_BF16_TOP1_ANYBS (default off): the BF16 draft top-1 above at every batch size
 # without fold slots (draft_topk1_postprocess widens BF16 to FP32 in registers: same ids, no cast pass)
 _DRAFT_BF16_TOP1_ANYBS = os.environ.get("SGLANG_Q38_DRAFT_BF16_TOP1_ANYBS", "0") == "1"
@@ -1046,19 +1048,36 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 ):
                     old_native_top1 = getattr(forward_batch, "_q38c_native_top1", False)
                     forward_batch._q38c_native_top1 = native_top1 or bf16_top1
+                    # Q10B1 SDS (read per call): the draft point's sampling inputs, so the sharded selection
+                    # draws X ~ softmax(logits / T) (stock sample_draft_proposal) without the gather + softmax
+                    if needs_draft_probs and os.environ.get("SGLANG_Q10_SDS", "0") == "1":
+                        from sglang.srt.speculative.q10_sds import SdsArgs
+
+                        si = forward_batch.sampling_info
+                        forward_batch._q10_sds_args = SdsArgs(
+                            si.top_ks, si.temperatures, si.sampling_seed,
+                            forward_batch.positions if si.sampling_seed is not None else None, 1, i + 1,
+                        )
                     try:
                         logits_output = self.draft_runner.forward(
                             forward_batch
                         ).logits_output
                     finally:
                         forward_batch._q38c_native_top1 = old_native_top1
+                        forward_batch._q10_sds_args = None
                 maybe_detect_nan(
                     logits_output.next_token_logits, f"draft_forward step {i}"
                 )
                 maybe_detect_inf(
                     logits_output.next_token_logits, f"draft_forward step {i}"
                 )
-                if needs_draft_probs:
+                if needs_draft_probs and logits_output.q10_sds is not None:
+                    # Q10B1 SDS: X and q(X) from the shards; next_token_logits already holds q
+                    topk_index = logits_output.next_token_topk_ids
+                    topk_p = logits_output.q10_sds[0].view(-1, 1)
+                    draft_probs_list.append(logits_output.next_token_logits)
+                    forward_batch.positions.add_(1)
+                elif needs_draft_probs:
                     probs, topk_p, topk_index = sample_draft_proposal(
                         logits_output.next_token_logits,
                         forward_batch.sampling_info.temperatures,
@@ -1592,6 +1611,11 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         elif draft_logits_output.q38c_draft_top1 is not None:
             ret_topk_p, ret_topk_index = draft_logits_output.q38c_draft_top1
             ret_draft_probs = None
+        elif draft_logits_output.q10_sds is not None:
+            # Q10B1 SDS under rejection sampling: d1, q(d1) and q (in next_token_logits) drawn in the extend graph
+            ret_topk_index = draft_logits_output.next_token_topk_ids[:, :1]
+            ret_topk_p = draft_logits_output.q10_sds[0].view(-1, 1)
+            ret_draft_probs = draft_logits_output.next_token_logits
         elif draft_logits_output.next_token_topk_ids is not None:
             # SGLANG_Q38_HEAD_SHARD: the draft extend's argmax is already reduced
             ret_topk_index = draft_logits_output.next_token_topk_ids[:, :1]
@@ -2008,6 +2032,10 @@ class EAGLEWorkerV2(BaseSpecWorker):
         grammar_barrier=None,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ):
+        if _Q10_SDS_DUMP:
+            from sglang.srt.speculative import q10_sds
+
+            q10_sds.dump_harvest()
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
             if self._step2 is not None:
                 self._step2.forget()

@@ -150,6 +150,10 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         self._q38c_extend_top1 = {}
         # GLUE4 SGLANG_Q38_G4_MERGE: keys of the merged draft-extend + next-draft graphs (bs 1, one per arm)
         self._g4_keys = set()
+        # Q10B1 SDS under rejection sampling: static per-row (top_k, temperature) of the batch and the graph keys
+        # (per q38_ab arm) whose capture drew d1 with the sharded sampler
+        self._q10_buf = None
+        self._q10_keys = set()
         self._g4_side = None
         # GLUE5: the draft extend's QSA metadata launch captured once (bs 1), and the composed launches
         self._g5_meta = None
@@ -559,6 +563,21 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             key = self._make_graph_key(bs, attention_variant=attention_variant)
             self._q38c_extend_top1[key] = graph_top1
             logger.info("Q38C extend top1 graph active: %s", key)
+        # Q10B1 SDS (SGLANG_Q10_SDS read per capture arm in run_once): d1 drawn in the graph under rejection
+        # sampling, unseeded batches only (a seeded server keeps the stock eager sample_draft_proposal)
+        q10_ok = (
+            get_spec().speculative_use_rejection_sampling
+            and not served
+            and not full_frames
+            and self.eagle_worker.topk == 1
+            and self.eagle_worker.hot_token_id is None
+            and not get_exec().deterministic.enable_deterministic_inference
+        )
+        if q10_ok and self._q10_buf is None:
+            self._q10_buf = (
+                torch.ones((self.max_bs,), dtype=torch.int32, device=input_ids.device),
+                torch.ones((self.max_bs, 1), dtype=torch.float32, device=input_ids.device),
+            )
 
         def run_once():
             self.draft_extend_attn_backend.init_forward_metadata_in_graph(forward_batch)
@@ -581,6 +600,18 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             hidden_states_backup = forward_batch.spec_info.hidden_states
             fold = _EXTEND_FOLD if full_frames else 0
             forward_batch._q38_extend_bf16 = fold >= 2
+            q10 = None
+            if q10_ok and os.environ.get("SGLANG_Q10_SDS", "0") == "1":
+                from dataclasses import replace
+
+                from sglang.srt.model_executor.runner_backend import q38_ab
+                from sglang.srt.speculative.q10_sds import SdsArgs
+
+                q10 = SdsArgs(self._q10_buf[0][:bs], self._q10_buf[1][:bs], None, None, 0, 0)
+                self._q10_keys.add(
+                    replace(self._make_graph_key(bs, attention_variant=attention_variant), ab=q38_ab._cur)
+                )
+            forward_batch._q10_sds_args = q10
 
             ret = self.model_runner.model.forward(
                 forward_batch.input_ids,
@@ -588,6 +619,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                 forward_batch,
             )
             forward_batch._q38_extend_bf16 = False
+            forward_batch._q10_sds_args = None
 
             # SGLANG_Q38_HEAD_SHARD: the argmax is already reduced to ids
             head_shard_ids = ret.next_token_topk_ids
@@ -1232,6 +1264,18 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                 raise RuntimeError(f"GLUE5: composed key {g5 or g5x} but this round takes {mkey}")
         elif mkey is not None and inputs_staged and self._g5_meta is None and not self._g5_meta_refused:
             self._g5_capture_meta(fb_view)
+        if self._q10_keys and mkey is None:
+            from dataclasses import replace
+
+            from sglang.srt.model_executor.runner_backend import q38_ab
+
+            if replace(shape_key, ab=q38_ab._cur) in self._q10_keys:
+                # Q10B1 SDS: this graph draws d1 from the batch's (top_k, temperature) rows
+                si = forward_batch.sampling_info
+                torch._foreach_copy_(
+                    [self._q10_buf[0][:raw_bs], self._q10_buf[1][:raw_bs]],
+                    [si.top_ks[:raw_bs], si.temperatures[:raw_bs]],
+                )
         with device_timer_ctx(self.model_runner.device_timer, "eagle_draft_extend"):
             if g5 is not None or g5x is not None:
                 # GLUE5: the composed launch ran (or runs here) this draft extend and the next draft
@@ -1277,6 +1321,11 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                 None
                 if out.next_token_topk_ids is None
                 else out.next_token_topk_ids[:raw_bs]
+            ),
+            q10_sds=(
+                None
+                if getattr(out, "q10_sds", None) is None
+                else (out.q10_sds[0][:raw_bs], out.q10_sds[1][:raw_bs])
             ),
         )
         out.q38_prepared_frames = full_frames
