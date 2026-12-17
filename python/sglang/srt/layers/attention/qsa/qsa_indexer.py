@@ -1157,6 +1157,9 @@ class QSAIndexer(MultiPlatformOp):
                                 _QSA11_FG_CTAS, pt.shape[1])
                     self._fg_logged = True
                 return logits
+            if not getattr(self, "_fg_logged", False):
+                logger.info("QSA11_FG_FALLBACK layer=%s ctas=%s pages=%s", self.layer_id, _QSA11_FG_CTAS, pt.shape[1])
+                self._fg_logged = True
         FS.fold_score(*fs_call)
         if not getattr(self, "_fs_logged", False):
             logger.info("QSA4_FS_ACTIVE layer=%s rows=%s max_model_len=%s positions=%s", self.layer_id, rows,
