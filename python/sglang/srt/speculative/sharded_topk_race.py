@@ -523,6 +523,9 @@ from sglang.kernels.ops.speculative.cache_locs import _prepare_draft_window_kern
 from sglang.kernels.ops.speculative.eagle import (  # noqa: E402
     _LINEAR_ACCEPT,
     _chain_accept_kernel,
+    _chain_is_canonical,
+    _chain_linear,
+    _chain_walk,
     _verify_commit_outputs_kernel,
 )
 
@@ -536,6 +539,9 @@ def _s1_k1_kernel(
     K: tl.constexpr, W: tl.constexpr, WB: tl.constexpr, BR: tl.constexpr, FLOOR: tl.constexpr, AMAX: tl.constexpr,
     LINEAR: tl.constexpr,
 ):
+    # the accept's tree check, loaded before the poll (inputs of the round, not of the sample)
+    acols = tl.arange(0, WB)
+    canon = _chain_is_canonical(retrieve_index, retrieve_next_token, retrieve_next_sibling, 0, acols, W)
     # _gather_keys_kernel's poll (the select kernels pushed every rank's words), the same gathered layout
     pv = tl.load(pv_ptr + tl.arange(0, NRANKS))
     epoch = tl.load(state_ptr, volatile=True)
@@ -571,12 +577,17 @@ def _s1_k1_kernel(
         G=G, NK=NK, K=K, W=W, WB=WB, BR=BR, BB=16, VALIDX=False, ACCEPT=False, FLOOR=FLOOR,
         fticket_ptr=fticket_ptr, amax_ptr=amax_ptr, AMAX=AMAX, SINGLE=True,
     )
-    # chain_accept(verify, not finish) for the one request, unchanged
-    _chain_accept_kernel(
-        predict, accept_index, num_correct_drafts, predict, accept_index, candidates, retrieve_index,
-        retrieve_next_token, retrieve_next_sibling, target_ptr, target_ptr, target_ptr,
-        WIDTH=W, BLOCK=WB, VERIFY=True, FINISH=False, SIMULATE=False, REAL_DRAFT_TOKENS=False, LINEAR=LINEAR,
-    )
+    # chain_accept(verify, not finish) for the one request: the linear form on a canonical chain (the walk's result,
+    # chain_accept's LINEAR path), the walk otherwise
+    in_row = acols < W
+    if canon:
+        first, acc, pred, num = _chain_linear(candidates, target_ptr, 0, acols, W)
+    else:
+        first, acc, pred, num = _chain_walk(retrieve_index, retrieve_next_token, retrieve_next_sibling, candidates,
+                                            target_ptr, 0, acols, W, WB)
+    tl.store(accept_index + acols, acc.to(tl.int32), mask=in_row)
+    tl.store(predict + acols, pred.to(tl.int32), mask=in_row)
+    tl.store(num_correct_drafts, num.to(tl.int32))
 
 
 @triton.jit
