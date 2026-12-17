@@ -37,6 +37,13 @@ _FW_N = 4096
 _FW_BUF: dict = {}  # device -> int32 [_FW_N] zeros (allocated outside capture)
 _FW_SEQ = [0]
 _FW_PEND = None  # the counter of the finred_w whose y_w the next read's down' consumes
+# MOEC18 #6 Lamport mock (mode 4): finred_w also writes y_w (-0.0 cleared) and ss into this site's own copies, which hold
+# markers (bf16 0x8000 / -0.0f) until written; down' polls those words instead of a grid wait or a counter; up' writes
+# the markers back after its grid wait (down' is their only reader). One pair of copies per captured site, carved from
+# per-device pools built outside capture; a site whose copies reach no Lamport down' only rewrites its own, unread.
+_LAM_ELEMS = 16 << 20  # bf16 elements (32 MB): rows * 4 * 2560 per site
+_LAM_SSN = 1 << 18  # fp32 words: rows * 40 per site
+_LAM_BUF: dict = {}  # device -> [lw pool, lss pool, lw offset, lss offset]
 from sglang.kernels.ops.gemm import hcpf_splitk as FK
 
 LO, HI = (int(v) for v in os.environ.get("SGLANG_Q38_HC_PFOLD_ROWS", "1:8").split(":"))
@@ -151,7 +158,17 @@ def _fw_modes() -> set:
                                                          os.environ.get("SGLANG_Q38_AB_ARMS", ""))}) - {0}
 
 
-def _run_mix(yw, ss, hc, slots=K.NPIN, fw=None, compile_only=False, fw_acq=False):
+def _lam_pools(dev):
+    if dev not in _LAM_BUF:
+        lw = torch.empty(_LAM_ELEMS, dtype=torch.bfloat16, device=dev)
+        lw.view(torch.int16).fill_(-32768)  # 0x8000
+        lss = torch.empty(_LAM_SSN, dtype=torch.float32, device=dev)
+        lss.view(torch.int32).fill_(-2147483648)  # 0x80000000
+        _LAM_BUF[dev] = [lw, lss, 0, 0]
+    return _LAM_BUF[dev]
+
+
+def _run_mix(yw, ss, hc, slots=K.NPIN, fw=None, compile_only=False, fw_acq=False, lam=None):
     rows = yw.shape[0]
     td, tu = _tactics(hc, rows)
     from sglang.kernels.ops.gemm.hc_mix_splitk import _get_scratch
@@ -161,15 +178,18 @@ def _run_mix(yw, ss, hc, slots=K.NPIN, fw=None, compile_only=False, fw_acq=False
     t_pad = _get_scratch(low, yw.dtype, yw.device)
     rstd = torch.empty((rows, K.HC), dtype=torch.float32, device=yw.device)
     part = torch.empty((rows, slots * K.HC), dtype=torch.float32, device=yw.device)
-    FK.run_splitk_dense_silu_fold(yw, w_down.T, t_pad[:rows, :low], True, td, 1.0 / hc.hc_count, ss, rstd,
-                                  _inject(hc), part, npp=K.NPP, eps=hc.hc_norm.variance_epsilon, slots=slots, fw=fw,
-                                  compile_only=compile_only, fw_acq=fw_acq)
+    # lam (MOEC18): down' reads the site's Lamport copies (lw as y_w, lss as ss); up' re-marks them
+    FK.run_splitk_dense_silu_fold(yw if lam is None else lam[0], w_down.T, t_pad[:rows, :low], True, td,
+                                  1.0 / hc.hc_count, ss if lam is None else lam[1], rstd, _inject(hc), part, npp=K.NPP,
+                                  eps=hc.hc_norm.variance_epsilon, slots=slots, fw=fw, compile_only=compile_only,
+                                  fw_acq=fw_acq, lam=lam is not None)
     mixed = torch.empty((rows, hc.hidden_size), dtype=yw.dtype, device=yw.device)
     FK.run_splitk_dense_gate_fold(t_pad[:rows], hc._mix_up_weight_padded.T, yw, mixed, True, tu, 1.0 / hc.hc_count,
-                                  hc.hc_count, rstd, k_real=low, fw=fw, compile_only=compile_only)
-    if fw is not None and not compile_only:
+                                  hc.hc_count, rstd, k_real=low, fw=fw, compile_only=compile_only, lam=lam)
+    if (fw is not None or lam is not None) and not compile_only:
         from sglang.kernels.ops.q38_engaged import log_captured
-        log_captured("SGLANG_Q38_FINRED_FW_HCD", (rows, slots, fw_acq), "acq=%d rows=%d slots=%d", int(fw_acq), rows, slots)
+        log_captured("SGLANG_Q38_FINRED_FW_HCD", (rows, slots, fw_acq, lam is not None), "acq=%d lam=%d rows=%d slots=%d",
+                     int(fw_acq), int(lam is not None), rows, slots)
     return mixed, part
 
 
@@ -254,7 +274,14 @@ def arm(kind, R, part, next_hc):
                     for slots in {K.NPIN, _slots(next_hc, rows)}:
                         _run_mix(yw, torch.ones((rows, K.NPP * K.HC), dtype=torch.float32, device=R.device), next_hc,
                                  slots, fw=_FW_BUF[R.device][:1], compile_only=True, fw_acq=acq)
-                for m in {2 if m == 2 else 1 for m in modes}:
+                if 4 in modes:  # MOEC18 Lamport: pools, and the Lamport down' / up' builds
+                    _lam_pools(R.device)
+                    lw = torch.zeros((rows, K.HC * K.H), dtype=torch.bfloat16, device=R.device)
+                    lss = torch.zeros((rows, K.NPP * K.HC), dtype=torch.float32, device=R.device)
+                    for slots in {K.NPIN, _slots(next_hc, rows)}:
+                        _run_mix(yw, torch.ones((rows, K.NPP * K.HC), dtype=torch.float32, device=R.device), next_hc,
+                                 slots, compile_only=True, lam=(lw, lss))
+                for m in {m if m in (2, 4) else 1 for m in modes}:
                     for npin in {K.NPIN, SLOTS}:
                         FR._module_w(npin, fw=m)
         if kind == "attn" and _ard_maybe() and _ard_ok(next_hc, rows) and not any(k[0] == rows for k in _ard_warm):
@@ -315,8 +342,20 @@ def finalize_f(fin, weights, gate):
     (_, rows, R, part, nxt), _arm = _arm, None
     ring, slot, tids = fin
     global _FW_PEND
-    fw = None
-    if _FINRED_FW:
+    fw = lam = None
+    if _FINRED_FW == 4:  # MOEC18 Lamport mock: this site's own copies
+        if _FW_PEND is not None:
+            _fw_drop(rows)
+        if R.device not in _LAM_BUF:
+            raise RuntimeError("MOEC18 LAM: Lamport pools not built outside capture")
+        b = _LAM_BUF[R.device]
+        n1, n2 = rows * K.HC * K.H, rows * K.NPP * K.HC
+        if b[2] + n1 > _LAM_ELEMS or b[3] + n2 > _LAM_SSN:
+            raise RuntimeError("MOEC18 LAM: more captured finred_w sites than Lamport copies")
+        lam = (b[0][b[2]:b[2] + n1].view(rows, K.HC * K.H), b[1][b[3]:b[3] + n2].view(rows, K.NPP * K.HC))
+        b[2] += n1
+        b[3] += n2
+    elif _FINRED_FW:
         if _FW_PEND is not None:
             _fw_drop(rows)
         if R.device not in _FW_BUF:
@@ -327,12 +366,12 @@ def finalize_f(fin, weights, gate):
             raise RuntimeError("MOEC17 FW: more captured finred_w sites than counters")
         fw = _FW_BUF[R.device][i:i + 1]
     y, comb, yw, ss = FR.finred(ring.buffer, slot, tids, weights, gate, R, part, nxt.hc_norm.weight.data,
-                                dly_clk=_FINRED_DLY, fw=fw, fw_mode=2 if _FINRED_FW == 2 else 1)
-    _FW_PEND = None if _FINRED_FW == 3 else fw
+                                dly_clk=_FINRED_DLY, fw=fw, fw_mode=2 if _FINRED_FW == 2 else 1, lam=lam)
+    _FW_PEND = lam if lam is not None else (None if _FINRED_FW == 3 else fw)
     if _FINRED_DLY:
         from sglang.kernels.ops.q38_engaged import log_captured
         log_captured("SGLANG_Q38_FINRED_DLY", (rows, _FINRED_DLY), "clk=%d rows=%d", _FINRED_DLY, rows)
-    if fw is not None:
+    if fw is not None or lam is not None:
         from sglang.kernels.ops.q38_engaged import log_captured
         log_captured("SGLANG_Q38_FINRED_FW", (rows, part.shape[1], _FINRED_FW), "mode=%d rows=%d npin=%d", _FINRED_FW, rows,
                      part.shape[1] // K.HC)
@@ -406,7 +445,9 @@ def mix(normed, hc, next_hc=None):
     if ard is not None and slots == 16:
         mixed, part = _run_mix_ard(yw, ard, hc)
     else:
-        mixed, part = _run_mix(yw, ard.late(yw) if ard is not None else ss, hc, slots, fw=fw, fw_acq=_FINRED_FW == 2)
+        lam = fw if isinstance(fw, tuple) else None  # MOEC18 Lamport: (lw, lss) of the site that wrote y_w
+        mixed, part = _run_mix(yw, ard.late(yw) if ard is not None else ss, hc, slots, fw=None if lam else fw,
+                               fw_acq=_FINRED_FW == 2, lam=lam)
     _say("mix", yw.shape[0])
     # [rows, slots, 4]: a served write-back reads 2-D partials as extend gate totals and recomputes the gate from
     # residuals[1], which here is y_w, not xn (pf4/pf5 G1c and AL failure before PLE layers and the last layer)

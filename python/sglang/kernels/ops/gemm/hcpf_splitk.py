@@ -447,6 +447,79 @@ def _st_relaxed_zero(addr: Int64, *, loc=None, ip=None) -> None:
     _fasm(None, [addr.ir_value(loc=loc, ip=ip)], "st.relaxed.gpu.global.b32 [$0], 0;", "l,~{memory}", loc, ip)
 
 
+# MOEC18 #6 Lamport mock (FW 4 / 5): finred_w writes a copy of y_w (bf16 -0.0 cleared to +0.0) and ss into a per-site
+# buffer that holds markers (0x8000 / -0.0f) until written; down' polls the data words themselves (L2, no L1) instead
+# of a grid wait or a counter, and up' writes the markers back once down' is complete.
+_LAM_CHK = "and.b32 t, {R0}, 0xFFFF;\nsetp.eq.u32 p, t, 0x8000;\n@p mov.b32 m, 1;\nshr.u32 t, {R0}, 16;\nsetp.eq.u32 p, t, 0x8000;\n@p mov.b32 m, 1;\nand.b32 t, {R1}, 0xFFFF;\nsetp.eq.u32 p, t, 0x8000;\n@p mov.b32 m, 1;\nshr.u32 t, {R1}, 16;\nsetp.eq.u32 p, t, 0x8000;\n@p mov.b32 m, 1;\nand.b32 t, {R2}, 0xFFFF;\nsetp.eq.u32 p, t, 0x8000;\n@p mov.b32 m, 1;\nshr.u32 t, {R2}, 16;\nsetp.eq.u32 p, t, 0x8000;\n@p mov.b32 m, 1;\nand.b32 t, {R3}, 0xFFFF;\nsetp.eq.u32 p, t, 0x8000;\n@p mov.b32 m, 1;\nshr.u32 t, {R3}, 16;\nsetp.eq.u32 p, t, 0x8000;\n@p mov.b32 m, 1;\n"
+
+
+@dsl_user_op
+def _ld_vol_v4(addr: Int64, *, loc=None, ip=None):
+    res = _fasm(llvm.StructType.get_literal([T.i32()] * 4), [addr.ir_value(loc=loc, ip=ip)],
+                "ld.volatile.global.v4.b32 {$0, $1, $2, $3}, [$4];", "=r,=r,=r,=r,l,~{memory}", loc, ip)
+    return tuple(Int32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(4))
+
+
+@dsl_user_op
+def _ld_vol_b32(addr: Int64, *, loc=None, ip=None) -> Int32:
+    return Int32(_fasm(T.i32(), [addr.ir_value(loc=loc, ip=ip)], "ld.volatile.global.b32 $0, [$1];", "=r,l,~{memory}",
+                       loc, ip))
+
+
+@dsl_user_op
+def _b32_f32(v: Int32, *, loc=None, ip=None) -> Float32:
+    return Float32(_fasm(T.f32(), [v.ir_value(loc=loc, ip=ip)], "mov.b32 $0, $1;", "=f,r", loc, ip))
+
+
+@dsl_user_op
+def _lam_m16(a: Int32, b: Int32, c: Int32, d: Int32, *, loc=None, ip=None) -> Int32:
+    """1 when any bf16 of the 16-byte vector (a, b, c, d) is the marker 0x8000, else 0."""
+    text = ("{\n.reg .pred p;\n.reg .b32 t, m;\nmov.b32 m, 0;\n"
+            + _LAM_CHK.replace("{R0}", "$1").replace("{R1}", "$2").replace("{R2}", "$3").replace("{R3}", "$4")
+            + "mov.b32 $0, m;\n}\n")
+    return Int32(_fasm(T.i32(), [x.ir_value(loc=loc, ip=ip) for x in (a, b, c, d)], text, "=r,r,r,r,r", loc, ip))
+
+
+@dsl_user_op
+def _lam_wait_v4(addr: Int64, *, loc=None, ip=None) -> None:
+    """Per lane: re-load the 16-byte vector at addr (ld.volatile, 32 ns backoff) until no bf16 in it is the marker.
+    A cheap first wait for the full-tile poll that follows; trap after 2 s."""
+    _fasm(None, [addr.ir_value(loc=loc, ip=ip)],
+          "{\n.reg .pred p;\n.reg .b32 a0, a1, a2, a3, t, m, t0, t1;\n"
+          "mov.u32 t0, %globaltimer_lo;\n"
+          "LMW_${:uid}:\n"
+          "ld.volatile.global.v4.b32 {a0, a1, a2, a3}, [$0];\nmov.b32 m, 0;\n"
+          + _LAM_CHK.replace("{R0}", "a0").replace("{R1}", "a1").replace("{R2}", "a2").replace("{R3}", "a3") +
+          "setp.eq.u32 p, m, 0;\n"
+          "@p bra LMD_${:uid};\n"
+          "nanosleep.u32 32;\n"
+          "mov.u32 t1, %globaltimer_lo;\nsub.u32 t1, t1, t0;\nsetp.gt.u32 p, t1, 2000000000;\n@p trap;\n"
+          "bra LMW_${:uid};\n"
+          "LMD_${:uid}:\n}\n", "l,~{memory}", loc, ip)
+
+
+@dsl_user_op
+def _lam_trap_if(late: Int32, *, loc=None, ip=None) -> None:
+    _fasm(None, [late.ir_value(loc=loc, ip=ip)], "{\n.reg .pred p;\nsetp.ne.s32 p, $0, 0;\n@p trap;\n}\n", "r", loc, ip)
+
+
+@dsl_user_op
+def _gtimer_lo(*, loc=None, ip=None) -> Int32:
+    return Int32(_fasm(T.i32(), [], "mov.u32 $0, %globaltimer_lo;", "=r,~{memory}", loc, ip))
+
+
+@dsl_user_op
+def _st_v4_b32(addr: Int64, a: Int32, b: Int32, c: Int32, d: Int32, *, loc=None, ip=None) -> None:
+    _fasm(None, [x.ir_value(loc=loc, ip=ip) for x in (addr, a, b, c, d)], "st.global.v4.b32 [$0], {$1, $2, $3, $4};",
+          "l,r,r,r,r,~{memory}", loc, ip)
+
+
+@dsl_user_op
+def _st_b32(addr: Int64, a: Int32, *, loc=None, ip=None) -> None:
+    _fasm(None, [addr.ir_value(loc=loc, ip=ip), a.ir_value(loc=loc, ip=ip)], "st.global.b32 [$0], $1;", "l,r,~{memory}",
+          loc, ip)
+
+
 @dsl_user_op
 def _st_shared_v4_b32(addr: Int32, a: Int32, b: Int32, c: Int32, d: Int32, *, loc=None, ip=None) -> None:
     _fasm(None, [x.ir_value(loc=loc, ip=ip) for x in (addr, a, b, c, d)], "st.shared.v4.b32 [$0], {$1, $2, $3, $4};",
@@ -602,8 +675,14 @@ class SplitKDenseGemmKernel:
         # completes after finred; 2 = fold up zeroes that counter (dead mPart slot) after its grid wait (down' done).
         self.fw = fw
         # 3 = 1 with ld.acquire polls and no fence after them (fw2).
-        if fw and not ((fw in (1, 3) and fold == "down" and dx & 1 and not ko) or (fw == 2 and fold == "up" and not ko)):
-            raise ValueError("FW 1/3 need fold down with dx 1 and no ko; FW 2 needs fold up and no ko")
+        # MOEC18 Lamport mock: 4 = fold down reads finred_w's Lamport copies (y_w as B through the BLD path, ss) by
+        # polling the data words; no grid wait except warp 3's; 5 = fold up writes their markers back (mYw / mSS slots)
+        # after its grid wait.
+        if fw and not ((fw in (1, 3, 4) and fold == "down" and dx & 1 and not ko)
+                       or (fw in (2, 5) and fold == "up" and not ko)):
+            raise ValueError("FW 1/3/4 need fold down with dx 1 and no ko; FW 2/5 need fold up and no ko")
+        if fw == 4:
+            bld = 1
         # HCX1 BLD (bitwise): warp 1 loads the B operand (the activation: y_w for down', t for up') with plain L2
         # loads after the grid wait and writes the B stages itself (ARD v2's swizzled layout) instead of the TMA.
         self.bld = bld
@@ -639,7 +718,7 @@ class SplitKDenseGemmKernel:
         # xor-16 shuffle), so 128 threads sum and store instead of 64; per-value order unchanged.
         self.dx = dx
         if dx and not (fold == "down" and tactic.mma_m == 64 and tactic.mma_n == 8 and tactic.split_k == 16
-                       and rs == 1 and not ts and not bld and not padk):
+                       and rs == 1 and not ts and (not bld or fw == 4) and not padk):
             raise ValueError("HCX3 dx needs fold down, mma 64 x 8, split_k 16, rs 1, no ts / bld / padk")
         if (dx & 16) != 0 and not (dx & 1):
             raise ValueError("HCX3 dx 16 needs dx 1")
@@ -998,8 +1077,11 @@ class SplitKDenseGemmKernel:
                                         cute.size(mA, mode=[1]) // self.split_k, bidx, mX)
             if cutlass.const_expr(self.ko & 16):
                 cute.arch.griddepcontrol_wait()
-            if cutlass.const_expr(self.fw in (1, 3)):  # MOEC17 FW: this grid completes only after finred_w does
+            if cutlass.const_expr(self.fw in (1, 3, 4)):  # MOEC17 FW: this grid completes only after finred_w does
                 cute.arch.griddepcontrol_wait()
+            if cutlass.const_expr(self.fw == 5):  # MOEC18 Lamport: down' is complete: markers back over its copies
+                cute.arch.griddepcontrol_wait()
+                self.lam_reset(mYw, mSS)
             if cutlass.const_expr(self.fw == 2):  # MOEC17 FW: down' is complete (no poller left): zero its counter
                 cute.arch.griddepcontrol_wait()
                 if bidx == 0:
@@ -1031,6 +1113,30 @@ class SplitKDenseGemmKernel:
                 fold_tile,
                 fold_rstd,
             )
+
+    @cute.experimental.jit
+    def lam_reset(self, mLw: cute.Tensor, mLss: cute.Tensor):
+        """MOEC18 Lamport (fold up, fw 5): every CTA's warp 3 writes the marker back over its share of the site's y_w
+        copy (bf16 0x8000), and CTA 0 over its ss copy (-0.0f). Their only reader, down', is complete (grid wait)."""
+        lane = cute.arch.lane_idx()
+        bx, by, bz = cute.arch.block_idx()
+        gx, gy, gz = cute.arch.grid_dim()
+        cid = bx + by * gx + bz * gx * gy
+        nct = gx * gy * gz
+        nv = cute.size(mLw, mode=[0]) * cute.size(mLw, mode=[1]) // 8
+        mk = Int32(-2147450880)  # 0x80008000
+        lw_base = mLw.iterator.toint()
+        i = cid * Int32(32) + lane
+        while i < nv:
+            _st_v4_b32(lw_base + Int64(i) * Int64(16), mk, mk, mk, mk)
+            i = i + nct * Int32(32)
+        if cid == Int32(0):
+            nss = cute.size(mLss, mode=[0]) * cute.size(mLss, mode=[1])
+            ss_base = mLss.iterator.toint()
+            j = lane
+            while j < nss:
+                _st_b32(ss_base + Int64(j) * Int64(4), Int32(-2147483648))
+                j = j + Int32(32)
 
     @cute.experimental.jit
     def fold_gate_warp(
@@ -1076,6 +1182,33 @@ class SplitKDenseGemmKernel:
                 inj.append(_ld_v4_b32(inj_base + (Int64(c) * Int64(kdim) + Int64(k0 + vecs[vi] * 8)) * Int64(2)))
         if cutlass.const_expr(self.fw in (1, 3)):  # MOEC17 FW: every finred_w block's y_w / ss stored (mFw = counter)
             _fw_poll(Int64(mFw.iterator.toint()), Int32(cute.size(mSS, mode=[0]) * 10), self.fw == 3)
+        elif cutlass.const_expr(self.fw == 4):
+            # MOEC18 Lamport: no grid wait; poll this lane's y_w vectors and ss words until none holds a marker. The
+            # loads below re-read the same addresses (same thread, L2), so they see the data this loop saw.
+            lyw = mYw.iterator.toint()
+            lgrows = cutlass.const_expr((self.fold_rows + 4) // 5 if (self.dx & 8) != 0 else self.fold_rows)
+            lrow_l = n_idx * self.cta_n + lane % self.cta_n
+            lrow_c = cutlass.select_(lrow_l < rows, lrow_l, rows - 1)
+            lss = mSS.iterator.toint()
+            lss_ld = cute.size(mSS, mode=[1])
+            t0 = _gtimer_lo()
+            pend = Int32(1)
+            while pend != Int32(0):
+                bad = Int32(0)
+                for j in cutlass.range_constexpr(lgrows):
+                    if cutlass.const_expr((self.dx & 8) != 0):
+                        pgj = gbx + Int32(5 * j)
+                        prow = cutlass.select_(n_idx * self.cta_n + pgj < rows, n_idx * self.cta_n + pgj, rows - 1)
+                    else:
+                        prow = cutlass.select_(n_idx * self.cta_n + j < rows, n_idx * self.cta_n + j, rows - 1)
+                    for vi in cutlass.range_constexpr(nlv):
+                        pv = _ld_vol_v4(lyw + (Int64(prow) * Int64(kdim) + Int64(k0 + vecs[vi] * 8)) * Int64(2))
+                        bad = bad | _lam_m16(pv[0], pv[1], pv[2], pv[3])
+                for p in cutlass.range_constexpr(self.fold_npp):
+                    sv = _ld_vol_b32(lss + (Int64(lrow_c) * Int64(lss_ld) + Int64(p * _FOLD_HC + branch)) * Int64(4))
+                    bad = bad | cutlass.select_(sv == Int32(-2147483648), Int32(1), Int32(0))
+                _lam_trap_if(bad & cutlass.select_(_gtimer_lo() - t0 > Int32(2000000000), Int32(1), Int32(0)))
+                pend = bad
         else:
             cute.arch.griddepcontrol_wait()
         yw_base = mYw.iterator.toint()
@@ -1089,13 +1222,20 @@ class SplitKDenseGemmKernel:
             else:
                 row_j = cutlass.select_(n_idx * self.cta_n + j < rows, n_idx * self.cta_n + j, rows - 1)
             for vi in cutlass.range_constexpr(nlv):
-                yws.append(_ld_v4_b32(yw_base + (Int64(row_j) * Int64(kdim) + Int64(k0 + vecs[vi] * 8)) * Int64(2)))
+                if cutlass.const_expr(self.fw == 4):
+                    yws.append(_ld_vol_v4(yw_base + (Int64(row_j) * Int64(kdim) + Int64(k0 + vecs[vi] * 8)) * Int64(2)))
+                else:
+                    yws.append(_ld_v4_b32(yw_base + (Int64(row_j) * Int64(kdim) + Int64(k0 + vecs[vi] * 8)) * Int64(2)))
         row_l = n_idx * self.cta_n + lane % self.cta_n
         row_ok = row_l < rows
         row_c = cutlass.select_(row_ok, row_l, rows - 1)
         tot = Float32(0.0)
         for p in cutlass.range_constexpr(self.fold_npp):
-            tot = tot + mSS[row_c, p * _FOLD_HC + branch]
+            if cutlass.const_expr(self.fw == 4):
+                tot = tot + _b32_f32(_ld_vol_b32(mSS.iterator.toint() + (Int64(row_c) * Int64(cute.size(mSS, mode=[1]))
+                                                                         + Int64(p * _FOLD_HC + branch)) * Int64(4)))
+            else:
+                tot = tot + mSS[row_c, p * _FOLD_HC + branch]
         rstd = cutlass.select_(row_ok, _rsqrt_f32(_div_rn(tot, Float32(_FOLD_HIDDEN)) + self.fold_eps), Float32(0.0))
         if split_rank % spb == 0:
             if lane < self.cta_n:
@@ -1225,20 +1365,40 @@ class SplitKDenseGemmKernel:
         sr = sB.iterator.toint() + row * Int32(128)
         s0 = sr + (l4 ^ row) * Int32(16)
         s1 = sr + ((l4 ^ row) ^ Int32(4)) * Int32(16)
-        if cutlass.const_expr(self.use_pdl and not (self.ko & 16)):
-            cute.arch.griddepcontrol_wait()
         nc = cutlass.const_expr(4 * self.bld_kt)
-        got = []
         if cutlass.const_expr(self.padk != 0):  # vectors c cover columns 32c..32c+31; the MMAs skip the last tile's pad
             nc = cutlass.const_expr(min(nc, 4 * (self.bld_kt - 1) + (self.padk * 16 + 31) // 32))
-        for c in cutlass.range_constexpr(nc):
-            got.append(_ld_v4_cg(gl + Int64(64 * c)))
         zero = Int32(0)
-        for c in cutlass.range_constexpr(nc):
-            w = got[c]
-            so = (s1 if c % 2 else s0) + Int32((c // 4) * _BLD_STAGE_BYTES + ((c % 4) // 2) * 1024)
-            _st_shared_v4_b32(so, cutlass.select_(ok, w[0], zero), cutlass.select_(ok, w[1], zero),
-                              cutlass.select_(ok, w[2], zero), cutlass.select_(ok, w[3], zero))
+        if cutlass.const_expr(self.fw == 4):
+            # MOEC18 Lamport: no grid wait. Wait on this lane's last vector, then load all of them (L2) and store
+            # them to the stages until none holds a marker (a lane re-loads its whole set; the last pass wins).
+            _lam_wait_v4(gl + Int64(64 * (nc - 1)))
+            t0 = _gtimer_lo()
+            pend = Int32(1)
+            while pend != Int32(0):
+                lgot = []
+                for c in cutlass.range_constexpr(nc):
+                    lgot.append(_ld_vol_v4(gl + Int64(64 * c)))
+                bad = Int32(0)
+                for c in cutlass.range_constexpr(nc):
+                    lw4 = lgot[c]
+                    bad = bad | _lam_m16(lw4[0], lw4[1], lw4[2], lw4[3])
+                    lso = (s1 if c % 2 else s0) + Int32((c // 4) * _BLD_STAGE_BYTES + ((c % 4) // 2) * 1024)
+                    _st_shared_v4_b32(lso, cutlass.select_(ok, lw4[0], zero), cutlass.select_(ok, lw4[1], zero),
+                                      cutlass.select_(ok, lw4[2], zero), cutlass.select_(ok, lw4[3], zero))
+                _lam_trap_if(bad & cutlass.select_(_gtimer_lo() - t0 > Int32(2000000000), Int32(1), Int32(0)))
+                pend = bad
+        else:
+            if cutlass.const_expr(self.use_pdl and not (self.ko & 16)):
+                cute.arch.griddepcontrol_wait()
+            got = []
+            for c in cutlass.range_constexpr(nc):
+                got.append(_ld_v4_cg(gl + Int64(64 * c)))
+            for c in cutlass.range_constexpr(nc):
+                w = got[c]
+                so = (s1 if c % 2 else s0) + Int32((c // 4) * _BLD_STAGE_BYTES + ((c % 4) // 2) * 1024)
+                _st_shared_v4_b32(so, cutlass.select_(ok, w[0], zero), cutlass.select_(ok, w[1], zero),
+                                  cutlass.select_(ok, w[2], zero), cutlass.select_(ok, w[3], zero))
         _fence_async_smem()
         cute.arch.sync_warp()
         if lane == Int32(0):
@@ -1417,11 +1577,36 @@ class SplitKDenseGemmKernel:
                 # MOEC17 FW: warp 4 (the ss readers) polls the counter; warps 5-7 wait at barrier 6 (dx 1) instead.
                 if epi_tid < 32:
                     _fw_poll(Int64(mX.iterator.toint()), Int32(cute.size(mSS, mode=[0]) * 10), self.fw == 3)
+            elif cutlass.const_expr(self.fw == 4):
+                pass  # MOEC18 Lamport: the ss readers below poll the words themselves; warps 5-7 wait at barrier 6
             elif cutlass.const_expr(not (self.ko & 16)):
                 cute.arch.griddepcontrol_wait()
             if cutlass.const_expr(self.ko & 8):
                 if epi_tid < self.cta_n:
                     fold_rstd[epi_tid] = Float32(1.0)
+            elif cutlass.const_expr(self.fw == 4):
+                if epi_tid < self.cta_n:
+                    rows = cute.size(mSS, mode=[0])
+                    row = n_idx * self.cta_n + epi_tid
+                    row_ok = row < rows
+                    row_c = cutlass.select_(row_ok, row, rows - 1)
+                    branch = split_rank // (self.split_k // _FOLD_HC)
+                    ss_a = mSS.iterator.toint() + Int64(row_c) * Int64(cute.size(mSS, mode=[1])) * Int64(4)
+                    # Same sum and order as served; a pass that saw a marker (-0.0f) is summed again.
+                    t0 = _gtimer_lo()
+                    tot = Float32(0.0)
+                    pend = Int32(1)
+                    while pend != Int32(0):
+                        tot = Float32(0.0)
+                        bad = Int32(0)
+                        for p in cutlass.range_constexpr(self.fold_npp):
+                            sv = _ld_vol_b32(ss_a + Int64((p * _FOLD_HC + branch) * 4))
+                            bad = bad | cutlass.select_(sv == Int32(-2147483648), Int32(1), Int32(0))
+                            tot = tot + _b32_f32(sv)
+                        _lam_trap_if(bad & cutlass.select_(_gtimer_lo() - t0 > Int32(2000000000), Int32(1), Int32(0)))
+                        pend = bad
+                    fold_rstd[epi_tid] = cutlass.select_(
+                        row_ok, _rsqrt_f32(_div_rn(tot, Float32(_FOLD_HIDDEN)) + self.fold_eps), Float32(0.0))
             else:
                 if epi_tid < self.cta_n:
                     rows = cute.size(mSS, mode=[0])
@@ -2283,6 +2468,37 @@ def _bmm_fold_up_fw(
     )
 
 
+@cute.experimental.jit
+def _bmm_fold_up_lam(
+    gemm_op: cutlass.Constexpr,
+    a: cute.Tensor,
+    b: cute.Tensor,
+    c: cute.Tensor,
+    x: cute.Tensor,
+    out: cute.Tensor,
+    rstd: cute.Tensor,
+    lss: cute.Tensor,
+    lw: cute.Tensor,
+    stream: _cuda.CUstream,
+):
+    """MOEC18 Lamport: _bmm_fold_up with the site's ss / y_w copies (to re-mark) in the dead mSS / mYw slots."""
+    c = cute.make_tensor(c.iterator, cute.select(c.layout, mode=[1, 2, 0]))
+    gemm_op(
+        cute.make_tensor(a.iterator, cute.select(a.layout, mode=[1, 2, 0])),
+        cute.make_tensor(b.iterator, cute.select(b.layout, mode=[2, 1, 0])),
+        c,
+        cute.make_tensor(c.iterator, cute.select(c.layout, mode=[0, 1, 2])),
+        x,
+        out,
+        lss,
+        rstd,
+        c,
+        c,
+        lw,
+        stream,
+    )
+
+
 def _from_dlpack_dynamic(tensor, leading_dim: int, assumed_align: int = 32):
     return from_dlpack(tensor, assumed_align=assumed_align).mark_layout_dynamic(
         leading_dim=leading_dim
@@ -2532,7 +2748,11 @@ def _get_compiled_splitk_kernel(
         dtype, has_bias, *leading_dims, epilogue_mode=epilogue_mode, fold=fold, fold_npp=fold_npp
     )
     stream = _cuda.CUstream(_torch.cuda.current_stream().cuda_stream)
-    if fw:  # MOEC17 FW: the counter tensor rides after the fold operands
+    if fw == 5:  # MOEC18 Lamport: fold up also takes the site's ss / y_w copies (re-marked after its grid wait)
+        lss_t = _from_dlpack_dynamic(_torch.empty((8, 40), dtype=_torch.float32, device="cuda"), 1, 16)
+        lw_t = _from_dlpack_dynamic(_torch.empty((8, 10240), dtype=_torch.bfloat16, device="cuda"), 1)
+        compiled = cute_ext.compile(_bmm_fold_up_lam, kernel, *compile_tensors, lss_t, lw_t, stream)
+    elif fw in (1, 2, 3):  # MOEC17 FW: the counter tensor rides after the fold operands
         fw_t = _from_dlpack_dynamic(_torch.empty((1,), dtype=_torch.int32, device="cuda"), 0, 4)
         compiled = cute_ext.compile(_bmm_fold_down_fw if fold == "down" else _bmm_fold_up_fw, kernel,
                                     *compile_tensors, fw_t, stream)
@@ -2738,7 +2958,7 @@ def run_splitk_dense_silu_mask(
 
 def run_splitk_dense_silu_fold(a, b, out, pdl: bool, tactic: SplitKTactic, scale: float, ss, rstd, inject, part,
                                *, npp: int, eps: float, slots: int = 16, max_m: int = _MAX_M, fw=None,
-                               compile_only: bool = False, fw_acq: bool = False):
+                               compile_only: bool = False, fw_acq: bool = False, lam: bool = False):
     """LLHC2 fold down: ``out = bf16(silu(scale * sum_s rstd[:, b(s)] * (A @ B)_s))`` with A = y_w [M, 4 * 2560],
     ss [M, npp * 4] fp32 sum-of-squares partials, rstd [M, 4] fp32 (written), inject [4, 4 * 2560] bf16 and part
     [M, split_k * 4] fp32 (written: the next read's gate partials)."""
@@ -2764,12 +2984,12 @@ def run_splitk_dense_silu_fold(a, b, out, pdl: bool, tactic: SplitKTactic, scale
         fold_rows=next(r for r in (1, 2, 4, 8) if r >= min(m, 8)),
         log_rows=m,
         bld_ok=a.stride(0) == k and m <= 8 and k == tactic.split_k * 5 * _CTA_K,
-        fw=(3 if fw_acq else 1) if fw is not None else 0,
+        fw=4 if lam else ((3 if fw_acq else 1) if fw is not None else 0),
     )
     if compile_only:
         return out
     stream = _cuda.CUstream(_torch.cuda.current_stream(a.device).cuda_stream)
-    fwt = () if fw is None else (_from_dlpack_dynamic(fw, 0, 4),)
+    fwt = () if fw is None or lam else (_from_dlpack_dynamic(fw, 0, 4),)
     compiled(*cute_tensors[:3], _from_dlpack_dynamic(ss, 1, 16), _from_dlpack_dynamic(rstd, 1, 16),
              _from_dlpack_dynamic(inject, 1), _from_dlpack_dynamic(part, 1, 16), _from_dlpack_dynamic(a, 1), *fwt,
              stream)
@@ -2777,7 +2997,7 @@ def run_splitk_dense_silu_fold(a, b, out, pdl: bool, tactic: SplitKTactic, scale
 
 
 def run_splitk_dense_gate_fold(a, b, x, out, pdl: bool, tactic: SplitKTactic, scale: float, group: int, rstd,
-                               k_real: int = 0, fw=None, compile_only: bool = False):
+                               k_real: int = 0, fw=None, compile_only: bool = False, lam=None):
     """LLHC2 fold up: run_splitk_dense_gate with ``xv = fp32(x[m, g * hs + j]) * rstd[m, g]`` (x = y_w). k_real > 0:
     columns k_real.. of a and b are zero (HCX1 PADK may skip their MMAs)."""
     m, n, k = _validate_runtime_tensors(a, b, None, x)
@@ -2798,12 +3018,15 @@ def run_splitk_dense_gate_fold(a, b, x, out, pdl: bool, tactic: SplitKTactic, sc
         log_rows=m,
         bld_ok=a.stride(0) == k and m <= 8 and k == 3 * _CTA_K,
         fold_kreal=k_real if k - _CTA_K < k_real < k else 0,
-        fw=2 if fw is not None else 0,
+        fw=5 if lam is not None else (2 if fw is not None else 0),
     )
     if compile_only:
         return out
     stream = _cuda.CUstream(_torch.cuda.current_stream(a.device).cuda_stream)
-    fwt = () if fw is None else (_from_dlpack_dynamic(fw, 0, 4),)
+    if lam is not None:  # MOEC18 Lamport: (lw, lss) of the site, re-marked after the grid wait
+        fwt = (_from_dlpack_dynamic(lam[1], 1, 16), _from_dlpack_dynamic(lam[0], 1))
+    else:
+        fwt = () if fw is None else (_from_dlpack_dynamic(fw, 0, 4),)
     compiled(*cute_tensors[:3], _from_dlpack_dynamic(x, 1), _from_dlpack_dynamic(out, 1),
              _from_dlpack_dynamic(rstd, 1, 16), *fwt, stream)
     return out

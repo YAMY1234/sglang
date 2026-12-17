@@ -58,6 +58,8 @@ struct FinRedParams {
   uint32_t num_tokens;
   FinRedFold hc;
   int32_t* fw;  // MOEC17 #6 rung 1 (w kernel, kFw): this site's done counter (+1 per block); null otherwise
+  bf16_t* lw;   // MOEC18 Lamport mock (kFw 4): this site's y_w copy for down' ([rows, 4, 2560], markers 0x8000 until written)
+  float* lss;   // and its ss copy ([rows, 10, 4], markers -0.0f until written)
 };
 
 SGL_DEVICE uint64_t fr_gtimer() {
@@ -407,7 +409,13 @@ __global__ __launch_bounds__(128) void hcpf_finred_w_kernel(const __grid_constan
   comb.store(p.hc.combined + (static_cast<int64_t>(row) * kHc + w) * kHiddenDim, hvec);
   ywv.store(p.hc.yw + (static_cast<int64_t>(row) * kHc + w) * kHiddenDim, hvec);
   if (lane == 0) p.hc.ss[(row * kNpp + g) * kHc + w] = sq;
-  if constexpr (kFw != 0) {  // MOEC17 #6 rung 1: this block's y / comb / yw / ss are written: count it for HC down'
+  if constexpr (kFw == 4) {  // MOEC18 Lamport mock: the copies down' polls; no fence, counter or red
+    StageVec lv = ywv;
+    Lamport::clear_pos_zero(lv.data());  // the data never holds the marker (-0.0 -> +0.0)
+    lv.store(p.lw + (static_cast<int64_t>(row) * kHc + w) * kHiddenDim, hvec);
+    if (lane == 0) p.lss[(row * kNpp + g) * kHc + w] = sq + 0.0f;  // a sum of squares; never -0.0f
+  }
+  if constexpr (kFw == 1 || kFw == 2) {  // MOEC17 #6 rung 1: this block's y / comb / yw / ss are written: count it
     __syncthreads();
     if (threadIdx.x == 0) {
       if constexpr (kFw == 1) asm volatile("fence.acq_rel.gpu;" ::: "memory");  // fw1 form; 2: the release alone
@@ -427,7 +435,7 @@ struct HcpfFinRedW {
   using TensorView = tvm::ffi::TensorView;
   static void run(TensorView out, TensorView ring, int64_t slot, TensorView tids, TensorView weights,
                   TensorView shared_gate, TensorView residual, TensorView part, TensorView norm_weight,
-                  TensorView combined, TensorView yw, TensorView ss, int64_t fw) {
+                  TensorView combined, TensorView yw, TensorView ss, int64_t fw, int64_t lw, int64_t lss) {
     using namespace host;
     constexpr uint32_t H = 2560;
     auto T = SymbolicSize{"num_tokens"};
@@ -462,8 +470,9 @@ struct HcpfFinRedW {
             static_cast<bf16_t*>(yw.data_ptr()),
             static_cast<float*>(ss.data_ptr()),
         },
-        reinterpret_cast<int32_t*>(fw)};
-    CHECK_HOST(!kFw || fw != 0) << "finred: kFw needs the done counter";
+        reinterpret_cast<int32_t*>(fw), reinterpret_cast<bf16_t*>(lw), reinterpret_cast<float*>(lss)};
+    CHECK_HOST(!(kFw == 1 || kFw == 2) || fw != 0) << "finred: kFw needs the done counter";
+    CHECK_HOST(kFw != 4 || (lw != 0 && lss != 0)) << "finred: kFw 4 needs the Lamport copies";
     LaunchKernel(dim3(num_tokens, 10), 128, out.device())
         .enable_pdl(kUsePDL)(hcpf_finred_w_kernel<H, 10, kNpin, kUsePDL, 8, kWait, kTrigLate, kDlyClk, kFw>, p);
   }
@@ -589,7 +598,7 @@ def warm(npins=(8, 16), ges=(False, True)):
 
 
 def finred(ring, slot, tids, weights, gate, res, part, normw, wait=True, sleep_ns=0, probe4=False, trig_late=False,
-           impl="w", dly_clk=0, fw=None, fw_mode=1):
+           impl="w", dly_clk=0, fw=None, fw_mode=1, lam=None):
     """The reduce-only finalize + fold of one site. Returns (y, combined, yw, ss). wait / sleep_ns: rig probes (wait
     False skips the PDL wait before the stores: only where no output can alias the predecessor's buffers)."""
     rows = tids.shape[0]
@@ -598,13 +607,15 @@ def finred(ring, slot, tids, weights, gate, res, part, normw, wait=True, sleep_n
     yw = torch.empty_like(comb)
     ss = torch.empty((rows, NPP * HC), dtype=torch.float32, device=tids.device)
     if impl == "w":  # v2 (warp per rank, then warp per branch); the gate is the same expression in both GE modes
-        mod = _module_w(part.shape[1] // HC, wait, trig_late, dly_clk, 0 if fw is None else fw_mode)
+        mod = _module_w(part.shape[1] // HC, wait, trig_late, dly_clk, 4 if lam is not None else (0 if fw is None else fw_mode))
     else:
         mod = _module(part.shape[1] // HC, os.environ.get("SGLANG_Q38_HC_GE", "0") == "1", wait, sleep_ns, probe4,
                       trig_late)
     if impl == "w":  # fw (MOEC17 #6 rung 1): an int32 [1] done counter, zero, allocated outside capture
+        # lam (MOEC18): (lw [rows, 4 * 2560] bf16, lss [rows, 40] fp32), the site's Lamport copies (markers)
         mod.run(y, ring, int(slot), tids, weights, gate, res, part, normw, comb, yw, ss,
-                0 if fw is None else fw.data_ptr())
+                0 if fw is None else fw.data_ptr(), 0 if lam is None else lam[0].data_ptr(),
+                0 if lam is None else lam[1].data_ptr())
     else:
         mod.run(y, ring, int(slot), tids, weights, gate, res, part, normw, comb, yw, ss)
     return y, comb, yw, ss
