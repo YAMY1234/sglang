@@ -13,6 +13,7 @@ import torch
 
 import os
 
+from sglang.kernels.ops import q38_engaged as _q38e
 from sglang.kernels.ops.q38_engaged import log_captured
 
 # SGLANG_Q38_TEP_WIDE_ROWS above 16 adds the verify shapes up to the kernel's 32-token mask.
@@ -172,11 +173,8 @@ def run(pending, *, hidden_states, topk_output, quant_info, moe_kwargs):
             cta_idx_xy_to_batch_idx=cte, cta_idx_xy_to_mn_limit=ctl, num_non_exiting_ctas=nct)
         _STATE[tkey] = (tab, tids, tw, stage, md, e2p)
     tab, tids, tw, stage, md, e2p = _STATE[tkey]
-    if rows > 16 and rows not in _WIDE_LOGGED and torch.cuda.is_current_stream_capturing():
-        import logging
-
-        _WIDE_LOGGED.add(rows)
-        logging.getLogger(__name__).info("Q38_TEP_WIDE_ENGAGED site=decode_front rows=%d tile=%d", rows, tile)
+    if rows > 16 and _q38e._ON[0]:  # TOOLS20: per-variant site counts at capture end (q38_engaged)
+        _q38e.site("Q38_TEP_WIDE", "decode_front", ctx="rows=%d tile=%d" % (rows, tile))
     inputs = MoeRunnerInputs(output=moe_kwargs["output"], routing_logits=logits, topk_ids=tids, expert_weights=tw,
                              hidden_states=moe_kwargs["hidden_states"], hidden_states_scale=moe_kwargs["hidden_states_scale"],
                              gemm1_lora_delta=None, per_token_scale=None)

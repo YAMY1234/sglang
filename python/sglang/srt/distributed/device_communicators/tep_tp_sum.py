@@ -12,6 +12,8 @@ import sys
 
 import torch
 
+from sglang.kernels.ops import q38_engaged as _q38e
+
 # SGLANG_Q38_TEP_WIDE_ROWS above 16 widens to the kernel's TP_SUM_MAX_ROWS (32, the slot size build_tp_sum allocates).
 _MAX_ROWS = min(max(16, int(os.environ.get("SGLANG_Q38_TEP_WIDE_ROWS", "16"))), 32)
 _WIDE_LOGGED: set = set()
@@ -76,14 +78,14 @@ def take_publish(out, fused: bool = False):
             if "skip" not in _PUB_LOGGED:
                 _PUB_LOGGED.add("skip")
                 logging.getLogger(__name__).warning("Q38_TEP_PUB_SKIP: reduce-only fold not compiled, fold sites run served")
+            if _q38e._ON[0]:  # TOOLS20: a served (non-pub) fold site, counted at capture end
+                _q38e.site("Q38_TEP_PUB", "skip", ctx="rows=%d" % out.shape[0])
             return None
         fused = False
     slot = _STATE["calls"] % tep_allreduce.SLOTS
     _STATE["pending"] = (out.data_ptr(), tuple(out.shape), slot, bool(fused))
-    if (out.shape[0], bool(fused)) not in _PUB_LOGGED:
-        _PUB_LOGGED.add((out.shape[0], bool(fused)))
-        logging.getLogger(__name__).info("Q38_TEP_PUB_ENGAGED rank=%d rows=%d mode=%s", group.rank_in_group,
-                                         out.shape[0], "F" if fused else "SR")
+    if _q38e._ON[0]:  # TOOLS20: per-variant site counts at capture end (q38_engaged)
+        _q38e.site("Q38_TEP_PUB", "F" if fused else "SR", ctx="rows=%d" % out.shape[0])
     op = _STATE["op"]
     return op.pub_views(slot, out.shape[0]), (op.own_views(slot, out.shape[0]) if fused else None)
 
@@ -135,9 +137,8 @@ def all_reduce(group, x):
                         hcpf_kern._tp_fold_fn(dist.get_rank(), npin, True, ge)
         return None
     x = x.contiguous()
-    if x.shape[0] > 16 and x.shape[0] not in _WIDE_LOGGED:
-        _WIDE_LOGGED.add(x.shape[0])
-        logging.getLogger(__name__).info("Q38_TEP_WIDE_ENGAGED site=tp_sum rows=%d", x.shape[0])
+    if x.shape[0] > 16 and _q38e._ON[0]:  # TOOLS20: per-variant site counts at capture end (q38_engaged)
+        _q38e.site("Q38_TEP_WIDE", "tp_sum", ctx="rows=%d" % x.shape[0])
     slot = _STATE["calls"] % tep_allreduce.SLOTS
     _STATE["calls"] += 1
     hcpf = sys.modules.get(_HCPF_MOD)
