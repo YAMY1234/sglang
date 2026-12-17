@@ -1122,6 +1122,9 @@ class PrefillBootstrapQueue:
         return bootstrapped_reqs
 
     def release_memory_occupation(self):
+        if isinstance(self.kv_manager, CommonKVManager):
+            # The caller unmaps the KV memory next, under any send still reading it.
+            self.kv_manager.wait_sends_settled(heartbeat=self.scheduler.feed_watchdog)
         if hasattr(self.kv_manager, "deregister_buffer_to_engine"):
             self.kv_manager.deregister_buffer_to_engine()
 
