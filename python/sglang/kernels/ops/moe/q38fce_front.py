@@ -703,6 +703,25 @@ class FceFront(fe.FceTep):
             if lane == 0:
                 fst[0] = _gtimer()
                 fst[1] = _clock()
+        e, nv = self._ea_expert(tkm, bidx // J1E)
+        if bidx < nv * J1E:
+            self._issue_fc1_e(bidx, e, tmap13, w13_sf, base, fst)
+            if cutlass.const_expr(self.ts):
+                if lane == 0:
+                    self._ts(tsb, 4)
+
+    @cute.jit
+    def _fc1_src(self, j, e, w13_sf):
+        """FC1 job j of local expert e: its first W13 row and the 128-row block's scale atoms (FceTep._issue_fc1's map;
+        a subclass with another job map overrides this)."""
+        r = j - (j // J1E) * J1E
+        blk0 = e * (2 * d3.I) + (r >> 1) * 128
+        return blk0 + (r & 1) * 64, w13_sf + Int64(blk0) * (H // 16)
+
+    @cute.jit
+    def _ea_expert(self, tkm, v):
+        """ea: local expert of tile v from the raw picks (warp 5's scan order: ascending local expert), and NV."""
+        lane = cute.arch.lane_idx()
         tk = _smem(tkm, NLOC)
         e0 = lane * 4
         mw = [tk[e0 + j] for j in range(4)]
@@ -711,8 +730,6 @@ class FceFront(fe.FceTep):
         incl = tot
         for d in cutlass.range_constexpr(5):
             incl = _scan_add(incl, 1 << d)
-        nv = _shfl31(incl)
-        v = bidx // J1E
         y = incl - tot
         hit = Int32(0)
         for j in cutlass.range_constexpr(4):
@@ -720,21 +737,13 @@ class FceFront(fe.FceTep):
                 if y == v:
                     hit = e0 + j + 1
             y = y + pc[j]
-        e = _redux_max_u32(hit) - 1
-        if bidx < nv * J1E:
-            self._issue_fc1_e(bidx, e, tmap13, w13_sf, base, fst)
-            if cutlass.const_expr(self.ts):
-                if lane == 0:
-                    self._ts(tsb, 4)
+        return _redux_max_u32(hit) - 1, _shfl31(incl)
 
     @cute.jit
     def _issue_fc1_e(self, j, e, tmap13, w13_sf, base, fst):
         """FceTep._issue_fc1 (pre = 0) with the local expert e given; fs1: cycle deltas (vs fst[1]) before the first
         expect_tx, after stage 0's tensor TMA, after its scale copy and after stage 3 into fst[2..5]."""
-        r = j - (j // J1E) * J1E
-        blk0 = e * (2 * d3.I) + (r >> 1) * 128
-        row0 = blk0 + (r & 1) * 64
-        sfsrc = w13_sf + Int64(blk0) * (H // 16)
+        row0, sfsrc = self._fc1_src(j, e, w13_sf)
         if cute.arch.lane_idx() == 0:
             if cutlass.const_expr(self.fs1):
                 fst[2] = _clock() - fst[1]
