@@ -55,6 +55,30 @@ from sglang.kernels.ops.gemm.dense_bf16_gemm_sm100_splitk import (
     _store_shared_remote_v4,
 )
 
+def _cp1_mod():
+    """GDN9: the CPATH1 stamp module if the server installed it (q38_ab imports it), else None; never imports it."""
+    import sys
+
+    return sys.modules.get("sglang.srt.model_executor.runner_backend.cpath_stamp")
+
+
+def _cp1_on():
+    m = _cp1_mod()
+    return m is not None and m.on()
+
+
+def _cp1_emit(fmin, fmax):
+    _cp1_mod().emit_any(fmin, fmax)
+
+
+def _cp1_core_tiles(qkv_channels):
+    """GDN9: 64-row front tiles that GDN core CTAs 0 (hv 0) and 11 (hv 11) read at C1 TP4 (HK 4, HV 12; packed
+    q 512 | k 512 | v 1536 | z 1536 | b 12 | a 12): q 0,1 / 6,7, k 8,9 / 14,15, v 16,17 / 38,39, z 40,41 / 62,63, b/a 64."""
+    if qkv_channels != 2560:
+        return ()
+    return (0, 1, 6, 7, 8, 9, 14, 15, 16, 17, 38, 39, 40, 41, 62, 63, 64)
+
+
 @dsl_user_op
 def _mul_rn(a, b, *, loc=None, ip=None):
     return cutlass.Float32(llvm.inline_asm(
@@ -1232,3 +1256,18 @@ class MkGdnFront:
                                 conv_state[slot, channel, 0] = c0
                                 conv_state[slot, channel, 1] = c1
                                 conv_state[slot, channel, 2] = c2
+
+            # GDN9 st1x (CPATH1 probe builds only, traced out otherwise): the time this owner CTA issued its last
+            # data store. EXIT = min / max over every owner; X2 = over the tiles GDN core CTAs 0 and 11 read (C1 TP4
+            # tile map), so core RET (Lamport poll success) - front X2max is the front -> core hop.
+            if cutlass.const_expr(_cp1_on()):
+                cp1_tiles = _cp1_core_tiles(self.qkv_channels)
+                if epi_tid == 0:
+                    _cp1_emit(10, 11)
+                    if cutlass.const_expr(len(cp1_tiles) > 0):
+                        tile = cute.arch.block_idx()[0]
+                        hit = cutlass.Boolean(False)
+                        for t in cutlass.range_constexpr(len(cp1_tiles)):
+                            hit = hit | (tile == cutlass.Int32(cp1_tiles[t]))
+                        if hit:
+                            _cp1_emit(14, 15)

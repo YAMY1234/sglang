@@ -158,6 +158,34 @@ def _asm(fmin: int, fmax: int, cid: int, k: int) -> str:
             "red.global.max.u64 [cp1a], cp1g;\n" + end + ":\n}\n")
 
 
+def _asm_any(fmin: int, fmax: int, k: int) -> str:
+    """GDN9: min / max stamp from the calling thread of ANY CTA into line 0 of the launch's slot (2 reds, no cid or
+    gridid words: the first / last CTA's PRE / RET / TRIG stamps of the same launch write those). Call it from one
+    thread per CTA (the call site predicates), so a launch issues 2 x CTAs reds."""
+    return ("{\n.reg .u64 cp1g, cp1e, cp1t, cp1a, cp1v;\n"
+            f"mov.u64 cp1g, %gridid;\nmov.u64 cp1t, %globaltimer;\n"
+            f"and.b64 cp1t, cp1t, {M40};\nshr.u64 cp1e, cp1g, {LOG2N};\nand.b64 cp1e, cp1e, 16777215;\n"
+            f"shl.b64 cp1e, cp1e, 40;\nand.b64 cp1a, cp1g, {N - 1};\nshl.b64 cp1a, cp1a, 8;\n"
+            f"mov.u64 cp1v, {_base};\nadd.u64 cp1a, cp1a, cp1v;\n"
+            f"or.b64 cp1v, cp1e, cp1t;\nred.global.max.u64 [cp1a+{8 * fmax}], cp1v;\n"
+            f"sub.u64 cp1v, {M40}, cp1t;\nor.b64 cp1v, cp1e, cp1v;\nred.global.max.u64 [cp1a+{8 * fmin}], cp1v;\n}}\n")
+
+
+def on() -> bool:
+    """Trace-time switch for call-site stamps (GDN9 front data-store stamps)."""
+    return bool(DIR) and _installed[0]
+
+
+def emit_any(fmin: int, fmax: int, loc=None, ip=None) -> None:
+    """GDN9: stamp fields fmin / fmax (min / max over CTAs) of the current launch from the calling thread."""
+    from cutlass._mlir.dialects import llvm
+
+    alloc()
+    _nsites[0] += 1
+    llvm.inline_asm(res=None, operands_=[], asm_string=_asm_any(fmin, fmax, _nsites[0]), constraints="~{memory}",
+                    has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
+
+
 def _rules(cid: int, pos: str) -> list:
     import re
 
