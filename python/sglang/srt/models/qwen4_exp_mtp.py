@@ -47,7 +47,7 @@ _I1A_LOGGED: set = set()
 _tsel1_rows: dict = {}
 
 
-def _tsel1_embed(rows: int, weight: torch.Tensor) -> torch.Tensor:
+def _tsel1_embed(rows: int, weight: torch.Tensor, nosel: int = 4) -> torch.Tensor:
     """TSEL1 NOSEL bit 4 (measurement only, numerics void, never served): a draft decode pass reads a fixed, rank-
     identical embedding row block instead of the vocab-parallel lookup and its TP all-reduce (no kernel, no collective)."""
     buf = _tsel1_rows.get("buf")
@@ -59,9 +59,9 @@ def _tsel1_embed(rows: int, weight: torch.Tensor) -> torch.Tensor:
         row = ((torch.arange(d, device=weight.device) % 7).float() - 3.0) * 0.01
         buf = _tsel1_rows["buf"] = row.to(weight.dtype)[None, :].repeat(max(rows, 16), 1)
     cap = int(torch.cuda.is_current_stream_capturing())
-    if (rows, cap) not in _tsel1_rows:
-        _tsel1_rows[(rows, cap)] = True
-        print(f"TSEL1_NOSEL_ENGAGED site=demb rows={rows} capturing={cap}", flush=True)
+    if (nosel, rows, cap) not in _tsel1_rows:
+        _tsel1_rows[(nosel, rows, cap)] = True
+        print(f"TSEL1_NOSEL_ENGAGED site=demb nosel={nosel} rows={rows} capturing={cap}", flush=True)
     return buf[:rows]
 
 
@@ -287,8 +287,11 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
                 input_ids[last_indices]
             )
         if input_embeds is None:
-            if int(os.environ.get("SGLANG_TSEL1_NOSEL", "0") or 0) & 4 and forward_batch.forward_mode.is_decode():
-                return _tsel1_embed(input_ids.shape[0], self.model.embed_tokens.weight)
+            nosel = int(os.environ.get("SGLANG_TSEL1_NOSEL", "0") or 0)
+            if nosel & 4 and forward_batch.forward_mode.is_decode():
+                if nosel & 8:  # TSEL1 control: the real embed + AR still run; the pass reads the same fixed row
+                    self.model.embed_tokens(input_ids)
+                return _tsel1_embed(input_ids.shape[0], self.model.embed_tokens.weight, nosel)
             input_embeds = self.model.embed_tokens(input_ids)
         return input_embeds
 

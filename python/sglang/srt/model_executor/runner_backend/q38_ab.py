@@ -256,7 +256,7 @@ KEYS = {
     # SAMP1: race select pushes keys, K1 (poll + final + accept), K2 (finish + commit + window); read per call
     "SGLANG_SAMP1_FUSE": [],
     # TSEL1 NOSEL (measurement only, never served): bit 1 target select + K1, bit 2 draft keys, bit 4 draft-decode
-    # embedding + its AR; read per call (draft / extend graphs per arm, post-verify graph key)
+    # embedding + its AR, bit 8 control (bits 2/4 keep their kernels, same substituted ids/row); read per call
     "SGLANG_TSEL1_NOSEL": [],
     # SAMP2 7030a2f1: race verify skips the redundant VerifyTreeGreedy after K1; RERUN=1 restores it (read per call)
     "SGLANG_SAMP2_VTG_RERUN": [],
