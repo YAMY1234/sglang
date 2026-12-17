@@ -269,10 +269,16 @@ class FceTep(itp.IslTep):
         self.sf4 = "sf4" in self.opts   # sfh variant: the SFA atoms as four 5 KB bulks
         self.sfb = "sfb" in self.opts and not self.sfh   # FC1: only the 4 stages' SFB cps once stage 0 lands
         self.s2a = self.sfh or "s2a" in self.opts          # FC2: SFA cps once the W2 unit lands (sfh's FC2 half)
+        # fs: FC2 UMMA kk (K 64 = FC1 blocks 4kk..4kk+3) issued, in K order, once its 4M LL lines are in (one mbarrier
+        # per slot and kk, one arrive per line), so the UMMA chain overlaps the hop instead of following it
+        self.fs = "fs" in self.opts
         self.L = _FceLayout(M, nb)
         if self.sfh:   # one extra mbarrier: the FC1 job's 4 SFA stages
             self.L.bsf = d3._round_up(self.L.smem, 8)
             self.L.smem = d3._round_up(self.L.bsf + 8, 16)
+        if self.fs:    # 2 slots x 10 K groups
+            self.L.bbg = d3._round_up(self.L.smem, 8)
+            self.L.smem = d3._round_up(self.L.bbg + 20 * 8, 16)
         assert self.L.smem <= smem_cap, (self.L.smem, smem_cap)
         self.t1 = _fce_stage_ptx(10, 4096)
         self.t2 = _fce_stage_ptx(10, 8192)
@@ -281,6 +287,7 @@ class FceTep(itp.IslTep):
         self.tcpb = _fce_stage_ptx(10, 4096, sfa=False, mma=False)       # sfh: 10 SFB cps
         self.t2b = _fce_stage_ptx(10, 8192, sfa=False)                   # sfh: FC2 SFB cps + UMMAs
         self.t1a = _fce_stage_ptx(10, 4096, sfb=False)                   # sfb: FC1 SFA cps + UMMAs
+        self.t2s = _fce_stage_ptx(1, 8192, sfa=not self.s2a)             # fs: one FC2 K group (cps + UMMA)
         self.nu = NBLK * M                # LL lines per expert
         self.ku = (self.nu + 63) // 64    # lines per polling lane
 
@@ -296,6 +303,11 @@ class FceTep(itp.IslTep):
     @cute.jit
     def _fb(self, base, i):
         return sptr(base + self.L.bar + i * 8, Int64, 8)
+
+    @cute.jit
+    def _bg(self, base, slot, kk):
+        """fs: the mbarrier of FC2 K group kk in B operand slot `slot`."""
+        return sptr(base + self.L.bbg + (slot * 10 + kk) * 8, Int64, 8)
 
     @cute.jit
     def _bsf(self, base):
@@ -332,6 +344,9 @@ class FceTep(itp.IslTep):
             cute.arch.mbarrier_init(xbar, 1)
             if cutlass.const_expr(self.sfh):
                 cute.arch.mbarrier_init(self._bsf(base), 1)
+            if cutlass.const_expr(self.fs):
+                for g in cutlass.range_constexpr(20):
+                    cute.arch.mbarrier_init(self._bg(base, g // 10, g % 10), 4 * self.M)
             cute.arch.mbarrier_init_fence()
         if warp == MMA_WARP:
             cute.arch.alloc_tmem(TMEM_COLS, misc.iterator + d3._M_TMEM)
@@ -662,16 +677,20 @@ class FceTep(itp.IslTep):
                             m = u - blk * self.M
                             st_shared_v2(b2s + (blk >> 1) * 128 + m * 16 + (blk & 1) * 8, d[0], d[1])
                             st_shared_u8(sfs + (blk >> 2) * 128 + m * 16 + (blk & 3), d[2])
+                            if cutlass.const_expr(self.fs):
+                                cute.arch.fence_proxy("async.shared", space="cta")
+                                cute.arch.mbarrier_arrive(self._bg(base, slot, blk >> 2))
                             pend = pend & Int32(~(1 << k))
                 if pend != 0:
                     if cutlass.const_expr(self.ps):
                         nanosleep(64)
                     if _gtimer() - t0 > Int32(SPIN_NS):
                         _trap()
-            cute.arch.fence_proxy("async.shared", space="cta")
-            cute.arch.sync_warp()
-            if lane == 0:
-                cute.arch.mbarrier_arrive(self._fb(base, BB2 + slot))
+            if cutlass.const_expr(not self.fs):
+                cute.arch.fence_proxy("async.shared", space="cta")
+                cute.arch.sync_warp()
+                if lane == 0:
+                    cute.arch.mbarrier_arrive(self._fb(base, BB2 + slot))
             i += 1
             j += self.G
 
@@ -735,15 +754,29 @@ class FceTep(itp.IslTep):
                 _fence_after()
                 _issue(Int32(0), Int32(0), taddr + SF2, taddr + SF2 + 40, Int32(0), idesc, base + L.sfa2, Int32(0),
                        Int32(0), Int32(0), text=self.tcpa)
-            self._wait(self._fb(base, BB2 + slot), (i >> 1) & 1)
-            if cutlass.const_expr(self.ts):
-                if i == 0 and cute.arch.lane_idx() == 0:
-                    self._ts(tsb, TS_POLL)
-            _fence_after()
             b2s = base + L.b2 + slot * B2SLOT
-            _issue(base + L.a2, taddr + ACC2 + 8 * i, taddr + SF2, taddr + SF2 + 40, Int32(0), idesc,
-                   base + L.sfa2, b2s, b2s + B2_BYTES, base + L.bar + (BAC2 + i) * 8,
-                   text=self.t2b if self.s2a else self.t2)
+            if cutlass.const_expr(self.fs):
+                for kk in cutlass.range_constexpr(10):
+                    self._wait(self._bg(base, slot, kk), (i >> 1) & 1)
+                    if cutlass.const_expr(self.ts and kk == 9):
+                        if i == 0 and cute.arch.lane_idx() == 0:
+                            self._ts(tsb, TS_POLL)
+                    _fence_after()
+                    cb = Int32(0)
+                    if cutlass.const_expr(kk == 9):
+                        cb = base + L.bar + (BAC2 + i) * 8
+                    _issue(base + L.a2 + (kk // 2) * 8192 + (kk % 2) * 32, taddr + ACC2 + 8 * i, taddr + SF2 + 4 * kk,
+                           taddr + SF2 + 40 + 4 * kk, Int32(1 if kk > 0 else 0), idesc, base + L.sfa2 + kk * 512,
+                           b2s + kk * 256, b2s + B2_BYTES + kk * 128, cb, text=self.t2s)
+            else:
+                self._wait(self._fb(base, BB2 + slot), (i >> 1) & 1)
+                if cutlass.const_expr(self.ts):
+                    if i == 0 and cute.arch.lane_idx() == 0:
+                        self._ts(tsb, TS_POLL)
+                _fence_after()
+                _issue(base + L.a2, taddr + ACC2 + 8 * i, taddr + SF2, taddr + SF2 + 40, Int32(0), idesc,
+                       base + L.sfa2, b2s, b2s + B2_BYTES, base + L.bar + (BAC2 + i) * 8,
+                       text=self.t2b if self.s2a else self.t2)
             i += 1
             j += self.G
 
