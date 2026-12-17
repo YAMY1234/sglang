@@ -374,11 +374,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             self.state_strides_validated: Set[str] = set()
             self.session_lock = threading.Lock()
             # Set before any thread here can call _connect, so it owns every monitor.
-            self._disconnect_watcher = PeerDisconnectWatcher(
-                on_disconnect=self._on_decode_disconnected
-            )
-            self._disconnect_watcher.thread.start()
-            self._worker_threads.append(self._disconnect_watcher.thread)
+            # PROBE: SGLANG_PROBE_NO_PEER_WATCH=1 = a decode loss with no TCP drop seen.
+            if os.environ.get("SGLANG_PROBE_NO_PEER_WATCH") != "1":
+                self._disconnect_watcher = PeerDisconnectWatcher(
+                    on_disconnect=self._on_decode_disconnected
+                )
+                self._disconnect_watcher.thread.start()
+                self._worker_threads.append(self._disconnect_watcher.thread)
             self.start_prefill_thread()
             # Determine the number of threads to use for kv sender
             cpu_count = os.cpu_count()
