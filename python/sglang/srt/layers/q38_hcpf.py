@@ -35,6 +35,71 @@ _seen: set = set()
 _warm: set = set()
 _ard_warm: set = set()  # (rows, npin, rank) with hcpf_ard compiled
 _ARD_CNT: dict = {}  # device -> hcpf_ard reader counters (int32 [16], allocated outside capture)
+_HK = None  # HCK4 probe state (SGLANG_HCK4_STAMP=<dir>): (device, counters, rings, dir)
+
+
+def _hk_setup(dev):
+    """HCK4 in-server stamps, probe only: allocate the ARD / up' / finalize rings (eager, before any capture), point the
+    kernels at them and start a thread that copies them to <dir> (side stream, pinned) once the ARD counter passes
+    SGLANG_HCK4_START, then every >= 4096 ARD calls and >= 5 s, SGLANG_HCK4_DUMPS times."""
+    global _HK
+    d = os.environ.get("SGLANG_HCK4_STAMP", "")
+    if not d or _HK is not None:
+        return
+    import threading
+
+    from sglang.kernels.ops.gemm import hcpf_ard as A
+
+    dev = torch.device(dev)
+    ctr = torch.zeros(16, dtype=torch.int32, device=dev)  # [0] ARD calls, [1] up' calls after an ARD
+    ard = torch.zeros(A.HK_N * A.HK_CTAS * A.HK_PTS * 2, dtype=torch.int64, device=dev)
+    up = torch.zeros(FK.HK_N * FK.HK_CTAS * FK.HK_PTS * 2, dtype=torch.int64, device=dev)
+    fin = torch.zeros(64 + 4096 * 48 * 8 * 16, dtype=torch.uint8, device=dev)
+    A.HK_RING, A.HK_CTR = ard.data_ptr(), ctr.data_ptr()
+    FK.HK_UP, FK.HK_CTR_UP = up.data_ptr(), ctr.data_ptr() + 4
+    K.HK_FIN = fin
+    rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+    _HK = (dev, ctr, (ard, up, fin), d)
+    os.makedirs(d, exist_ok=True)
+    threading.Thread(target=_hk_loop, args=(dev, ctr, (("ard", ard), ("up", up), ("fin", fin)), d, rank),
+                     daemon=True).start()
+    print(f"HCK4_STAMP rank={rank} dir={d} ard={ard.numel() * 8 >> 20}MB up={up.numel() * 8 >> 20}MB "
+          f"fin={fin.numel() >> 20}MB", flush=True)
+
+
+def _hk_loop(dev, ctr, bufs, d, rank):
+    import json
+    import time
+
+    torch.cuda.set_device(dev)
+    st = torch.cuda.Stream(dev)
+    hc = torch.empty(16, dtype=torch.int32, pin_memory=True)
+    hosts = [torch.empty(b.numel(), dtype=b.dtype, pin_memory=True) for _, b in bufs]
+    start = int(os.environ.get("SGLANG_HCK4_START", "20000"))
+    ndump = int(os.environ.get("SGLANG_HCK4_DUMPS", "4"))
+    last, tl, nd = -(1 << 30), 0.0, 0
+    while nd < ndump:
+        time.sleep(1.0)
+        with torch.cuda.stream(st):
+            hc.copy_(ctr, non_blocking=True)
+        st.synchronize()
+        a = int(hc[0])
+        if a < start or a - last < 4096 or time.time() - tl < 5.0:
+            continue
+        c0 = hc.tolist()
+        t0 = time.time()
+        with torch.cuda.stream(st):
+            for h, (_, b) in zip(hosts, bufs):
+                h.copy_(b, non_blocking=True)
+            hc.copy_(ctr, non_blocking=True)
+        st.synchronize()
+        c1 = hc.tolist()
+        for h, (name, _) in zip(hosts, bufs):
+            h.numpy().tofile(os.path.join(d, f"hk4-r{rank}-d{nd}-{name}.bin"))
+        with open(os.path.join(d, f"hk4-r{rank}-d{nd}.json"), "w") as f:
+            json.dump({"rank": rank, "ctr_before": c0[:2], "ctr_after": c1[:2], "t": t0, "copy_s": time.time() - t0},
+                      f)
+        last, tl, nd = a, time.time(), nd + 1
 
 
 def _ard_on() -> bool:
@@ -141,7 +206,7 @@ def _run_mix_ard(yw, ard, hc):
                                 eps=hc.hc_norm.variance_epsilon, slots=16)
     mixed = torch.empty((rows, hc.hidden_size), dtype=yw.dtype, device=yw.device)
     FK.run_splitk_dense_gate_fold(t_pad[:rows], hc._mix_up_weight_padded.T, yw, mixed, True, tu, 1.0 / hc.hc_count,
-                                  hc.hc_count, rstd)
+                                  hc.hc_count, rstd, hk=_HK is not None)
     return mixed, part
 
 
@@ -154,6 +219,7 @@ def _ard_compile(R, hc):
     rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
     if dev not in _ARD_CNT:
         _ARD_CNT[dev] = A.ard_counter(dev)
+    _hk_setup(dev)
     td, _ = _tactics(hc, rows)
     w_down = hc.input_mix_weight_down.weight.data
     low = w_down.shape[0]
@@ -169,6 +235,15 @@ def _ard_compile(R, hc):
             torch.zeros((rows, K.HC * K.H), dtype=bf, device=dev), torch.zeros((rows, K.H), dtype=bf, device=dev),
             _ARD_CNT[dev], rank=rank, eps=hc.hc_norm.variance_epsilon, slots=16, compile_only=True)
         _ard_warm.add((rows, npin, rank))
+    if _HK is not None:  # HCK4: compile the stamped up' by one eager launch, then zero the call counters
+        _, tu = _tactics(hc, rows)
+        FK.run_splitk_dense_gate_fold(t_pad[:rows], hc._mix_up_weight_padded.T,
+                                      torch.zeros((rows, K.HC * K.H), dtype=bf, device=dev),
+                                      torch.empty((rows, hc.hidden_size), dtype=bf, device=dev), True, tu,
+                                      1.0 / hc.hc_count, hc.hc_count, torch.zeros((rows, K.HC), dtype=f32, device=dev),
+                                      hk=True)
+        torch.cuda.synchronize(dev)
+        _HK[1].zero_()
 
 
 def _slots(hc, rows) -> int:
@@ -212,9 +287,10 @@ def wants(kind, rows) -> bool:
 
 
 def warm_finalize(comm, top_k, wdtype):
+    _hk_setup(torch.cuda.current_device())
     for npin in {K.NPIN, SLOTS}:
         for ge in K.ge_variants():
-            K._finalize_module(comm.world_size, top_k, wdtype, npin, ge)
+            K._finalize_module(comm.world_size, top_k, wdtype, npin, ge, K.HK_FIN is not None)
 
 
 def tp_sum(op, x, slot, pub=False):
