@@ -207,57 +207,49 @@ def _sds_ll_kernel(
         h0 = murmur3_mix(h0, sd_lo + tl.zeros([1], tl.uint32)).to(tl.uint64)
         h0 = murmur3_mix(h0, sd_hi + tl.zeros([1], tl.uint32)).to(tl.uint64)
         h0 = murmur3_mix(h0, hp32 + tl.zeros([1], tl.uint32)).to(tl.uint64)
-    best = tl.full([BLOCK], KEY_FLOOR, tl.int64)
-    besty = tl.full([BLOCK], float("-inf"), tl.float32)
-    mx = tl.full([BLOCK], float("-inf"), tl.float32)
-    sx = tl.zeros([BLOCK], tl.float32)
-    for off in range(lo, hi, BLOCK):
-        cols = off + tl.arange(0, BLOCK)
-        gid = start + cols
-        mask = (cols < hi) & (gid < vocab_size)
-        x = tl.load(logits_ptr + row * stride_row + cols, mask=mask, other=float("-inf"))
-        x = x.to(tl.float32)
-        # the argmax key, _g3_key_ll3's expression for expression
-        if NAN_MODE == 2:
-            nan = x != x
-        if NAN_MODE == 1:
-            xa = tl.where(x == x, x, -1e30) + 0.0
-        else:
-            xa = tl.where(x == x, x, float("-inf")) + 0.0
-        bits = xa.to(tl.int32, bitcast=True)
-        ordered = tl.where(bits < 0, bits ^ 0x7FFFFFFF, bits).to(tl.int64)
-        if NAN_MODE == 2:
-            ordered = tl.where(nan, 2147483647, ordered)
-        key = (ordered << 32) | (4294967295 - gid.to(tl.int64))
-        y = xa
-        if md != 0:
-            # stock: probs = softmax(logits / T) in FP32 (IEEE division); NaN never wins, never counts
-            y = tl.math.div_rn(x, temp)
-            y = tl.where(mask & (y == y), y, float("-inf"))
-            if md == 2:
-                h = murmur3_mix(h0, (col_off + gid).to(tl.uint32))
-                h = h ^ 16
-                h = fmix32(h)
-                # E = -log((h + 0.5) / 2^32); the upper half through log1p of the complement, so E keeps its
-                # FP32 precision where it is small (u near 1) and the Gumbel tail is exact
-                hl = (h.to(tl.float32) + 0.5) * 2.3283064365386963e-10
-                hc = ((4294967295 - h).to(tl.float32) + 0.5) * 2.3283064365386963e-10
-                e = tl.where(h < 2147483648, -_log(hl, ACC), -_log1p(-hc, ACC))
-                v = tl.where(y > float("-inf"), y - _log(e, ACC), float("-inf")) + 0.0
-                key = _ordered_key(v, gid)
-        key = tl.where(mask, key, KEY_FLOOR)
-        upd = key > best
-        best = tl.where(upd, key, best)
-        if md != 0:
-            besty = tl.where(upd, y, besty)
-            mn = tl.maximum(mx, y)
-            fin = mn > float("-inf")
-            sx = tl.where(fin, sx * tl.exp(mx - mn) + tl.exp(y - mn), 0.0)
-            mx = mn
-    k1 = tl.max(best, axis=0)
-    y1 = tl.max(tl.where(best == k1, besty, float("-inf")), axis=0)
-    m1 = tl.max(mx, axis=0)
-    s1 = tl.sum(tl.where(mx > float("-inf"), sx * tl.exp(mx - m1), 0.0), axis=0)
+    # one block per program (launch: BLOCK >= span)
+    cols = lo + tl.arange(0, BLOCK)
+    gid = start + cols
+    mask = (cols < hi) & (gid < vocab_size)
+    x = tl.load(logits_ptr + row * stride_row + cols, mask=mask, other=float("-inf"))
+    x = x.to(tl.float32)
+    # the argmax key, _g3_key_ll3's expression for expression
+    if NAN_MODE == 2:
+        nan = x != x
+    if NAN_MODE == 1:
+        xa = tl.where(x == x, x, -1e30) + 0.0
+    else:
+        xa = tl.where(x == x, x, float("-inf")) + 0.0
+    bits = xa.to(tl.int32, bitcast=True)
+    ordered = tl.where(bits < 0, bits ^ 0x7FFFFFFF, bits).to(tl.int64)
+    if NAN_MODE == 2:
+        ordered = tl.where(nan, 2147483647, ordered)
+    key = (ordered << 32) | (4294967295 - gid.to(tl.int64))
+    y = xa
+    if md != 0:
+        # stock: probs = softmax(logits / T) in FP32 (IEEE division); NaN never wins, never counts
+        y = tl.math.div_rn(x, temp)
+        y = tl.where(mask & (y == y), y, float("-inf"))
+        if md == 2:
+            h = murmur3_mix(h0, (col_off + gid).to(tl.uint32))
+            h = h ^ 16
+            h = fmix32(h)
+            # E = -log((h + 0.5) / 2^32); the upper half through log1p of the complement, so E keeps its
+            # FP32 precision where it is small (u near 1) and the Gumbel tail is exact
+            hl = (h.to(tl.float32) + 0.5) * 2.3283064365386963e-10
+            hc = ((4294967295 - h).to(tl.float32) + 0.5) * 2.3283064365386963e-10
+            e = tl.where(h < 2147483648, -_log(hl, ACC), -_log1p(-hc, ACC))
+            v = tl.where(y > float("-inf"), y - _log(e, ACC), float("-inf")) + 0.0
+            key = _ordered_key(v, gid)
+    key = tl.where(mask, key, KEY_FLOOR)
+    k1 = tl.max(key, axis=0)
+    y1 = 0.0
+    m1 = 0.0
+    s1 = 0.0
+    if md != 0:
+        y1 = tl.max(tl.where(key == k1, y, float("-inf")), axis=0)
+        m1 = tl.max(y, axis=0)
+        s1 = tl.sum(tl.where(y > float("-inf"), tl.exp(y - m1), 0.0), axis=0)
     # one lane per word, so no thread repeats a multicast store
     lane = tl.arange(0, LANES)
     nw = tl.where(md != 0, 5, 2)
@@ -344,7 +336,10 @@ def _sds_ll_kernel(
 
 
 @triton.jit
-def _sds_q_kernel(logits_ptr, stride_row, temp_ptr, temp_stride, logz_ptr, out_ptr, out_stride, V, BLOCK: tl.constexpr, ACC: tl.constexpr = True):
+def _sds_q_kernel(
+    logits_ptr, stride_row, temp_ptr, temp_stride, logz_ptr, out_ptr, out_stride, V, BLOCK: tl.constexpr,
+    ACC: tl.constexpr = True,
+):
     # the draft distribution the SDS draw came from, q = exp(logits / T - logZ), for the stock RS verify
     row = tl.program_id(0).to(tl.int64)
     cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
@@ -397,9 +392,14 @@ def _dummies(device):
     return d
 
 
-def splits_for(width: int) -> int:
+def splits_for(width: int, rows: int) -> int:
+    """Programs per row: SGLANG_Q10_SDS_SPLITS = N, or N1,N2,N3,N4 by row count (read per call); default the ll3
+    key_splits. rows * splits must stay <= _MAXN."""
     s = os.environ.get("SGLANG_Q10_SDS_SPLITS", "")
-    return int(s) if s else key_splits(width)
+    if not s:
+        return key_splits(width)
+    v = s.split(",")
+    return int(v[min(rows, len(v)) - 1])
 
 
 def launch(
@@ -465,7 +465,7 @@ def launch(
         qx,
         logz,
         KEY_FLOOR=_KEY_FLOOR,
-        BLOCK=_KEY_BLOCK if -(-shard.valid // splits) <= _KEY_BLOCK else 2 * _KEY_BLOCK,
+        BLOCK=max(256, triton.next_power_of_2(-(-shard.valid // splits))),
         NAN_MODE=nan_mode,
         RANK=rank,
         WORLD=world,
@@ -497,7 +497,7 @@ def sds_select(
     it (no multicast, rows * parts > 128, rows > 4). args None: rejection sampling off (argmax rows only)."""
     global _state
     rows = logits.shape[0]
-    splits = splits_for(logits.shape[-1])
+    splits = splits_for(logits.shape[-1], rows)
     if not (0 < rows <= _RMAX and rows * splits <= _MAXN and logits.stride(-1) == 1 and tp_group.world_size <= 16):
         return None
     if _state is None:
