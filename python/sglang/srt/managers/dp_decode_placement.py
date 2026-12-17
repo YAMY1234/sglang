@@ -187,16 +187,18 @@ def _env_float(name: str, default: float) -> float:
     return value
 
 
-def pick_rank(candidates, tokens, reqs, cap_tokens, cap_reqs, new_tokens, req_cost_tokens) -> int:
-    """The candidate where the request fits with the least cost; ties to fewer requests, then the lower rank.
+def fits(r, tokens, reqs, cap_tokens, cap_reqs, new_tokens) -> bool:
+    """Whether a request of ``new_tokens`` fits rank ``r``'s KV pool and running cap. A cap of 0 is unknown and never
+    excludes a rank."""
+    return (cap_tokens[r] <= 0 or tokens[r] + new_tokens <= cap_tokens[r]) and (cap_reqs[r] <= 0 or reqs[r] < cap_reqs[r])
 
-    A cap of 0 is unknown and never excludes a rank."""
+
+def pick_rank(candidates, tokens, reqs, cap_tokens, cap_reqs, new_tokens, req_cost_tokens) -> int:
+    """The candidate where the request fits with the least cost; ties to fewer requests, then the lower rank."""
     best, best_key = -1, None
     for r in candidates:
-        fits = (cap_tokens[r] <= 0 or tokens[r] + new_tokens <= cap_tokens[r]) and (
-            cap_reqs[r] <= 0 or reqs[r] < cap_reqs[r]
-        )
-        key = (not fits, tokens[r] + req_cost_tokens * reqs[r], reqs[r], r)
+        key = (not fits(r, tokens, reqs, cap_tokens, cap_reqs, new_tokens), tokens[r] + req_cost_tokens * reqs[r],
+               reqs[r], r)
         if best_key is None or key < best_key:
             best, best_key = r, key
     return best
@@ -206,13 +208,13 @@ def step_pick(candidates, tokens, reqs, cap_tokens, cap_reqs, new_tokens, req_co
     """The candidate that leaves the lockstep step cheapest once it holds the request: ``req_cost_tokens *
     max(requests) + max(context tokens)`` over every rank, since the step pays the padded batch at the busiest
     request count and attention at the busiest context separately. Ties to the least own load, then the lower rank;
-    a rank where the request does not fit (KV pool, running cap) only when it fits nowhere. A cap of 0 is unknown."""
+    a rank where the request does not fit (KV pool, running cap) only when it fits nowhere."""
     max_reqs, max_tokens = max(reqs), max(tokens)
     best, best_key = -1, None
     for r in candidates:
         n, c = reqs[r] + 1, tokens[r] + new_tokens
-        fits = (cap_tokens[r] <= 0 or c <= cap_tokens[r]) and (cap_reqs[r] <= 0 or reqs[r] < cap_reqs[r])
-        key = (not fits, req_cost_tokens * max(max_reqs, n) + max(max_tokens, c), req_cost_tokens * n + c, r)
+        key = (not fits(r, tokens, reqs, cap_tokens, cap_reqs, new_tokens),
+               req_cost_tokens * max(max_reqs, n) + max(max_tokens, c), req_cost_tokens * n + c, r)
         if best_key is None or key < best_key:
             best, best_key = r, key
     return best
@@ -308,8 +310,8 @@ class DecodePlacementBudget:
         for r in candidates:
             if r == origin:
                 continue
-            fits = self.cap_tokens[r] <= 0 or self.tokens[r] + new_tokens <= self.cap_tokens[r]
-            key = (not fits, loads[r] + self.rebound_cost[r], r)
+            key = (not fits(r, self.tokens, self.reqs, self.cap_tokens, self.cap_reqs, new_tokens),
+                   loads[r] + self.rebound_cost[r], r)
             if best_key is None or key < best_key:
                 best, best_key = r, key
         if best_key is None or best_key[0] or best_key[1] + cost > loads[origin] + self.rebound_cost[origin]:

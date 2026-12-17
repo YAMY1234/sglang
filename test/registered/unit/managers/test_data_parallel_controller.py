@@ -768,9 +768,11 @@ class TestDecodeRebind(CustomTestCase):
         self.assertEqual(budget.place_rebound([0, 1, 2, 3], loads, 0, 50), 1)
         # No rank would carry less than the origin after taking it.
         self.assertEqual(budget.place_rebound([0, 1], [400, 300], 0, 50), 0)
-        # A rank the request does not fit in is skipped.
+        # A rank the request does not fit in is skipped: its KV pool, then its running cap.
         budget.cap_tokens[1] = 10
         self.assertEqual(budget.place_rebound([0, 1, 2], [1000, 0, 300], 0, 50), 2)
+        budget.cap_tokens[1], budget.cap_reqs[2] = 0, budget.reqs[2]
+        self.assertEqual(budget.place_rebound([0, 2, 3], [1000, 0, 0, 300], 0, 50), 3)
 
     def test_dispatch_rebound_ignores_the_routed_pin(self):
         ctl = _make_controller(num_dp_ranks=3)
