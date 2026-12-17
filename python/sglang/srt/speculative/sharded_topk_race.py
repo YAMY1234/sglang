@@ -341,6 +341,10 @@ def fs_prepare(device):
             bk = torch.full((_T1_NBP,), FLOOR, dtype=torch.int64, device=device)
             out = torch.empty((1, KP), dtype=torch.int64, device=device)
             tsel3_fs.launch(x, 0, bk, 32, out)
+            if os.environ.get("SGLANG_TSEL5_PDL", "0") == "1" or "SGLANG_TSEL5_PDL" in os.environ.get(
+                "SGLANG_Q38_AB_ARMS", ""
+            ):
+                tsel3_fs.launch(x, 0, bk, 32, out, pdl=True)  # TSEL5 PDL form, loaded outside capture too
             torch.cuda.synchronize(device)
             _fs_state[0] = True
         except Exception as e:
@@ -361,7 +365,7 @@ def _fs_ready(x, push):
     return _fs_state[0] is True
 
 
-def tail1_top20(x, start, state, push=None, fs=None):
+def tail1_top20(x, start, state, push=None, fs=None, pdl=False):
     """shard_top20(x, start, state) bits (keys [rows, KP], top 20 sorted then floor) in two short passes; None when
     the shard is wider than the state's bucket slots."""
     rows, S = x.shape
@@ -378,7 +382,8 @@ def tail1_top20(x, start, state, push=None, fs=None):
         from sglang.kernels.ops.q38_engaged import log_captured
         from sglang.srt.speculative import tsel3_fs
 
-        tsel3_fs.launch(x, start, state["t1_bk"], nbr, out, push, None if push is None else push.peer_ptrs)
+        tsel3_fs.launch(x, start, state["t1_bk"], nbr, out, push, None if push is None else push.peer_ptrs,
+                        pdl=pdl and push is not None)
         log_captured("TSEL3_FS", (rows, push is not None), "rows=%d S=%d push=%d", rows, S, push is not None)
         return out
     extra = {} if push is None else dict(
@@ -665,7 +670,7 @@ def _s1_k1_slim_kernel(
     accept_index, num_correct_drafts, candidates, retrieve_index, retrieve_next_token, retrieve_next_sibling,
     NRANKS: tl.constexpr, WORDS: tl.constexpr, BLOCK_M: tl.constexpr, NK: tl.constexpr, K: tl.constexpr,
     W: tl.constexpr, WB: tl.constexpr, BR: tl.constexpr, FLOOR: tl.constexpr, NOGK: tl.constexpr,
-    ACCREG: tl.constexpr,
+    ACCREG: tl.constexpr, PDLW: tl.constexpr = False,
 ):
     # TSEL4 K1 slim (SGLANG_TSEL4_K1SLIM): _s1_k1_kernel (MERGE, no AMAX) with _final_kernel's body inlined on a BR-row
     # tile (BR 4: no FLOOR padding rows). Every float op and the layout of every float reduce / scan stay the served
@@ -768,6 +773,9 @@ def _s1_k1_slim_kernel(
     tl.store(accept_index + acols, acc.to(tl.int32), mask=in_row)
     tl.store(predict + acols, pred.to(tl.int32), mask=in_row)
     tl.store(num_correct_drafts, num.to(tl.int32))
+    if PDLW:
+        # TSEL5 PDL: launched early (it polls epoch-tagged words, no wait at entry); completes after its FS predecessor
+        tl.extra.cuda.gdc_wait()
 
 
 @triton.jit
@@ -1099,6 +1107,7 @@ def _s1_log(what, **kw):
 
 
 _k1slim_logged: set = set()
+_pdl_logged: set = set()
 
 
 def k1slim_form(rows, width, world, nk, amax):
@@ -1140,23 +1149,28 @@ def race_target_tokens_s1(logits, shard, sampling_info, width, tp_group, accept,
     pk = _gather
     if SAMP1_CHECK:
         seed0 = st["seed"].clone()
-    tail1_top20(x, shard.start, st, push=pk)
+    slim = k1slim_form(rows, width, world, nk, amax)
+    pdl = bool(slim) and os.environ.get("SGLANG_TSEL5_PDL", "0") == "1"
+    tail1_top20(x, shard.start, st, push=pk, pdl=pdl)
     gk = torch.empty((rows, world * KP), dtype=torch.int64, device=logits.device)
     target = torch.empty(rows, dtype=torch.int64, device=logits.device)
     predict, accept_index, num, candidates, ri, rnt, rns = accept
-    slim = k1slim_form(rows, width, world, nk, amax)
     if slim:
         _s1_k1_slim_kernel[(1,)](
             gk, pk.state, pk.peers, pk.rank, rows * KP, rows, sampling_info.temperatures.view(-1),
             sampling_info.top_ks, sampling_info.top_ps, st["seed"], target, predict, accept_index, num, candidates,
             ri, rnt, rns, NRANKS=world, WORDS=pk.words, BLOCK_M=triton.next_power_of_2(rows * KP), NK=nk, K=20,
             W=width, WB=triton.next_power_of_2(width), BR=4, FLOOR=FLOOR, NOGK=0 if slim == "B4" else 2,
-            ACCREG=slim == "NGLA", num_warps=4,
+            ACCREG=slim == "NGLA", PDLW=pdl, num_warps=4, launch_pdl=pdl,
         )
         cap = torch.cuda.is_current_stream_capturing()
         if (slim, rows, cap) not in _k1slim_logged:
             _k1slim_logged.add((slim, rows, cap))
             print(f"TSEL4_K1SLIM ENGAGED form={slim} rows={rows} capturing={int(cap)} rank={pk.rank}", flush=True)
+        if pdl and (rows, cap) not in _pdl_logged:
+            _pdl_logged.add((rows, cap))
+            fs = int(os.environ.get("SGLANG_TSEL3_FS", "0") == "1" and _fs_ready(x, pk))
+            print(f"TSEL5_PDL ENGAGED fs={fs} k1=1 rows={rows} capturing={int(cap)} rank={pk.rank}", flush=True)
     else:
         _s1_k1_kernel[(1,)](
             gk, pk.state, pk.peers, pk.rank, rows * KP, rows, sampling_info.temperatures.view(-1),
