@@ -534,7 +534,10 @@ RELP_OFF, RELP_N = 128, 80
 #      two 16-column blocks per row (moe_decode_front._nvfp4_block arithmetic) into xq / xsf;
 #   4: the same reds of unmultiplied weights (no partial math, no quant): the red cost alone;
 #   5: the partials and the quant, with plain v4 stores into this CTA's private slot (no red): the compute cost alone.
-RM_ROWS, RM_H, RM_E = 4, 2560, 512
+#   6 / 7: 4 / 3 with the reds striped over RM_K logit buffers (CTA b adds into stripe b % RM_K; the reader sums the
+#      stripes): 80 / RM_K-way contention per address instead of 80; 8: 5 without the quant (the partials alone).
+RM_ROWS, RM_H, RM_E, RM_K = 4, 2560, 512, 8
+_RM_PART, _RM_RED, _RM_QUANT, _RM_STRIPE = (3, 5, 7, 8), (3, 4, 6, 7), (3, 5, 7), (6, 7)
 
 
 def _gptr32(addr):
@@ -1338,7 +1341,7 @@ class SplitKDenseGemmKernel:
             rm_p.append(_ld_f32(rm_p[4]))
             for q_ in cutlass.range_constexpr(4):
                 wa = rm_p[0] + (Int64(4 * epi_tid + q_) * Int64(RM_H) + Int64(bidx * 32)) * Int64(2)
-                for c_ in cutlass.range_constexpr(4 if self.rel != 4 else 1):
+                for c_ in cutlass.range_constexpr(4 if self.rel in _RM_PART else 1):
                     rm_w.extend(_ld_v4_b32(wa + Int64(16 * c_)))
         if cutlass.const_expr(self.fold == "down"):
             # rstd of this split's branch for the tile's rows, before the MMA completes.
@@ -1648,7 +1651,7 @@ class SplitKDenseGemmKernel:
         for q_ in cutlass.range_constexpr(4):
             for m_ in cutlass.range_constexpr(RM_ROWS):
                 acc.append(Float32(0.0))
-        if cutlass.const_expr(self.rel == 4):
+        if cutlass.const_expr(self.rel not in _RM_PART):
             for q_ in cutlass.range_constexpr(4):
                 lo_, hi_ = _bf16x2_f32(rm_w[4 * q_])
                 for m_ in cutlass.range_constexpr(RM_ROWS):
@@ -1665,12 +1668,15 @@ class SplitKDenseGemmKernel:
                         acc[q_ * RM_ROWS + m_] = _fma_rn(wf, xm[m_], acc[q_ * RM_ROWS + m_])
         for m_ in cutlass.range_constexpr(RM_ROWS):
             a0, a1, a2, a3 = acc[m_], acc[RM_ROWS + m_], acc[2 * RM_ROWS + m_], acc[3 * RM_ROWS + m_]
-            if cutlass.const_expr(self.rel == 5):
+            if cutlass.const_expr(self.rel not in _RM_RED):
                 _st_v4_f32(rm_p[5] + (Int64(bidx * RM_ROWS + m_) * Int64(RM_E) + Int64(4 * epi_tid)) * Int64(4),
                            a0, a1, a2, a3)
+            elif cutlass.const_expr(self.rel in _RM_STRIPE):
+                _red_add_v4_f32(rm_p[1] + (Int64((bidx % RM_K) * RM_ROWS * RM_E + m_ * RM_E) + Int64(4 * epi_tid))
+                                * Int64(4), a0, a1, a2, a3)
             else:
                 _red_add_v4_f32(rm_p[1] + (Int64(m_ * RM_E) + Int64(4 * epi_tid)) * Int64(4), a0, a1, a2, a3)
-        if cutlass.const_expr(self.rel != 4):
+        if cutlass.const_expr(self.rel in _RM_QUANT):
             if epi_tid < 2 * RM_ROWS:
                 qm = epi_tid // 2
                 qh = epi_tid % 2
