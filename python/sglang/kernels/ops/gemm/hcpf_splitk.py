@@ -465,6 +465,15 @@ def _tc_st8(taddr: Int32, r0: Int32, r1: Int32, r2: Int32, r3: Int32, r4: Int32,
 
 
 @dsl_user_op
+def _tc_ld8(taddr: Int32, *, loc=None, ip=None):
+    """HCX2 GSH: this thread's TMEM lane x 8 fp32 columns (32x32b.x8: thread = lane), waited."""
+    res = _fasm(llvm.StructType.get_literal([T.f32()] * 8), [taddr.ir_value(loc=loc, ip=ip)],
+                "tcgen05.ld.sync.aligned.32x32b.x8.b32 {$0, $1, $2, $3, $4, $5, $6, $7}, [$8];\n"
+                "tcgen05.wait::ld.sync.aligned;", "=f,=f,=f,=f,=f,=f,=f,=f,r", loc, ip)
+    return [Float32(llvm.extractvalue(T.f32(), res, [i], loc=loc, ip=ip)) for i in range(8)]
+
+
+@dsl_user_op
 def _tc_wait_st(*, loc=None, ip=None) -> None:
     _fasm(None, [], "tcgen05.wait::st.sync.aligned;", "", loc, ip)
 
@@ -592,11 +601,12 @@ class SplitKDenseGemmKernel:
         # accumulator row (feature 4j + g) for the 8 token columns; the 4 g of output j sit in 4 consecutive lanes, so
         # lane l of warp w forms output (j = 8w + l // 4, token l % 4 (+ 4)) from 4 shuffles instead of the smem gate
         # tile + 128-thread barrier 7, with the served expression and order (gated = gated + sig * xv, g = 0..3).
-        # Sigmoids and outputs of token columns 4..7 are skipped when the tile has <= 4 live rows.
+        # Sigmoids and outputs of token columns 4..7 are skipped when the tile has <= 4 live rows. The accumulator is
+        # loaded by 32x32b.x8 (thread = TMEM lane = row) instead of the served 16x256b copy.
         self.gsh = gsh
         if gsh and not (fold == "up" and epilogue_mode == "gate" and epilogue_group == 4 and tactic.mma_m == 128
-                        and tactic.mma_n == 8 and upf):
-            raise ValueError("HCX2 gsh needs fold up gate, group 4, mma 128 x 8, UPF")
+                        and tactic.mma_n == 8 and upf and not has_bias):
+            raise ValueError("HCX2 gsh needs fold up gate, group 4, mma 128 x 8, UPF, no bias")
         # HCX1 rig knockouts (timing only, results wrong; 0 = served code): 1 no tcgen05 MMA; 16 no grid wait before
         # the activation TMA / epilogue loads (warp 3 waits instead); down: 2 no DSMEM exchange, 4 no gate-partial warp,
         # 8 no rstd (ss) loads, 32 no TMEM load; up: 2 no gate math (sigmoid, staging, barrier 7, dot), 4 no TMEM
@@ -1505,7 +1515,14 @@ class SplitKDenseGemmKernel:
             if epi_tid == 0:
                 self._st(6)
         _tcgen05_fence(before=False)
-        if cutlass.const_expr(not (self.ko & (32 if self.fold == "down" else 4))):
+        if cutlass.const_expr(self.gsh != 0):
+            # GSH: the served copy is 16x256b (2 rows x 2 columns per thread); the shuffle map needs thread = row
+            g_ta = cute.arch.retrieve_tmem_ptr(self.acc_dtype, 16, tmem_base_ptr).toint() + (
+                ((epi_tid // 32) * Int32(32)) << Int32(16))
+            g_v = _tc_ld8(g_ta)
+            for g_i in cutlass.range_constexpr(8):
+                rAcc[g_i] = g_v[g_i]
+        elif cutlass.const_expr(not (self.ko & (32 if self.fold == "down" else 4))):
             cute_ext.partition_and_copy(thr_t2r, acc_view, rAcc)
         else:
             for ko_i in cutlass.range_constexpr(cute.size(rAcc)):
