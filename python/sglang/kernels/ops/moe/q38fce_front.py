@@ -1555,6 +1555,18 @@ def sx_weight(wgu):
             .permute(0, 2, 1, 3).contiguous())
 
 
+_SXW = {}   # MOER1 sx: wgu data_ptr -> sx_weight(wgu), shared by every sx runner (pub or not) of the process
+
+
+def sx_prep(wgu):
+    """The sx copy of this wgu, built on first use; eager only (q38_fce builds it in the warmup and gates captures)."""
+    w = _SXW.get(wgu.data_ptr())
+    if w is None:
+        assert not torch.cuda.is_current_stream_capturing(), "sx weights are built eagerly, before capture"
+        w = _SXW[wgu.data_ptr()] = sx_weight(wgu)
+    return w
+
+
 class FceFrontRunner:
     """Buffers and the compiled FceFront for one device, M rows and front table capacity. Outputs: g2 [maxt * 8, 2560]
     bf16 rows at the front's e2p, sh [M, 2560] bf16 (this rank's shared partial, pre-gate)."""
@@ -1574,8 +1586,6 @@ class FceFrontRunner:
         self.nts = nts
         self.tsb = torch.zeros(nts, self.k.G * 2 * TS_SLOTS, dtype=torch.int32, device=dev)
         self.tmaps = {}
-        self.sxw = {}       # MOER1 sx: wgu data_ptr -> sx_weight(wgu), built on an eager call (never inside a capture)
-        self.sxr = set()    # w1 data_ptrs whose call has its sx weights (ready() gates captures on it)
         self.compiled = None
 
     def info(self):
@@ -1584,8 +1594,7 @@ class FceFrontRunner:
                 "ts": self.k.ts, "engine": "E4/2b", **({"sx_D": self.k.D, "sx_Gr": self.k.Gr} if self.k.sx else {})}
 
     def ready(self, w1) -> bool:
-        return (self.compiled is not None and w1.data_ptr() in self.tmaps
-                and (not self.k.sx or w1.data_ptr() in self.sxr))
+        return self.compiled is not None and w1.data_ptr() in self.tmaps
 
     def precompile(self, w1, w2, xstride):
         """Tensor maps for these experts and the compiled kernel, without a launch (eager only)."""
@@ -1615,11 +1624,7 @@ class FceFrontRunner:
         assert (stage is not None) == self.k.tk
         t13, t2 = self._tmaps(w1, w2)
         if self.k.sx:   # the re-laid copy takes the wgu slot (only the shared CTAs read it)
-            if wgu.data_ptr() not in self.sxw:
-                assert not torch.cuda.is_current_stream_capturing(), "sx weights are built eagerly, before capture"
-                self.sxw[wgu.data_ptr()] = sx_weight(wgu)
-            self.sxr.add(w1.data_ptr())
-            wgu = self.sxw[wgu.data_ptr()]
+            wgu = sx_prep(wgu)
         P = lambda t: Int64(t.data_ptr())  # noqa: E731
         if stage is not None:
             assert stage.dtype == torch.int32 and stage.is_contiguous() and stage.numel() >= self.M * 512
