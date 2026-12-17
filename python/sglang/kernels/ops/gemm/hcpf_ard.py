@@ -2809,8 +2809,9 @@ class SplitKArd2Kernel(SplitKArdKernel):
     are sized for (fold_rows stays the 1/2/4/8 bucket: the gate warp's butterfly, leaves and epilogue use it)."""
 
     def __init__(self, *, warps: int, prod_rows: int, leaf: int = 0, tsw: int = 0, acc_k: int = 1, pw: int = 0,
-                 hk: int | None = None, **kw):
+                 hk: int | None = None, hk_slim: bool = False, **kw):
         super().__init__(**kw)
+        self.hk_slim = hk_slim  # SKEW2 v3: ring points 0, 1, 15 only (wait return, last poll return, CTA start)
         self.pw = pw  # HCK6 PW: one thread reads every tensor param before the PDL wait (constant-cache warm)
         if acc_k not in (1, 2, 4, 8):
             raise ValueError("ARD v2 ACC: 1, 2, 4 or 8 accumulators")
@@ -2835,7 +2836,8 @@ class SplitKArd2Kernel(SplitKArdKernel):
     def _st(self, p):
         """HCK4 ring stamp of point p (one thread calls it); the HCK2 rig form when the ring is off."""
         if self.hk:
-            _hk_st(Int64(self.hk + p * 16), self._hk_seq, 5)
+            if not self.hk_slim or p in (0, 1, 15):
+                _hk_st(Int64(self.hk + p * 16), self._hk_seq, 5)
         else:
             super()._st(p)
 
@@ -3390,8 +3392,9 @@ def run_splitk_dense_silu_ard(x, slot_buf, res, pprev, normw, b, out, tactic: Sp
         v2x = (int(os.environ.get("SGLANG_HCK5_LEAF", "0")), int(os.environ.get("SGLANG_HCK6_TSW", "0")),
                int(os.environ.get("SGLANG_HCK6_GE", "0")), int(os.environ.get("SGLANG_HCK5_ACC", "1") or 1),
                int(os.environ.get("SGLANG_HCK6_PW", "0")))
-    # SKEW2: the HCK4 ring stamps only where SGLANG_SKEW2_ON=1 (read per call, q38_ab key) once the ring is set up
-    hk = HK_RING if (ver != 1 and os.environ.get("SGLANG_SKEW2_ON", "0") == "1") else 0
+    # SKEW2: the HCK4 ring stamps (slim: points 0, 1, 15) only where SGLANG_SKEW2_ARD_ON=1 (read per call, q38_ab key)
+    # once the ring is set up
+    hk = HK_RING if (ver != 1 and os.environ.get("SGLANG_SKEW2_ARD_ON", "0") == "1") else 0
     key = (ver, nw, pr, rs, sgf, int(rank), npin, fr, x.dtype, tactic, float(scale), float(eps), cute_tensors[4],
            hk, v2x)
     compiled = _ARD_COMPILE_CACHE.get(key)
@@ -3402,7 +3405,7 @@ def run_splitk_dense_silu_ard(x, slot_buf, res, pprev, normw, b, out, tactic: Sp
             kernel = SplitKArdKernel(**kw)
         else:
             kernel = SplitKArd2Kernel(warps=nw, prod_rows=pr, leaf=v2x[0], tsw=v2x[1], ge=v2x[2], acc_k=v2x[3],
-                                      pw=v2x[4], hk=hk, **kw)
+                                      pw=v2x[4], hk=hk, hk_slim=bool(hk), **kw)
         f32, bf = _torch.float32, _torch.bfloat16
         nn, kk = 8, _CTA_K * 80
 
