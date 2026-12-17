@@ -580,15 +580,15 @@ class FceFront(fe.FceTep):
                 v = Int32(0)
                 u = Int32(0)
                 g = Int32(0)
-                j = Int32(0)
-                if ub != 0:
+                jq = Int32(0)        # not `j`: the non-bal path binds j at function scope, so the DSL would carry an
+                if ub != 0:          # unbound j into this loop (TYPE_UNSTABLE_JOIN None vs Int32, sass5 / h4)
                     g = (w1 >> (16 * i)) & 0xFFFF
                     v = g & 127
                     u = (g >> 7) & 31
                 else:
-                    j = f2 + i * self.G
-                    v = j // J2E
-                    u = j - v * J2E
+                    jq = f2 + i * self.G
+                    v = jq // J2E
+                    u = jq - v * J2E
                 e = vinfo[v] & 511
                 self._wait(self._fb(base, BAC2 + i), 0)
                 _fence_after()
