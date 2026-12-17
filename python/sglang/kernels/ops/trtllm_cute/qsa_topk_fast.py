@@ -27,7 +27,7 @@ KPT = 4
 _PASSES = ((19, 12), (8, 11), (0, 8))
 _HIST = 1 << 12
 #: QSA9 LG: rows of at least this many keys (~112k context at ratio 4) cut their local candidates on 13-bit bins.
-LG_N0 = 28000
+LG_N0 = 20000  # SERV2 arm m: LG lowered to ~80k context (lead 06:4x 12-17)
 MAX_ROWS = 12
 MIN_WIDTH = 4096 + KPT
 MAX_WIDTH = (8192 + 128) * 32 // 4
