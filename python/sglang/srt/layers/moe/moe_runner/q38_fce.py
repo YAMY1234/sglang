@@ -114,8 +114,12 @@ def prepare(*, rows, tile, maxt, quant_info, moe_kwargs, hidden_states):
         return None
     ll = _LL
     capturing = torch.cuda.is_current_stream_capturing()
-    r = _R.get((x.device.index, rows, maxt, ll, False))
+    # MOEC13: the gate runner is the non-pub runner of the family this call launches (under tk the warmup never builds
+    # the plain one, so gating on it sent every tk capture to the served FC1 / FC2)
+    tkf = _TK and ll and rows in TK_ROWS
+    r = _R.get((x.device.index, rows, maxt, ll, False) + (("tk",) if tkf else ()))
     if (r is None or not r.ready(quant_info.w13_weight)) and capturing:
+        _miss(rows, ll, tkf)
         return None  # buffers, compile and tensor maps outside any capture (the capture's warmup runs eagerly first)
     pub = ll and q38_fin_f.prepare(rows, quant_info)
     if ll and q38_fin_f._F and not capturing:  # the publishing engine compiles in the warmup too
@@ -131,7 +135,18 @@ def prepare(*, rows, tile, maxt, quant_info, moe_kwargs, hidden_states):
     if tk:
         rt = _R.get((x.device.index, rows, maxt, ll, pub, "tk"))
         tk = _TK and rt is not None and rt.ready(quant_info.w13_weight)
+    rs = _R.get((x.device.index, rows, maxt, ll, pub) + (("tk",) if tk else ()))
+    if (rs is None or not rs.ready(quant_info.w13_weight)) and capturing:
+        _miss(rows, ll, tk)
+        return None  # the selected runner too: never built or compiled inside a capture
     return _runner(x.device, rows, maxt, ll, pub, tk), a, ll, pub, tk
+
+
+def _miss(rows, ll, tk):
+    if ("miss", rows, ll, tk) not in _seen:
+        _seen.add(("miss", rows, ll, tk))
+        logger.warning("Q38_FCE_CAPTURE_MISS rows=%d ll=%d tk=%d: runner not ready, this capture keeps the served FC1 / FC2",
+                       rows, ll, tk)
 
 
 def front_early(plan):
