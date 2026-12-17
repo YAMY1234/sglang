@@ -1001,7 +1001,8 @@ class LogitsProcessor(nn.Module):
                     return None
                 ids = sv.sharded_top1_tokens(logits, shard, get_parallel().tp_group, nan_mode).view(rows, 1)
             else:
-                q10_sds.engaged(mname, rows, rs, q10_sds.splits_for(logits.shape[-1]), get_parallel().tp_rank)
+                parts = q10_sds.splits_for(logits.shape[-1], rows)
+                q10_sds.engaged(mname, rows, rs, parts, get_parallel().tp_rank)
                 ids = got[0].view(rows, 1)
                 if rs:
                     # the stock RS verify still reads the full draft q (H4 would read the shards in place): built
