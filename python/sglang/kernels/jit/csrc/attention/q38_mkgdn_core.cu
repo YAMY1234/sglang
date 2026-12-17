@@ -75,9 +75,20 @@ typedef unsigned int u32;
 #define FO_MT (FO_NSL / 16)            // m16 tiles of one group
 #define FO_OWN ((FO_MT + HV - 1) / HV) // most m-tiles one cluster CTA owns
 #define FO_YS (VD + 8)                 // sY row (BF16), padded against bank conflicts
+#define FO_TP (TT > 4 ? 8 : 4)         // token columns of one m-tile partial (TT 5-8: the whole n8)
+#define FO_PS (16 * FO_TP)             // floats of one m-tile partial [16 channels][FO_TP]
 #ifndef FO_TMA
 #define FO_TMA 0
 #endif
+#ifndef FO_L2
+#define FO_L2 0
+#endif
+#if FO_L2 && FO_TMA
+#error FO_L2 keeps W_out out of shared memory: no FO_TMA
+#endif
+// FO_L2: W_out never staged in smem (so the CTA fits beside a front CTA): its slice is prefetched to L2 before the PDL
+// wait and the A fragments are loaded from global, 16 B per row and k-chunk, k permuted within each 32-chunk
+#define FO_WB (FO_L2 ? 0 : FO_NSL * VD * 2)
 #if FO_TMA
 // FO_TMA: the W slice by 2D TMA (tensor map wmap, 128B swizzle): two 64-column halves [FO_NSL][64], row boxes of FO_BR,
 // issued by one thread before the PDL wait on its own mbarrier, so the state loads and the threads are not held up
@@ -351,9 +362,9 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
   extern __shared__ __align__(128) unsigned char fo_smem[];
 #endif
   u16* sW = reinterpret_cast<u16*>(fo_smem);                                  // [FO_NSL][VD], 16 B chunks XOR row
-  u16* sY = reinterpret_cast<u16*>(fo_smem + FO_NSL * VD * 2);                // [8][FO_YS]
-  float* sRed = reinterpret_cast<float*>(fo_smem + FO_NSL * VD * 2 + 8 * FO_YS * 2);  // [FO_OWN][HV][64]
-  unsigned long long* fo_bar = reinterpret_cast<unsigned long long*>(sRed + FO_OWN * HV * 64);
+  u16* sY = reinterpret_cast<u16*>(fo_smem + FO_WB);                          // [8][FO_YS]
+  float* sRed = reinterpret_cast<float*>(fo_smem + FO_WB + 8 * FO_YS * 2);     // [FO_OWN][HV][64]
+  unsigned long long* fo_bar = reinterpret_cast<unsigned long long*>(sRed + FO_OWN * HV * FO_PS);
   unsigned long long* w_bar = fo_bar + 1;  // FO_TMA: the W slice landed
   const int nmine = hv < FO_MT ? (FO_MT - 1 - hv) / HV + 1 : 0;  // m-tiles hv, hv + HV, ... this CTA sums
   if (tid == 0) {
@@ -364,7 +375,7 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     if (nmine)
       asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
-                   :: "r"(smem_u32(fo_bar)), "r"(nmine * HV * 256) : "memory");
+                   :: "r"(smem_u32(fo_bar)), "r"(nmine * HV * FO_PS * 4) : "memory");
 #if FO_TMA
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
                  :: "r"(smem_u32(w_bar)), "r"(FO_NSL * VD * 2) : "memory");
@@ -379,7 +390,13 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
     }
 #endif
   }
-#if !FO_TMA
+#if FO_L2
+  {
+    const u16* ws = p.wout + (long long)grp * FO_NSL * p.wout_stride + hv * VD;
+    for (int i = tid; i < FO_NSL * 2; i += NW * 32)  // two 128 B lines per row
+      asm volatile("prefetch.global.L2::evict_last [%0];" :: "l"(ws + (i >> 1) * p.wout_stride + (i & 1) * 64));
+  }
+#elif !FO_TMA
   {
     const u16* ws = p.wout + (long long)grp * FO_NSL * p.wout_stride + hv * VD;
     for (int i = tid; i < FO_NSL * 16; i += NW * 32) {
@@ -412,9 +429,10 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
 #else
     asm volatile("cp.async.wait_group 0;" ::: "memory");
 #endif
-    for (int e = tid; e < nmine * 32; e += NW * 32) {
-      const int mt = (e >> 5) * HV + hv, j = e & 31;
-      if ((j & 3) < TT) fo_store2(p, (row0 + (j & 3)) * p.yo_stride + grp * FO_NSL + mt * 16 + (j >> 2) * 2, 0u);
+    for (int e = tid; e < nmine * 8 * FO_TP; e += NW * 32) {
+      const int mt = (e / (8 * FO_TP)) * HV + hv, j = e % (8 * FO_TP);
+      if (j % FO_TP < TT)
+        fo_store2(p, (row0 + j % FO_TP) * p.yo_stride + grp * FO_NSL + mt * 16 + (j / FO_TP) * 2, 0u);
     }
 #if FO_NRM
     for (int t = 0; t < TT && tid < VROWS && own_state; ++t) p.y[(row0 + t) * p.y_stride + hv * VD + tid] = 0;
@@ -1017,15 +1035,64 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
   u32 bfr[8][2];  // B = nrm^T (k = v, n = token r); tokens >= TT zero
 #pragma unroll
   for (int ks = 0; ks < 8; ++ks) {
+#if FO_L2
+    // the A fragments' k order: thread q of k-step ks holds k 32 (ks / 2) + 8 q + 4 (ks % 2) + {0, 1 | 2, 3}
+    const int kb = 32 * (ks >> 1) + 8 * q + 4 * (ks & 1);
+    bfr[ks][0] = r < TT ? *reinterpret_cast<const u32*>(sY + r * FO_YS + kb) : 0u;
+    bfr[ks][1] = r < TT ? *reinterpret_cast<const u32*>(sY + r * FO_YS + kb + 2) : 0u;
+#else
     bfr[ks][0] = r < TT ? *reinterpret_cast<const u32*>(sY + r * FO_YS + 16 * ks + 2 * q) : 0u;
     bfr[ks][1] = r < TT ? *reinterpret_cast<const u32*>(sY + r * FO_YS + 16 * ks + 8 + 2 * q) : 0u;
+#endif
   }
   cluster_wait();  // every cluster CTA's barrier is initialised (arrived before the PDL wait)
   STAMP(9, bflo(bfr[7][1]));
 #ifndef FO_IL
 #define FO_IL 0
 #endif
-#if FO_IL
+#if FO_L2
+  {
+    // the warp's m-tiles in lockstep over 32-k chunks; rows r and r + 8 of each m-tile, 8 k per thread (16 B)
+    constexpr int MTW = (FO_MT + NW - 1) / NW;
+    const u16* wg = p.wout + (long long)(grp * FO_NSL + r) * p.wout_stride + hv * VD + 8 * q;
+    float d[MTW][4];
+#pragma unroll
+    for (int j = 0; j < MTW; ++j) d[j][0] = d[j][1] = d[j][2] = d[j][3] = 0.f;
+#pragma unroll
+    for (int kk = 0; kk < 4; ++kk) {
+      U4 w0[MTW], w1[MTW];
+#pragma unroll
+      for (int j = 0; j < MTW; ++j) {
+        const u16* a = wg + (long long)((warp + j * NW) * 16) * p.wout_stride + 32 * kk;
+        if (warp + j * NW < FO_MT) {
+          asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];"
+                       : "=r"(w0[j].x), "=r"(w0[j].y), "=r"(w0[j].z), "=r"(w0[j].w) : "l"(a));
+          asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];"
+                       : "=r"(w1[j].x), "=r"(w1[j].y), "=r"(w1[j].z), "=r"(w1[j].w) : "l"(a + 8 * p.wout_stride));
+        }
+      }
+#pragma unroll
+      for (int j = 0; j < MTW; ++j)
+        if (warp + j * NW < FO_MT) {
+          mma16816(d[j], w0[j].x, w1[j].x, w0[j].y, w1[j].y, bfr[2 * kk][0], bfr[2 * kk][1]);
+          mma16816(d[j], w0[j].z, w1[j].z, w0[j].w, w1[j].w, bfr[2 * kk + 1][0], bfr[2 * kk + 1][1]);
+        }
+    }
+    STAMP(10, d[0][3]);
+    const u32 red0 = smem_u32(sRed) + (u32)(hv * FO_PS + r * FO_TP + 2 * q) * 4u;
+    const u32 bar0 = smem_u32(fo_bar);
+#pragma unroll
+    for (int j = 0; j < MTW; ++j) {
+      const int mt = warp + j * NW;
+      if (mt < FO_MT && 2 * q < FO_TP) {
+        const u32 la = red0 + (u32)((mt / HV) * HV * FO_PS) * 4u;
+        const u32 ra = mapa_u32(la, mt % HV), rb = mapa_u32(bar0, mt % HV);
+        st_async2(ra, d[j][0], d[j][1], rb);
+        st_async2(ra + 32u * FO_TP, d[j][2], d[j][3], rb);
+      }
+    }
+  }
+#elif FO_IL
   {
     // the warp's m-tiles in lockstep over k (independent mma chains interleaved)
     constexpr int MTW = (FO_MT + NW - 1) / NW;
@@ -1047,16 +1114,16 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
         if (warp + j * NW < FO_MT) mma16816(d[j], a[j][0], a[j][1], a[j][2], a[j][3], bfr[ks][0], bfr[ks][1]);
     }
     STAMP(10, d[0][3]);
-    const u32 red0 = smem_u32(sRed) + (u32)(hv * 64 + r * 4 + 2 * q) * 4u;
+    const u32 red0 = smem_u32(sRed) + (u32)(hv * FO_PS + r * FO_TP + 2 * q) * 4u;
     const u32 bar0 = smem_u32(fo_bar);
 #pragma unroll
     for (int j = 0; j < MTW; ++j) {
       const int mt = warp + j * NW;
-      if (mt < FO_MT && q < 2) {
-        const u32 la = red0 + (u32)((mt / HV) * HV * 64) * 4u;
+      if (mt < FO_MT && 2 * q < FO_TP) {
+        const u32 la = red0 + (u32)((mt / HV) * HV * FO_PS) * 4u;
         const u32 ra = mapa_u32(la, mt % HV), rb = mapa_u32(bar0, mt % HV);
         st_async2(ra, d[j][0], d[j][1], rb);
-        st_async2(ra + 128u, d[j][2], d[j][3], rb);
+        st_async2(ra + 32u * FO_TP, d[j][2], d[j][3], rb);
       }
     }
   }
@@ -1064,7 +1131,7 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
   {
     const int lrow = (lane & 7) + ((lane >> 3) & 1) * 8, lhalf = lane >> 4;
     const u32 sW0 = smem_u32(sW);
-    const u32 red0 = smem_u32(sRed) + (u32)(hv * 64 + r * 4 + 2 * q) * 4u;
+    const u32 red0 = smem_u32(sRed) + (u32)(hv * FO_PS + r * FO_TP + 2 * q) * 4u;
     const u32 bar0 = smem_u32(fo_bar);
     for (int mt = warp; mt < FO_MT; mt += NW) {
       float d[4] = {0.f, 0.f, 0.f, 0.f};
@@ -1076,11 +1143,11 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
         mma16816(d, a[0], a[1], a[2], a[3], bfr[ks][0], bfr[ks][1]);
       }
       const int owner = mt % HV;
-      if (q < 2) {
-        const u32 la = red0 + (u32)((mt / HV) * HV * 64) * 4u;
+      if (2 * q < FO_TP) {
+        const u32 la = red0 + (u32)((mt / HV) * HV * FO_PS) * 4u;
         const u32 ra = mapa_u32(la, owner), rb = mapa_u32(bar0, owner);
         st_async2(ra, d[0], d[1], rb);
-        st_async2(ra + 128u, d[2], d[3], rb);
+        st_async2(ra + 32u * FO_TP, d[2], d[3], rb);
       }
     }
   }
@@ -1089,15 +1156,15 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
   if (nmine) {
     mbar_wait0(smem_u32(fo_bar));
     STAMP(12, 0.f);
-    for (int e = tid; e < nmine * 32; e += NW * 32) {
-      const int s = e >> 5, j = e & 31, tok = j & 3, c = (j >> 2) * 2;  // channels c, c + 1 of the m-tile
+    for (int e = tid; e < nmine * 8 * FO_TP; e += NW * 32) {
+      const int s = e / (8 * FO_TP), j = e % (8 * FO_TP), tok = j % FO_TP, c = (j / FO_TP) * 2;  // channels c, c + 1
       if (tok < TT) {
-        const float* src = sRed + s * HV * 64 + c * 4 + tok;
-        float a0 = src[0], a1 = src[4];
+        const float* src = sRed + s * HV * FO_PS + c * FO_TP + tok;
+        float a0 = src[0], a1 = src[FO_TP];
 #pragma unroll
         for (int h = 1; h < HV; ++h) {
-          a0 += src[h * 64];
-          a1 += src[h * 64 + 4];
+          a0 += src[h * FO_PS];
+          a1 += src[h * FO_PS + FO_TP];
         }
         fo_store2(p, (row0 + tok) * p.yo_stride + grp * FO_NSL + (s * HV + hv) * 16 + c,
                   (u32)f2bf(a0) | ((u32)f2bf(a1) << 16));

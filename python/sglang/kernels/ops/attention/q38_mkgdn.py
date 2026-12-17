@@ -72,15 +72,16 @@ def _check(result, what):
 
 @cache
 def _kernel(device, hk, hv, dt_bf16, fused_norm, norm_f32, vrows, variant=0, early_hist=0, store_o=1,
-            fo_g=0, pub=0, fo_nrm=0, fo_il=0, prof=0, fo_tma=0):
+            fo_g=0, pub=0, fo_nrm=0, fo_il=0, prof=0, fo_tma=0, tt=4):
     from cuda.bindings import driver as cu, nvrtc
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("prewarm MK_GDN before graph capture")
-    defs = dict(TT=4, HK=hk, HV=hv, DT_BF16=int(dt_bf16),
+    defs = dict(TT=tt, HK=hk, HV=hv, DT_BF16=int(dt_bf16),
                 FUSED_NORM=int(fused_norm), NORM_F32=int(norm_f32),
                 VROWS=vrows, STORE_O=store_o, TRIGGER=2, PROF=0, NW=4, MINB=1, EARLY_HIST=early_hist)
     if fo_g:
-        defs.update(FUSE_OUT=1, FO_G=fo_g, PUB=pub, FO_NRM=fo_nrm, FO_IL=fo_il, FO_TMA=fo_tma)
+        defs.update(FUSE_OUT=1, FO_G=fo_g, PUB=pub, FO_NRM=fo_nrm, FO_IL=fo_il, FO_TMA=int(fo_tma == 1),
+                    FO_L2=int(fo_tma == 2))
     if prof:
         # %globaltimer stamps [cta][warp][PROF_N + 1] (checks only)
         defs.update(PROF=1, PROF_N=16, **({"PROF_MIX": 1} if prof == 2 else {"PROF_GT": 1}))
@@ -107,19 +108,20 @@ def _kernel(device, hk, hv, dt_bf16, fused_norm, norm_f32, vrows, variant=0, ear
     fn = _check(cu.cuModuleGetFunction(module, b"q38_mkgdn_core"), "function")
     if fo_g:
         _check(cu.cuFuncSetAttribute(
-            fn, cu.CUfunction_attribute.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, _fo_smem(hv, fo_g, fo_tma)),
+            fn, cu.CUfunction_attribute.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, _fo_smem(hv, fo_g, fo_tma, tt=tt)),
             "smem")
         _check(cu.cuFuncSetAttribute(
             fn, cu.CUfunction_attribute.CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED, 1), "cluster")
     return module, fn
 
 
-def _fo_smem(hv, g, tma=0, out_n=2560):
+def _fo_smem(hv, g, tma=0, out_n=2560, tt=4):
     """FUSE_OUT dynamic smem: W slice + normalized rows + the owner's partials + two mbarriers (+ 1 KB to align the
-    FO_TMA swizzled boxes)."""
+    FO_TMA swizzled boxes). tma: 0 cp.async W slice, 1 FO_TMA, 2 FO_L2 (no W slice in smem)."""
     nsl = out_n // g
     own = -(-(nsl // 16) // hv)
-    return nsl * 128 * 2 + 8 * 136 * 2 + own * hv * 64 * 4 + 16 + (1024 if tma else 0)
+    return ((0 if tma == 2 else nsl * 128 * 2) + 8 * 136 * 2 + own * hv * 16 * (8 if tt > 4 else 4) * 4 + 16
+            + (1024 if tma == 1 else 0))
 
 
 _WMAPS = {}
@@ -161,7 +163,7 @@ def fuse_out_groups():
 def core(qkv, a, b, A_log, dt_bias, checkpoint, ring_d, ring_k, ring_g,
          ring_dlo, ring_klo, state_indices, replay_indices, write_pos,
          cache_base, is_flush, out, *, z=None, norm_weight=None,
-         normalized=None, eps=1e-6, vrows=128, out_weight=None, y_out=None, pub=None, fo_g=0, prof=None):
+         normalized=None, eps=1e-6, vrows=128, out_weight=None, y_out=None, pub=None, fo_g=0, prof=None, tt=4):
     """Write raw BF16 O; optionally write BF16 RMSNorm*sigmoid(z).
 
     qkv is convolved [M,(2*HK+HV)*128], a/b are packed-row-strided.
@@ -170,7 +172,10 @@ def core(qkv, a, b, A_log, dt_bias, checkpoint, ring_d, ring_k, ring_g,
     from cuda.bindings import driver as cu
     hk, hv = ring_k.shape[1], checkpoint.shape[1]
     rows = qkv.shape[0]
-    if ((hk,hv) not in ((4,12),(16,48)) or (
+    # tt: rows a request (verify k + 1). Served: 4. GDN2 rig: 5-8 (k4-k7), up to three requests, fused norm only
+    if tt != 4 and not (5 <= tt <= 8 and rows in (tt, 2 * tt, 3 * tt) and normalized is not None):
+        raise ValueError("MK_GDN tt 5-8 needs rows tt/2tt/3tt and the fused norm")
+    if tt == 4 and ((hk,hv) not in ((4,12),(16,48)) or (
             rows not in (4,8,12) and not (
                 rows == 16 and (hk,hv) == (4,12)
                 and os.environ.get("SGLANG_Q38C_MK_GDN_WIDE", "0") == "1") and not (
@@ -198,7 +203,7 @@ def core(qkv, a, b, A_log, dt_bias, checkpoint, ring_d, ring_k, ring_g,
         raise ValueError("fused norm needs z and norm_weight")
     if out_weight is not None:
         # GDN2 R1: out_proj in this launch; returns y_out [rows, OUT_N] instead of the normalized rows
-        if not fused or rows != 4 * (rows // 4) or y_out is None or fo_g not in (4, 5, 8, 10, 16, 20):
+        if not fused or rows != tt * (rows // tt) or y_out is None or fo_g not in (4, 5, 8, 10, 16, 20):
             raise ValueError("MK_GDN FUSE_OUT needs the fused norm, y_out and G in 4/5/8/10/16/20")
         if (out_weight.dtype != torch.bfloat16 or out_weight.shape != (2560, hv * 128) or out_weight.stride(1) != 1
                 or y_out.shape != (rows, 2560) or y_out.stride(1) != 1 or y_out.dtype != torch.bfloat16):
@@ -232,22 +237,23 @@ def core(qkv, a, b, A_log, dt_bias, checkpoint, ring_d, ring_k, ring_g,
     store_o = int(not (fused and os.environ.get("SGLANG_Q38_MK_GDN_NO_O", "0") == "1"))
     kargs = (qkv.device.index, hk, hv, dt_bias.dtype==torch.bfloat16,
              fused, norm_weight is not None and norm_weight.dtype==torch.float32, vrows,
-             int(_BS1_VARIANT and rows == 4 and hk == 4 and hv == 12 and fused and out_weight is None),
+             int(_BS1_VARIANT and tt == 4 and rows == 4 and hk == 4 and hv == 12 and fused and out_weight is None),
              early_hist, store_o, fo_g if out_weight is not None else 0)
     ktail = (fo_nrm, int(out_weight is not None and os.environ.get("SGLANG_Q38_MK_GDN_FO_IL", "0") == "1"),
              0 if prof is None else 2 if os.environ.get("SGLANG_Q38_MK_GDN_PROF_CLK", "0") == "1" else 1,
-             int(out_weight is not None and os.environ.get("SGLANG_Q38_MK_GDN_FO_TMA", "0") == "1"))
+             0 if out_weight is None else 2 if os.environ.get("SGLANG_Q38_MK_GDN_FO_L2", "0") == "1"
+             else int(os.environ.get("SGLANG_Q38_MK_GDN_FO_TMA", "0") == "1"))
     if (out_weight is not None and pub is None and os.environ.get("SGLANG_Q38_TEP_PUB", "0") in ("1", "2")
             and not torch.cuda.is_current_stream_capturing()):
-        _kernel(*kargs, 1, *ktail)  # the AR1 SR (publishing) build, loaded outside capture
-    _, fn = _kernel(*kargs, int(pub is not None), *ktail)
+        _kernel(*kargs, 1, *ktail, tt=tt)  # the AR1 SR (publishing) build, loaded outside capture
+    _, fn = _kernel(*kargs, int(pub is not None), *ktail, tt=tt)
     cfg = cu.CUlaunchConfig()
-    cfg.gridDimX, cfg.gridDimY, cfg.gridDimZ = rows//4*hv*(128//vrows), 1, 1
+    cfg.gridDimX, cfg.gridDimY, cfg.gridDimZ = rows//tt*hv*(128//vrows), 1, 1
     cfg.blockDimX, cfg.blockDimY, cfg.blockDimZ = 128, 1, 1
     cfg.sharedMemBytes = 0
     if out_weight is not None:
-        cfg.gridDimX = rows // 4 * hv * fo_g
-        cfg.sharedMemBytes = _fo_smem(hv, fo_g, ktail[3])
+        cfg.gridDimX = rows // tt * hv * fo_g
+        cfg.sharedMemBytes = _fo_smem(hv, fo_g, ktail[3], tt=tt)
     cfg.hStream = cu.CUstream(torch.cuda.current_stream(qkv.device).cuda_stream)
     attr = cu.CUlaunchAttribute()
     attr.id = cu.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION
@@ -258,7 +264,7 @@ def core(qkv, a, b, A_log, dt_bias, checkpoint, ring_d, ring_k, ring_g,
         cl.id = cu.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION
         cl.value.clusterDim.x, cl.value.clusterDim.y, cl.value.clusterDim.z = hv, 1, 1
         cfg.attrs, cfg.numAttrs = [attr, cl], 2
-    if out_weight is not None and ktail[3]:
+    if out_weight is not None and ktail[3] == 1:
         args = (ctypes.c_void_p*2)(ctypes.addressof(p), _wmap(out_weight, fo_g).getPtr())
     else:
         args = (ctypes.c_void_p*1)(ctypes.addressof(p))
