@@ -63,9 +63,9 @@ def _manager(
     return manager
 
 
-def _chunk() -> TransferKVChunk:
+def _chunk(room: int = ROOM) -> TransferKVChunk:
     return TransferKVChunk(
-        room=ROOM,
+        room=room,
         prefill_kv_indices=np.array([1], dtype=np.int32),
         index_slice=slice(0, 1),
         is_last_chunk=False,
@@ -323,6 +323,85 @@ class TestMooncakeAbortNotification(
         self.assertEqual(events, ["write returned", "ack"])
         manager.send_kvcache.assert_called_once()
 
+    def test_abort_of_a_room_queued_behind_another_acks_once_unsent(self):
+        """An ABORT for a room whose chunks all wait behind another room of the
+        same decode acks at once, as nothing of it is in flight; the room is
+        then dropped unsent, without a second ACK."""
+        other = ROOM + 1
+        manager = _manager()
+        self._prepare_worker(manager)
+        manager.request_status[other] = KVPoll.WaitingForInput
+        manager.transfer_infos[other] = dict(manager.transfer_infos[ROOM])
+        sending, release = threading.Event(), threading.Event()
+
+        def send(*args, **kwargs):
+            sending.set()
+            self.assertTrue(release.wait(10))
+            return 0
+
+        manager.send_kvcache.side_effect = send
+        queue = TransferScheduler(
+            max_inflight_per_target=1, target_of=lambda chunk: None
+        )
+        queue.put(_chunk(other))
+        queue.put(_chunk())
+        workers = [
+            threading.Thread(target=manager.transfer_worker, args=(queue, MagicMock()))
+            for _ in range(2)
+        ]
+        for worker in workers:
+            worker.start()
+        target = AckTarget(DECODE_IP, DECODE_PORT, ABORT_GENERATION)
+        try:
+            self.assertTrue(sending.wait(10))
+            self._dispatch_abort(manager)
+            self.assertEqual(manager._sent, [(ROOM, target)])
+        finally:
+            release.set()
+            queue.close()
+            for worker in workers:
+                worker.join(10)
+
+        self.assertEqual(manager._sent, [(ROOM, target)])
+        manager.send_kvcache.assert_called_once()
+
+    def test_abort_after_a_failed_send_never_acks_the_queued_chunk(self):
+        """An ABORT that lands after a send failed, with the room's next chunk
+        still queued, must not ack once that chunk is dropped: the failed send
+        may still be writing decode's pages."""
+        manager = _manager()
+        self._prepare_worker(manager)
+        manager.send_kvcache.return_value = -1
+
+        def conclude_failure(**kwargs):
+            manager.update_status(kwargs["bootstrap_room"], KVPoll.Failed)
+            # Decode aborts the failed room while its next chunk is queued.
+            self._dispatch_abort(manager)
+
+        manager.conclude_failure.side_effect = conclude_failure
+        queue = TransferScheduler(
+            max_inflight_per_target=1, target_of=lambda chunk: None
+        )
+        queue.put(_chunk())
+        queue.put(_chunk())
+        queue.close()
+        workers = [
+            threading.Thread(target=manager.transfer_worker, args=(queue, MagicMock()))
+            for _ in range(2)
+        ]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(10)
+
+        manager.conclude_failure.assert_called_once()
+        manager.send_kvcache.assert_called_once()
+        # The second chunk was taken and dropped unsent.
+        self.assertIsNone(queue.get())
+        self.assertEqual(manager._staging_outstanding.get(ROOM, 0), 0)
+        self.assertEqual(manager._sent, [])
+        self.assertIn(ROOM, manager._deferred_ack_poisoned_rooms)
+
 
 class TestMooncakeLastChunkWithoutAux(CustomTestCase):
     """A PP prefill stage that sends its last chunk before its first token
@@ -350,8 +429,11 @@ class TestMooncakeLastChunkWithoutAux(CustomTestCase):
         self.assertIsNone(chunk.prefill_aux_index)
 
         manager.transfer_infos[ROOM] = {(DECODE_IP, DECODE_PORT): info}
-        queue = MagicMock()
-        queue.get.side_effect = [chunk, None]
+        queue = TransferScheduler(
+            max_inflight_per_target=1, target_of=lambda chunk: None
+        )
+        queue.put(chunk)
+        queue.close()
         manager.transfer_worker(queue, MagicMock())
         manager.maybe_send_extra.assert_called_once()
         manager.send_aux.assert_not_called()

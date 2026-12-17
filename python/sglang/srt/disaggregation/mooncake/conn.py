@@ -7,7 +7,7 @@ import os
 import threading
 import time
 from collections import defaultdict
-from typing import Dict, FrozenSet, List, Optional, Sequence, Set, Tuple, Union
+from typing import Dict, Hashable, List, Optional, Sequence, Set, Tuple, Union
 
 import msgspec
 import numpy as np
@@ -4059,12 +4059,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     def _queue_transfer_chunk(self, kv_chunk: TransferKVChunk) -> None:
         self._transfer_scheduler.put(kv_chunk)
 
-    def _transfer_target(self, kv_chunk: TransferKVChunk) -> FrozenSet[str]:
+    def _transfer_target(self, kv_chunk: TransferKVChunk) -> Hashable:
         """The decode instance of the chunk's room, which the transfer scheduler
         caps as one target: the instance ids its sessions registered, or the
         sessions themselves when one registered none. Complete once the room has
         left Bootstrapping, which is before its first chunk is queued."""
-        sessions = frozenset(self.transfer_infos.get(kv_chunk.room, ()))
+        infos = list(self.transfer_infos.get(kv_chunk.room, {}).values())
+        if infos and all(info.is_dummy for info in infos):
+            # Writes nothing to decode: a target of its own never waits for a slot.
+            return ("dummy room", kv_chunk.room)
+        sessions = frozenset(info.mooncake_session_id for info in infos)
         instance_ids = set()
         for session in sessions:
             peer = self.decode_kv_args_table.get(session)
