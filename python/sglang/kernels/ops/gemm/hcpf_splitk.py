@@ -594,11 +594,15 @@ class SplitKDenseGemmKernel:
         # SS MMA loop (8 tcgen05.mma per k-tile under one elect, precomputed SW128 descriptors) instead of the CuTe
         # dot loop. 4 = A (weights) lands on its own barriers, bar_full counts B only. 8 = gate rows spread: warp 3 of
         # CTA bx computes the gate partials of rows j = bx + 5 g (g < ceil(fold_rows / 5)) instead of bx 0 doing all
-        # fold_rows rows; per-output arithmetic and the XOR shuffle tree are unchanged, so bits match.
+        # fold_rows rows; per-output arithmetic and the XOR shuffle tree are unchanged, so bits match. 16 (with 1) =
+        # owner split: on rank 0 lane l + 16 takes the upper half of row (16 w + l)'s columns (own values by one
+        # xor-16 shuffle), so 128 threads sum and store instead of 64; per-value order unchanged.
         self.dx = dx
         if dx and not (fold == "down" and tactic.mma_m == 64 and tactic.mma_n == 8 and tactic.split_k == 16
                        and rs == 1 and not ts and not bld and not padk):
             raise ValueError("HCX3 dx needs fold down, mma 64 x 8, split_k 16, rs 1, no ts / bld / padk")
+        if (dx & 16) != 0 and not (dx & 1):
+            raise ValueError("HCX3 dx 16 needs dx 1")
         self.gsh = gsh
         if gsh and not (fold == "up" and epilogue_mode == "gate" and epilogue_group == 4 and tactic.mma_m == 128
                         and tactic.mma_n == 8 and upf and not has_bias):
@@ -1837,29 +1841,99 @@ class SplitKDenseGemmKernel:
                         self._st(9)
                         self._st(11)
             else:
-                if epi_tid == 0:
-                    cute.arch.mbarrier_arrive_and_expect_tx(bar_reduce, (self.split_k - 1) * per_peer * 4)
-                if lane < Int32(16):
+                if cutlass.const_expr((self.dx & 16) != 0 and nr >= 2):
+                    # DX 16: lane l < 16 owns columns [0, hh) of row m16, lane l + 16 columns [hh, nr) of the same row.
+                    hh = cutlass.const_expr(nr // 2)
+                    if epi_tid == 0:
+                        cute.arch.mbarrier_arrive_and_expect_tx(bar_reduce, (self.split_k - 1) * per_peer * 4)
+                    up = lane >= Int32(16)
+                    m16 = (epi_tid // Int32(32)) * Int32(16) + lane % Int32(16)
+                    c0 = cutlass.select_(up, Int32(hh), Int32(0))
+                    mine = []
+                    for n in cutlass.range_constexpr(hh):
+                        hi = cute.arch.shuffle_sync_bfly(vals[hh + n], offset=16)
+                        mine.append(Float32(cutlass.select_(up, hi, vals[n])))
                     _mbarrier_wait_acquire_cluster(bar_reduce, Int32(0))
                     if cutlass.const_expr(self.stamp != 0):
                         if epi_tid == 0:
                             self._st(9)
                     for peer in cutlass.range_constexpr(self.split_k - 1):
-                        for n in cutlass.range_constexpr(nr):
-                            vals[n] = vals[n] + mailbox[peer * per_peer + m * Int32(nr) + n]
+                        for n in cutlass.range_constexpr(hh):
+                            mine[n] = mine[n] + mailbox[peer * per_peer + m16 * Int32(nr) + c0 + Int32(n)]
                     if cutlass.const_expr(self.stamp != 0):
                         if epi_tid == 0:
                             self._st(10)
-                    for c in cutlass.range_constexpr(0, nr, 4):
-                        self._dx_silu_store(vals, c, m, gD_tile, n_idx, rows)
+                    self._dx_silu_store_h(mine, c0, m16, gD_tile, n_idx, rows)
                     if cutlass.const_expr(self.stamp != 0):
                         if epi_tid == 0:
                             self._st(11)
+                else:
+                    if epi_tid == 0:
+                        cute.arch.mbarrier_arrive_and_expect_tx(bar_reduce, (self.split_k - 1) * per_peer * 4)
+                    if lane < Int32(16):
+                        _mbarrier_wait_acquire_cluster(bar_reduce, Int32(0))
+                        if cutlass.const_expr(self.stamp != 0):
+                            if epi_tid == 0:
+                                self._st(9)
+                        for peer in cutlass.range_constexpr(self.split_k - 1):
+                            for n in cutlass.range_constexpr(nr):
+                                vals[n] = vals[n] + mailbox[peer * per_peer + m * Int32(nr) + n]
+                        if cutlass.const_expr(self.stamp != 0):
+                            if epi_tid == 0:
+                                self._st(10)
+                        for c in cutlass.range_constexpr(0, nr, 4):
+                            self._dx_silu_store(vals, c, m, gD_tile, n_idx, rows)
+                        if cutlass.const_expr(self.stamp != 0):
+                            if epi_tid == 0:
+                                self._st(11)
         if cutlass.const_expr(self.stamp != 0):
             if epi_tid == 64:
                 self._st(14)
             if epi_tid == 127:
                 self._st(13)
+
+    @cute.experimental.jit
+    def _dx_silu_store_h(self, vv, c0, m, gD_tile, n_idx, rows):
+        """HCX3 DX 16: gD[m, c0 + i] = bf16(silu(scale * vv[i])) for i < len(vv) <= 4 within the live rows (c0 runtime),
+        with _silu_store4's sigmoid (SGF interleave + served fallback); per-value results equal the served form."""
+        hh = cutlass.const_expr(len(vv))
+        a0 = vv[0]
+        a1 = vv[1] if hh > 1 else Float32(0.0)
+        a2 = vv[2] if hh > 2 else Float32(0.0)
+        a3 = vv[3] if hh > 3 else Float32(0.0)
+        x0 = a0 * self.epilogue_scale
+        x1 = a1 * self.epilogue_scale
+        x2 = a2 * self.epilogue_scale
+        x3 = a3 * self.epilogue_scale
+        if cutlass.const_expr(self.sgf):
+            d0 = cute_math.exp(x0 * -1.0) + 1.0
+            d1 = cute_math.exp(x1 * -1.0) + 1.0
+            d2 = cute_math.exp(x2 * -1.0) + 1.0
+            d3 = cute_math.exp(x3 * -1.0) + 1.0
+            s0 = _rcp_nr(d0)
+            s1 = _rcp_nr(d1)
+            s2 = _rcp_nr(d2)
+            s3 = _rcp_nr(d3)
+            nbad = (Int32(cutlass.select_(d0 < SIG_FAST_LIM, Int32(0), Int32(1)))
+                    + Int32(cutlass.select_(d1 < SIG_FAST_LIM, Int32(0), Int32(1)))
+                    + Int32(cutlass.select_(d2 < SIG_FAST_LIM, Int32(0), Int32(1)))
+                    + Int32(cutlass.select_(d3 < SIG_FAST_LIM, Int32(0), Int32(1))))
+            if nbad != Int32(0):
+                s0 = _sigmoid_f32(x0)
+                s1 = _sigmoid_f32(x1)
+                s2 = _sigmoid_f32(x2)
+                s3 = _sigmoid_f32(x3)
+        else:
+            s0 = _sigmoid_f32(x0)
+            s1 = _sigmoid_f32(x1)
+            s2 = _sigmoid_f32(x2)
+            s3 = _sigmoid_f32(x3)
+        xs = (x0, x1, x2, x3)
+        ss = (s0, s1, s2, s3)
+        for vi in cutlass.range_constexpr(4):
+            if cutlass.const_expr(vi < hh):
+                if n_idx * self.cta_n + c0 + Int32(vi) < rows:
+                    gD_tile[m, c0 + Int32(vi)] = (xs[vi] * ss[vi]).to(gD_tile.element_type)
 
     @cute.experimental.jit
     def _dx_silu_store(self, vals, c, m, gD_tile, n_idx, rows):
