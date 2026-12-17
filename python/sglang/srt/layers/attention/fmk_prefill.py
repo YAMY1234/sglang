@@ -1,4 +1,14 @@
-"""SGLANG_PREFILL_FMK=1: TRT-LLM 74957's FMK context FMHA for full-attention FP8 prefill (sm_107).
+"""SGLANG_PREFILL_FMK=1: TRT-LLM 74957's FMK context FMHA for full-attention FP8 prefill (sm_107, sm_103).
+
+K1 (atrium-mspark-v3 12-15, pack ab19uplzw1g1ra3pmp64fmk): GB300 (sm_103) accepted; the CuTe TMEM allocator
+key follows the device (sm_103 has 512 TMEM columns, all FMK allocates); the bf16 MoE tile pin stays sm_107
+only (unchanged GB300 MoE tactics); the plan is built in init_forward_metadata (plan_ahead) before layer 0.
+
+K1 12-16 (dynamic fetch): with SGLANG_PREFILL_FMK_DYNAMIC=1 the persistent grid takes its units from
+a global counter (fmk_context_fmha ``dynamic``) instead of fixed per-CTA ranges. A static FMK CTA needs
+a whole SM at launch (640 threads x 96 registers), so any block resident at launch (PP NCCL SendRecv,
+atrium_consume_stage: 26-39 % of calls on GB300 P) pushed its CTA into a second wave (2x the call);
+a late CTA now takes fewer units instead.
 
 Overlay file (2026-12-09, campaign solis-muse-pp4, W6 follow-up). The kernel is TRT-LLM's CuTe DSL
 ``context_fmha_fmk`` (xiaow/tekit 7c8f4ad272) vendored as ``fmk_context_fmha{,_kernel}.py`` with one
@@ -17,6 +27,7 @@ Knobs (read once at import):
 - ``SGLANG_PREFILL_FMK_EARLY_QK`` (default 1): P in shared memory (bitwise = off).
 - ``SGLANG_PREFILL_FMK_EXP_F16X2`` (default 1): softmax exponent as ex2.approx.f16x2 (lossy-small;
   precedent TRT-LLM 74957 ``MUSESPARK_OPEN_FMK_EXP_F16X2=1``).
+- ``SGLANG_PREFILL_FMK_DYNAMIC`` (default 0): dynamic unit fetch (see above).
 Defaults reproduce the 74957 prefill config.
 """
 
@@ -48,14 +59,15 @@ def _env_bool(name: str, default: bool) -> bool:
 ENABLED = _env_bool("SGLANG_PREFILL_FMK", False)
 EARLY_QK = _env_bool("SGLANG_PREFILL_FMK_EARLY_QK", True)
 EXP_F16X2 = _env_bool("SGLANG_PREFILL_FMK_EXP_F16X2", True)
+DYNAMIC = _env_bool("SGLANG_PREFILL_FMK_DYNAMIC", False)
 
 
 def fmk_prefill_enabled() -> bool:
     if not ENABLED or not torch.cuda.is_available():
         return False
     major, minor = torch.cuda.get_device_capability()
-    if (major, minor) != (10, 7):
-        logger.warning("SGLANG_PREFILL_FMK=1 ignored: the FMK kernel is built for sm_107 only")
+    if (major, minor) not in ((10, 7), (10, 3)):
+        logger.warning("SGLANG_PREFILL_FMK=1 ignored: the FMK kernel is built for sm_107 and sm_103 only")
         return False
     return True
 
@@ -114,14 +126,21 @@ class FmkPrefill:
     """Per-backend state: compiled builds are cached in the kernel module, plans and block tables
     per forward on the backend's forward metadata."""
 
-    def __init__(self, device, page_size: int, early_qk: bool = EARLY_QK, exp_f16x2: bool = EXP_F16X2):
+    def __init__(
+        self, device, page_size: int, early_qk: bool = EARLY_QK, exp_f16x2: bool = EXP_F16X2, dynamic: bool = DYNAMIC
+    ):
         from sglang.srt.layers.attention import fmk_context_fmha as F
+        from sglang.srt.layers.attention import fmk_context_fmha_kernel as fk
 
         self.F = F
         self.device = torch.device(device)
+        cap = torch.cuda.get_device_capability(self.device)
+        # CuTe TmemAllocator table key (sm_100/103/107/120); "sm_103a" is not a key.
+        fk.PagedContextFmhaFmk.arch_str = "sm_%d%d" % cap
         self.page_size = int(page_size)
         self.early_qk = bool(early_qk)
         self.exp_f16x2 = bool(exp_f16x2)
+        self.dynamic = bool(dynamic)
         # w12: SGLANG_PREFILL_FMK_SM_RESERVE=N plans the persistent stream-K grid over (SMs - N) CTAs, leaving N SMs
         # free for concurrent PP NCCL SendRecv kernels (grid 1-16). With every SM holding one FMK CTA, a concurrent
         # NCCL kernel pushes FMK CTAs into a second wave (measured 1.8-1.9x per call, EA 8928). Default 0 = unchanged.
@@ -150,18 +169,25 @@ class FmkPrefill:
             logger.info("SGLANG_PREFILL_FMK_SM_RESERVE_PP=%s pp_rank=%s -> reserve %d", per_pp, pp_rank, reserve)
         self.num_ctas = torch.cuda.get_device_properties(self.device).multi_processor_count - max(0, reserve)
         self.workspace = F.FmkWorkspace()
-        self.workspace.reserve(F.max_slots(self.num_ctas), 4, self.device)
+        self.workspace.reserve(F.max_slots(self.num_ctas, self.dynamic), 4, self.device)
         self._scales = {}
         self._disabled = False
         self._logged = False
         self.calls = 0
         self._plan_fh = None
-        install_bf16_moe_tile_pin()
+        self._plan_heads = None  # (q heads, kv heads) of the first FMK call: plan_ahead's key
+        self._ahead_logged = False
+        self._fallback_logged = False
+        self.plans = 0
+        if cap == (10, 7):  # GB300 keeps the tuner's bf16 MoE tactics (as without FMK)
+            install_bf16_moe_tile_pin()
         logger.info(
             "SGLANG_PREFILL_FMK on: FMK context FMHA for full-attention FP8 prefill "
-            "(early QK %s, fp16 exponent %s, %d CTAs)",
+            "(%s, early QK %s, fp16 exponent %s, dynamic fetch %s, %d CTAs)",
+            fk.PagedContextFmhaFmk.arch_str,
             "on" if self.early_qk else "off",
             "on" if self.exp_f16x2 else "off",
+            "on" if self.dynamic else "off",
             self.num_ctas,
         )
 
@@ -226,7 +252,7 @@ class FmkPrefill:
 
     def _forward_state(self, metadata, forward_batch, num_heads, kv_heads):
         st = getattr(metadata, "_fmk_state", None)
-        if st is None:
+        if st is None or (st and st["heads"] != (num_heads, kv_heads)):
             bs = forward_batch.batch_size
             lens = self._host_lens(forward_batch, bs)
             if lens is None:
@@ -240,8 +266,10 @@ class FmkPrefill:
                     num_heads=num_heads,
                     num_kv_heads=kv_heads,
                     device=self.device,
+                    dynamic=self.dynamic,
                 )
-                st = {"plan": plan, "total_q": sum(q_lens), "bs": bs, "tables": {}}
+                st = {"plan": plan, "total_q": sum(q_lens), "bs": bs, "tables": {}, "heads": (num_heads, kv_heads)}
+                self.plans += 1
                 if PLAN_LOG:
                     self._log_plan(q_lens, kv_lens, plan)
             metadata._fmk_state = st
@@ -258,6 +286,28 @@ class FmkPrefill:
             t = torch.stack((ids + koff, ids + voff), dim=1).contiguous()
             st["tables"][key] = t
         return t
+
+    def plan_ahead(self, metadata, forward_batch) -> None:
+        """Build this forward's plan from init_forward_metadata (before layer 0), so its host time
+        (~2.9 ms at 8192 tokens) is not spent between the layers. Keyed by the first FMK call's heads."""
+        if self._plan_heads is None or self._disabled:
+            return
+        t0 = time.perf_counter()
+        st = self._forward_state(metadata, forward_batch, *self._plan_heads)
+        if st and not self._ahead_logged:
+            self._ahead_logged = True
+            logger.info(
+                "SGLANG_PREFILL_FMK: plan ahead in init_forward_metadata (%.2f ms host, %d tokens, %d reqs)",
+                (time.perf_counter() - t0) * 1e3,
+                st["total_q"],
+                st["bs"],
+            )
+
+    def _fallback(self, why: str):
+        if not self._fallback_logged:
+            self._fallback_logged = True
+            logger.warning("SGLANG_PREFILL_FMK: a full-attention FP8 prefill call fell back to trtllm-gen (%s)", why)
+        return None
 
     # ------------------------------------------------------------------ entry
     def maybe_run(
@@ -309,10 +359,12 @@ class FmkPrefill:
             return None
         pool = self._pool(k_cache, v_cache, kv_heads)
         if pool is None:
-            return None
+            return self._fallback("KV pool layout")
+        if self._plan_heads is None:
+            self._plan_heads = (heads, kv_heads)
         st = self._forward_state(metadata, forward_batch, heads, kv_heads)
         if not st or st["total_q"] != q.shape[0]:
-            return None
+            return self._fallback("host lengths")
         base_t, koff, voff, nblk = pool
         table = self._table(st, page_table, koff, voff)
         if out is None:

@@ -80,10 +80,10 @@ logger = logging.getLogger(__name__)
 _SKDEC_RUNNERS: dict = {}
 
 
-def _get_skdec_runner(device, max_batch: int):
+def _get_skdec_runner(device, max_batch: int, num_kv_heads: int = 4):
     import sys
 
-    key = str(device)
+    key = (str(device), num_kv_heads)
     if key in _SKDEC_RUNNERS:
         return _SKDEC_RUNNERS[key]
     path = os.environ.get("SGLANG_MUSE_SKDEC_PATH", "/w24skdec")
@@ -98,11 +98,15 @@ def _get_skdec_runner(device, max_batch: int):
             kw[k_.strip()] = int(v_)
     ctas = int(os.environ.get("SGLANG_MUSE_SKDEC_CTAS", "0")) or None
     runner = SkDecodeRunner(
-        torch.device(device), num_ctas=ctas, max_batch=max(512, max_batch), **kw
+        torch.device(device),
+        num_ctas=ctas,
+        num_kv_heads=num_kv_heads,
+        max_batch=max(512, max_batch),
+        **kw,
     )
     _SKDEC_RUNNERS[key] = runner
     logger.info(
-        f"w24 skdec: Muse full-attention verify decode via skdec (CTAs {runner.G}, kw {kw}, path {path})"
+        f"w24 skdec: Muse full-attention verify decode via skdec (CTAs {runner.G}, KV heads {num_kv_heads}, kw {kw}, path {path})"
     )
     return runner
 
@@ -508,8 +512,11 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         self._skdec_skips: set = set()
         self._skdec_used = False
         if os.environ.get("SGLANG_MUSE_SKDEC", "0") == "1" and not self.is_xqa_impl:
+            # One runner per KV-head count: 4 at TP4, all 16 on an attention-DP rank.
             self._skdec_runner = _get_skdec_runner(
-                self.device, model_runner.max_running_requests + 1
+                self.device,
+                model_runner.max_running_requests + 1,
+                config.get_num_kv_heads(get_parallel().attn_tp_size),
             )
         self._multi_ctas_kv_counter_buffer = (
             make_persistent_multi_ctas_kv_counter_buffer(
@@ -1647,6 +1654,19 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 forward_batch, IdSpaceKind.SLIDING_WINDOW
             )
 
+        # K1 pmp64fmk: the FMK plan (host work, ~2.9 ms at 8192 tokens) is built here, before
+        # layer 0, under the gates forward_extend applies before it calls FMK.
+        if (
+            self._fmk_prefill is not None
+            and forward_batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
+            and metadata.mixed_prefill_reqs < 0
+            and self._draft_kv_ring is None
+            and self.data_type == torch.float8_e4m3fn
+            and not self._forward_extend_uses_native_fp4(forward_batch)
+            and not is_cp_active(forward_batch)
+        ):
+            self._fmk_prefill.plan_ahead(metadata, forward_batch)
+
         self.forward_metadata = metadata
 
     def _init_fmha_v2_batch_pages(
@@ -1739,8 +1759,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         self, query, kv_cache, block_tables, seq_lens, bmm1_scale, bmm2_scale,
         window_left, sinks, q_len_per_req, kv_cache_sf, out, out_dtype,
     ):
-        """w24/fmha: full-attention FP8 verify (q_len 8, 32/4 heads, D 64, page 128) via skdec; None if not
-        eligible. The kernel applies the same in-window causal mask as trtllm-gen's q_len_per_req path."""
+        """w24/fmha: full-attention FP8 verify (q_len 8, 8 q heads per KV head, D 64, page 128) via skdec; None
+        if not eligible. The kernel applies the same in-window causal mask as trtllm-gen's q_len_per_req path."""
         if window_left >= 0 or q_len_per_req != 8:
             return None
         if sinks is not None or kv_cache_sf is not None:
@@ -1754,13 +1774,14 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         k_cache, v_cache = kv_cache
         r = self._skdec_runner
         B = seq_lens.shape[0]
+        hkv = r.HKV
         if (
             query.dtype != torch.float8_e4m3fn
             or k_cache.dtype != torch.float8_e4m3fn
             or v_cache.dtype != torch.float8_e4m3fn
-            or tuple(query.shape) != (B * 8, 32, 64)
+            or tuple(query.shape) != (B * 8, 8 * hkv, 64)
             or not query.is_contiguous()
-            or tuple(k_cache.shape[1:]) != (4, 128, 64)
+            or tuple(k_cache.shape[1:]) != (hkv, 128, 64)
             or tuple(v_cache.shape) != tuple(k_cache.shape)
             or k_cache.stride(-1) != 1
             or k_cache.stride() != v_cache.stride()
@@ -1776,8 +1797,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 f"B {B} out {out_dtype}"
             )
         if out is None:
-            out = torch.empty((B * 8, 32, 64), dtype=torch.bfloat16, device=query.device)
-        elif out.dtype != torch.bfloat16 or not out.is_contiguous() or out.numel() != B * 8 * 32 * 64:
+            out = torch.empty((B * 8, 8 * hkv, 64), dtype=torch.bfloat16, device=query.device)
+        elif out.dtype != torch.bfloat16 or not out.is_contiguous() or out.numel() != B * 8 * 8 * hkv * 64:
             return self._skdec_skip("out buffer layout")
         if not self._skdec_used:
             self._skdec_used = True
