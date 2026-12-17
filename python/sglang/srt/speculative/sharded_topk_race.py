@@ -244,6 +244,24 @@ _T1_W1, _T1_W2 = (int(v) for v in os.environ.get("SGLANG_TAIL1_TOP20_WARPS", "8,
 
 
 @triton.jit
+def _s1_push(k, m, pv_ptr, state_ptr, rank, NRANKS: tl.constexpr, WORDS: tl.constexpr, N: tl.constexpr):
+    # keys k at word ids m (= row * KP + slot) of this rank, epoch-tagged lo / hi words, to every rank
+    pv = tl.load(pv_ptr + tl.arange(0, NRANKS))
+    epoch = tl.load(state_ptr, volatile=True)
+    slot = (epoch & 1).to(tl.int64) * (NRANKS * WORDS)
+    tag = epoch.to(tl.uint32, bitcast=True).to(tl.uint64) << 32
+    lo_mask = tl.full([N], 0xFFFFFFFF, tl.int64)
+    pk_lo = (tag | (k & lo_mask).to(tl.uint64, bitcast=True)).to(tl.int64, bitcast=True)
+    pk_hi = (tag | ((k >> 32) & lo_mask).to(tl.uint64, bitcast=True)).to(tl.int64, bitcast=True)
+    mine_off = slot + rank * WORDS + 2 * m
+    ar = tl.arange(0, NRANKS)
+    for peer in tl.static_range(NRANKS):
+        dst = tl.sum(tl.where(ar == peer, pv, 0)).to(tl.uint64).to(tl.pointer_type(tl.int64))
+        tl.store(dst + mine_off, pk_lo)
+        tl.store(dst + mine_off + 1, pk_hi)
+
+
+@triton.jit
 def _t1_bucket_kernel(x_ptr, stride, S, start, bk_ptr, NBP: tl.constexpr, SPAN: tl.constexpr, BK: tl.constexpr,
                       FLOOR: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
@@ -260,7 +278,9 @@ def _t1_bucket_kernel(x_ptr, stride, S, start, bk_ptr, NBP: tl.constexpr, SPAN: 
 @triton.jit
 def _t1_select_kernel(x_ptr, stride, S, start, bk_ptr, nbr, ck_ptr, out_ptr,
                       NBP: tl.constexpr, G: tl.constexpr, BK: tl.constexpr, K: tl.constexpr, KP: tl.constexpr,
-                      CAP: tl.constexpr, FLOOR: tl.constexpr):
+                      CAP: tl.constexpr, FLOOR: tl.constexpr,
+                      pv_ptr=None, state_ptr=None, rank=0, NRANKS: tl.constexpr = 1, WORDS: tl.constexpr = 0,
+                      PUSH: tl.constexpr = False):
     # Keys are unique and carry their column, so the K largest group maxima name K groups, the K largest bucket maxima
     # inside them name K buckets (T = the K-th of those, <= the row's K-th key), and every top-K key sits in one of
     # those K buckets: one re-read of K * BK columns, whatever the logits look like.
@@ -293,10 +313,15 @@ def _t1_select_kernel(x_ptr, stride, S, start, bk_ptr, nbr, ck_ptr, out_ptr,
     else:
         # many keys >= T (ties or a dense top): sort the K buckets' keys
         top = _first(tl.sort(tl.where(cm, kf, FLOOR), descending=True), KP * BK, KP)
-    tl.store(out_ptr + row * KP + j, tl.where(j < K, top, FLOOR))
+    res = tl.where(j < K, top, FLOOR)
+    if PUSH:
+        # SAMP1: the row's KP words straight into every rank's exchange slot (the _gather_keys_kernel protocol)
+        _s1_push(res, row * KP + j, pv_ptr, state_ptr, rank, NRANKS, WORDS, KP)
+    else:
+        tl.store(out_ptr + row * KP + j, res)
 
 
-def tail1_top20(x, start, state):
+def tail1_top20(x, start, state, push=None):
     """shard_top20(x, start, state) bits (keys [rows, KP], top 20 sorted then floor) in two short passes; None when
     the shard is wider than the state's bucket slots."""
     rows, S = x.shape
@@ -309,10 +334,13 @@ def tail1_top20(x, start, state):
         x, x.stride(0), S, start, state["t1_bk"], NBP=_T1_NBP, SPAN=_T1_SPAN, BK=_T1_BK, FLOOR=FLOOR,
         num_warps=_T1_W1,
     )
+    extra = {} if push is None else dict(
+        pv_ptr=push.peers, state_ptr=push.state, rank=push.rank, NRANKS=push.nranks, WORDS=push.words, PUSH=True
+    )
     _t1_select_kernel[(rows,)](
         x, x.stride(0), S, start, state["t1_bk"], nbr, state["t1_ck"], out,
         NBP=_T1_NBP, G=_T1_G, BK=_T1_BK, K=20, KP=KP, CAP=_T1_CAP, FLOOR=FLOOR,
-        num_warps=_T1_W2,
+        num_warps=_T1_W2, **extra,
     )
     return out
 
@@ -393,7 +421,7 @@ def _final_kernel(
     cand_ptr, predict_ptr, accept_ptr, num_ptr, alen_ptr, bs,
     G: tl.constexpr, NK: tl.constexpr, K: tl.constexpr, W: tl.constexpr, WB: tl.constexpr,
     BR: tl.constexpr, BB: tl.constexpr, VALIDX: tl.constexpr, ACCEPT: tl.constexpr, FLOOR: tl.constexpr,
-    fticket_ptr, amax_ptr=None, AMAX: tl.constexpr = False,
+    fticket_ptr, amax_ptr=None, AMAX: tl.constexpr = False, SINGLE: tl.constexpr = False,
 ):
     seed = tl.load(seed_ptr)
     pos = tl.arange(0, NK)
@@ -434,11 +462,17 @@ def _final_kernel(
         pick = tl.min(tl.where(gs == gm[:, None], pos[None, :], NK), axis=1)
         tgt = tl.sum(tl.where(pos[None, :] == pick[:, None], tid, 0), axis=1)
         tl.store(target_ptr + r, tgt, mask=rm)
-    tl.debug_barrier()
-    ft = tl.atomic_add(fticket_ptr, 1, sem="acq_rel", scope="gpu")
-    if ft == tl.num_programs(0) - 1:
-        tl.store(fticket_ptr, 0)
+    if SINGLE:
+        # SAMP1 K1: the only program (rows <= BR); the CTA barrier orders target for its readers
         tl.store(seed_ptr, seed + 1)
+        tl.debug_barrier()
+        ft = tl.num_programs(0) - 1
+    else:
+        tl.debug_barrier()
+        ft = tl.atomic_add(fticket_ptr, 1, sem="acq_rel", scope="gpu")
+        if ft == tl.num_programs(0) - 1:
+            tl.store(fticket_ptr, 0)
+            tl.store(seed_ptr, seed + 1)
     if ACCEPT and ft == tl.num_programs(0) - 1:
         cols = tl.arange(0, WB)
         for b0 in range(0, bs, BB):
@@ -482,6 +516,160 @@ def final(rows, temps, topks, topps, state, keys=None, cval=None, cid=None, G=4,
         amax_ptr=amax if amax is not None else z, AMAX=amax is not None, num_warps=4,
     )
     return target
+
+
+# ---- SAMP1 (SGLANG_SAMP1_FUSE): K1 = poll + final + chain accept, K2 = accept finish + commit + draft window ----
+from sglang.kernels.ops.speculative.cache_locs import _prepare_draft_window_kernel  # noqa: E402
+from sglang.kernels.ops.speculative.eagle import (  # noqa: E402
+    _LINEAR_ACCEPT,
+    _chain_accept_kernel,
+    _verify_commit_outputs_kernel,
+)
+
+
+@triton.jit
+def _s1_k1_kernel(
+    gk_ptr, state_ptr, pv_ptr, rank, M, rows, temp_ptr, topk_ptr, topp_ptr, seed_ptr, target_ptr, fticket_ptr,
+    amax_ptr, predict, accept_index, num_correct_drafts, candidates, retrieve_index, retrieve_next_token,
+    retrieve_next_sibling,
+    NRANKS: tl.constexpr, WORDS: tl.constexpr, BLOCK_M: tl.constexpr, G: tl.constexpr, NK: tl.constexpr,
+    K: tl.constexpr, W: tl.constexpr, WB: tl.constexpr, BR: tl.constexpr, FLOOR: tl.constexpr, AMAX: tl.constexpr,
+    LINEAR: tl.constexpr,
+):
+    # _gather_keys_kernel's poll (the select kernels pushed every rank's words), the same gathered layout
+    pv = tl.load(pv_ptr + tl.arange(0, NRANKS))
+    epoch = tl.load(state_ptr, volatile=True)
+    slot = (epoch & 1).to(tl.int64) * (NRANKS * WORDS)
+    words = tl.arange(0, BLOCK_M)
+    ok = words < M
+    lo_mask = tl.full([BLOCK_M], 0xFFFFFFFF, tl.int64)
+    ar = tl.arange(0, NRANKS)
+    mine = tl.sum(tl.where(ar == rank, pv, 0)).to(tl.uint64).to(tl.pointer_type(tl.int64))
+    offs = slot + ar[:, None] * WORDS + 2 * words[None, :]
+    mask = (ar[:, None] < NRANKS) & ok[None, :]
+    g_lo = tl.load(mine + offs, mask=mask, other=0, volatile=True)
+    g_hi = tl.load(mine + offs + 1, mask=mask, other=0, volatile=True)
+    stale = ((g_lo >> 32).to(tl.int32) != epoch) | ((g_hi >> 32).to(tl.int32) != epoch)
+    waiting = tl.sum((stale & mask).to(tl.int32))
+    while waiting > 0:
+        g_lo = tl.load(mine + offs, mask=mask, other=0, volatile=True)
+        g_hi = tl.load(mine + offs + 1, mask=mask, other=0, volatile=True)
+        stale = ((g_lo >> 32).to(tl.int32) != epoch) | ((g_hi >> 32).to(tl.int32) != epoch)
+        waiting = tl.sum((stale & mask).to(tl.int32))
+    keys = ((g_hi & lo_mask[None, :]) << 32) | (g_lo & lo_mask[None, :])
+    r = words // 32
+    kk = words % 32
+    tl.store(gk_ptr + r[None, :] * (NRANKS * 32) + ar[:, None] * 32 + kk[None, :], keys, mask=mask)
+    nxt = epoch + 1
+    nxt = tl.where(nxt == 0, 2, nxt)
+    tl.store(state_ptr, nxt)
+    tl.debug_barrier()
+    # _final_kernel's body, unchanged (one program: the seed moves without the ticket)
+    _final_kernel(
+        gk_ptr, gk_ptr, gk_ptr, rows, temp_ptr, topk_ptr, topp_ptr, seed_ptr, target_ptr,
+        gk_ptr, gk_ptr, gk_ptr, gk_ptr, gk_ptr, 0,
+        G=G, NK=NK, K=K, W=W, WB=WB, BR=BR, BB=16, VALIDX=False, ACCEPT=False, FLOOR=FLOOR,
+        fticket_ptr=fticket_ptr, amax_ptr=amax_ptr, AMAX=AMAX, SINGLE=True,
+    )
+    # chain_accept(verify, not finish) for the one request, unchanged
+    _chain_accept_kernel(
+        predict, accept_index, num_correct_drafts, predict, accept_index, candidates, retrieve_index,
+        retrieve_next_token, retrieve_next_sibling, target_ptr, target_ptr, target_ptr,
+        WIDTH=W, BLOCK=WB, VERIFY=True, FINISH=False, SIMULATE=False, REAL_DRAFT_TOKENS=False, LINEAR=LINEAR,
+    )
+
+
+@triton.jit
+def _s1_k2_kernel(
+    predict, accept_index, num_correct_drafts, accept_lens, sim_accept_index, candidates, bonus_target,
+    simulated_acc_len,
+    c_accept_index, seq_lens, new_seq_lens, bonus, BS, PREDICT_SIZE, last_steps, track_steps, correct, select, ids,
+    prefix, extend, post_lens, positions, start_locs, mrope, MROPE_STRIDE,
+    req_pool_indices, req_to_token, w_seq_lens_out, w_positions, w_mrope, w_draft_locs, w_window_locs,
+    w_mrope_stride, w_fill,
+    W: tl.constexpr, WB: tl.constexpr, SIMULATE: tl.constexpr, REAL_DRAFT_TOKENS: tl.constexpr,
+    PREDICT_STRIDE: tl.constexpr, INDEX_STRIDE_0: tl.constexpr, INDEX_STRIDE_1: tl.constexpr,
+    ACCEPT_STRIDE: tl.constexpr, SEQ_STRIDE: tl.constexpr, CBLOCK: tl.constexpr, DRAFT_WIDTH: tl.constexpr,
+    TRACK_INTERVAL: tl.constexpr, EXTEND_LAYOUT: tl.constexpr, EXTEND_MROPE: tl.constexpr,
+    WINDOW_ON: tl.constexpr, POOL_LEN: tl.constexpr, STEPS: tl.constexpr, WINDOW: tl.constexpr,
+    WBLOCK: tl.constexpr, WRITE_SEQ_LENS: tl.constexpr, WRITE_POSITIONS: tl.constexpr, WRITE_MROPE: tl.constexpr,
+    WRITE_DRAFT: tl.constexpr, WRITE_WINDOW: tl.constexpr,
+):
+    # chain_accept(finish) -> prepare_verify_commit_outputs -> stage_next_draft, each body unchanged, one request
+    _chain_accept_kernel(
+        predict, accept_index, num_correct_drafts, accept_lens, sim_accept_index, candidates, candidates,
+        candidates, candidates, candidates, bonus_target, simulated_acc_len,
+        WIDTH=W, BLOCK=WB, VERIFY=False, FINISH=True, SIMULATE=SIMULATE, REAL_DRAFT_TOKENS=REAL_DRAFT_TOKENS,
+    )
+    tl.debug_barrier()
+    _verify_commit_outputs_kernel(
+        predict, c_accept_index, accept_lens, seq_lens, new_seq_lens, bonus, BS, PREDICT_SIZE, PREDICT_STRIDE,
+        INDEX_STRIDE_0, INDEX_STRIDE_1, ACCEPT_STRIDE, SEQ_STRIDE, CBLOCK, last_steps, track_steps, correct, select,
+        ids, DRAFT_WIDTH, TRACK_INTERVAL, prefix=prefix, extend=extend, post_lens=post_lens, positions=positions,
+        start_locs=start_locs, mrope=mrope, MROPE_STRIDE=MROPE_STRIDE, EXTEND_LAYOUT=EXTEND_LAYOUT,
+        EXTEND_MROPE=EXTEND_MROPE,
+    )
+    if WINDOW_ON:
+        tl.debug_barrier()
+        _prepare_draft_window_kernel(
+            req_pool_indices, req_to_token, new_seq_lens, w_seq_lens_out, w_positions, w_mrope, w_draft_locs,
+            w_window_locs, w_mrope_stride, w_fill, pool_len=POOL_LEN, STEPS=STEPS, WINDOW=WINDOW, BLOCK=WBLOCK,
+            WRITE_SEQ_LENS=WRITE_SEQ_LENS, WRITE_POSITIONS=WRITE_POSITIONS, WRITE_MROPE=WRITE_MROPE,
+            WRITE_DRAFT=WRITE_DRAFT, WRITE_WINDOW=WRITE_WINDOW,
+        )
+
+
+def s1_k2_outputs(pending):
+    """The (accept_lens, accept_index) chain_accept(finish) would return for SAMP1's deferred finish, unwritten."""
+    acc = pending["accept_index"]
+    accept_lens = torch.empty((acc.shape[0],), dtype=torch.int32, device=acc.device)
+    return accept_lens, (torch.empty_like(acc) if pending["simulated_acc_len"] is not None else acc)
+
+
+def s1_k2(pending, accept_lens, out_index, commit_launch, window_launch):
+    """SAMP1 K2: pending = eagle_sample's deferred chain_accept(finish) (one request), writing accept_lens /
+    out_index (s1_k2_outputs); commit_launch / window_launch = the (args, kwargs) prepare_verify_commit_outputs /
+    prepare_draft_window would launch with."""
+    p = pending
+    acc = p["accept_index"]
+    sim = p["simulated_acc_len"]
+    sim_index = out_index if sim is not None else acc
+    ca, ck = commit_launch
+    (c_pred, c_idx, c_lens, seq_lens, new_seq_lens, bonus, bs, psize, pstride, is0, is1, astride, sstride) = ca
+    assert c_pred is p["predict"] and c_idx is out_index and c_lens is accept_lens and bs == 1
+    dummy = new_seq_lens
+    w = window_launch
+    if w is not None:
+        wa, wk = w
+        (w_req, w_r2t, w_seq, w_out, w_pos, w_mrope, w_draft, w_win, w_mstride, w_fill) = wa
+        assert w_seq is new_seq_lens
+    _s1_k2_kernel[(1,)](
+        p["predict"], acc, p["num_correct_drafts"], accept_lens, sim_index, p["candidates"],
+        p["bonus_target"] if p["bonus_target"] is not None else dummy, sim if sim is not None else dummy,
+        out_index, seq_lens, new_seq_lens, bonus, bs, psize, ck["last_steps"],
+        ck["track_steps"] if ck["track_steps"] is not None else dummy, ck["correct"], ck["select"], ck["ids"],
+        ck.get("prefix", dummy), ck.get("extend", dummy), ck.get("post_lens", dummy), ck.get("positions", dummy),
+        ck.get("start_locs", dummy), ck.get("mrope") if ck.get("mrope") is not None else dummy,
+        ck.get("MROPE_STRIDE", 0),
+        *((w_req, w_r2t) if w is not None else (dummy, dummy)),
+        *((x if x is not None else dummy for x in (w_out, w_pos, w_mrope, w_draft, w_win)) if w is not None
+          else (dummy,) * 5),
+        w_mstride if w is not None else 0, w_fill if w is not None else 0,
+        W=acc.shape[1], WB=triton.next_power_of_2(acc.shape[1]), SIMULATE=sim is not None,
+        REAL_DRAFT_TOKENS=p["real_draft_tokens"],
+        PREDICT_STRIDE=pstride, INDEX_STRIDE_0=is0, INDEX_STRIDE_1=is1,
+        ACCEPT_STRIDE=astride, SEQ_STRIDE=sstride, CBLOCK=ck["BLOCK"],
+        DRAFT_WIDTH=ck["DRAFT_WIDTH"], TRACK_INTERVAL=ck["TRACK_INTERVAL"],
+        EXTEND_LAYOUT=ck.get("EXTEND_LAYOUT", False), EXTEND_MROPE=ck.get("EXTEND_MROPE", False),
+        WINDOW_ON=w is not None,
+        **(dict(POOL_LEN=wk["pool_len"], STEPS=wk["STEPS"], WINDOW=wk["WINDOW"], WBLOCK=wk["BLOCK"],
+                WRITE_SEQ_LENS=wk["WRITE_SEQ_LENS"], WRITE_POSITIONS=wk["WRITE_POSITIONS"],
+                WRITE_MROPE=wk["WRITE_MROPE"], WRITE_DRAFT=wk["WRITE_DRAFT"], WRITE_WINDOW=wk["WRITE_WINDOW"])
+           if w is not None else dict(POOL_LEN=1, STEPS=1, WINDOW=1, WBLOCK=1, WRITE_SEQ_LENS=False,
+                                      WRITE_POSITIONS=False, WRITE_MROPE=False, WRITE_DRAFT=False,
+                                      WRITE_WINDOW=False)),
+        num_warps=4,
+    )
 
 
 # ---- server glue ----
@@ -550,6 +738,93 @@ def race_target_tokens(logits, shard, sampling_info, width, tp_group, amax=None)
         keys = top20(logits[:, : shard.valid], shard.start, _state)
     return final(rows, sampling_info.temperatures.view(-1), sampling_info.top_ks, sampling_info.top_ps,
                  _state, keys=_gather(keys), G=tp_group.world_size, W=width, amax=amax)
+
+
+def samp1_on():
+    return os.environ.get("SGLANG_SAMP1_FUSE", "0") == "1"
+
+
+SAMP1_CHECK = os.environ.get("SGLANG_SAMP1_CHECK", "0") == "1"
+s1_check = {}  # device counters (SGLANG_SAMP1_CHECK): k1/k2 calls and mismatching calls
+_s1_logged: set = set()
+
+
+def _s1_count(name, bad):
+    c = s1_check.get(name)
+    if c is None:
+        c = s1_check[name] = torch.zeros(2, dtype=torch.int64, device=bad.device)
+    c[0] += 1
+    c[1] += bad.to(torch.int64)
+
+
+def _s1_log(what, **kw):
+    key = (what, tuple(sorted(kw.items())))
+    if key not in _s1_logged:
+        import logging
+
+        _s1_logged.add(key)
+        logging.getLogger(__name__).info("SAMP1_FUSE %s %s", what, " ".join(f"{k}={v}" for k, v in kw.items()))
+
+
+def race_target_tokens_s1(logits, shard, sampling_info, width, tp_group, accept, amax=None):
+    """SAMP1 (SGLANG_SAMP1_FUSE): race_target_tokens for one request whose select kernels push the keys and whose
+    K1 polls them, runs final's body and chain_accept(verify) into accept = (predict, accept_index,
+    num_correct_drafts, candidates, retrieve_index, retrieve_next_token, retrieve_next_sibling).
+    Returns (target, True) when K1 ran, else (race_target_tokens(...), False)."""
+    rows, world = logits.shape[0], tp_group.world_size
+    nk = triton.next_power_of_2(world * KP)
+    br = 8 if nk >= 128 else 16
+    st = _state
+    if (
+        _gather is None
+        or _gather is False
+        or rows != width
+        or rows > br
+        or os.environ.get("SGLANG_TAIL1_TOP20", "0") != "1"
+    ):
+        _s1_log("K1 SKIP", rows=rows)
+        return race_target_tokens(logits, shard, sampling_info, width, tp_group, amax=amax), False
+    x = logits[:, : shard.valid]
+    chunks = triton.cdiv(shard.valid, _T1_SPAN)
+    if chunks * (_T1_SPAN // _T1_BK) > _T1_NBP or x.stride(-1) != 1:
+        _s1_log("K1 SKIP", rows=rows)
+        return race_target_tokens(logits, shard, sampling_info, width, tp_group, amax=amax), False
+    pk = _gather
+    if SAMP1_CHECK:
+        seed0 = st["seed"].clone()
+    tail1_top20(x, shard.start, st, push=pk)
+    gk = torch.empty((rows, world * KP), dtype=torch.int64, device=logits.device)
+    target = torch.empty(rows, dtype=torch.int64, device=logits.device)
+    predict, accept_index, num, candidates, ri, rnt, rns = accept
+    _s1_k1_kernel[(1,)](
+        gk, pk.state, pk.peers, pk.rank, rows * KP, rows, sampling_info.temperatures.view(-1),
+        sampling_info.top_ks, sampling_info.top_ps, st["seed"], target, st["fticket"],
+        amax if amax is not None else target, predict, accept_index, num, candidates, ri, rnt, rns,
+        NRANKS=world, WORDS=pk.words, BLOCK_M=triton.next_power_of_2(rows * KP), G=world, NK=nk, K=20, W=width,
+        WB=triton.next_power_of_2(width), BR=br, FLOOR=FLOOR, AMAX=amax is not None, LINEAR=_LINEAR_ACCEPT,
+        num_warps=4,
+    )
+    _s1_log("K1 ENGAGED", rows=rows)
+    if SAMP1_CHECK:
+        # the served path on the same logits and seed, into its own outputs; device-side compare, no sync
+        from sglang.kernels.ops.speculative.eagle import chain_accept
+
+        seed1 = st["seed"].clone()
+        st["seed"].copy_(seed0)
+        ra = torch.empty_like(amax) if amax is not None else None
+        rt = race_target_tokens(logits, shard, sampling_info, width, tp_group, amax=ra)
+        p2, a2, n2 = torch.empty_like(predict), torch.empty_like(accept_index), torch.empty_like(num)
+        chain_accept(
+            predict=p2, accept_index=a2, num_correct_drafts=n2, candidates=candidates, retrieve_index=ri,
+            retrieve_next_token=rnt, retrieve_next_sibling=rns, target_predict=rt.view(-1, width),
+            bonus_target=None, simulated_acc_len=None, real_draft_tokens=False, verify=True, finish=False,
+        )
+        bad = (rt != target).any() | (p2 != predict).any() | (a2 != accept_index).any() | (n2 != num).any()
+        bad = bad | (st["seed"] != seed1).any()
+        if amax is not None:
+            bad = bad | (ra != amax).any()
+        _s1_count("k1", bad)
+    return target, True
 
 
 def q38_preflight():
