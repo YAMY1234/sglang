@@ -1039,6 +1039,7 @@ class DataParallelController:
             req.disagg_rebound_from,
             len(req.input_ids),
         )
+        logger.info("[DPC] rebind rid=%s rank %d -> %d", req.rid, req.disagg_rebound_from, target)
         sock_send(self.workers[target], req)
 
     def _redirect_if_draining(self, slot: int) -> int:
