@@ -9,6 +9,7 @@ import time
 from collections import defaultdict
 from contextlib import nullcontext
 from typing import (
+    Callable,
     Dict,
     List,
     Literal,
@@ -93,6 +94,9 @@ from sglang.srt.disaggregation.utils import (
     get_spec_kv_layout,
     is_abort_failure_reason,
     state_wire,
+)
+from sglang.srt.distributed.device_communicators.tent_transfer_engine import (
+    mooncake_transfer_timeout_ns,
 )
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.page_interleave import get_kv_shard_group
@@ -287,6 +291,9 @@ class CommonKVManager(BaseKVManager):
     _staging_ctx = None
     _status_lock = threading.Lock()
     _dropped_aux_rooms: Optional[set[int]] = None
+    # Monotonic time a send last returned while its transfer may still access KV
+    # memory (a Mooncake batch past its timeout keeps running).
+    _unsettled_send_time: float = float("-inf")
 
     # Wire layout of the prefill->decode terminal status message. The legacy
     # layout (mooncake, and ascend which inherits it) is three untagged frames
@@ -862,6 +869,27 @@ class CommonKVManager(BaseKVManager):
         return self._staging_outstanding.get(bootstrap_room, 0) > 0 or (
             self.defer_decode_allocation and bootstrap_room in self._staging_outstanding
         )
+
+    def wait_sends_settled(self, heartbeat: Callable[[], None]) -> None:
+        """Block until no transfer worker of this rank can still access KV memory:
+        no dequeued chunk is unfinished, and the last unsettled send has had one
+        more transfer timeout to end."""
+        timeout_s = mooncake_transfer_timeout_ns() / 1e9
+        # A send returns within one timeout and an unsettled one gets one more;
+        # a chunk counted past both belongs to a stuck or dead worker.
+        deadline = time.monotonic() + 2 * timeout_s
+        while any(count > 0 for count in list(self._staging_outstanding.values())) or (
+            time.monotonic() < self._unsettled_send_time + timeout_s
+        ):
+            if time.monotonic() >= deadline:
+                logger.warning(
+                    "Releasing KV memory that a transfer may still access after "
+                    "waiting %.0f s for it.",
+                    2 * timeout_s,
+                )
+                return
+            heartbeat()
+            time.sleep(0.01)
 
     def _failed_by_requested_abort_pp(self, bootstrap_room: int) -> bool:
         """PP0 only: whether every PP stage that failed the room recorded an abort."""
