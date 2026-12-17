@@ -734,6 +734,55 @@ class TestAllocationIntegration(CustomTestCase):
         scheduler.send_kv.assert_called_once_with(req)
         self.assertEqual(len(puts), 1)
 
+    def test_a_send_built_while_held_sends_are_queued_lands_after_them(self):
+        """A send the scheduler builds while the bootstrap thread is still queuing
+        the room's held sends must not land between them, or the room's last
+        send could conclude before an earlier one is written."""
+        mgr = self.prefill
+        mgr.disaggregation_mode = DisaggregationMode.PREFILL
+        mgr.update_status(1, KVPoll.Bootstrapping)
+        puts, queuing, resume = [], threading.Event(), threading.Event()
+
+        def put(chunk):
+            puts.append(chunk.index_slice.start)
+            if len(puts) == 1:
+                queuing.set()
+                self.assertTrue(resume.wait(10))
+
+        mgr.transfer_queues = [SimpleNamespace(put=put)]
+
+        def send(start, *, last=False):
+            mgr.add_transfer_request(
+                1,
+                np.array([start], dtype=np.int32),
+                slice(start, start + 1),
+                last,
+                aux_index=0 if last else None,
+            )
+
+        send(0)
+        send(1)
+        mgr.transfer_infos[1] = {"decode:5": Mock()}
+
+        def on_transfer_info():
+            # The tail of _on_transfer_info_ready on the bootstrap thread.
+            mgr.update_status(1, KVPoll.WaitingForInput)
+            mgr._queue_held_sends(1)
+
+        bootstrap = threading.Thread(target=on_transfer_info)
+        bootstrap.start()
+        self.assertTrue(queuing.wait(10))
+        scheduler = threading.Thread(target=send, args=(2,), kwargs={"last": True})
+        scheduler.start()
+        # Long enough for an unordered send to land; an ordered one waits.
+        scheduler.join(0.5)
+        resume.set()
+        bootstrap.join(10)
+        scheduler.join(10)
+
+        self.assertEqual(puts, [0, 1, 2])
+        self.assertEqual(mgr.send_counts(1), (3, 0))
+
     def test_parked_prefill_reclaims_only_one_slot(self):
         reqs = [Req(str(i), "", [1], SamplingParams()) for i in range(2)]
         for i, req in enumerate(reqs):

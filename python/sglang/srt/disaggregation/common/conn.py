@@ -802,12 +802,13 @@ class CommonKVManager(BaseKVManager):
             status = self.request_status.get(room, KVPoll.Failed)
             if status == KVPoll.Bootstrapping:
                 return
-            held, record.held = record.held, None
             # A dummy rank concludes without transfer info.
-            if status == KVPoll.Failed or room not in self.transfer_infos:
-                return
-            for kv_chunk in held:
-                self._queue_transfer_chunk(kv_chunk)
+            if status != KVPoll.Failed and room in self.transfer_infos:
+                for kv_chunk in record.held:
+                    self._queue_transfer_chunk(kv_chunk)
+            # Cleared only now: a send built meanwhile sees the room still
+            # holding, so it waits for this lock and queues behind these.
+            record.held = None
 
     def check_status(self, bootstrap_room: int) -> KVPoll:
         # A room already concluded and cleaned up (or shared by a racing n>1
