@@ -675,17 +675,17 @@ class FceFront(fe.FceTep):
     @cute.jit
     def _b_sbar(self, base, p, q: cutlass.Constexpr):
         """Stage q mbarrier of piece p: BF1 + q for piece 0, bar2[q] for piece 1."""
-        off = self.L.bar + (BF1 + q) * 8
+        off = Int32(self.L.bar + (BF1 + q) * 8)
         if p != 0:
-            off = self.L.bar2 + q * 8
+            off = Int32(self.L.bar2 + q * 8)
         return sptr(base + off, Int64, 8)
 
     @cute.jit
     def _b_ubar(self, base, s):
         """Weights mbarrier of FC2 unit s: BF2 for unit 0, bar2[4] for unit 1."""
-        off = self.L.bar + BF2 * 8
+        off = Int32(self.L.bar + BF2 * 8)
         if s != 0:
-            off = self.L.bar2 + 4 * 8
+            off = Int32(self.L.bar2 + 4 * 8)
         return sptr(base + off, Int64, 8)
 
     @cute.jit
