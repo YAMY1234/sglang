@@ -449,7 +449,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         if config is None:
             config = getattr(model_config, "hf_config", None)
         self.qsa_profile = parse_qsa_profile(config)
-        self._q38c_lookup_native = (
+        self._q38c_lookup_base = (
             os.environ.get("SGLANG_Q38C_LOOKUP_NATIVE", "0") == "1"
             and getattr(config, "hidden_size", None) == 2560
             and getattr(config, "hc_count", None) == 4
@@ -461,11 +461,12 @@ class QwenSparseAttnBackend(AttentionBackend):
                 or (os.environ.get("SGLANG_Q38_DRAFT_GLUE", "0") == "1"
                     and get_parallel().attn_tp_size == 1)
             )
-            and get_spec().speculative_num_steps == 3
+            and 3 <= get_spec().speculative_num_steps <= 7
             and get_spec().speculative_eagle_topk == 1
             and self._fused_kv_pool_eligible
             and is_sm100_supported()
         )
+        self._q38c_lookup_k3 = get_spec().speculative_num_steps == 3
         self.max_context_len = int(getattr(model_config, "context_len", 0))
         self.compress_ratio = (
             self.qsa_profile.compress_ratio
@@ -1693,6 +1694,13 @@ class QwenSparseAttnBackend(AttentionBackend):
             layer_id,
         )
 
+    @property
+    def _q38c_lookup_native(self) -> bool:
+        # DRAFTK3 (SGLANG_DK3_LOOKUP, read per call): MTP k4-k7 draft passes hand the packer the deferred lookup
+        # (tail_width = steps + 1 is a kernel argument) instead of lookup()'s torch glue; k3 unchanged.
+        return self._q38c_lookup_base and (
+            self._q38c_lookup_k3 or os.environ.get("SGLANG_DK3_LOOKUP", "0") == "1")
+
     def lookup_mtp_sparse_indices(self, forward_batch, layer_id: int) -> torch.Tensor:
         metadata = self.get_indexer_metadata(layer_id, forward_batch)
         logical_positions = metadata.decode_logical_positions
@@ -1867,9 +1875,14 @@ class QwenSparseAttnBackend(AttentionBackend):
         pool = self.token_to_kv_pool
         loc = forward_batch.out_cache_loc
         rows = indices.shape[0]
+        # DRAFTK3 (SGLANG_DK3_QSA_ATTN, read per call): MTP k4-k7 target verify (5-8 rows a request) on the TEP
+        # E4M3 pool path only (pool_decode_e4m3 is row-generic); every other consumer keeps the 4-row gate.
+        wide = (4 < width <= 8 and mode.is_target_verify() and is_sm103_tep()
+                and int(getattr(forward_batch.spec_info, "topk", 1) or 1) == 1
+                and os.environ.get("SGLANG_DK3_QSA_ATTN", "0") == "1")
         if (
             width <= 0
-            or width > 4
+            or (width > 4 and not wide)
             or rows == 0
             or rows % width
             or rows != forward_batch.req_pool_indices.numel() * width
@@ -1892,6 +1905,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             or kc.shape[-1] != 256
             or vc.dtype != kc.dtype
             or q.dtype != torch.bfloat16
+            or (wide and kc.dtype != torch.float8_e4m3fn)
         ):
             return None
         k = k.reshape(rows, kc.shape[1], 256)
@@ -2793,11 +2807,16 @@ class QwenSparseAttnBackend(AttentionBackend):
         metadata = self._resolve_metadata(forward_batch)
         indexer = metadata.indexer_metadata
         loc = forward_batch.out_cache_loc
+        width = draft_extend_union.WIDTH
+        if (rows != forward_batch.req_pool_indices.numel() * width
+                and os.environ.get("SGLANG_DK3_DEXW", "0") == "1"):
+            # DRAFTK3 (SGLANG_DK3_DEXW, read per call; QSA5 DEXW): MTP k4-k7 draft extend, k + 1 rows a request.
+            width = int(getattr(forward_batch.spec_info, "num_tokens_per_req", 0) or 0) or width
         if not (
             metadata.is_cuda_graph
             and 0 < rows <= _QSA_POOL_E4M3_MAX_ROWS
             and q.shape[0] == rows
-            and rows == forward_batch.req_pool_indices.numel() * draft_extend_union.WIDTH
+            and rows == forward_batch.req_pool_indices.numel() * width
             and indexer is not None
             and indexer.decode_logical_positions is not None
             and metadata.row_req_pool_indices is not None
@@ -2838,7 +2857,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             % (k.dtype != kc.dtype, output_gate is not None), rows)
         return self._pool_e4m3_verify(
             q, k, v, layer, forward_batch, metadata, indexer, blocks, kc, vc, loc, rows,
-            draft_extend_union.WIDTH, output_gate, False,
+            width, output_gate, False,
         )
 
     def _qsa_draft_extend_union(self, q, k, v, layer, forward_batch, indices):

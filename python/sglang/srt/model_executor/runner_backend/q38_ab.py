@@ -237,6 +237,11 @@ KEYS = {
     "SGLANG_DK2_MOE": [],
     "SGLANG_DK2_GDN": [],
     "SGLANG_DK2_QSA": [],
+    # DRAFTK3: TEP E4M3 pool verify attention at 5-8 rows a request (_fused_kv_prefix, read per call)
+    "SGLANG_DK3_QSA_ATTN": [],
+    # DRAFTK3: deferred MTP lookup at k4-k7 (backend property, per call); DEX at k + 1 rows a request (per call)
+    "SGLANG_DK3_LOOKUP": [],
+    "SGLANG_DK3_DEXW": [],
 }
 # Boot-time state the arms cannot change: the boot value must already allow every arm (checked in prepare()).
 _BOOT_ON = {_EPI: "xsave rows and the backend's support check are made at boot",

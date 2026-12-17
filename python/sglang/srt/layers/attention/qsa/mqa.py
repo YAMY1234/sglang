@@ -1945,6 +1945,20 @@ def tilelang_qsa_mqa_decode(
                 q_kernel, k_cache, page_table, context_lens, logits,
                 float(score_scale or math.sqrt(head_dim)), min_scored_len,
             )
+    if not grouped4 and 5 <= rows_per_group <= 8 and (is_sm103() or is_sm107()) and (
+            os.environ.get("SGLANG_DK2_QSA", "0") == "1"):
+        # DRAFTK2/3 (read per call): MTP k4-k7 target verify, rows4's dot / relu / head sum for W rows a request.
+        from sglang.srt.layers.attention.qsa import verify_score_rows
+        from sglang.srt.layers.dp_attention import is_sm103_tep
+
+        if is_sm103_tep() and verify_score_rows.applies(
+            q_kernel, k_cache, rows_per_group, page_size,
+            query_heads if num_query_heads is None else num_query_heads,
+        ):
+            return verify_score_rows.score(
+                q_kernel, k_cache, page_table, context_lens, logits,
+                float(score_scale or math.sqrt(head_dim)), min_scored_len, rows_per_group,
+            )
     if (
         not grouped4
         and rows_per_group == 4
