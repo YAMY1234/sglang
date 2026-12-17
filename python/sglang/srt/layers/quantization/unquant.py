@@ -439,6 +439,35 @@ _use_sm107_splitk_tactics = False
 # The warp split-K table in use; rebound by initialize_bf16_gemm_config.
 _active_warp_splitk_tactics = _BF16_WARP_SPLITK_TUNED_TACTICS
 
+# GB300 (SM103) cuBLASLt algorithms (serialized cublasLtMatmulAlgo_t; tile N x M, cluster) for the
+# Muse Spark DEP16 decode GEMMs, keyed by (M rounded up to 16, N, K): each M of a key runs one grid.
+# Each beat cuBLAS at M = key and key - 8 in CUDA graphs with cold weights, bit for bit.
+# fmt: off
+_BF16_SM103_PINNED_CUBLASLT_ALGOS = {
+    # qkv + o_gate
+    (80, 18432, 8192): (0x13E00000042, 0x100000023, 0, 0x3000000000001, 0x1FEF100000001, 0xE0000000E, 0x44000E000E, 0),  # 64x80 2x1
+    (96, 18432, 8192): (0x1A00000042, 0x100000023, 0, 0x4000000000001, 0x1FEF100000001, 0xE0000000E, 0x44000E000E, 0),  # 64x96 4x1
+    (112, 18432, 8192): (0x14100000042, 0x100000023, 0, 0x4000000000001, 0x1FEF100000001, 0xE0000000E, 0x44000E000E, 0),  # 64x112 4x1
+    (128, 18432, 8192): (0x1400000042, 0x100000023, 0, 0x4000000000001, 0x1FEF100000001, 0xE0000000E, 0x44000E000E, 0),  # 128x128 4x1
+    (192, 18432, 8192): (0x2000000042, 0x100000023, 0, 0x4000000000001, 0x1FEF100000001, 0xE0000000E, 0x44000E000E, 0),  # 128x192 4x1
+    # o_proj
+    (80, 8192, 8192): (0x13E00000042, 0x100000023, 0, 0x3000000000001, 0x1FEF100000001, 0xE0000000E, 0x44000E000E, 0),  # 64x80 2x1
+    (96, 8192, 8192): (0x1A00000042, 0x100000023, 0, 0x3000000000001, 0x1FEF100000001, 0xE0000000E, 0x44000E000E, 0),  # 64x96 2x1
+    (112, 8192, 8192): (0x14100000042, 0x100000023, 0, 0x3000000000001, 0x1FEF100000001, 0xE0000000E, 0x44000E000E, 0),  # 64x112 2x1
+    (128, 8192, 8192): (0xA400000042, 0x100000023, 0, 0x5000000000002, 0x1FEF100000001, 0xE0000000E, 0x44000E000E, 0),  # 112x64 1x2
+    (144, 8192, 8192): (0x14400000042, 0x100000023, 0, 0x3000000000001, 0x1FEF100000001, 0xE0000000E, 0x44000E000E, 0),  # 64x144 2x1
+    (160, 8192, 8192): (0x14600000042, 0x100000023, 0, 0x3000000000001, 0x1FEF100000001, 0xE0000000E, 0x44000E000E, 0),  # 64x160 2x1
+    (176, 8192, 8192): (0x14800000042, 0x100000023, 0, 0x3000000000001, 0x1FEF100000001, 0xE0000000E, 0x44000E000E, 0),  # 64x176 2x1
+    (192, 8192, 8192): (0x7400000042, 0x100000023, 0, 0x3000000000001, 0x1FEF100000001, 0xE0000000E, 0x44000E000E, 0),  # 64x192 2x1
+    # pre_expert
+    (192, 4096, 8192): (0x1A00000042, 0x100000023, 0, 0x6000000000003, 0x1FEF100000001, 0xE0000000E, 0x44000E000E, 0),  # 64x96 2x2
+}
+# fmt: on
+# The pinned table in use; filled by initialize_bf16_gemm_config.
+_active_pinned_cublaslt_algos = {}
+_cublaslt_runner = None
+_cublaslt_rejected = None
+
 
 def use_bf16_splitk_gemm(m: int, n: int, k: int) -> bool:
     key = (m, n, k)
@@ -488,6 +517,7 @@ def initialize_bf16_gemm_config() -> None:
     global _warp_splitk_tactic, _run_warp_splitk_dense
     global _enable_bf16_splitk_gemm, _use_sm107_splitk_tactics
     global _active_warp_splitk_tactics
+    global _active_pinned_cublaslt_algos, _cublaslt_runner, _cublaslt_rejected
     global _mm_bf16, _flashinfer_autotuner
     global _skip_aiter_unquant
     global _sm12x_bf16_gemv, _use_sm12x_bf16_gemv, _b12x_bf16_gemv
@@ -550,6 +580,7 @@ def initialize_bf16_gemm_config() -> None:
     _enable_bf16_splitk_gemm = False
     _use_sm107_splitk_tactics = False
     _active_warp_splitk_tactics = _BF16_WARP_SPLITK_TUNED_TACTICS
+    _active_pinned_cublaslt_algos = {}
     _mm_bf16 = None
     if backend.is_cutedsl():
         from flashinfer.gemm.kernels.dense_bf16_gemm_direct import (
@@ -586,6 +617,16 @@ def initialize_bf16_gemm_config() -> None:
 
             _mm_bf16 = mm_bf16
             _flashinfer_autotuner = AutoTuner.get()
+        if get_platform().device_sm == 103 and envs.SGLANG_MUSE_DENSE_PINNED_ALGO.get():
+            from flashinfer.gemm.gemm_base import (
+                _CUBLASLT_TACTIC_REMATERIALIZED,
+                get_mm_bf16_cublaslt_module,
+            )
+
+            _cublaslt_runner = get_mm_bf16_cublaslt_module().cublaslt_bf16_gemm_runner()
+            # Per-descriptor count of launches where cuBLASLt rejected the descriptor.
+            _cublaslt_rejected = _CUBLASLT_TACTIC_REMATERIALIZED
+            _active_pinned_cublaslt_algos = dict(_BF16_SM103_PINNED_CUBLASLT_ALGOS)
 
     _sm12x_bf16_gemv = _use_sm12x_bf16_gemv = _b12x_bf16_gemv = None
     if (
@@ -662,6 +703,28 @@ def _bf16_splitk_gemm(
     x_2d = x.view(-1, x.shape[-1])
     out = torch.empty((x_2d.shape[0], weight.shape[0]), dtype=x.dtype, device=x.device)
     _bf16_splitk_gemm_out(x_2d, weight, bias, out)
+    return out.view(*x.shape[:-1], weight.shape[0])
+
+
+def _bf16_pinned_cublaslt_key(m: int, n: int, k: int) -> tuple[int, int, int]:
+    return ((m + 15) & -16, n, k)
+
+
+def _bf16_pinned_cublaslt_gemm(
+    x: torch.Tensor, weight: torch.Tensor, algo: tuple
+) -> torch.Tensor:
+    x_2d = x.view(-1, x.shape[-1])
+    out = torch.empty((x_2d.shape[0], weight.shape[0]), dtype=x.dtype, device=x.device)
+    rejected = _cublaslt_rejected[algo]
+    # The table's algorithms need no workspace, so concurrent streams share nothing.
+    workspace = torch.empty(0, dtype=torch.uint8, device=x.device)
+    _cublaslt_runner.forward([x_2d, weight.T, None, False, out, workspace], tactic=algo)
+    if _cublaslt_rejected[algo] != rejected:
+        # cuBLASLt ran its own pick instead: this key returns to cuBLAS.
+        _active_pinned_cublaslt_algos.pop(
+            _bf16_pinned_cublaslt_key(x_2d.shape[0], *weight.shape), None
+        )
+        return F.linear(x, weight)
     return out.view(*x.shape[:-1], weight.shape[0])
 
 
@@ -749,6 +812,22 @@ def _bf16_gemm_dispatch_impl(
         output = _cutedsl_bf16_gemm(x.view(-1, x.shape[-1]), weight, bias).view(
             *x.shape[:-1], -1
         )
+    elif (
+        bias is None
+        and addend is None
+        and (
+            algo := _active_pinned_cublaslt_algos.get(
+                _bf16_pinned_cublaslt_key(m, *weight.shape)
+            )
+        )
+        is not None
+        # The cuBLASLt runner takes contiguous operands; the descriptors assume 16-byte alignment.
+        and x.is_contiguous()
+        and weight.is_contiguous()
+        and x.data_ptr() % 16 == 0
+        and weight.data_ptr() % 16 == 0
+    ):
+        return _bf16_pinned_cublaslt_gemm(x, weight, algo)
     elif addend is not None:
         # cuBLAS folds the addend in through the GEMM beta input;
         # a bias would need a third operand, so callers must exclude it.

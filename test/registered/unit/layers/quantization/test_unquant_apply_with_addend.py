@@ -10,6 +10,7 @@ from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=12, stage="base-b", runner_config="1-gpu-small")
 
+import collections
 import unittest
 from contextlib import ExitStack
 from types import SimpleNamespace
@@ -209,6 +210,104 @@ class TestApplyWithAddend(CustomTestCase):
         )
         if route in ("cutedsl", "splitk", "low_m_autotune", "hopper_gemv"):
             self.assertEqual(kernel_calls, [route])
+
+
+class TestPinnedCublasltDispatch(CustomTestCase):
+    """The pinned cuBLASLt table takes bias-free, addend-free GEMMs whose
+    (M rounded up to 16, N, K) it lists; everything else keeps cuBLAS. Runs on CPU."""
+
+    _ALGO = tuple(range(1, 9))
+
+    def setUp(self):
+        torch.manual_seed(0)
+        self.weight = torch.randn(32, 16, dtype=torch.bfloat16) / 4.0
+
+    def _dispatch(self, m, table, *, bias=None, addend=None, x=None, accepts=True):
+        """Return (output, the rows the pinned runner saw, the table afterwards)."""
+        x = torch.randn(m, 16, dtype=torch.bfloat16) if x is None else x
+        rejected = collections.Counter()
+        runs = []
+
+        def forward(inputs, tactic):
+            a, b, _, _, out, workspace = inputs
+            runs.append(a.shape[0])
+            self.assertEqual(tactic, self._ALGO)
+            self.assertEqual(workspace.numel(), 0)
+            if accepts:
+                out.copy_(F.linear(a, b.t()))
+            else:  # FlashInfer counts the descriptor and runs its own pick.
+                rejected[tactic] += 1
+                out.zero_()
+
+        table = dict(table)
+        with (
+            _cublas_only_backend(),
+            patch.object(unquant, "_active_pinned_cublaslt_algos", table),
+            patch.object(unquant, "_cublaslt_runner", SimpleNamespace(forward=forward)),
+            patch.object(unquant, "_cublaslt_rejected", rejected),
+        ):
+            output = unquant._bf16_gemm_dispatch_impl(x, self.weight, bias, addend)
+        return output, runs, table
+
+    @torch.inference_mode()
+    def test_listed_rows_take_the_pinned_algorithm(self):
+        table = {(80, 32, 16): self._ALGO}
+        for m in (65, 72, 80):
+            with self.subTest(m=m):
+                x = torch.randn(m, 16, dtype=torch.bfloat16)
+                output, runs, _ = self._dispatch(m, table, x=x)
+                self.assertEqual(runs, [m])
+                torch.testing.assert_close(output, F.linear(x, self.weight))
+
+    @torch.inference_mode()
+    def test_unlisted_rows_and_shapes_keep_cublas(self):
+        for m, key in ((64, (80, 32, 16)), (81, (80, 32, 16)), (80, (80, 64, 16))):
+            with self.subTest(m=m, key=key):
+                x = torch.randn(m, 16, dtype=torch.bfloat16)
+                output, runs, _ = self._dispatch(m, {key: self._ALGO}, x=x)
+                self.assertEqual(runs, [])
+                torch.testing.assert_close(output, F.linear(x, self.weight))
+
+    @torch.inference_mode()
+    def test_switch_off_keeps_cublas(self):
+        """initialize_bf16_gemm_config leaves the table empty when the switch is off."""
+        output, runs, _ = self._dispatch(80, {})
+        self.assertEqual(runs, [])
+
+    @torch.inference_mode()
+    def test_bias_addend_and_strided_rows_keep_cublas(self):
+        table = {(80, 32, 16): self._ALGO}
+        bias = torch.randn(32, dtype=torch.bfloat16)
+        addend = torch.randn(80, 32, dtype=torch.bfloat16)
+        strided = torch.randn(16, 80, dtype=torch.bfloat16).t()
+        for name, kwargs in (
+            ("bias", {"bias": bias}),
+            ("addend", {"addend": addend.clone()}),
+            ("strided", {"x": strided}),
+        ):
+            with self.subTest(route=name):
+                _, runs, _ = self._dispatch(80, table, **kwargs)
+                self.assertEqual(runs, [])
+
+    @torch.inference_mode()
+    def test_rejected_algorithm_returns_the_key_to_cublas(self):
+        """cuBLASLt may reject a descriptor (another cuBLASLt release): that call
+        and every later one for the key take cuBLAS, not cuBLASLt's own pick."""
+        x = torch.randn(80, 16, dtype=torch.bfloat16)
+        output, runs, table = self._dispatch(
+            80, {(80, 32, 16): self._ALGO}, x=x, accepts=False
+        )
+        self.assertEqual(runs, [80])
+        self.assertEqual(table, {})
+        torch.testing.assert_close(output, F.linear(x, self.weight), rtol=0, atol=0)
+
+    def test_table_lists_tuned_rows_of_the_decode_shapes(self):
+        for (m, n, k), algo in unquant._BF16_SM103_PINNED_CUBLASLT_ALGOS.items():
+            with self.subTest(key=(m, n, k)):
+                self.assertTrue(64 < m <= 192 and m % 16 == 0)
+                self.assertIn((n, k), {(18432, 8192), (8192, 8192), (4096, 8192)})
+                self.assertEqual(len(algo), 8)
+                self.assertTrue(all(0 <= word < 1 << 64 for word in algo))
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
