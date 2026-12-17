@@ -257,6 +257,7 @@ class SplitKArdFKernel(A.SplitKArd2Kernel):
         pbuf = cute_ext.allocate(cutlass.Int32, cute.AddressSpace.smem,
                                  cute.make_layout(4 * self.prod_rows * 80 * 4), alignment=16)
         bar_px = _mbar(1)
+        rmask = cute_ext.allocate(cutlass.Int32, cute.AddressSpace.smem, cute.make_layout(8), alignment=16)
 
         if warp_idx == 0:
             with cute.arch.elect_one():
@@ -282,12 +283,12 @@ class SplitKArdFKernel(A.SplitKArd2Kernel):
             A._tcgen05_fence(before=True)
             cute.arch.mbarrier_arrive(bar_tmem_alloc)
             cute.arch.relinquish_tmem_alloc_permit(is_two_cta=False)
-        self.ardf_produce(tid, sB, leaf, pbuf, bar_px, bar_full, mYw, bidx, split_rank, dRing, dTids, dWts, dSg,
-                          dRes, dPprev, dNormw, dComb, dY, dCnt)
+        self.ardf_produce(tid, sB, leaf, pbuf, bar_px, rmask, bar_full, mYw, bidx, split_rank, dRing, dTids, dWts,
+                          dSg, dRes, dPprev, dNormw, dComb, dY, dCnt)
         if warp_idx == 0:
             self._drain_producer(bar_empty, Int32(1 ^ ((A._ARD_KT // stages) & 1)), Int32(A._ARD_KT))
         elif warp_idx == 1:
-            self.ardf_counter(split_rank, mYw, dRing, dTids, dCnt)
+            self.ardf_counter(split_rank, mYw, rmask, dRing, dCnt)
         elif warp_idx == 2:
             self.ard2_mma(bar_full, bar_empty, bar_mma_epilog, bar_tmem_alloc, tiled_mma, sA, sB, tmem_base_ptr,
                           acc_layout, self.cta_k // cute.size(tiled_mma.shape_mnk, mode=[2]))
@@ -323,8 +324,8 @@ class SplitKArdFKernel(A.SplitKArd2Kernel):
             )
 
     @cute.experimental.jit
-    def ardf_produce(self, tid, sB, leaf, pbuf, bar_px, bar_full, mYw, bidx, split_rank, dRing, dTids, dWts, dSg,
-                     dRes, dPprev, dNormw, dComb, dY, dCnt):
+    def ardf_produce(self, tid, sB, leaf, pbuf, bar_px, rmask, bar_full, mYw, bidx, split_rank, dRing, dTids, dWts,
+                     dSg, dRes, dPprev, dNormw, dComb, dY, dCnt):
         """Poll rank `branch`'s ring sources, build its partial, exchange the 4 partials within the chunk's 4 CTAs,
         sum, fold this branch into the B stages; then (after the PDL wait) the global stores and B-ready."""
         rows = cute.size(mYw, mode=[0])
@@ -389,6 +390,9 @@ class SplitKArdFKernel(A.SplitKArd2Kernel):
                 e = _ldcg_s32(t0 + (Int64(rws[i]) * Int64(_F_TOPK) + Int64(k)) * Int64(4))
                 m = m | cutlass.select_((e >> Int32(7)) == branch, Int32(1 << k), Int32(0))
             m = cutlass.select_(oks[i], m, Int32(0))
+            if oks[i]:
+                if kvs[i] == Int32(0):
+                    rmask[rws[i]] = m  # the row's owned set, for the cleanup (warp 1 reads it after B-ready)
             cnt = _popc(m)
             vb = (Int64(rws[i]) * Int64(_H) + Int64(cols[i])) * Int64(2)
             ad, wc = [], []
@@ -457,9 +461,10 @@ class SplitKArdFKernel(A.SplitKArd2Kernel):
                 cute.arch.mbarrier_arrive(bar_full + s)
 
     @cute.experimental.jit
-    def ardf_counter(self, split_rank, mYw, dRing, dTids, dCnt):
+    def ardf_counter(self, split_rank, mYw, rmask, dRing, dCnt):
         """Warp 1: the (chunk, branch) reader count (5 CTAs); the last reader restores the sentinel of the sources
-        this set read (rank `branch`'s routed slots and its shared partial, this call's rows, this chunk)."""
+        this set read (rank `branch`'s routed slots and its shared partial, this call's rows, this chunk). The owned
+        sets come from smem (rmask, written by the producers before B-ready): no global loads on the kernel's tail."""
         rows = cute.size(mYw, mode=[0])
         fr = cutlass.const_expr(self.prod_rows)
         lane = cute.arch.lane_idx()
@@ -467,7 +472,6 @@ class SplitKArdFKernel(A.SplitKArd2Kernel):
         chunk = split_rank % _HC
         h0 = chunk * 640
         g0 = dRing.iterator.toint()
-        t0 = dTids.iterator.toint()
         n0 = dCnt.iterator.toint()
         ci = Int64(chunk * Int32(_HC) + branch) * Int64(4)
         last = Int32(0)
@@ -481,10 +485,7 @@ class SplitKArdFKernel(A.SplitKArd2Kernel):
             sw = Int32(TA._SENTINEL_WORD)
             for row in cutlass.range_constexpr(fr):
                 if Int32(row) < rows:
-                    m = Int32(0)
-                    for k in cutlass.range_constexpr(_F_TOPK):
-                        e = _ldcg_s32(t0 + Int64(row * _F_TOPK + k) * Int64(4))
-                        m = m | cutlass.select_((e >> Int32(7)) == branch, Int32(1 << k), Int32(0))
+                    m = rmask[row]
                     for i in cutlass.range_constexpr(3):
                         v = lane + Int32(32 * i)
                         if v < Int32(80):
