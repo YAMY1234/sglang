@@ -280,6 +280,12 @@ KEYS = {
     "SGLANG_Q38_FCE_VPUB": [("sglang.srt.layers.moe.moe_runner.q38_fce", "_VP", lambda v: v == "1")],
     # MOEC8 finalize F form: the LL engine publishes into the finalize rings, the folded finalize is reduce-only
     "SGLANG_Q38_FIN_F": [("sglang.srt.layers.moe.moe_runner.q38_fin_f", "_F", lambda v: v == "1")],
+    # ROWS8: FCE / TKE / FIN_F (and VPUB) at verify rows 8 (B2 k3); q38_fce / q38_fin_f read these per call
+    "SGLANG_Q38_FCE_R8": [("sglang.srt.layers.moe.moe_runner.q38_fce", "_R8", lambda v: v == "1"),
+                          ("sglang.srt.layers.moe.moe_runner.q38_fce", "ROWS", lambda v: (4, 5, 6) + ((8,) if v == "1" else ())),
+                          ("sglang.srt.layers.moe.moe_runner.q38_fce", "TK_ROWS", lambda v: (4,) + ((8,) if v == "1" else ())),
+                          ("sglang.srt.layers.moe.moe_runner.q38_fin_f", "ROWS",
+                           lambda v: (4, 5, 6) + ((8,) if v == "1" else ()))],
     "SGLANG_Q38_SHARED_GATE_EARLY": [("sglang.kernels.ops.moe.shared_expert_gate", "_EARLY", _b())],
     # GLUE2: L44 scalar cache (forward_batch_info imports scalar_cache only when booted at 1; both read per call)
     "SGLANG_Q38_SPEC_SCALAR_CACHE": [("sglang.srt.model_executor.forward_batch_info", "_L44_SC", _b()),

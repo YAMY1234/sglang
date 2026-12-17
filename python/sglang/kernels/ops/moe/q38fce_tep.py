@@ -39,6 +39,7 @@ J1E = 20                      # FC1 64-row jobs per expert (W13 1280 rows)
 J2E = H // 128                # FC2 128-row units per expert (20)
 NBLK = 2 * I // 32            # 32-row W13 blocks per expert = 16-column H blocks (40)
 NJ = 6                        # jobs / units per CTA (accumulators): M <= 6 rows (k5 verify) at 212 CTAs
+NJ8 = 8                       # ROWS8: M 7-8 (B2 k3 verify): 8 slots (1600 jobs <= 8 x 200); SF2 then aliases SF1 stage 0
 A1_STAGE = 5 * 64 * 64        # one K stage of a 64-row FC1 job (5 chunks x 64 rows x 64 B)
 SFA_STAGE = 10 * 512          # one stage's scale atoms (10 UMMA K steps x 512 B)
 A2_BYTES = 5 * 128 * 64       # FC2 unit: 128 rows x K 640
@@ -187,7 +188,7 @@ class _FceLayout:
     """Smem byte offsets. UMMA / tcgen05.cp operands first (their descriptors address < 256 KB), then the epilogue
     transpose buffers and the island prologue's regions (names as q38fce_island._IslLayout)."""
 
-    def __init__(self, M, nb):
+    def __init__(self, M, nb, nbar=NBAR):
         r = d3._round_up
         o = 0
         self.b1 = o
@@ -234,7 +235,7 @@ class _FceLayout:
         o += d3.MISC_WORDS * 4
         o = r(o, 8)
         self.bar = o
-        o += NBAR * 8
+        o += nbar * 8
         self.xbar = o
         o += 8
         self.smem = r(o, 16)
@@ -248,7 +249,14 @@ class FceTep(itp.IslTep):
 
     def __init__(self, grid, smem_cap, M, nb=8, ts=False, opts=()):
         super().__init__(grid, 232448, M, nb=nb, ts=ts, opts=[o for o in opts if o in ("nox", "nodot", "nobar", "fw")])
-        assert nb == 8 and M <= 8 and M * TOPK * J1E <= NJ * grid and SF2 + 80 <= TMEM_COLS
+        # ROWS8: per-instance accumulator slots and TMEM layout (M <= 6: the module constants, same codegen); M 7-8:
+        # 8 slots, SF2 on SF1 stage 0 (the FC2 scale copies wait for this CTA's last FC1 commit, see _e_mma)
+        self.nj = NJ if M <= 6 else NJ8
+        self.acc2, self.sf1 = 8 * self.nj, 16 * self.nj
+        self.sf2 = SF2 if self.nj == NJ else self.sf1
+        self.bac2, self.nbar = 8 + self.nj, 8 + 2 * self.nj
+        assert nb == 8 and M <= 8 and M * TOPK * J1E <= self.nj * grid and self.sf1 + 320 <= TMEM_COLS
+        assert self.sf2 + 80 <= TMEM_COLS
         self.opts = frozenset(opts)
         self.ps = "ps" in self.opts
         self.tmpf = "tmpf" in self.opts
@@ -256,7 +264,7 @@ class FceTep(itp.IslTep):
         self.tk = False   # MOEC10 TKE (q38fce_front opt tk): the PDL trigger moves to warp 6
         self.spread = "spread" in self.opts
         self.xu = "xu" in self.opts
-        self.L = _FceLayout(M, nb)
+        self.L = _FceLayout(M, nb, self.nbar)
         assert self.L.smem <= smem_cap, (self.L.smem, smem_cap)
         self.t1 = _fce_stage_ptx(10, 4096)
         self.t2 = _fce_stage_ptx(10, 8192)
@@ -298,7 +306,7 @@ class FceTep(itp.IslTep):
         xbar = sptr(base + L.xbar, Int64, 8)
         xbar_a = base + L.xbar
         if tidx == 0:
-            for i in cutlass.range_constexpr(NBAR):
+            for i in cutlass.range_constexpr(self.nbar):
                 cnt = 1
                 if i == BB2 or i == BB2 + 1:
                     cnt = 2
@@ -545,7 +553,7 @@ class FceTep(itp.IslTep):
         i = Int32(1)
         j = f2 + self.G
         while j < j2n:
-            self._wait(self._fb(base, BAC2 + i - 1), 0)
+            self._wait(self._fb(base, self.bac2 + i - 1), 0)
             self._issue_fc2(j, tmap2, w2_sf, base, Int32(0))
             i += 1
             j += self.G
@@ -596,7 +604,7 @@ class FceTep(itp.IslTep):
             v = j // J2E
             slot = i & 1
             if i >= 2:
-                self._wait(self._fb(base, BAC2 + i - 2), 0)
+                self._wait(self._fb(base, self.bac2 + i - 2), 0)
             lb = lines + Int64(v * self.nu) * 32
             b2s = base + self.L.b2 + slot * B2SLOT
             sfs = b2s + B2_BYTES
@@ -656,16 +664,20 @@ class FceTep(itp.IslTep):
                 cb = Int32(0)
                 if cutlass.const_expr(q == 3):
                     cb = base + L.bar + (BAC1 + i) * 8
-                _issue(ab + q * A1_STAGE, taddr + ACC1 + 8 * i, taddr + SF1 + 80 * q, taddr + SF1 + 80 * q + 40,
+                _issue(ab + q * A1_STAGE, taddr + ACC1 + 8 * i, taddr + self.sf1 + 80 * q, taddr + self.sf1 + 80 * q + 40,
                        Int32(1 if q > 0 else 0), idesc, base + L.sfa1 + q * SFA_STAGE, base + L.b1 + q * 2560,
                        base + L.sfb1 + q * 1280, cb, text=self.t1)
             i += 1
             j += self.G
+        n1 = i   # this CTA's FC1 jobs
         i = Int32(0)
         j = self._f2(bidx)
         while j < j2n:
             slot = i & 1
             self._wait(self._fb(base, BF2), i & 1)
+            if cutlass.const_expr(self.sf2 == self.sf1):   # ROWS8 alias: SF1 stage 0 free once the last FC1 job is done
+                if i == 0 and n1 > 0:
+                    self._wait(self._fb(base, BAC1 + n1 - 1), 0)
             if cutlass.const_expr(self.ts):
                 if i == 0 and cute.arch.lane_idx() == 0:
                     self._ts(tsb, TS_FC2W)
@@ -675,8 +687,8 @@ class FceTep(itp.IslTep):
                     self._ts(tsb, TS_POLL)
             _fence_after()
             b2s = base + L.b2 + slot * B2SLOT
-            _issue(base + L.a2, taddr + ACC2 + 8 * i, taddr + SF2, taddr + SF2 + 40, Int32(0), idesc,
-                   base + L.sfa2, b2s, b2s + B2_BYTES, base + L.bar + (BAC2 + i) * 8, text=self.t2)
+            _issue(base + L.a2, taddr + self.acc2 + 8 * i, taddr + self.sf2, taddr + self.sf2 + 40, Int32(0), idesc,
+                   base + L.sfa2, b2s, b2s + B2_BYTES, base + L.bar + (self.bac2 + i) * 8, text=self.t2)
             i += 1
             j += self.G
 
@@ -721,12 +733,12 @@ class FceTep(itp.IslTep):
             v = j // J2E
             u = j - v * J2E
             e = vinfo[v] & 511
-            self._wait(self._fb(base, BAC2 + i), 0)
+            self._wait(self._fb(base, self.bac2 + i), 0)
             _fence_after()
             if cutlass.const_expr(self.ts):
                 if i == 0 and tidx == 0:
                     self._ts(tsb, 8)
-            self._fc2_g2(tl + ACC2 + 8 * i, u, _ldg(a2 + Int64(e) * 4, Float32), v, mask[e], g2)
+            self._fc2_g2(tl + self.acc2 + 8 * i, u, _ldg(a2 + Int64(e) * 4, Float32), v, mask[e], g2)
             i += 1
             j += self.G
         if cutlass.const_expr(self.ts):
@@ -796,9 +808,9 @@ class FceTepRunner:
         self.M = M
         self.a1, self.a2, self.norm, self.gsc = (t.to(dev, torch.float32).reshape(-1).contiguous()
                                                  for t in (a1, a2, norm, gsc))
-        P = PMAX_T * nb
+        P = max(PMAX_T, M * TOPK) * nb   # ROWS8: up to 80 tiles at M 8
         self.ctrl = torch.zeros(d3.C_WORDS, dtype=torch.int32, device=dev)
-        self.lines = torch.zeros(PMAX_T * NBLK * M * 4, dtype=torch.int64, device=dev)
+        self.lines = torch.zeros(P // nb * NBLK * M * 4, dtype=torch.int64, device=dev)
         self.g2 = torch.zeros(P, H, dtype=torch.bfloat16, device=dev)
         self.lbuf = torch.zeros(M, NR, dtype=torch.bfloat16, device=dev)
         self.xq = torch.zeros(M, H // 2, dtype=torch.uint8, device=dev)
