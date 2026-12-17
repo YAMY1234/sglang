@@ -205,14 +205,15 @@ __device__ __forceinline__ void mbar_wait0(u32 bar) {
     if (!done && clock64() - t0 > (1ll << 31)) asm volatile("trap;");
   }
 }
-// y and the published copies (the SR readers treat -0.0 as not-ready)
-__device__ __forceinline__ void fo_store(const Params& p, long long off, u16 v) {
-  p.yo[off] = v;
+// two adjacent channels of y and of the published copies (the SR readers treat a -0.0 lane as not-ready)
+__device__ __forceinline__ void fo_store2(const Params& p, long long off, u32 v) {
+  *reinterpret_cast<u32*>(p.yo + off) = v;
 #if PUB
-  const u16 w = v == 0x8000 ? (u16)0 : v;
-  p.pub0[off] = w;
-  p.pub1[off] = w;
-  p.pub2[off] = w;
+  if ((v & 0xffffu) == 0x8000u) v &= 0xffff0000u;
+  if ((v >> 16) == 0x8000u) v &= 0xffffu;
+  *reinterpret_cast<u32*>(p.pub0 + off) = v;
+  *reinterpret_cast<u32*>(p.pub1 + off) = v;
+  *reinterpret_cast<u32*>(p.pub2 + off) = v;
 #endif
 }
 #endif
@@ -364,9 +365,9 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
     // the whole cluster is this request: each owner stores zeros for its m-tiles (out_proj of zero rows)
     cluster_wait();
     asm volatile("cp.async.wait_group 0;" ::: "memory");
-    for (int e = tid; e < nmine * 64; e += NW * 32) {
-      const int mt = (e >> 6) * HV + hv, j = e & 63;
-      if ((j & 3) < TT) fo_store(p, (row0 + (j & 3)) * p.yo_stride + grp * FO_NSL + mt * 16 + (j >> 2), 0);
+    for (int e = tid; e < nmine * 32; e += NW * 32) {
+      const int mt = (e >> 5) * HV + hv, j = e & 31;
+      if ((j & 3) < TT) fo_store2(p, (row0 + (j & 3)) * p.yo_stride + grp * FO_NSL + mt * 16 + (j >> 2) * 2, 0u);
     }
 #if FO_NRM
     for (int t = 0; t < TT && tid < VROWS && own_state; ++t) p.y[(row0 + t) * p.y_stride + hv * VD + tid] = 0;
@@ -1036,14 +1037,18 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
   if (nmine) {
     mbar_wait0(smem_u32(fo_bar));
     STAMP(12, 0.f);
-    for (int e = tid; e < nmine * 64; e += NW * 32) {
-      const int s = e >> 6, j = e & 63, tok = j & 3;
+    for (int e = tid; e < nmine * 32; e += NW * 32) {
+      const int s = e >> 5, j = e & 31, tok = j & 3, c = (j >> 2) * 2;  // channels c, c + 1 of the m-tile
       if (tok < TT) {
-        const float* src = sRed + s * HV * 64 + j;
-        float acc = src[0];
+        const float* src = sRed + s * HV * 64 + c * 4 + tok;
+        float a0 = src[0], a1 = src[4];
 #pragma unroll
-        for (int h = 1; h < HV; ++h) acc += src[h * 64];
-        fo_store(p, (row0 + tok) * p.yo_stride + grp * FO_NSL + (s * HV + hv) * 16 + (j >> 2), f2bf(acc));
+        for (int h = 1; h < HV; ++h) {
+          a0 += src[h * 64];
+          a1 += src[h * 64 + 4];
+        }
+        fo_store2(p, (row0 + tok) * p.yo_stride + grp * FO_NSL + (s * HV + hv) * 16 + c,
+                  (u32)f2bf(a0) | ((u32)f2bf(a1) << 16));
       }
     }
     STAMP(13, 0.f);

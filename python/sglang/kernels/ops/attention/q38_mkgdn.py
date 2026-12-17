@@ -177,6 +177,9 @@ def core(qkv, a, b, A_log, dt_bias, checkpoint, ring_d, ring_k, ring_g,
         if (out_weight.dtype != torch.bfloat16 or out_weight.shape != (2560, hv * 128) or out_weight.stride(1) != 1
                 or y_out.shape != (rows, 2560) or y_out.stride(1) != 1 or y_out.dtype != torch.bfloat16):
             raise ValueError("MK_GDN FUSE_OUT: BF16 W_out [2560, HV*128] and y_out [rows, 2560]")
+        if pub is not None and (len(pub) != 3 or any(v.shape != y_out.shape or v.stride() != y_out.stride()
+                                                     or v.dtype != y_out.dtype for v in pub)):
+            raise ValueError("MK_GDN FUSE_OUT PUB: three peer views laid out as y_out")
     ptr = lambda t: 0 if t is None else t.data_ptr()
     stride = lambda t: 0 if t is None else t.stride(0)
     y = out if not fused else normalized
@@ -201,12 +204,16 @@ def core(qkv, a, b, A_log, dt_bias, checkpoint, ring_d, ring_k, ring_g,
     # wait; NO_O drops the raw o_out store, which nothing reads when the norm is fused.
     early_hist = int(os.environ.get("SGLANG_Q38_MK_GDN_EARLY_HIST", "0") == "1")
     store_o = int(not (fused and os.environ.get("SGLANG_Q38_MK_GDN_NO_O", "0") == "1"))
-    _, fn = _kernel(qkv.device.index, hk, hv, dt_bias.dtype==torch.bfloat16,
-                    fused, norm_weight is not None and norm_weight.dtype==torch.float32, vrows,
-                    int(_BS1_VARIANT and rows == 4 and hk == 4 and hv == 12 and fused and out_weight is None),
-                    early_hist, store_o, fo_g if out_weight is not None else 0, int(pub is not None), fo_nrm,
-                    int(out_weight is not None and os.environ.get("SGLANG_Q38_MK_GDN_FO_IL", "0") == "1"),
-                    0 if prof is None else 2 if os.environ.get("SGLANG_Q38_MK_GDN_PROF_CLK", "0") == "1" else 1)
+    kargs = (qkv.device.index, hk, hv, dt_bias.dtype==torch.bfloat16,
+             fused, norm_weight is not None and norm_weight.dtype==torch.float32, vrows,
+             int(_BS1_VARIANT and rows == 4 and hk == 4 and hv == 12 and fused and out_weight is None),
+             early_hist, store_o, fo_g if out_weight is not None else 0)
+    ktail = (fo_nrm, int(out_weight is not None and os.environ.get("SGLANG_Q38_MK_GDN_FO_IL", "0") == "1"),
+             0 if prof is None else 2 if os.environ.get("SGLANG_Q38_MK_GDN_PROF_CLK", "0") == "1" else 1)
+    if (out_weight is not None and pub is None and os.environ.get("SGLANG_Q38_TEP_PUB", "0") in ("1", "2")
+            and not torch.cuda.is_current_stream_capturing()):
+        _kernel(*kargs, 1, *ktail)  # the AR1 SR (publishing) build, loaded outside capture
+    _, fn = _kernel(*kargs, int(pub is not None), *ktail)
     cfg = cu.CUlaunchConfig()
     cfg.gridDimX, cfg.gridDimY, cfg.gridDimZ = rows//4*hv*(128//vrows), 1, 1
     cfg.blockDimX, cfg.blockDimY, cfg.blockDimZ = 128, 1, 1
