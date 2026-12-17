@@ -105,7 +105,7 @@ def _ll_poll(addr, y0, y1, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def _tk_poll16(addr, *, loc=None, ip=None):
+def _tk_poll16(addr, backoff=0, *, loc=None, ip=None):
     """MOEC10 TKE: this lane's 16 staging words at addr (4 x v4, ld.volatile as the front's router CTA) until bit 16
     of every word in the warp is set. One asm loop that exits on vote.all with bra.uni, so ptxas keeps the MMA warp's
     later tcgen05 operands provably uniform (MOEC7). Bounded: trap after SPIN_NS."""
@@ -124,7 +124,7 @@ def _tk_poll16(addr, *, loc=None, ip=None):
             "mov.u32 t1, %globaltimer_lo;\n"
             "sub.u32 t1, t1, t0;\n"
             f"setp.gt.u32 q, t1, {SPIN_NS};\n"
-            "@q trap;\n"
+            "@q trap;\n" + (f"nanosleep.u32 {backoff};\n" if backoff else "") +
             "bra.uni TKP_${:uid};\n"
             "TKD_${:uid}:\n"
             "}")
@@ -157,6 +157,28 @@ def _tk_poll_v(addr, need, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _tk_poll_ge(addr, target, backoff, *, loc=None, ip=None):
+    """MOEC10 tkc: the word at addr (ld.relaxed.gpu, every lane the same address) until >= target; vote.all + bra.uni
+    exit, nanosleep backoff between polls. Bounded: trap after SPIN_NS."""
+    _asm(None, [Int64(addr).ir_value(loc=loc, ip=ip)],
+         "{ .reg .pred p, q; .reg .b32 v, t0, t1;\n"
+         "mov.u32 t0, %globaltimer_lo;\n"
+         "TKG_${:uid}:\n"
+         "ld.relaxed.gpu.global.b32 v, [$0];\n"
+         f"setp.ge.s32 p, v, {target};\n"
+         "vote.sync.all.pred p, p, 0xffffffff;\n"
+         "@p bra.uni TKH_${:uid};\n"
+         "mov.u32 t1, %globaltimer_lo;\n"
+         "sub.u32 t1, t1, t0;\n"
+         f"setp.gt.u32 q, t1, {SPIN_NS};\n"
+         "@q trap;\n"
+         f"nanosleep.u32 {backoff};\n"
+         "bra.uni TKG_${:uid};\n"
+         "TKH_${:uid}:\n"
+         "}", "l,~{memory}", loc, ip)
+
+
+@dsl_user_op
 def _tk_pick(tkm, lid, lane, v, *, loc=None, ip=None):
     """MOEC10 TKE: predicated red.shared.or of v into tkm[lid] when lid is local (unsigned < 128) and lane < 10 (one
     top-k slot per lane); no branch in the warp (the MMA warp runs this)."""
@@ -173,7 +195,7 @@ NPC = NPT // EPI_WARPS        # CTAs holding the shared gate_up pairs (40)
 TILE = 8                      # the front's tile (trtllm-gen t128x8: one tile per present local expert at M <= 8)
 OPTS = ("tmpf", "w2mid", "xu")
 XOPTS = ("pl", "np", "ph", "pq", "ll", "llw", "wu",
-         "pub", "tk")                # ll: MOEC7 2a-LL hand-off (poll the front's LL words, PDL wait
+         "pub", "tk", "tkb", "tkc")                # ll: MOEC7 2a-LL hand-off (poll the front's LL words, PDL wait
                               # at exit; implies wu); rig probes: llw = ll + the entry PDL wait kept, wu = warp-uniform
                               # role index without ll; pl: pairs after this CTA's FC1 epilogues; np: no shared expert (timing probe);
                               # ph: pairs on the last NPC CTAs; pq: one pair per CTA (0..159), K split over its 4
@@ -219,8 +241,13 @@ class FceFront(fe.FceTep):
         if self.tk:  # smem: the raw local-expert masks the four token warps OR their picks into
             assert self.ll and not self.llw and M == 4
             self.L.tkm = d3._round_up(self.L.smem, 16)
-            self.L.smem = d3._round_up(self.L.tkm + NLOC * 4, 16)
+            self.L.tkt = self.L.tkm + NLOC * 4   # stamped builds: 8 globaltimer words of the tk phase
+            self.L.smem = d3._round_up(self.L.tkt + 8 * 4, 16)
             assert self.L.smem <= 232448, self.L.smem
+        # rig variants (bitwise; the tagged-word poll still validates): tkb = 200 ns backoff between staging polls;
+        # tkc = warp 4 first waits for the front GEMM CTAs' done counter (LL word 2; front opt tkc), then one read
+        self.tkb = 200 if "tkb" in self.opts else 0
+        self.tkc = "tkc" in self.opts
 
     @cute.jit
     def __call__(self, tmap13: Int64, w13_sf: Int64, tmap2: Int64, w2_sf: Int64, a1: Int64, a2: Int64, norm: Int64,
@@ -337,7 +364,7 @@ class FceFront(fe.FceTep):
             self._e_epi_f(a1, a2, norm, lines, g2, base, misc[d3._M_NV], tag, dv, wv, item, xbar, act, sh, ctrl, tsb)
         else:
             if cutlass.const_expr(self.tk):
-                self._front_tables_tk(p2t, cte, ctl, ctrl, x, xrow, base, xbar, xbar_a)
+                self._front_tables_tk(p2t, cte, ctl, ctrl, x, xrow, base, xbar, xbar_a, tsb)
             elif cutlass.const_expr(self.ll):
                 self._front_tables_ll(p2t, ctrl, x, xrow, base, xbar, xbar_a)
             else:
@@ -350,7 +377,7 @@ class FceFront(fe.FceTep):
             tag = misc[d3._M_TAG]
             if cutlass.const_expr(self.tk):
                 if warp == STG_WARP + 1:
-                    self._tk_tail(p2t, cte, ctrl)
+                    self._tk_tail(p2t, cte, ctrl, base)
             if warp == MMA_WARP:
                 self._e_mma(base, nv, tsb)
             if warp == STG_WARP:
@@ -367,6 +394,16 @@ class FceFront(fe.FceTep):
         if cutlass.const_expr(self.ts):
             if tidx == 0:
                 self._ts(tsb, 13)
+            if cutlass.const_expr(self.tk):
+                tt = _smem(base + L.tkt, 8)
+                if tidx == 32:   # tk stamps: quant acquired, poll exit min / max over the 4 token warps, picks, header
+                    p0 = cutlass.min(cutlass.min(tt[1], tt[2]), cutlass.min(tt[3], tt[4]))
+                    p1 = cutlass.max(cutlass.max(tt[1], tt[2]), cutlass.max(tt[3], tt[4]))
+                    self._tsv(tsb, TS_SLOTS + 2, tt[0])
+                    self._tsv(tsb, TS_SLOTS + 3, p0)
+                    self._tsv(tsb, TS_SLOTS + 5, p1)
+                    self._tsv(tsb, TS_SLOTS + 7, tt[5])
+                    self._tsv(tsb, TS_SLOTS + 8, tt[6])
         if warp == MMA_WARP:
             _fence_after()
             cute.arch.dealloc_tmem(cute.arch.retrieve_tmem_ptr(Float32, 16, misc.iterator + d3._M_TMEM), TMEM_COLS)
@@ -460,7 +497,7 @@ class FceFront(fe.FceTep):
                     cute.arch.store(gptr(ctrl + C_LL * 4), Int32(0), sem="relaxed", scope="gpu")
 
     @cute.jit
-    def _front_tables_tk(self, p2t, stage, lstart, ctrl, x, xrow, base, xbar, xbar_a):
+    def _front_tables_tk(self, p2t, stage, lstart, ctrl, x, xrow, base, xbar, xbar_a, tsb):
         """MOEC10 TKE, warps 4-7 (token m = warp - 4, M == 4): poll the front's tagged logits (its staging rows, as
         the router CTA does) and run the router's top-k (same keys, bitonic sort, redux rounds, so the same picks and
         k order), OR-ing each local pick (bit m, (k + 1) nibble at 8 + 4 m) into smem; warp 5 then builds vinfo / mask
@@ -476,11 +513,15 @@ class FceFront(fe.FceTep):
         aux = p2t + Int64(self.aux_off)
         misc = self._misc(base)
         tkm = base + L.tkm
+        tkt = _smem(base + L.tkt, 8)   # stamped builds only (a tensor, not a call, as the store target)
         tg = Int32(0)
         if warp == STG_WARP:
             ql = cutlass.min(lane, Int32(self.nq - 1))
             _tk_poll_v(aux + Int64(LL_QF + ql) * 4, ((lane - Int32(self.nq)) >> 31) & Int32(1))
             _fence_acq_rel()
+            if cutlass.const_expr(self.ts):
+                if lane == 0:
+                    tkt[0] = _gtimer()
             tg = _ldg(ctrl + d3.C_TAG * 4, sem="relaxed", scope="gpu")   # consumed after the top-k
             if lane == 0:
                 if cutlass.const_expr(not self.np):
@@ -490,7 +531,14 @@ class FceFront(fe.FceTep):
                         for m in cutlass.range_constexpr(self.M):
                             d3.bulk_g2s(base + L.xs + m * (H * 2), x + Int64(xrow) * (2 * m), H * 2, xbar_a)
         tok = warp - 4
-        wd = _tk_poll16(stage + Int64(tok * 512 + lane * 16) * 4)
+        if cutlass.const_expr(self.tkc):
+            if warp == MMA_WARP:
+                _tk_poll_ge(aux + Int64(LL_TILE) * 4, 64, 64)
+            cute.arch.barrier(barrier_id=_RT_BAR, number_of_threads=128)
+        wd = _tk_poll16(stage + Int64(tok * 512 + lane * 16) * 4, self.tkb)
+        if cutlass.const_expr(self.ts):
+            if lane == 0:
+                tkt[1 + tok] = _gtimer()
         keys = cute.make_rmem_tensor((16,), Int32)
         for j in cutlass.range_constexpr(16):
             keys[j] = _key1(wd[j], lane * 16 + j)
@@ -514,6 +562,9 @@ class FceFront(fe.FceTep):
                     keys[j] = _sel_eq(head, g, keys[j + 1], keys[j])
         _tk_pick(tkm, my_sel - lstart.to(Int32), lane, (Int32(1) << tok) | ((lane + 1) << (8 + 4 * tok)))
         cute.arch.barrier(barrier_id=_RT_BAR, number_of_threads=128)
+        if cutlass.const_expr(self.ts):
+            if cute.arch.thread_idx()[0] == 128:
+                tkt[5] = _gtimer()
         if warp == STG_WARP:
             tk = _smem(tkm, NLOC)
             mask = _smem(base + L.mask, E)
@@ -541,12 +592,16 @@ class FceFront(fe.FceTep):
         cute.arch.barrier(barrier_id=_RT_BAR, number_of_threads=128)
 
     @cute.jit
-    def _tk_tail(self, p2t, stage, ctrl):
+    def _tk_tail(self, p2t, stage, ctrl, base):
         """MOEC10 TKE, warp 6 after the tables: the router's LL header, then count / last-CTA clear, then trigger."""
         lane = cute.arch.lane_idx()
         aux = p2t + Int64(self.aux_off)
+        tkt = _smem(base + self.L.tkt, 8)
         _tk_poll_v(aux, Int32(1))
         _fence_acq_rel()
+        if cutlass.const_expr(self.ts):
+            if lane == 0:
+                tkt[6] = _gtimer()
         old = Int32(0)
         if lane == 0:
             old = cute.arch.atomic_add(gptr(ctrl + C_LL * 4), Int32(1), sem="acq_rel", scope="gpu")
