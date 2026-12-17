@@ -4077,6 +4077,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             instance_ids.add(peer.decode_instance_id)
         return frozenset(instance_ids)
 
+    def send_target_counts(self) -> Dict[str, Tuple[int, int]]:
+        # All-dummy and torn-down rooms name no decode, so they are left out.
+        return {
+            "+".join(sorted(target)): counts
+            for target, counts in self._transfer_scheduler.target_counts().items()
+            if isinstance(target, frozenset) and target
+        }
+
     def _num_transfer_workers(self) -> int:
         return len(self.executors)
 

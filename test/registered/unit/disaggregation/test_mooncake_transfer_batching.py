@@ -114,6 +114,28 @@ class TestMooncakeTransferScheduler(CustomTestCase):
 
         self.assertEqual(taken, [other, first, second])
 
+    def test_a_target_is_counted_only_while_it_has_a_room_queued_or_held(self):
+        """A target's counts are its rooms held by workers and its chunks done
+        without a retry. It is dropped once it has no room queued or held, so a
+        decode that is gone leaves no entry behind."""
+        queue = TransferScheduler(
+            max_inflight_per_target=2, target_of=lambda chunk: "decode"
+        )
+        first, second = (SimpleNamespace(room=room) for room in (1, 2))
+        for chunk in (first, second):
+            queue.put(chunk)
+        self.assertEqual(queue.target_counts(), {"decode": (0, 0)})
+
+        self.assertIs(queue.get(), first)
+        self.assertIs(queue.get(), second)
+        self.assertEqual(queue.target_counts(), {"decode": (2, 0)})
+        queue.done(first, requeue=True)
+        queue.done(second)
+        self.assertEqual(queue.target_counts(), {"decode": (0, 1)})
+        queue.done(queue.get())
+
+        self.assertEqual(queue.target_counts(), {})
+
     def test_a_hung_decode_holds_at_most_k_workers(self):
         """A decode whose sends never return ties up at most K of the 2K
         workers, however many of its rooms are queued; the other decode's rooms
@@ -121,25 +143,26 @@ class TestMooncakeTransferScheduler(CustomTestCase):
         rank's session: its instance id caps those rooms together, where a cap
         per session set would let them take every worker. A decode that
         registers no instance id, as the healthy one here, is capped per
-        session set."""
+        session set. The send counts name a decode by its instance id, or by
+        its sessions without one, and drop it once nothing of it is left."""
         cases = {
-            "decode without instance id": (["hung"], None, {"hung"}),
+            "decode without instance id": (["hung"], None, "hung"),
             "attention-DP decode": (
                 ["dp0", "dp1", "dp2", "dp3"],
                 "hung-instance",
-                {"hung-instance"},
+                "hung-instance",
             ),
         }
-        for name, (hung_sessions, instance_id, hung_target) in cases.items():
+        for name, (hung_sessions, instance_id, hung_name) in cases.items():
             with self.subTest(name):
                 self._check_hung_decode_holds_k_workers(
                     hung_sessions=hung_sessions,
                     instance_id=instance_id,
-                    hung_target=frozenset(hung_target),
+                    hung_name=hung_name,
                 )
 
     def _check_hung_decode_holds_k_workers(
-        self, *, hung_sessions, instance_id, hung_target
+        self, *, hung_sessions, instance_id, hung_name
     ):
         k = 2
         hung, healthy = range(20), range(100, 105)
@@ -164,7 +187,7 @@ class TestMooncakeTransferScheduler(CustomTestCase):
         target_of = partial(MooncakeKVManager._transfer_target, manager)
         self.assertEqual(
             [target_of(SimpleNamespace(room=room)) for room in (hung[0], healthy[0])],
-            [hung_target, frozenset(["healthy"])],
+            [frozenset([hung_name]), frozenset(["healthy"])],
         )
         lock, release = Lock(), Event()
         in_flight, most_in_flight, healthy_sent = [0], [0], [0]
@@ -183,6 +206,10 @@ class TestMooncakeTransferScheduler(CustomTestCase):
 
         manager.send_kvcache.side_effect = send
         queue = TransferScheduler(max_inflight_per_target=k, target_of=target_of)
+        send_target_counts = partial(
+            MooncakeKVManager.send_target_counts,
+            SimpleNamespace(_transfer_scheduler=queue),
+        )
         for room in (*hung, *healthy):
             queue.put(TransferKVChunk(room, [0], slice(0, 1), False, None, None))
         workers = _start_workers(manager, queue, 2 * k)
@@ -190,6 +217,7 @@ class TestMooncakeTransferScheduler(CustomTestCase):
             self.wait_until(
                 lambda: healthy_sent[0] == len(healthy) and in_flight[0] == k
             )
+            self.wait_until(lambda: send_target_counts() == {hung_name: (k, 0)})
         finally:
             release.set()
             queue.close()
@@ -197,11 +225,13 @@ class TestMooncakeTransferScheduler(CustomTestCase):
                 worker.join(10)
 
         self.assertEqual(most_in_flight[0], k)
+        self.assertEqual(send_target_counts(), {})
 
     def test_a_dummy_room_does_not_wait_for_a_hung_decode(self):
         """A room whose every transfer info here is dummy writes nothing to the
-        decode, so it concludes while the decode's only slot hangs. A skip_kv
-        room still writes state, so it waits for the slot, then concludes."""
+        decode, so it concludes while the decode's only slot hangs, and the
+        send counts leave it out. A skip_kv room still writes state, so it
+        waits for the slot, then concludes."""
         hung, dummy, skip_kv = 1, 2, 3
         manager, _ = TestMooncakeEarlySend._worker(None, rooms=(hung, dummy, skip_kv))
         peer = manager.transfer_infos[hung]["peer"]
@@ -238,6 +268,12 @@ class TestMooncakeTransferScheduler(CustomTestCase):
         )
         for room in (hung, dummy, skip_kv):
             queue.put(TransferKVChunk(room, [room], slice(0, 1), True, None, [5]))
+        self.assertEqual(
+            MooncakeKVManager.send_target_counts(
+                SimpleNamespace(_transfer_scheduler=queue)
+            ),
+            {"peer": (0, 0)},
+        )
         workers = _start_workers(manager, queue, 2)
         try:
             self.assertTrue(sending.wait(10))
