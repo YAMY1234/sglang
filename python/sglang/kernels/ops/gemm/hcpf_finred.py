@@ -8,6 +8,9 @@ A writer stores 16-bit lanes (a -0.0 value is written as +0.0) into the same pla
 slot is the MoE layer index mod SLOTS (host-chosen, baked into the graph). Between two MoE sites every rank passes an
 attention TP sum, so a rank is never a site ahead of a peer's read: SLOTS = 3 is ample.
 
+TEP8H (hybrid A4/E8): the same with W = 8 ranks (NSRC 18, owner = expert id >> 6, 8 partials in rank order);
+finred_w only.
+
 finred, per (row, 8 columns), after the PDL wait: poll the 14 vectors, then rebuild each rank's partial exactly as the
 served hcpf_finalize_kernel's finalize_vec + push does on that rank
     P_r = bf16(fma(gate, sh_r, bf16(sum over k in 0..9 with tids[k] >> 7 == r, in k order, of w_k * row_k)))
@@ -292,31 +295,36 @@ struct HcpfFinRed {
 // 8 columns of hvec = 32 g + l. Warp w rebuilds rank w's partial from only the top-k slots that rank owns (a uniform
 // branch, ~2.5 sources instead of 10), the 4 partials meet in smem, every warp sums them in rank order (reduce_vec),
 // then warp w folds HC branch w (a fourth of the served fold per lane). Same arithmetic, same ss partition: bitwise.
+// kWorld 8 (TEP8H hybrid, experts [64 r, 64 r + 64) on rank r): 8 warps, warp w rebuilds rank w's partial; warps
+// 0-3 fold the 4 HC branches. kOwnClean (1-GPU rig only): warp 0 alone cleans its sources (peers' stay pre-filled).
 template <uint32_t kHiddenDim, uint32_t kTopK, uint32_t kNpin, bool kUsePDL, uint32_t kMaxRows, bool kWait,
-          bool kTrigLate>
-__global__ __launch_bounds__(128) void hcpf_finred_w_kernel(const __grid_constant__ FinRedParams p) {
+          bool kTrigLate, uint32_t kWorld, bool kOwnClean>
+__global__ __launch_bounds__(kWorld * 32) void hcpf_finred_w_kernel(const __grid_constant__ FinRedParams p) {
   using namespace device;
   constexpr uint32_t kHc = 4;
-  constexpr uint32_t kWorld = 4;
   constexpr uint32_t kSrc = kTopK + kWorld;
+  constexpr uint32_t kOwnShift = kWorld == 4 ? 7 : 6;  // owner rank = expert id / (512 / kWorld)
   constexpr uint32_t kNpp = 10;
   static_assert(kHiddenDim == 2560, "10 groups of 32 lanes x 8 columns");
+  static_assert(kWorld == 4 || kWorld == 8, "4 or 8 ranks");
   __shared__ StageVec sp[kWorld][32];
   const uint32_t lane = threadIdx.x % 32;
-  const uint32_t w = threadIdx.x / 32;  // the rank of the combine, the HC branch of the fold
+  const uint32_t w = threadIdx.x / 32;  // the rank of the combine; w < kHc: the HC branch of the fold
+  const bool fold = kWorld == kHc || w < kHc;
+  const uint32_t b = w % kHc;
   const uint32_t row = blockIdx.x;
   const uint32_t g = blockIdx.y;
   const uint32_t hvec = g * 32 + lane;
 
   StageVec w1v;
-  w1v.load(p.hc.norm_weight + w * kHiddenDim, hvec);
+  w1v.load(p.hc.norm_weight + b * kHiddenDim, hvec);
   if constexpr (!kTrigLate) PDLTriggerSecondary<kUsePDL>();  // the down' prologue streams its weights under the poll
   // Read before the PDL wait: written before this grid could launch (see hcpf_finred_kernel).
   StageVec res;
-  res.load(p.hc.residual + (static_cast<int64_t>(row) * kHc + w) * kHiddenDim, hvec);
+  res.load(p.hc.residual + (static_cast<int64_t>(row) * kHc + b) * kHiddenDim, hvec);
   float tot = 0.0f;
 #pragma unroll
-  for (uint32_t s = 0; s < kNpin; ++s) tot += p.hc.part[(row * kNpin + s) * kHc + w];
+  for (uint32_t s = 0; s < kNpin; ++s) tot += p.hc.part[(row * kNpin + s) * kHc + b];
   const float gate = 2.0f / (1.0f + math::exp(-tot / kHc));  // the served gate, slots in order
   // The front's ids / weights are this site's: written by its router CTA before the LL tile words the FC engine
   // acquires before triggering this grid. Loaded through L2 (.cg): an SM's L1 may hold the previous step's lines.
@@ -324,7 +332,8 @@ __global__ __launch_bounds__(128) void hcpf_finred_w_kernel(const __grid_constan
   bf16_t wk[kTopK];
 #pragma unroll
   for (uint32_t k = 0; k < kTopK; ++k) {
-    mine |= static_cast<uint32_t>((__ldcg(p.tids + row * kTopK + k) >> 7) == static_cast<int32_t>(w)) << k;
+    mine |= static_cast<uint32_t>((__ldcg(p.tids + row * kTopK + k) >> kOwnShift) == static_cast<int32_t>(w))
+            << k;
     wk[k] = __ushort_as_bfloat16(__ldcg(reinterpret_cast<const unsigned short*>(p.weights) + row * kTopK + k));
   }
   const float sgate = p.shared_gate[row];
@@ -398,9 +407,12 @@ __global__ __launch_bounds__(128) void hcpf_finred_w_kernel(const __grid_constan
   if constexpr (kWait) PDLWaitPrimary<kUsePDL>();  // the FC engine's buffers may alias ours until it completes
   if constexpr (kTrigLate) PDLTriggerSecondary<kUsePDL>();
   if (w == 0) red.store(p.out + static_cast<int64_t>(row) * kHiddenDim, hvec);
-  comb.store(p.hc.combined + (static_cast<int64_t>(row) * kHc + w) * kHiddenDim, hvec);
-  ywv.store(p.hc.yw + (static_cast<int64_t>(row) * kHc + w) * kHiddenDim, hvec);
-  if (lane == 0) p.hc.ss[(row * kNpp + g) * kHc + w] = sq;
+  if (fold) {
+    comb.store(p.hc.combined + (static_cast<int64_t>(row) * kHc + b) * kHiddenDim, hvec);
+    ywv.store(p.hc.yw + (static_cast<int64_t>(row) * kHc + b) * kHiddenDim, hvec);
+    if (lane == 0) p.hc.ss[(row * kNpp + g) * kHc + b] = sq;
+  }
+  if (kOwnClean && w != 0) return;
   const uint4 mk = make_uint4(0x80008000u, 0x80008000u, 0x80008000u, 0x80008000u);
 #pragma unroll
   for (uint32_t k = 0; k < kTopK; ++k) {
@@ -409,7 +421,7 @@ __global__ __launch_bounds__(128) void hcpf_finred_w_kernel(const __grid_constan
   fr_st_volatile(const_cast<bf16_t*>(base + (kTopK + w) * kSrcStride), mk);
 }
 
-template <uint32_t kNpin, bool kUsePDL, bool kWait, bool kTrigLate>
+template <uint32_t kNpin, bool kUsePDL, bool kWait, bool kTrigLate, uint32_t kWorld, bool kOwnClean>
 struct HcpfFinRedW {
   using TensorView = tvm::ffi::TensorView;
   static void run(TensorView out, TensorView ring, int64_t slot, TensorView tids, TensorView weights,
@@ -432,7 +444,9 @@ struct HcpfFinRedW {
     TensorMatcher({4 * H}).with_strides({1}).with_dtype<bf16_t>().with_device<kDLCUDA>(device).verify(norm_weight);
     const auto num_tokens = static_cast<uint32_t>(T.unwrap());
     CHECK_HOST(num_tokens > 0 && num_tokens <= 8) << "finred: 1..8 rows";
-    CHECK_HOST(slot >= 0 && slot < 3) << "finred: slot";
+    auto S = SymbolicSize{"slots"};
+    TensorMatcher({S, 10 + kWorld, 8, H}).with_dtype<bf16_t>().with_device<kDLCUDA>(device).verify(ring);
+    CHECK_HOST(slot >= 0 && slot < static_cast<int64_t>(S.unwrap())) << "finred: slot";
     const FinRedParams p{
         static_cast<bf16_t*>(out.data_ptr()),
         static_cast<const bf16_t*>(ring.data_ptr()),
@@ -449,8 +463,8 @@ struct HcpfFinRedW {
             static_cast<bf16_t*>(yw.data_ptr()),
             static_cast<float*>(ss.data_ptr()),
         }};
-    LaunchKernel(dim3(num_tokens, 10), 128, out.device())
-        .enable_pdl(kUsePDL)(hcpf_finred_w_kernel<H, 10, kNpin, kUsePDL, 8, kWait, kTrigLate>, p);
+    LaunchKernel(dim3(num_tokens, 10), kWorld * 32, out.device())
+        .enable_pdl(kUsePDL)(hcpf_finred_w_kernel<H, 10, kNpin, kUsePDL, 8, kWait, kTrigLate, kWorld, kOwnClean>, p);
   }
 };
 
@@ -541,13 +555,13 @@ def _module(npin: int, ge: bool, wait: bool = True, sleep_ns: int = 0, probe4: b
     return mod
 
 
-def _module_w(npin: int, wait: bool = True, trig_late: bool = False):
-    key = ("w", npin, wait, trig_late)
+def _module_w(npin: int, wait: bool = True, trig_late: bool = False, world: int = WORLD, own_clean: bool = False):
+    key = ("w", npin, wait, trig_late, world, own_clean)
     mod = _MOD.get(key)
     if mod is None:
         from sglang.kernels.jit.utils import is_arch_support_pdl, load_jit, make_cpp_args
 
-        args = make_cpp_args(npin, is_arch_support_pdl(), wait, trig_late)
+        args = make_cpp_args(npin, is_arch_support_pdl(), wait, trig_late, world, own_clean)
         mod = load_jit("hcpf_finred_w", *args, cuda_files=[_source_path()],
                        cuda_wrappers=[("run", f"HcpfFinRedW<{args}>::run")])
         _MOD[key] = mod
@@ -573,17 +587,20 @@ def warm(npins=(8, 16), ges=(False, True)):
 
 
 def finred(ring, slot, tids, weights, gate, res, part, normw, wait=True, sleep_ns=0, probe4=False, trig_late=False,
-           impl="w"):
+           impl="w", own_clean=False):
     """The reduce-only finalize + fold of one site. Returns (y, combined, yw, ss). wait / sleep_ns: rig probes (wait
-    False skips the PDL wait before the stores: only where no output can alias the predecessor's buffers)."""
+    False skips the PDL wait before the stores: only where no output can alias the predecessor's buffers). The ring's
+    source count gives the world (10 + 4 or 10 + 8; 8 only with impl w); own_clean: 1-GPU rig only."""
+    world = ring.shape[1] - TOPK
     rows = tids.shape[0]
     y = torch.empty((rows, H), dtype=torch.bfloat16, device=tids.device)
     comb = torch.empty((rows, HC * H), dtype=torch.bfloat16, device=tids.device)
     yw = torch.empty_like(comb)
     ss = torch.empty((rows, NPP * HC), dtype=torch.float32, device=tids.device)
     if impl == "w":  # v2 (warp per rank, then warp per branch); the gate is the same expression in both GE modes
-        mod = _module_w(part.shape[1] // HC, wait, trig_late)
+        mod = _module_w(part.shape[1] // HC, wait, trig_late, world, own_clean)
     else:
+        assert world == WORLD and not own_clean
         mod = _module(part.shape[1] // HC, os.environ.get("SGLANG_Q38_HC_GE", "0") == "1", wait, sleep_ns, probe4,
                       trig_late)
     mod.run(y, ring, int(slot), tids, weights, gate, res, part, normw, comb, yw, ss)
@@ -595,41 +612,43 @@ def pubstand(stage, dst, n_items, sanitize, busy_ns):
 
 
 class Ring:
-    """This rank's [SLOTS, NSRC, MAXR, H] bf16 symmetric ring and the four ranks' base addresses (rank order)."""
+    """This rank's [SLOTS, NSRC, MAXR, H] bf16 symmetric ring and the W ranks' base addresses (rank order);
+    NSRC = TOPK + W (W = 4, or 8 for the TEP8H hybrid)."""
 
     def __init__(self, buffer, peer_buffers, rank):
         self.buffer = buffer
         self.peer_buffers = peer_buffers
         self.peers = tuple(int(b.data_ptr()) for b in peer_buffers)
         self.rank = rank
+        self.nsrc = buffer.shape[1]
 
     def addr(self, dst_rank: int, slot: int, src: int, row: int) -> int:
-        return self.peers[dst_rank] + (((slot * NSRC + src) * MAXR + row) * H) * 2
+        return self.peers[dst_rank] + (((slot * self.nsrc + src) * MAXR + row) * H) * 2
 
     def clean(self) -> bool:
         return bool((self.buffer.view(torch.int16) == NEG0).all())
 
     def pub_table(self, slot: int) -> torch.Tensor:
-        """FceFront opt pub's table for a slot: the four rings' slot bases (rank order), this rank's shared offset."""
+        """FceFront opt pub's table for a slot: the W rings' slot bases (rank order), this rank's shared offset."""
         t = self._tabs.get(slot) if hasattr(self, "_tabs") else None
         if t is None:
             self._tabs = getattr(self, "_tabs", {})
-            v = [p + slot * NSRC * MAXR * H * 2 for p in self.peers] + [(TOPK + self.rank) * MAXR * H * 2]
+            v = [p + slot * self.nsrc * MAXR * H * 2 for p in self.peers] + [(TOPK + self.rank) * MAXR * H * 2]
             t = self._tabs[slot] = torch.tensor(v, dtype=torch.int64, device=self.buffer.device)
         return t
 
 
-def build_ring(rank: int, group=None) -> Ring:
-    """Collective over the 4-rank group: allocate and rendezvous the ring."""
+def build_ring(rank: int, group=None, world: int = WORLD) -> Ring:
+    """Collective over the W-rank group (rank = the rank in that group): allocate and rendezvous the ring."""
     import torch.distributed as dist
     import torch.distributed._symmetric_memory as symm_mem
 
     group = group or dist.group.WORLD
     dev = torch.device("cuda", torch.cuda.current_device())
-    buffer = symm_mem.empty((SLOTS, NSRC, MAXR, H), dtype=torch.bfloat16, device=dev)
+    buffer = symm_mem.empty((SLOTS, TOPK + world, MAXR, H), dtype=torch.bfloat16, device=dev)
     buffer.view(torch.int16).fill_(NEG0)
     handle = symm_mem.rendezvous(buffer, group=getattr(group, "group_name", group))
-    peer_buffers = [handle.get_buffer(p, buffer.shape, buffer.dtype) for p in range(WORLD)]
+    peer_buffers = [handle.get_buffer(p, buffer.shape, buffer.dtype) for p in range(world)]
     torch.cuda.synchronize(dev)
     dist.barrier(group=group)
     return Ring(buffer, peer_buffers, rank)
