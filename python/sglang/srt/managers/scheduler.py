@@ -495,6 +495,7 @@ else:
 
 
 logger = logging.getLogger(__name__)
+_PROBE_PASS_GAP_S = float(os.environ.get("SGLANG_PROBE_PASS_GAP_S", "0.25"))
 
 # Cap on rids printed per --log-schedule-decisions line.
 _MAX_LOGGED_RIDS = 16
@@ -2449,6 +2450,17 @@ class Scheduler(
             self.schedule_stream.wait_stream(self.forward_stream)
 
     def increment_scheduler_iterations(self) -> None:
+        # PROBE (mooncake-send-sched baseline, not for upstream): log long passes.
+        now = time.monotonic()
+        last = getattr(self, "_probe_pass_t0", 0.0)
+        if last and now - last >= _PROBE_PASS_GAP_S:
+            logger.warning(
+                "PROBE_SCHED_PASS gap=%.3f drain=%.3f wall=%.3f",
+                now - last,
+                getattr(self, "disagg_prefill_release_waited", 0.0),
+                time.time(),
+            )
+        self._probe_pass_t0 = now
         if get_observability().enable_metrics:
             self.metrics_collector.increment_scheduler_iterations()
 
