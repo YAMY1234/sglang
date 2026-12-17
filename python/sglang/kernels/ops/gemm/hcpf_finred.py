@@ -297,20 +297,24 @@ struct HcpfFinRed {
 // then warp w folds HC branch w (a fourth of the served fold per lane). Same arithmetic, same ss partition: bitwise.
 // kWorld 8 (TEP8H hybrid, experts [64 r, 64 r + 64) on rank r): 8 warps, warp w rebuilds rank w's partial; warps
 // 0-3 fold the 4 HC branches. kOwnClean (1-GPU rig only): warp 0 alone cleans its sources (peers' stay pre-filled).
+// kWarps 4 at kWorld 8 (TEP8L FW4, the W4 footprint): warp w rebuilds ranks w and w + 4 (each from its own sources,
+// as above), both partials meet in smem and every warp sums all 8 in rank order: the same arithmetic, bitwise.
 template <uint32_t kHiddenDim, uint32_t kTopK, uint32_t kNpin, bool kUsePDL, uint32_t kMaxRows, bool kWait,
-          bool kTrigLate, uint32_t kWorld, bool kOwnClean, uint32_t kSleepNs = 0>
-__global__ __launch_bounds__(kWorld * 32) void hcpf_finred_w_kernel(const __grid_constant__ FinRedParams p) {
+          bool kTrigLate, uint32_t kWorld, bool kOwnClean, uint32_t kSleepNs = 0, uint32_t kWarps = kWorld>
+__global__ __launch_bounds__(kWarps * 32) void hcpf_finred_w_kernel(const __grid_constant__ FinRedParams p) {
   using namespace device;
   constexpr uint32_t kHc = 4;
   constexpr uint32_t kSrc = kTopK + kWorld;
   constexpr uint32_t kOwnShift = kWorld == 4 ? 7 : 6;  // owner rank = expert id / (512 / kWorld)
   constexpr uint32_t kNpp = 10;
+  constexpr uint32_t kRpw = kWorld / kWarps;  // ranks per warp: w, w + kWarps, ...
   static_assert(kHiddenDim == 2560, "10 groups of 32 lanes x 8 columns");
   static_assert(kWorld == 4 || kWorld == 8, "4 or 8 ranks");
+  static_assert(kWarps * kRpw == kWorld && kWarps >= kHc, "kWarps divides kWorld, >= the 4 HC branches");
   __shared__ StageVec sp[kWorld][32];
   const uint32_t lane = threadIdx.x % 32;
-  const uint32_t w = threadIdx.x / 32;  // the rank of the combine; w < kHc: the HC branch of the fold
-  const bool fold = kWorld == kHc || w < kHc;
+  const uint32_t w = threadIdx.x / 32;  // ranks w + j kWarps of the combine; w < kHc: the HC branch of the fold
+  const bool fold = kWarps == kHc || w < kHc;
   const uint32_t b = w % kHc;
   const uint32_t row = blockIdx.x;
   const uint32_t g = blockIdx.y;
@@ -328,62 +332,76 @@ __global__ __launch_bounds__(kWorld * 32) void hcpf_finred_w_kernel(const __grid
   const float gate = 2.0f / (1.0f + math::exp(-tot / kHc));  // the served gate, slots in order
   // The front's ids / weights are this site's: written by its router CTA before the LL tile words the FC engine
   // acquires before triggering this grid. Loaded through L2 (.cg): an SM's L1 may hold the previous step's lines.
-  uint32_t mine = 0;
+  uint32_t mine[kRpw];
+#pragma unroll
+  for (uint32_t i = 0; i < kRpw; ++i) mine[i] = 0;
   bf16_t wk[kTopK];
 #pragma unroll
   for (uint32_t k = 0; k < kTopK; ++k) {
-    mine |= static_cast<uint32_t>((__ldcg(p.tids + row * kTopK + k) >> kOwnShift) == static_cast<int32_t>(w))
-            << k;
+    const int32_t ow = __ldcg(p.tids + row * kTopK + k) >> kOwnShift;
+#pragma unroll
+    for (uint32_t i = 0; i < kRpw; ++i) {
+      mine[i] |= static_cast<uint32_t>(ow == static_cast<int32_t>(w + i * kWarps)) << k;
+    }
     wk[k] = __ushort_as_bfloat16(__ldcg(reinterpret_cast<const unsigned short*>(p.weights) + row * kTopK + k));
   }
+  uint32_t any = 0;
+#pragma unroll
+  for (uint32_t i = 0; i < kRpw; ++i) any |= mine[i];
   const float sgate = p.shared_gate[row];
 
   const bf16_t* base = p.ring + (static_cast<int64_t>(p.slot) * kSrc * kMaxRows + row) * kHiddenDim + hvec * 8;
   constexpr int64_t kSrcStride = static_cast<int64_t>(kMaxRows) * kHiddenDim;
   uint4 v[kTopK];
-  uint4 vs;
+  uint4 vs[kRpw];
   const uint64_t t0 = fr_gtimer();
   uint32_t spins = 0;
   while (true) {
     uint32_t bad = 0;
 #pragma unroll
     for (uint32_t k = 0; k < kTopK; ++k) {
-      if ((mine >> k) & 1u) {
+      if ((any >> k) & 1u) {
         v[k] = fr_ld_volatile(base + k * kSrcStride);
         bad |= fr_has_marker(v[k]);
       }
     }
-    vs = fr_ld_volatile(base + (kTopK + w) * kSrcStride);
-    bad |= fr_has_marker(vs);
+#pragma unroll
+    for (uint32_t i = 0; i < kRpw; ++i) {
+      vs[i] = fr_ld_volatile(base + (kTopK + w + i * kWarps) * kSrcStride);
+      bad |= fr_has_marker(vs[i]);
+    }
     if (!bad) break;
     if constexpr (kSleepNs > 0) __nanosleep(kSleepNs);  // rig probe: poll backoff (co-resident beside the FC engine)
     if ((++spins & 255u) == 0 && fr_gtimer() - t0 > 2000000000ull) __trap();
   }
 
-  fp32x2_t acc[4];
 #pragma unroll
-  for (uint32_t j = 0; j < 4; ++j) acc[j] = fp32x2_t{0.0f, 0.0f};
+  for (uint32_t i = 0; i < kRpw; ++i) {
+    fp32x2_t acc[4];
 #pragma unroll
-  for (uint32_t k = 0; k < kTopK; ++k) {
-    if ((mine >> k) & 1u) {
-      const auto in = *reinterpret_cast<const StageVec*>(&v[k]);
+    for (uint32_t j = 0; j < 4; ++j) acc[j] = fp32x2_t{0.0f, 0.0f};
 #pragma unroll
-      for (uint32_t j = 0; j < 4; ++j) {
-        acc[j].x = math::fma_f32_bf16(in[j].x, wk[k], acc[j].x);
-        acc[j].y = math::fma_f32_bf16(in[j].y, wk[k], acc[j].y);
+    for (uint32_t k = 0; k < kTopK; ++k) {
+      if ((mine[i] >> k) & 1u) {
+        const auto in = *reinterpret_cast<const StageVec*>(&v[k]);
+#pragma unroll
+        for (uint32_t j = 0; j < 4; ++j) {
+          acc[j].x = math::fma_f32_bf16(in[j].x, wk[k], acc[j].x);
+          acc[j].y = math::fma_f32_bf16(in[j].y, wk[k], acc[j].y);
+        }
       }
     }
-  }
-  StageVec pr;
-  const auto sh_in = *reinterpret_cast<const StageVec*>(&vs);
+    StageVec pr;
+    const auto sh_in = *reinterpret_cast<const StageVec*>(&vs[i]);
 #pragma unroll
-  for (uint32_t j = 0; j < 4; ++j) {
-    const auto routed = cast<fp32x2_t>(cast<bf16x2_t>(acc[j]));
-    const auto sh = cast<fp32x2_t>(sh_in[j]);
-    pr[j] = cast<bf16x2_t>(fp32x2_t{fmaf(sgate, sh.x, routed.x), fmaf(sgate, sh.y, routed.y)});
+    for (uint32_t j = 0; j < 4; ++j) {
+      const auto routed = cast<fp32x2_t>(cast<bf16x2_t>(acc[j]));
+      const auto sh = cast<fp32x2_t>(sh_in[j]);
+      pr[j] = cast<bf16x2_t>(fp32x2_t{fmaf(sgate, sh.x, routed.x), fmaf(sgate, sh.y, routed.y)});
+    }
+    Lamport::clear_pos_zero(pr.data());  // as the served push
+    sp[w + i * kWarps][lane] = pr;
   }
-  Lamport::clear_pos_zero(pr.data());  // as the served push
-  sp[w][lane] = pr;
   __syncthreads();
   StageVec parts[kWorld];
 #pragma unroll
@@ -416,14 +434,17 @@ __global__ __launch_bounds__(kWorld * 32) void hcpf_finred_w_kernel(const __grid
   if (kOwnClean && w != 0) return;
   const uint4 mk = make_uint4(0x80008000u, 0x80008000u, 0x80008000u, 0x80008000u);
 #pragma unroll
-  for (uint32_t k = 0; k < kTopK; ++k) {
-    if ((mine >> k) & 1u) fr_st_volatile(const_cast<bf16_t*>(base + k * kSrcStride), mk);
+  for (uint32_t i = 0; i < (kOwnClean ? 1u : kRpw); ++i) {  // kOwnClean: rank 0's sources only
+#pragma unroll
+    for (uint32_t k = 0; k < kTopK; ++k) {
+      if ((mine[i] >> k) & 1u) fr_st_volatile(const_cast<bf16_t*>(base + k * kSrcStride), mk);
+    }
+    fr_st_volatile(const_cast<bf16_t*>(base + (kTopK + w + i * kWarps) * kSrcStride), mk);
   }
-  fr_st_volatile(const_cast<bf16_t*>(base + (kTopK + w) * kSrcStride), mk);
 }
 
 template <uint32_t kNpin, bool kUsePDL, bool kWait, bool kTrigLate, uint32_t kWorld, bool kOwnClean,
-          uint32_t kSleepNs = 0>
+          uint32_t kSleepNs = 0, uint32_t kWarps = kWorld>
 struct HcpfFinRedW {
   using TensorView = tvm::ffi::TensorView;
   static void run(TensorView out, TensorView ring, int64_t slot, TensorView tids, TensorView weights,
@@ -465,8 +486,9 @@ struct HcpfFinRedW {
             static_cast<bf16_t*>(yw.data_ptr()),
             static_cast<float*>(ss.data_ptr()),
         }};
-    LaunchKernel(dim3(num_tokens, 10), kWorld * 32, out.device())
-        .enable_pdl(kUsePDL)(hcpf_finred_w_kernel<H, 10, kNpin, kUsePDL, 8, kWait, kTrigLate, kWorld, kOwnClean, kSleepNs>, p);
+    LaunchKernel(dim3(num_tokens, 10), kWarps * 32, out.device())
+        .enable_pdl(kUsePDL)(
+            hcpf_finred_w_kernel<H, 10, kNpin, kUsePDL, 8, kWait, kTrigLate, kWorld, kOwnClean, kSleepNs, kWarps>, p);
   }
 };
 
@@ -558,14 +580,16 @@ def _module(npin: int, ge: bool, wait: bool = True, sleep_ns: int = 0, probe4: b
 
 
 def _module_w(npin: int, wait: bool = True, trig_late: bool = False, world: int = WORLD, own_clean: bool = False,
-              sleep_ns: int = 0):
-    key = ("w", npin, wait, trig_late, world, own_clean) + ((sleep_ns,) if sleep_ns else ())
+              sleep_ns: int = 0, warps: int = 0):
+    """warps: 0 = world (one warp per rank); 4 at world 8 = FW4 (TEP8L: warp w rebuilds ranks w and w + 4)."""
+    warps = warps if warps and warps != world else 0
+    tail = (sleep_ns, warps) if warps else ((sleep_ns,) if sleep_ns else ())
+    key = ("w", npin, wait, trig_late, world, own_clean) + tail
     mod = _MOD.get(key)
     if mod is None:
         from sglang.kernels.jit.utils import is_arch_support_pdl, load_jit, make_cpp_args
 
-        args = make_cpp_args(npin, is_arch_support_pdl(), wait, trig_late, world, own_clean,
-                             *((sleep_ns,) if sleep_ns else ()))
+        args = make_cpp_args(npin, is_arch_support_pdl(), wait, trig_late, world, own_clean, *tail)
         mod = load_jit("hcpf_finred_w", *args, cuda_files=[_source_path()],
                        cuda_wrappers=[("run", f"HcpfFinRedW<{args}>::run")])
         _MOD[key] = mod
@@ -591,7 +615,7 @@ def warm(npins=(8, 16), ges=(False, True)):
 
 
 def finred(ring, slot, tids, weights, gate, res, part, normw, wait=True, sleep_ns=0, probe4=False, trig_late=False,
-           impl="w", own_clean=False):
+           impl="w", own_clean=False, warps=0):
     """The reduce-only finalize + fold of one site. Returns (y, combined, yw, ss). wait / sleep_ns: rig probes (wait
     False skips the PDL wait before the stores: only where no output can alias the predecessor's buffers). The ring's
     source count gives the world (10 + 4 or 10 + 8; 8 only with impl w); own_clean: 1-GPU rig only."""
@@ -602,7 +626,7 @@ def finred(ring, slot, tids, weights, gate, res, part, normw, wait=True, sleep_n
     yw = torch.empty_like(comb)
     ss = torch.empty((rows, NPP * HC), dtype=torch.float32, device=tids.device)
     if impl == "w":  # v2 (warp per rank, then warp per branch); the gate is the same expression in both GE modes
-        mod = _module_w(part.shape[1] // HC, wait, trig_late, world, own_clean, sleep_ns)
+        mod = _module_w(part.shape[1] // HC, wait, trig_late, world, own_clean, sleep_ns, warps)
     else:
         assert world == WORLD and not own_clean
         mod = _module(part.shape[1] // HC, os.environ.get("SGLANG_Q38_HC_GE", "0") == "1", wait, sleep_ns, probe4,
