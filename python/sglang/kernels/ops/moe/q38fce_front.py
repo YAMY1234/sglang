@@ -117,6 +117,7 @@ XOPTS = ("pl", "np", "ph", "pq", "ll", "llw", "wu",
                               # epilogue warps (a warp's dot chain is ~4x shorter; partials summed in smem);
                               # pub: MOEC8 F form (see the module docstring)
 RING_MAXR = 8                 # hcpf_finred ring: rows per source
+M12OPTS = ("pg", "sfh")       # MOEC12 rig opts handled by q38fce_tep.FceTep (pass through to it)
 KQ = H * 2 // 16 // EPI_WARPS  # 16 B chunks of a pair row per warp in pq (80)
 QPL = (KQ + 31) // 32         # chunk slots per lane in pq (3)
 
@@ -188,6 +189,8 @@ class FceFront(fe.FceTep):
                     cnt = 2
                 cute.arch.mbarrier_init(self._fb(base, i), cnt)
             cute.arch.mbarrier_init(xbar, 1)
+            if cutlass.const_expr(self.sfh):
+                cute.arch.mbarrier_init(self._bsf(base), 1)
             cute.arch.mbarrier_init_fence()
         if warp == MMA_WARP:
             cute.arch.alloc_tmem(TMEM_COLS, misc.iterator + d3._M_TMEM)
