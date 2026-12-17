@@ -116,7 +116,7 @@ def _deep_merge(base: dict, extra: dict) -> None:
             base[key] = value
 
 
-def _transfer_timeout_ns() -> int:
+def mooncake_transfer_timeout_ns() -> int:
     timeout_env = os.environ.get("MC_TRANSFER_TIMEOUT")
     if not timeout_env:
         return _DEFAULT_TRANSFER_TIMEOUT_S * 1_000_000_000
@@ -231,7 +231,7 @@ class TentTransferEngine(KVTransferEngine):
             max_workers=_SUBMIT_THREADS, thread_name_prefix="tent-submit"
         )
 
-        self._timeout_ns = _transfer_timeout_ns()
+        self._timeout_ns = mooncake_transfer_timeout_ns()
         logger.info(
             "TENT transfer engine ready: session_id=%s ib_device=%s metrics=%s",
             self.session_id,
