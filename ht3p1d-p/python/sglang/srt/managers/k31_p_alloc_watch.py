@@ -36,6 +36,55 @@ def counts(dev) -> dict:
     return out
 
 
+def _segments(dev) -> list:
+    idx = dev.index if isinstance(dev, torch.device) and dev.index is not None else torch.cuda.current_device()
+    return [seg for seg in torch.cuda.memory_snapshot() if seg["device"] == idx]
+
+
+def stream_usage(segs) -> dict:
+    """(stream, pool) -> [reserved, allocated] bytes."""
+    out = defaultdict(lambda: [0, 0])
+    for seg in segs:
+        r = out[(seg["stream"], seg["segment_type"])]
+        r[0] += seg["total_size"]
+        r[1] += seg["allocated_size"]
+    return out
+
+
+def format_usage(usage) -> str:
+    return ", ".join(
+        f"{st}/{pool} {r >> 20}/{a >> 20}"
+        for (st, pool), (r, a) in sorted(usage.items(), key=lambda kv: -kv[1][0])
+    )
+
+
+_STATE = {"active_allocated": "A", "active_pending_free": "P", "inactive": "f"}
+
+
+def layout(segs, stream, pool, big: int = 8 << 20, n: int = 160) -> str:
+    """Blocks of one stream's pool in address order: A allocated, P freed but waiting on a
+    stream event, f free; blocks under 8 MiB are summed per state."""
+    parts, small = [], defaultdict(lambda: [0, 0])
+    free_max = 0
+    for seg in sorted((s for s in segs if s["stream"] == stream and s["segment_type"] == pool), key=lambda s: s["address"]):
+        for b in seg["blocks"]:
+            st = _STATE.get(b["state"], "?")
+            if st == "f":
+                free_max = max(free_max, b["size"])
+            if b["size"] < big:
+                small[st][0] += 1
+                small[st][1] += b["size"]
+                continue
+            where = _stack(b.get("frames", []), 1) if st != "f" else ""
+            parts.append(f"{st}{b['size'] >> 20}" + (f"@{where}" if where else ""))
+    more = f" ... +{len(parts) - n}" if len(parts) > n else ""
+    return (
+        f"largest free {free_max >> 20} MiB; under 8 MiB "
+        + " ".join(f"{st} {c}/{sz >> 20} MiB" for st, (c, sz) in sorted(small.items()))
+        + "; blocks MiB: " + " ".join(parts[:n]) + more
+    )
+
+
 def _site(depth: int = 2) -> str:
     f = sys._getframe(depth)
     while f is not None and ("/torch/" in f.f_code.co_filename or f.f_code.co_filename.endswith(__file__)):
@@ -70,6 +119,8 @@ class AllocTrace:
         self.pin = defaultdict(lambda: [0, 0, 0])  # (site, thread) -> calls, misses, max bytes
         self.grow = []  # batch-shape lines for device growth
         self.trace_t = 0
+        self.usage = stream_usage(_segments(dev))
+        self.tree = [0, 0]  # device-resident tree tokens: now, max
         if level >= 2:
             torch.cuda.memory._record_memory_history(
                 enabled="all", context="all", stacks="python", max_entries=200_000
@@ -122,10 +173,15 @@ class AllocTrace:
         orig = self.sched.run_batch
         last = {"n": counts(self.dev)["num_device_alloc"]}
 
+        tree = self.sched.tree_cache
+
         def run_batch(batch, *a, **k):
+            self.tree[0] = tree.evictable_size() + tree.protected_size()
+            self.tree[1] = max(self.tree)
             n0 = torch.cuda.memory_stats(self.dev).get("num_device_alloc", 0)
             if n0 != last["n"]:
                 self.grow.append(f"between batches +{n0 - last['n']}")
+                self._log_layout("between batches")
                 if self.level >= 2:
                     self._log_segments()
             out = orig(batch, *a, **k)
@@ -138,11 +194,25 @@ class AllocTrace:
                     f"bs {batch.batch_size()} extend_tokens {getattr(batch, 'extend_num_tokens', None)} "
                     f"prefix max {max(prefix)} sum {sum(prefix)} seq_sum {getattr(batch, 'seq_lens_sum', None)}"
                 )
+                self._log_layout("run_batch")
                 if self.level >= 2:
                     self._log_segments()
             return out
 
         self.sched.run_batch = run_batch
+
+    def _log_layout(self, when: str):
+        """Each stream pool that grew: its block layout after the growth."""
+        segs = _segments(self.dev)
+        usage = stream_usage(segs)
+        for key, (r, a) in usage.items():
+            grew = r - self.usage.get(key, (0, 0))[0]
+            if grew > 0:
+                logger.info(
+                    "K31 P alloc layout (%s): stream %s %s pool +%d MiB to %d MiB reserved, %d MiB allocated; %s",
+                    when, key[0], key[1], grew >> 20, r >> 20, a >> 20, layout(segs, *key),
+                )
+        self.usage = usage
 
     def _log_segments(self):
         idx = self.dev.index if isinstance(self.dev, torch.device) and self.dev.index is not None else torch.cuda.current_device()
@@ -175,6 +245,10 @@ class AllocTrace:
         if self.grow:
             logger.info("K31 P device growth %d s: %s", secs, " | ".join(self.grow[:40]))
             self.grow.clear()
+        logger.info(
+            "K31 P memory by stream %d s (reserved/allocated MiB): %s; device tree tokens %d (max %d)",
+            secs, format_usage(stream_usage(_segments(self.dev))), *self.tree,
+        )
 
 
 def trace_level() -> int:
