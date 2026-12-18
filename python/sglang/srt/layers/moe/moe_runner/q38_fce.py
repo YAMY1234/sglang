@@ -209,7 +209,7 @@ def run(plan, *, rows, tile, maxt, p2t, cte, ctl, nct, quant_info, moe_kwargs, h
                                      quant_info.w2_weight_scale, quant_info.g1_alphas, quant_info.g2_alphas)
     g2, sh = r(*w, norm, hidden_states, wgu, wd, p2t, cte, ctl, nct, xq, xsf, **kw)
     _out = sh
-    if rep is not None and ("rb", rows) not in _seen and torch.cuda.is_current_stream_capturing():
-        _seen.add(("rb", rows))
+    if rep is not None and ("rb", rows, _PE) not in _seen and torch.cuda.is_current_stream_capturing():
+        _seen.add(("rb", rows, _PE))  # MOEC23: once per pe state, so a q38_ab pe arm shows its own opts
         logger.info("Q38_MOE_RB_ENGAGED rank=%d rows=%d opts=%s", local_start // 128, rows, ",".join(sorted(r.k.opts)))
     return g2
