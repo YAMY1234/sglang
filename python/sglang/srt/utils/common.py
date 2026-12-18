@@ -4189,7 +4189,11 @@ def get_cuda_graph_batch_size_alignment(
         alignment *= get_parallel().attn_tp_size
     # TODO: unverified on NVIDIA; drop the gate once validated on CUDA.
     if not is_hip() and alignment % get_parallel().attn_cp_size != 0:
-        alignment *= get_parallel().attn_cp_size
+        from sglang.srt.layers.dp_attention import is_d1
+
+        # D1: attn_cp only separates the main and helper ranks; no token split, so no cp padding.
+        if not is_d1():
+            alignment *= get_parallel().attn_cp_size
     return alignment
 
 

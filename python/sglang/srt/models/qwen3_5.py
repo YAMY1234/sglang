@@ -2130,15 +2130,21 @@ class Qwen3_5ForCausalLM(nn.Module):
                 is_nextn=is_nextn,
             )
 
-        self.layers, self._start_layer, self._end_layer = make_pp_layers(
-            config.num_hidden_layers,
-            get_layer,
-            prefix=f"{prefix}.layers",
-            # The layer type chosen for each index declares its stages.
-            stage_facts=lambda idx: self.decoder_layer_types[
-                config.layers_block_type[idx]
-            ].stage_facts(config, idx),
-        )
+        from sglang.srt.layers.dp_attention import is_d1_helper
+
+        if is_d1_helper():  # D1: a helper builds no decoder layer; the range stays whole for the pool layout
+            self.layers = nn.ModuleList([PPMissingLayer() for _ in range(config.num_hidden_layers)])
+            self._start_layer, self._end_layer = 0, config.num_hidden_layers
+        else:
+            self.layers, self._start_layer, self._end_layer = make_pp_layers(
+                config.num_hidden_layers,
+                get_layer,
+                prefix=f"{prefix}.layers",
+                # The layer type chosen for each index declares its stages.
+                stage_facts=lambda idx: self.decoder_layer_types[
+                    config.layers_block_type[idx]
+                ].stage_facts(config, idx),
+            )
 
         self.flashinfer_mnnvl_cutedsl_fusion = None
         if _use_mnnvl_cutedsl_fusion(config, is_nextn):

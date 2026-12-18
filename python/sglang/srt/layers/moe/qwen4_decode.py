@@ -18,7 +18,7 @@ from sglang.srt.distributed.comm_cleanup import register_comm_cleanup
 from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
     CustomAllReduceV2,
 )
-from sglang.srt.layers.dp_attention import is_enable_moe_cp_allgather, is_sm103_tep
+from sglang.srt.layers.dp_attention import d1_w4_group, is_enable_moe_cp_allgather, is_sm103_tep
 from sglang.srt.layers.moe.moe_runner import q38_fce, q38_fin_f, q38_mtp_moe
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.runtime_context import get_exec, get_lora, get_parallel, get_spec
@@ -52,8 +52,9 @@ def prepare_qwen4_decode_comm(
     # GB300 TEP: the EP group is the TP group; this rank's routed experts (index -1 elsewhere)
     # and its TP shard of the shared expert are summed by the one fused all-reduce.
     tep = is_sm103_tep() and parallel.moe_tp_size == 1
+    w4 = d1_w4_group()  # D1: the MoE sums run on the W4 group (attn_tp == moe_ep, ranks 0-3)
     if (
-        parallel.tp_size != 4
+        (w4 or parallel.tp_group).world_size != 4
         or parallel.attn_dp_size != 1
         or (parallel.moe_ep_size != 1 and not tep)
         or get_lora().enable_lora
@@ -69,7 +70,7 @@ def prepare_qwen4_decode_comm(
         or torch.cuda.get_device_capability()[0] != 10
     ):
         return None
-    tp_comm = parallel.tp_group.ca_comm
+    tp_comm = (w4 or parallel.tp_group).ca_comm
     if not isinstance(tp_comm, CustomAllReduceV2) or tp_comm.disabled:
         return None
     return _get_decode_comm(tp_comm)

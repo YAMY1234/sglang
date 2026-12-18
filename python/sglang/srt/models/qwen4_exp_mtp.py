@@ -24,6 +24,7 @@ from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.models.qwen3_5_mtp import Qwen3_5ForCausalLMMTP, _mtp_quant_config
 from sglang.srt.models.qwen4_exp import Qwen4ExpModel
+from sglang.srt.layers.dp_attention import is_d1_helper
 from sglang.srt.runtime_context import get_model, get_parallel
 from sglang.srt.utils import add_prefix, is_npu
 
@@ -307,12 +308,17 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
         **kwargs,
     ):
         with self._npu_quant_context():
-            input_embeds = self._prepare_input_embeds(
-                input_ids, forward_batch, input_embeds
-            )
-            hidden_states = forward_batch.spec_info.hidden_states
-            if not forward_batch.forward_mode.is_idle():
-                hidden_states = self._mtp_input_fusion(input_embeds, hidden_states)
+            if is_d1_helper():  # D1: the helper's draft runs no input fusion and no layer (Qwen4ExpModel feed)
+                forward_batch._q38_step_fold_embedding = None
+                forward_batch._q38_full_first_embedding = None
+                hidden_states = None
+            else:
+                input_embeds = self._prepare_input_embeds(
+                    input_ids, forward_batch, input_embeds
+                )
+                hidden_states = forward_batch.spec_info.hidden_states
+                if not forward_batch.forward_mode.is_idle():
+                    hidden_states = self._mtp_input_fusion(input_embeds, hidden_states)
 
             forward_batch._k14_pruned = False
             forward_batch._k14_attn_selected = False

@@ -49,6 +49,7 @@ from sglang.srt.layers.aux_hidden_states import (
     AuxHiddenStateList,
 )
 from sglang.srt.layers.dp_attention import (
+    is_d1,
     is_dp_attention_enabled,
     is_sm103_tep,
     is_sm107_tep,
@@ -529,7 +530,8 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                         or get_moe_a2a_backend().is_megamoe()
                         or get_moe_a2a_backend().is_ascend_fuseep()
                     )
-                    else {}
+                    # D1: the shared expert is TP4 on the W4 group, as the routed experts' EP4
+                    else dict(parallel_group="attn_tp") if is_d1() else {}
                 ),
             )
         else:

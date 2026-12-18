@@ -708,6 +708,20 @@ class TepFinar:
         return out
 
 
+def _w4_group(rank: int):
+    """The 4-rank process group the slots rendezvous on: WORLD in TEP4; under D1 (WORLD 8) this rank's W4 group."""
+    import torch.distributed as dist
+
+    assert dist.is_initialized()
+    if dist.get_world_size() == WORLD:
+        assert dist.get_rank() == rank
+        return dist.group.WORLD
+    from sglang.srt.layers.dp_attention import d1_w4_group
+
+    w4 = d1_w4_group()
+    assert w4 is not None and w4.world_size == WORLD and w4.rank_in_group == rank, (dist.get_world_size(), rank)
+    return w4.device_group
+
 def build(
     rank: int, use_pdl: bool, early: bool = False, chunk: int = CHUNK, with_shared: bool = False
 ) -> TepFinar:
@@ -718,12 +732,11 @@ def build(
     import torch.distributed._symmetric_memory as symm_mem
 
     assert chunk in CHUNKS, chunk
-    assert dist.is_initialized() and dist.get_world_size() == WORLD and dist.get_rank() == rank
+    group = _w4_group(rank)
     dev = torch.device("cuda", torch.cuda.current_device())
     buffer = symm_mem.empty((SLOTS, WORLD, MAX_ROWS * HIDDEN), dtype=torch.bfloat16, device=dev)
     # Every slot starts not-ready, or the first exchange reads uninitialized memory as data.
     buffer.view(torch.int16).fill_(_NEG_ZERO_BF16_I16)
-    group = dist.group.WORLD
     handle = symm_mem.rendezvous(buffer, group=getattr(group, "group_name", group))
     peer_buffers = [handle.get_buffer(p, buffer.shape, buffer.dtype) for p in range(WORLD)]
     peers = tuple(int(b.data_ptr()) for b in peer_buffers)
@@ -856,12 +869,11 @@ def build_tp_sum(rank: int, use_pdl: bool, early: bool = False) -> TepTpSum:
     import torch.distributed as dist
     import torch.distributed._symmetric_memory as symm_mem
 
-    assert dist.is_initialized() and dist.get_world_size() == WORLD and dist.get_rank() == rank
+    group = _w4_group(rank)
     dev = torch.device("cuda", torch.cuda.current_device())
     shape = (SLOTS, WORLD, TP_SUM_MAX_ROWS * HIDDEN)
     buffer = symm_mem.empty(shape, dtype=torch.bfloat16, device=dev)
     buffer.view(torch.int16).fill_(_NEG_ZERO_BF16_I16)
-    group = dist.group.WORLD
     handle = symm_mem.rendezvous(buffer, group=getattr(group, "group_name", group))
     peer_buffers = [handle.get_buffer(p, buffer.shape, buffer.dtype) for p in range(WORLD)]
     peers = tuple(int(b.data_ptr()) for b in peer_buffers)

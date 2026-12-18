@@ -501,13 +501,57 @@ def is_dp_attention_enabled() -> bool:
 
 def is_tep_layout() -> bool:
     """Attention TP over the whole TP group (no attention DP or CP) and MoE EP == TP > 1:
-    every rank holds every row and the block outputs are all-reduced over TP."""
+    every rank holds every row and the block outputs are all-reduced over TP. Also D1 (is_d1): the layers run this
+    layout on the W4 group."""
     parallel = get_parallel()
     return (
         parallel.attn_dp_size == 1
         and parallel.attn_cp_size == 1
         and parallel.moe_ep_size == parallel.tp_size > 1
+    ) or is_d1()
+
+
+@functools.lru_cache(maxsize=1)
+def is_d1() -> bool:
+    """D1 (SGLANG_Q38_D1_HELPER=1): tp 8 over two NVLink-connected nodes as attn_cp 2 / moe_dp 2 without prefill CP.
+    The W4 group (attn_tp == moe_ep, ranks 0-3 = main) runs every layer as TEP4; ranks 4-7 (helpers) run only the
+    terminal fold and their lm_head vocab/8 slice. lm_head, sampler and scheduler use the 8-rank TP group."""
+    if not envs.SGLANG_Q38_D1_HELPER.get():
+        return False
+    from sglang.srt.runtime_context import get_server_args
+
+    parallel = get_parallel()
+    return (
+        parallel.tp_size == 8
+        and parallel.attn_dp_size == 1
+        and parallel.attn_cp_size == 2
+        and parallel.moe_dp_size == 2
+        and parallel.moe_ep_size == parallel.attn_tp_size == 4
+        and not get_server_args().enable_prefill_cp
     )
+
+
+def is_d1_helper() -> bool:
+    """D1: this rank is a helper (ranks 4-7: no decoder layer, no embedding)."""
+    return is_d1() and get_parallel().attn_cp_rank == 1
+
+
+def d1_w4_group() -> Optional[GroupCoordinator]:
+    """The group the TEP4 layer kernels rendezvous on: None in TEP4 (WORLD is the 4-rank TP group), the W4 group
+    (attn_tp: ranks 0-3, or 4-7 on helpers) under D1."""
+    return get_parallel().attn_tp_group if is_d1() else None
+
+
+def tep_w4_rank() -> int:
+    """The rank the TEP4 layer kernels are compiled for: the global rank in TEP4, the W4-group rank under D1."""
+    if is_d1():
+        return get_parallel().attn_tp_group.rank_in_group
+    return torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+
+
+def tep_w4_world_ok() -> bool:
+    """The TEP4 kernels' 4-rank world: WORLD == 4 (TEP4), or the W4 group under D1."""
+    return is_d1() or (torch.distributed.is_initialized() and torch.distributed.get_world_size() == 4)
 
 
 @functools.lru_cache(maxsize=1)

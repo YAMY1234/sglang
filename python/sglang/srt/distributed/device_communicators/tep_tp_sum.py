@@ -95,7 +95,14 @@ def _eligible(group, x) -> bool:
 
     from sglang.srt.layers.dp_attention import is_sm103_tep
 
-    return is_sm103_tep() and dist.get_world_size() == 4 and group.rank_in_group == dist.get_rank()
+    if not is_sm103_tep():
+        return False
+    from sglang.srt.layers.dp_attention import d1_w4_group
+
+    w4 = d1_w4_group()
+    if w4 is not None:  # D1: the attention-side sums run on the W4 group
+        return group is w4
+    return dist.get_world_size() == 4 and group.rank_in_group == dist.get_rank()
 
 
 def all_reduce(group, x):
@@ -116,13 +123,13 @@ def all_reduce(group, x):
     if _STATE["op"] is None:
         if capturing:
             return None
-        _STATE["op"] = tep_allreduce.build_tp_sum(dist.get_rank(), True, early=True)
+        _STATE["op"] = tep_allreduce.build_tp_sum(group.rank_in_group, True, early=True)
         if _HCPF_MOD in sys.modules:  # LLHC2: compile the folded launch outside any capture
             from sglang.kernels.ops.gemm import hcpf_kern
 
             for npin in _fold_npins():
                 for ge in hcpf_kern.ge_variants():
-                    hcpf_kern._tp_fold_fn(dist.get_rank(), npin, False, ge)
+                    hcpf_kern._tp_fold_fn(group.rank_in_group, npin, False, ge)
     if not capturing:
         if pub_on():
             _STATE["op"].compile_pub()
@@ -131,7 +138,7 @@ def all_reduce(group, x):
 
                 for npin in _fold_npins():
                     for ge in hcpf_kern.ge_variants():
-                        hcpf_kern._tp_fold_fn(dist.get_rank(), npin, True, ge)
+                        hcpf_kern._tp_fold_fn(group.rank_in_group, npin, True, ge)
         return None
     x = x.contiguous()
     slot = _STATE["calls"] % tep_allreduce.SLOTS

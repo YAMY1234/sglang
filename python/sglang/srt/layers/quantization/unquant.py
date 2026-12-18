@@ -488,9 +488,9 @@ def _rubin_tactic(m: int, n: int, k: int):
 
 
 def _tep_rank() -> int:
-    import torch.distributed as dist
+    from sglang.srt.layers.dp_attention import tep_w4_rank
 
-    return dist.get_rank()
+    return tep_w4_rank()
 
 
 def _tep_pub_peers(x_2d, weight, bias, out, tactic, key):

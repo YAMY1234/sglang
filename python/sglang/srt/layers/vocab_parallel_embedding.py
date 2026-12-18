@@ -187,7 +187,10 @@ def get_embedding_tp_kwargs() -> dict:
     # Shard along the vocab dim. Under DP attention each rank owns only its
     # local tokens, so reduce within the attention-TP group, not the full TP
     # group.
-    return {"enable_tp": True, "use_attn_tp_group": is_dp_attention_enabled()}
+    # D1: the layers (embedding included) run on the W4 group, never on the helpers.
+    from sglang.srt.layers.dp_attention import is_d1
+
+    return {"enable_tp": True, "use_attn_tp_group": is_dp_attention_enabled() or is_d1()}
 
 
 class VocabParallelEmbedding(torch.nn.Module):

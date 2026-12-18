@@ -1848,8 +1848,9 @@ class RowParallelLinear(LinearBase):
             if forward_batch is not None and not forward_batch.forward_mode.is_decode_or_idle():
                 return None
             from sglang.srt.distributed.parallel_state import get_tp_group
+            from sglang.srt.layers.dp_attention import d1_w4_group
 
-            return get_tp_group()
+            return d1_w4_group() or get_tp_group()  # D1: the TP sum runs on the W4 group
         if not (
             ((self.reduce_results and get_group_rank_size(self.tp_group)[1] > 1) or self.use_decode_attn_tp)
             and not should_skip_mlp_all_reduce()

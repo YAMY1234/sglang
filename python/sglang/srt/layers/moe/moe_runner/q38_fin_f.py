@@ -30,18 +30,20 @@ def prepare(rows, quant_info) -> bool:
     global _ring
     if rows not in ROWS:
         return False
-    import torch.distributed as dist
+    from sglang.srt.layers.dp_attention import d1_w4_group, tep_w4_rank, tep_w4_world_ok
 
-    if not dist.is_initialized() or dist.get_world_size() != 4:
+    if not tep_w4_world_ok():
         return False
+    rank = tep_w4_rank()  # D1: the rings live on the W4 group (ranks 0-3)
     # static EP4 ownership only (MOEB2 RB: 512 local experts, offset 0 on every rank -> rank 0 alone would pass the
     # offset test and publish while its peers do not); both tests keep the decision the same on all ranks
-    if quant_info.local_num_experts != 128 or quant_info.local_expert_offset != 128 * dist.get_rank():
+    if quant_info.local_num_experts != 128 or quant_info.local_expert_offset != 128 * rank:
         return False
     if _ring is None:
         if torch.cuda.is_current_stream_capturing():
             return False
-        _ring = _fr().build_ring(dist.get_rank())
+        w4 = d1_w4_group()
+        _ring = _fr().build_ring(rank, w4.device_group if w4 is not None else None)
         for s in range(_fr().SLOTS):  # device tables now: a capture cannot copy them in
             _ring.pub_table(s)
         for npin in (8, 16):

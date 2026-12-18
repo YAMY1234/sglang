@@ -330,6 +330,9 @@ class Envs:
     SGLANG_Q38_HC_SMALLM4 = EnvBool(False)
     SGLANG_Q38_HC_SMALLM16 = EnvBool(False)
     SGLANG_Q38_HC_COMBINE_PARTS = EnvInt(2)
+    # D1 (default off): tp 8 over 2 nodes; ranks 0-3 run every layer as TEP4 on their W4 group, ranks 4-7 (helpers)
+    # hold only the terminal fold and their lm_head vocab/8 slice (dp_attention.is_d1).
+    SGLANG_Q38_D1_HELPER = EnvBool(False)
     # TP1: the HC boundary at 33..N rows (N <= 128) takes the side-stream gate and the fused combine and next norm
     # that the gate rows above use, with the same arithmetic. 0 keeps the default path there.
     SGLANG_HC_FUSED_COMBINE_MAX_ROWS = EnvInt(0)

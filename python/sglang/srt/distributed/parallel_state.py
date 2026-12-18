@@ -2938,6 +2938,15 @@ def initialize_model_parallel(
     # NPU requires a standalone group for MOE expert parallelism
     if moe_ep_size == tensor_model_parallel_size and not _is_npu:
         _MOE_EP = _TP
+    elif (
+        envs.SGLANG_Q38_D1_HELPER.get()
+        and moe_tp_size == 1
+        and moe_ep_size == attn_tp_size
+        and moe_dp_size == attn_cp_size
+        and attn_dp_size == 1
+    ):
+        # D1: the EP groups are the attention-TP (W4) groups, rank for rank; share its communicators.
+        _MOE_EP = _ATTN_TP
     else:
         group_ranks = []
         for tp_group_idx in range(num_tensor_model_parallel_groups):

@@ -44,6 +44,8 @@ from sglang.srt.layers.dp_attention import (
     dp_scatter,
     get_dp_global_num_tokens,
     is_allocation_symmetric,
+    is_d1,
+    is_d1_helper,
     is_dp_attention_enabled,
     is_sm103_tep,
     is_sm107_tep,
@@ -815,7 +817,8 @@ def _pad_token_rows(x: torch.Tensor, total_tokens: int) -> torch.Tensor:
 
 
 def _use_attn_tp_ngram() -> bool:
-    return is_dp_attention_enabled() and envs.SGLANG_USE_ATTN_TP_NGRAM.get()
+    # D1: the PLE n-gram sums stay on the W4 group, as the embedding's.
+    return (is_dp_attention_enabled() and envs.SGLANG_USE_ATTN_TP_NGRAM.get()) or is_d1()
 
 
 class Qwen4ExpPLEGroupedNorm(nn.Module):
@@ -1951,6 +1954,38 @@ class Qwen4ExpPLELayer(nn.Module):
         return _pad_token_rows(output, batch.physical_tokens)
 
 
+_D1_FEED_SEEN: set = set()
+
+
+def _d1_feed_helper(hidden_states: Optional[torch.Tensor], forward_batch: ForwardBatch) -> torch.Tensor:
+    """D1 correctness stand-in until the helper-slot kernels (d1/IFACE.md, HP / HR-F / HR-P) land: main m (attn_cp
+    rank 0) hands helper m + 4 (attn_cp rank 1) the folded hidden state its lm_head slice reads. The shape record
+    goes over gloo at eager and capture time (a replay runs no host code); the rows go by one broadcast, which a
+    capture records. Bitwise by construction: the helper reads the main's bytes."""
+    group = get_parallel().attn_cp_group
+    main = hidden_states is not None
+    record = (
+        (tuple(hidden_states.shape), str(hidden_states.dtype).split(".")[-1], bool(getattr(forward_batch, "_k14_pruned", False)))
+        if main
+        else None
+    )
+    shape, dtype, pruned = group.broadcast_object(record, src=0)
+    if main:
+        out = hidden_states if hidden_states.is_contiguous() else hidden_states.contiguous()
+    else:
+        out = torch.empty(shape, dtype=getattr(torch, dtype), device=torch.cuda.current_device())
+        if pruned:
+            forward_batch._k14_pruned = True
+    group.broadcast(out, src=0)
+    key = (main, shape, forward_batch.forward_mode.name, bool(torch.cuda.is_current_stream_capturing()))
+    if key not in _D1_FEED_SEEN:
+        _D1_FEED_SEEN.add(key)
+        logger.info("D1_HELPER_ENGAGED role=%s rank=%d mode=%s shape=%s pruned=%d capture=%d form=stand-in-bcast",
+                    "main" if main else "helper", get_parallel().tp_rank, forward_batch.forward_mode.name,
+                    shape, int(pruned), int(key[3]))
+    return out
+
+
 class _MixStreams:
     """The layer stack's terminal read: the gated mix down to one stream. The
     stack ends on the mix, with no final norm after it."""
@@ -2241,7 +2276,7 @@ class Qwen4ExpLayerExtensionMixin:
             norms
             if l1b_ok
             or get_parallel().attn_dp_size == 1
-            and get_parallel().attn_cp_size == 1
+            and (get_parallel().attn_cp_size == 1 or is_d1())  # D1: every main row is on the W4 group
             and (get_parallel().moe_ep_size == 1 or is_sm103_tep())
             and not get_attn_tp_context().input_scattered
             and get_moe_a2a_backend().is_none()
@@ -3479,7 +3514,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
     decoder_layer_types = ALL_DECODER_LAYER_TYPES
 
     def _build_embed_tokens(self, config: Qwen4ExpTextConfig) -> nn.Module:
-        if not self.pp_group.is_first_rank:
+        if not self.pp_group.is_first_rank or is_d1_helper():  # D1: a helper embeds nothing
             return PPMissingLayer()
         # SGLANG_ENABLE_EMBED_REPLICATION=1: full table per rank, no embed all-reduce (target and MTP draft alike).
         return VocabParallelEmbedding(
@@ -3501,7 +3536,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         self.hc_count = config.hc_count
         self.hidden_size = config.hidden_size
         self.has_ple = any(
-            self.layers[layer_id].ple is not None
+            getattr(self.layers[layer_id], "ple", None) is not None
             for layer_id in range(self.start_layer, self.end_layer)
         )
         self.ple_ngram_size = int(config.ngram_size) if self.has_ple else None
@@ -3532,6 +3567,8 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         inputs_embeds: Optional[torch.Tensor] = None,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor], PPProxyTensors]:
+        if is_d1_helper():
+            return self._d1_helper_forward(forward_batch)
         if self.pp_group.is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
@@ -3655,6 +3692,8 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
             forward_batch,
             _MixStreams(self.hyper_connection_mixer, normalized_input),
         )
+        if is_d1():
+            _d1_feed_helper(hidden_states, forward_batch)
         if shards_rows:
             hidden_states = cp_gather_after_forward(hidden_states, forward_batch)
             # Only hidden-state capture reads the streams; gather them for it.
@@ -3670,6 +3709,14 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         if len(aux_hidden_states) == 0:
             return hidden_states
         return hidden_states, aux_hidden_states
+
+    def _d1_helper_forward(self, forward_batch: ForwardBatch):
+        """D1 helper: no embedding, no decoder layer. The terminal read comes from main m (see _d1_feed_helper); the
+        widened streams are zeros of their shape (a helper's draft runs no layer either)."""
+        hidden_states = _d1_feed_helper(None, forward_batch)
+        if forward_batch.forward_mode.is_idle():
+            return hidden_states
+        return hidden_states, hidden_states.new_zeros((hidden_states.shape[0], self.hc_count * self.hidden_size))
 
 
 class Qwen4ExpVLModel(Qwen4ExpModel):
@@ -3780,7 +3827,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         )
 
     def get_embed_and_head(self):
-        embed = self.model.embed_tokens.weight if self.pp_group.is_first_rank else None
+        embed = self.model.embed_tokens.weight if self.pp_group.is_first_rank and not is_d1_helper() else None
         head = self.lm_head.weight if self.pp_group.is_last_rank else None
         return embed, head
 
@@ -3851,6 +3898,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         return True
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+        d1_helper = is_d1_helper()
         stacked_params_mapping = [
             ("qkv_proj", "q_proj", "q"),
             ("qkv_proj", "k_proj", "k"),
@@ -4072,6 +4120,8 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 name = name.replace(".k_proj.k_scale", ".attn.k_scale")
             elif name.endswith(".v_proj.v_scale"):
                 name = name.replace(".v_proj.v_scale", ".attn.v_scale")
+            if d1_helper and not name.startswith(("lm_head.", "model.hyper_connection_mixer.")):
+                continue  # D1: a helper holds only the terminal fold and its lm_head slice
 
             layer_id = get_layer_id(name)
             if layer_id is not None and (

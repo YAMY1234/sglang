@@ -155,7 +155,9 @@ def _ard_compile(R, hc):
     from sglang.kernels.ops.gemm.hc_mix_splitk import _get_scratch
 
     rows, dev = R.shape[0], R.device
-    rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+    from sglang.srt.layers.dp_attention import tep_w4_rank
+
+    rank = tep_w4_rank()
     if dev not in _ARD_CNT:
         _ARD_CNT[dev] = A.ard_counter(dev)
     td, _ = _tactics(hc, rows)

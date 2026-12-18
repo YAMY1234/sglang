@@ -262,6 +262,9 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
         self, weights: Iterable[Tuple[str, torch.Tensor]], is_mtp: bool = False
     ):
         weights = QWEN3_5_KV_SCALE_MAPPER.apply(weights)
+        from sglang.srt.layers.dp_attention import is_d1_helper
+
+        d1_helper = is_d1_helper()
         stacked_params_mapping = [
             # (param_name, shard_name, shard_id)
             ("qkv_proj", "q_proj", "q"),
@@ -371,6 +374,8 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
 
             if ".self_attn." in name:
                 name = name.replace(".self_attn", "")
+            if d1_helper and not name.startswith(("model.hyper_connection_mixer.", "model.shared_head.", "lm_head.")):
+                continue  # D1: a helper holds only the draft's terminal fold (its lm_head is the target's slice)
 
             if (
                 _use_aiter
