@@ -1383,5 +1383,97 @@ class TestPPAdmitStops(CustomTestCase):
         second = SimpleNamespace(rem_mamba_slots=None, new_chunked_req=object())
         self.assertEqual(verdict(sched(9), AddReqResult.OTHER, False, second), "chunk_second")
 
+
+class TestBranchSplitKeepsBudget(CustomTestCase):
+    """A cut at the mamba branching point makes the request chunked but leaves the
+    rest of the pass budget to whole requests; a second chunk is still refused."""
+
+    def _adder(self, rem_chunk):
+        from sglang.srt.managers.schedule_policy import PrefillAdder
+
+        adder = object.__new__(PrefillAdder)
+        adder.page_size = 64
+        adder.exact_chunk_fill = False
+        adder.rem_chunk_tokens = rem_chunk
+        adder.rem_input_tokens = rem_chunk
+        adder.new_chunked_req = None
+        adder.can_run_list = []
+        adder.dllm_config = None
+        adder.tree_cache = SimpleNamespace(lock=lambda node: None)
+
+        def charge(prefix_len, extend_len, *args, **kwargs):
+            adder.rem_chunk_tokens -= extend_len
+            adder.rem_input_tokens -= extend_len
+
+        adder._update_prefill_budget = charge
+        adder._request_slot_reserve_for_req = lambda req, extend_input_len: 0
+        adder._reserve_chunked_tail = lambda req, end: None
+        adder._account_prefill_cache_admission = lambda req, prefix_len: None
+        adder._replay_len = lambda req, prefix_len: 0
+        adder._check_prefill_budget = lambda req, **kw: (True, kw["chunk_limit"])
+        adder._check_prefill_tile_budget = lambda tokens: None
+        adder._branch_split_len = lambda *args: None
+        return adder
+
+    def _req(self, prefix_len, input_len):
+        return SimpleNamespace(
+            prefix_len=prefix_len,
+            full_untruncated_fill_ids=[0] * input_len,
+            sampling_params=SimpleNamespace(max_new_tokens=1),
+            last_node=None,
+            retracted_stain=False,
+        )
+
+    def _select(self, adder, req, has_chunked_req):
+        return adder._select_prefill_admission(
+            req,
+            total_tokens=0,
+            host_hit_length=0,
+            swa_host_hit_length=0,
+            truncation_align_size=None,
+            has_chunked_req=has_chunked_req,
+        )
+
+    def test_a_split_admission_leaves_the_budget_to_whole_requests(self):
+        from sglang.srt.managers.schedule_policy import AddReqResult, _PrefillAdmission
+
+        adder = self._adder(32768)
+        split = self._req(prefix_len=0, input_len=12000)
+        cut = _PrefillAdmission(0, 8192, 0, is_chunked=True, replay_len=0, branch_split=True)
+        adder._commit_prefill_admission(split, cut, mamba_gap_reserve=0)
+        self.assertIs(adder.new_chunked_req, split)
+        self.assertEqual(adder.rem_chunk_tokens, 32768 - 8192)
+        self.assertEqual(adder.budget_state.__func__(
+            SimpleNamespace(
+                memory_budget=SimpleNamespace(has_capacity=lambda: True),
+                rem_mamba_slots=None,
+                rem_input_tokens=adder.rem_input_tokens,
+                dllm_config=None,
+                rem_chunk_tokens=adder.rem_chunk_tokens,
+            )
+        ), AddReqResult.CONTINUE)
+        # A request that fits whole joins the same pass ...
+        whole = self._select(adder, self._req(prefix_len=0, input_len=20000), False)
+        self.assertIsInstance(whole, _PrefillAdmission)
+        self.assertFalse(whole.is_chunked)
+        # ... one that would need a second chunk does not.
+        self.assertIs(
+            self._select(adder, self._req(prefix_len=0, input_len=30000), False),
+            AddReqResult.OTHER,
+        )
+
+    def test_a_carried_chunk_refuses_a_second_chunk_under_any_policy(self):
+        from sglang.srt.managers.schedule_policy import AddReqResult, _PrefillAdmission
+
+        adder = self._adder(16384)
+        # No schedule policy is published here: the refusal must not depend on it.
+        self.assertIs(
+            self._select(adder, self._req(prefix_len=0, input_len=20000), True),
+            AddReqResult.OTHER,
+        )
+        whole = self._select(adder, self._req(prefix_len=0, input_len=4000), True)
+        self.assertIsInstance(whole, _PrefillAdmission)
+        self.assertEqual(whole.extend_len, 4000)
+
 if __name__ == "__main__":
     unittest.main()

@@ -1867,12 +1867,11 @@ class PrefillAdder:
         new_len = self.floor_chunked_tokens(
             min(cand_extend_input_len, _rem_tokens), cand_extend_input_len
         )
-        branch_split = False
         if not truncated and self.dllm_config is None:
             # req is the scheduler's chunked request itself
             split = self._branch_split_len(req, req.prefix_len, new_len, False)
             if split is not None:
-                new_len, truncated, branch_split = split, True, True
+                new_len, truncated = split, True
         request_slot_reserve = self._request_slot_reserve_for_req(
             req, extend_input_len=new_len
         )
@@ -1911,8 +1910,8 @@ class PrefillAdder:
         )
         if truncated:
             self._reserve_chunked_tail(req, req.extend_end)
-        if branch_split:
-            self.rem_chunk_tokens = 0  # the request stays chunked: admit no more
+        # A branch split keeps the rest of the budget for whole requests; the
+        # waiting loop refuses a second chunk while this one stays unfinished.
 
         # Return if chunked prefill not finished
         return req if truncated else None
@@ -2367,10 +2366,7 @@ class PrefillAdder:
                 return AddReqResult.OTHER
             max_new_tokens = 0
         elif chunk_tokens_limit is not None and chunk_fit_tokens > chunk_tokens_limit:
-            if (
-                has_chunked_req
-                and get_schedule().schedule_policy == "shortest-prefill-first"
-            ):
+            if has_chunked_req:
                 # Only one unfinished chunked request can be tracked.
                 return AddReqResult.OTHER
             if self.new_chunked_req is not None:
@@ -2440,7 +2436,7 @@ class PrefillAdder:
         if admission.is_chunked:
             self._reserve_chunked_tail(req, req.extend_end)
         if admission.branch_split:
-            self.rem_chunk_tokens = 0  # one chunked request per batch: admit no more
+            # The cut leaves budget: whole requests still fit, a second chunk is refused.
             count_branch_split_cut()
         self._account_prefill_cache_admission(req, admission.prefix_len)
 
