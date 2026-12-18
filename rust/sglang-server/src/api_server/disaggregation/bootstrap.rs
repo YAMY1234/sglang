@@ -29,6 +29,10 @@ const ROOM_SHARD_COUNT: usize = 64;
 struct PrefillRankInfo {
     rank_ip: String,
     rank_port: i64,
+    /// The rank's Mooncake engine session; omitted, as Python omits it, for
+    /// other backends and for prefills that predate it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mooncake_session_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     watermark_policy: Option<String>,
 }
@@ -266,6 +270,8 @@ struct Route {
     state_wire: Option<serde_json::Value>,
     #[serde(default)]
     aux_item_lens: Option<Vec<i64>>,
+    #[serde(default)]
+    mooncake_session_id: Option<String>,
 }
 
 async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) -> Response {
@@ -357,6 +363,7 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
             PrefillRankInfo {
                 rank_ip: body.rank_ip.clone(),
                 rank_port: body.rank_port,
+                mooncake_session_id: body.mooncake_session_id.clone(),
                 watermark_policy: body.watermark_policy.clone(),
             },
         );
@@ -744,6 +751,34 @@ mod tests {
             None,
         );
         assert_eq!(status, 404);
+    }
+
+    /// The decode fences a dead prefill rank by the Mooncake session it
+    /// registered: the per-rank lookup states it when registered, else omits it.
+    #[test]
+    fn mooncake_session_id_round_trips_through_rank_lookup() {
+        const RANK0: &str =
+            "/route?prefill_dp_rank=0&prefill_cp_rank=0&target_tp_rank=0&target_pp_rank=0";
+        let (_rt, addr) = start_on_free_port();
+        let body = put_route(serde_json::json!({"mooncake_session_id": "10.0.0.1:15000"}));
+        assert_eq!(request(addr, "PUT", "/route", Some(&body)).0, 200);
+        let (status, body) = request(addr, "GET", RANK0, None);
+        assert_eq!(status, 200);
+        let rank: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            rank,
+            serde_json::json!({
+                "rank_ip": "10.0.0.1", "rank_port": 17000,
+                "mooncake_session_id": "10.0.0.1:15000",
+            })
+        );
+
+        let (_rt, addr) = start_on_free_port();
+        let body = put_route(serde_json::json!({}));
+        assert_eq!(request(addr, "PUT", "/route", Some(&body)).0, 200);
+        let (status, body) = request(addr, "GET", RANK0, None);
+        assert_eq!(status, 200);
+        assert_eq!(body, r#"{"rank_ip":"10.0.0.1","rank_port":17000}"#);
     }
 
     #[test]
