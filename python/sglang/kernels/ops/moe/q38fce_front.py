@@ -226,7 +226,7 @@ NPC = NPT // EPI_WARPS        # CTAs holding the shared gate_up pairs (40)
 TILE = 8                      # the front's tile (trtllm-gen t128x8: one tile per present local expert at M <= 8)
 OPTS = ("tmpf", "w2mid", "xu")
 XOPTS = ("pl", "np", "ph", "pq", "ll", "llw", "wu",
-         "pub", "tk", "tkb", "tkc", "tq", "tr", "g1", "vp", "vs", "shd", "shw", "rb")                # ll: MOEC7 2a-LL hand-off (poll the front's LL words, PDL wait
+         "pub", "tk", "tkb", "tkc", "tq", "tr", "g1", "vp", "vs", "shd", "shw", "rb", "etr")                # ll: MOEC7 2a-LL hand-off (poll the front's LL words, PDL wait
                               # at exit; implies wu); rig probes: llw = ll + the entry PDL wait kept, wu = warp-uniform
                               # role index without ll; pl: pairs after this CTA's FC1 epilogues; np: no shared expert (timing probe);
                               # ph: pairs on the last NPC CTAs; pq: one pair per CTA (0..159), K split over its 4
@@ -275,6 +275,9 @@ class FceFront(fe.FceTep):
         # RB: tiles carry global expert ids (9 bits), so the pub words' k nibbles move up by 2
         self.rb = "rb" in self.opts
         self.esh = 9 if self.rb else 7  # LL word: token m's (k + 1) nibble at bit esh + 4 m
+        # MOEC24 etr: every warp triggers the dependents right after the tables barrier (served: only at the CTA end),
+        # so hcpf_finred_w is resident and polling its ring during FC1 / FC2 and the next HC down' launches early
+        self.etr = "etr" in self.opts
         self.pub = "pub" in self.opts
         if self.pub:  # smem: the LL tile words (k of each row) and the pub table
             assert self.ll and not self.np and M <= RING_MAXR
@@ -465,6 +468,8 @@ class FceFront(fe.FceTep):
             if cutlass.const_expr(not self.pl and not self.np):
                 self._pairs_f(wv, item, base, act, ctrl, xbar, tsb, x, xrow)
             bar_sync(_TAB_BAR, THREADS)
+            if cutlass.const_expr(self.etr):
+                cute.arch.griddepcontrol_launch_dependents()
             tag = misc[d3._M_TAG]
             self._e_epi_f(a1, a2, norm, lines, g2, base, misc[d3._M_NV], tag, dv, wv, item, xbar, act, sh, ctrl, tsb)
         else:
@@ -478,6 +483,8 @@ class FceFront(fe.FceTep):
                 if tidx == 128:
                     self._ts(tsb, 2)
             bar_arrive(_TAB_BAR, THREADS)
+            if cutlass.const_expr(self.etr):
+                cute.arch.griddepcontrol_launch_dependents()
             nv = misc[d3._M_NV]
             tag = misc[d3._M_TAG]
             if cutlass.const_expr(self.tk):
