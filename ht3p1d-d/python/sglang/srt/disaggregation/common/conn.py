@@ -2305,10 +2305,10 @@ class CommonKVSender(BaseKVSender):
         # Give decode admission a fresh budget, excluding prefill queue/compute.
         if self._prefill_complete_time is None:
             self._prefill_complete_time = time.time()
-            # Readiness only lets decode allocate. Stage 0 sends one notice per
-            # decode rank; every stage sends its own KV once the relayed
-            # consensus sees decode's destinations.
-            if self.kv_mgr.pp_rank != 0:
+            # Readiness only lets decode allocate. The last stage sends one notice
+            # per decode rank once every stage's KV exists; each stage sends its
+            # KV when decode's destinations reach it.
+            if self.kv_mgr.pp_rank != self.kv_mgr.pp_size - 1:
                 return
             self.kv_mgr._notify_bootstrap(
                 self.bootstrap_room,

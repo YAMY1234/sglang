@@ -215,8 +215,8 @@ def _validate_prefill_complete(server_args: ServerArgs) -> None:
         unsupported.append("attention context parallelism")
     attn_dp_size = cfg.dp_size if cfg.enable_dp_attention else 1
     if cfg.disaggregation_mode == "prefill":
-        # Stage 0 announces readiness; the relayed release consensus moves
-        # every stage to its own send in the same pass.
+        # The last stage announces readiness; each stage sends when decode's
+        # destinations reach it, and releases on the relayed consensus.
         if cfg.pp_size != 1 and not envs.SGLANG_PP_PD_PREFILL_RELEASE_RELAY.get():
             unsupported.append(
                 "prefill pipeline parallelism without "

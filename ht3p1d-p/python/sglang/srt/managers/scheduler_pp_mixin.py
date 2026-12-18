@@ -336,6 +336,11 @@ class SchedulerPPMixin:
             early_send=early_send, release_relay=release_relay
         )
         self._wd_init(release_relay=release_relay)
+        self._pp_pd_send_on_arrival = (
+            release_relay
+            and get_disagg().disaggregation_decode_allocation_policy
+            == "prefill_complete"
+        )
         fence_reads = self._pp_fence_init()
         local_release = self._pp_local_release_rounds > 0
         decoupled = self._pp_maybe_init_decouple()
@@ -556,6 +561,8 @@ class SchedulerPPMixin:
                     )
                     if self._wd_on:
                         self._wd_requeue_voided()
+                    if self._pp_pd_send_on_arrival:
+                        self.send_parked_on_arrival()
                     if local_release:
                         # After the consensus, which concludes what it can first.
                         self._pp_pd_local_release_due()

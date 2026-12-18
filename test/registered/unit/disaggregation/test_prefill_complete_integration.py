@@ -121,7 +121,7 @@ class TestAllocationIntegration(CustomTestCase):
     def manager(self, ip, port):
         mgr = MooncakeKVManager.__new__(MooncakeKVManager)
         mgr.local_ip, mgr.rank_port = ip, port
-        mgr.pp_rank = 0
+        mgr.pp_rank, mgr.pp_size = 0, 1
         mgr.request_status = {}
         mgr.failure_lock = threading.Lock()
         mgr.failure_records = {}
@@ -869,7 +869,7 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
         self.stages = []
         for stage in range(self.STAGES):
             mgr = TestAllocationIntegration.manager(self, "prefill", 10 + stage)
-            mgr.pp_rank = stage
+            mgr.pp_rank, mgr.pp_size = stage, self.STAGES
             mgr._prefill_unique_rank = Mock(return_value=stage)
             self.stages.append(mgr)
         self.ranks = [
@@ -940,15 +940,16 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
     def ready(self, ranks):
         return [(rank, KVPoll.WaitingForInput) for rank in ranks]
 
-    def test_first_stage_readiness_reaches_every_decode_rank_once(self):
+    def test_last_stage_readiness_reaches_every_decode_rank_once(self):
         senders = self.senders()
         receivers = [self.receiver(rank) for rank in range(self.RANKS - 1)]
         self.assertEqual(self.flush(), [])
-        for sender in reversed(senders[1:]):
+        # Earlier stages finish first; every stage's KV exists only at the last.
+        for sender in senders[:-1]:
             sender.mark_prefill_complete()
         self.assertEqual(self.flush(), [])
         self.assertEqual({r.poll() for r in receivers}, {KVPoll.Bootstrapping})
-        senders[0].mark_prefill_complete()
+        senders[-1].mark_prefill_complete()
         self.assertEqual(self.flush(), self.ready(range(self.RANKS - 1)))
         # A decode rank that registers after completion hears readiness itself.
         receivers.append(self.receiver(self.RANKS - 1))
@@ -968,7 +969,7 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
         senders = self.senders()
         receivers = [self.receiver(rank) for rank in range(self.RANKS)]
         self.flush()
-        senders[0].mark_prefill_complete()
+        senders[-1].mark_prefill_complete()
         self.flush()
         for stage, sender in enumerate(senders):
             self.stages[stage].conclude_transfer(
@@ -998,7 +999,7 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
                 senders = self.senders()
                 receivers = [self.receiver(rank) for rank in range(self.RANKS)]
                 self.flush()
-                senders[0].mark_prefill_complete()
+                senders[-1].mark_prefill_complete()
                 self.flush()
                 self.stages[failed_stage].update_status(1, KVPoll.Failed)
                 self.assertEqual(
@@ -1023,6 +1024,64 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
             )
         poll.assert_not_called()
         self.assertTrue(req.pending_bootstrap)
+
+    def test_stage_sends_parked_request_on_its_own_destinations(self):
+        # Stage k's destinations arrived; the consensus still says Bootstrapping.
+        ready = SimpleNamespace(
+            rid="ready",
+            pending_bootstrap=True,
+            disagg_kv_sender=Mock(),
+            wd_pending=False,
+        )
+        waiting = SimpleNamespace(
+            rid="waiting",
+            pending_bootstrap=True,
+            disagg_kv_sender=Mock(),
+            wd_pending=False,
+        )
+        sent = SimpleNamespace(
+            rid="sent",
+            pending_bootstrap=False,
+            disagg_kv_sender=Mock(),
+            wd_pending=False,
+        )
+        scheduler = SchedulerDisaggregationPrefillMixin()
+        scheduler.scheduler_stage_metrics = None
+        scheduler.attn_cp_cpu_group = scheduler.attn_tp_cpu_group = None
+        scheduler.disagg_prefill_inflight_queue = [ready, waiting, sent]
+        scheduler.output_streamer = Mock()
+        scheduler.checkpoint_disagg_prefill = Mock()
+        scheduler.send_kv_chunk = Mock()
+        scheduler._pp_pd_send_on_arrival = True
+
+        def finalize(r):
+            r.pending_bootstrap = False
+            return True
+
+        scheduler.disagg_prefill_bootstrap_queue = SimpleNamespace(
+            finalize_bootstrap=Mock(side_effect=finalize)
+        )
+        with patch(
+            "sglang.srt.disaggregation.prefill.poll_and_all_reduce_attn_cp_tp_group",
+            return_value=[KVPoll.WaitingForInput, KVPoll.Bootstrapping],
+        ) as poll:
+            scheduler.send_parked_on_arrival()
+        # Only parked requests are polled, and the poll agrees across TP/CP ranks.
+        self.assertEqual(
+            poll.call_args.args[0],
+            [ready.disagg_kv_sender, waiting.disagg_kv_sender],
+        )
+        scheduler.send_kv_chunk.assert_called_once_with(ready, last_chunk=True)
+        self.assertFalse(ready.pending_bootstrap)
+        self.assertTrue(waiting.pending_bootstrap)
+        # Sent here, Bootstrapping at the consensus: it stays in flight, not an error.
+        scheduler.process_disagg_prefill_inflight_queue(
+            pp_consensus_polls=[KVPoll.Bootstrapping] * 3
+        )
+        self.assertEqual(
+            scheduler.disagg_prefill_inflight_queue, [ready, waiting, sent]
+        )
+        scheduler.send_kv_chunk.assert_called_once_with(ready, last_chunk=True)
 
     def test_relayed_consensus_sends_parked_request_without_placeholder_aux(self):
         for placeholder in (True, False):
