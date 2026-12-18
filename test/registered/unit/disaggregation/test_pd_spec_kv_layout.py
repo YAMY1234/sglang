@@ -3,13 +3,18 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 import asyncio
+import concurrent.futures
 import dataclasses
 import json
+import socket
 import sys
+import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import requests
 
 from sglang.srt.disaggregation.common.conn import (
     CommonKVBootstrapServer,
@@ -55,7 +60,17 @@ def decode_manager(spec_kv_layout):
     manager.dcp_size = 1
     manager.attn_cp_rank = manager.pp_rank = 0
     manager.is_mla_backend = manager.is_hybrid_mla_backend = False
+    manager._parallel_info_lookups = {}
+    manager._prefill_recompute_executor = None
+    manager._prefill_recompute_executor_lock = threading.Lock()
     return manager
+
+
+def ensure_parallel_info(manager, bootstrap_addr):
+    """Start the background lookup, wait for it to land, then take its answer."""
+    if not manager.try_ensure_parallel_info(bootstrap_addr):
+        concurrent.futures.wait([manager._parallel_info_lookups[bootstrap_addr][0]])
+    return manager.try_ensure_parallel_info(bootstrap_addr)
 
 
 def prefill_info(spec_kv_layout, **extra):
@@ -141,12 +156,10 @@ class TestSpecKVLayout(CustomTestCase):
                         with self.assertRaisesRegex(
                             RuntimeError, "Speculative KV layout mismatch"
                         ):
-                            manager.try_ensure_parallel_info("prefill:8998")
+                            ensure_parallel_info(manager, "prefill:8998")
                         self.assertEqual(manager.prefill_info_table, {})
                     else:
-                        self.assertTrue(
-                            manager.try_ensure_parallel_info("prefill:8998")
-                        )
+                        self.assertTrue(ensure_parallel_info(manager, "prefill:8998"))
                     self.assertNotIn("spec_kv_layout", get.call_args.args[0])
 
     def test_decode_discovers_only_compatible_watermark_peers(self):
@@ -157,9 +170,7 @@ class TestSpecKVLayout(CustomTestCase):
                 "sglang.srt.disaggregation.common.conn.requests.get",
                 return_value=prefill_info(None, watermark_policy=remote),
             ):
-                self.assertEqual(
-                    manager.try_ensure_parallel_info("peer"), local == remote
-                )
+                self.assertEqual(ensure_parallel_info(manager, "peer"), local == remote)
                 self.assertEqual("peer" in manager.prefill_info_table, local == remote)
 
     def test_decode_ignores_fields_it_does_not_know(self):
@@ -168,8 +179,135 @@ class TestSpecKVLayout(CustomTestCase):
             "sglang.srt.disaggregation.common.conn.requests.get",
             return_value=prefill_info(None, future_field={"v": 2}),
         ):
-            self.assertTrue(manager.try_ensure_parallel_info("prefill:8998"))
+            self.assertTrue(ensure_parallel_info(manager, "prefill:8998"))
         self.assertEqual(len(manager.prefill_info_table), 1)
+
+
+class TestParallelInfoLookup(CustomTestCase):
+    """The decode looks a prefill's parallel info up off the scheduler thread:
+    the call only reads a cache that is pending, failed (retried at most once
+    per interval) or ready."""
+
+    def setUp(self):
+        self.manager = decode_manager({})
+        self.addCleanup(self._stop_executor)
+        self.clock = SimpleNamespace(now=100.0)
+
+    def _stop_executor(self):
+        if self.manager._prefill_recompute_executor is not None:
+            self.manager._prefill_recompute_executor.shutdown(wait=False)
+
+    def hung_prefill(self):
+        """A bootstrap port whose kernel accepts connections that nothing ever
+        answers, as for a stopped prefill."""
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(8)
+        self.addCleanup(listener.close)
+        return "127.0.0.1:%d" % listener.getsockname()[1]
+
+    def fake_clock(self):
+        return patch(
+            "sglang.srt.disaggregation.common.conn.time",
+            SimpleNamespace(monotonic=lambda: self.clock.now),
+        )
+
+    def lookup(self, bootstrap_addr):
+        return self.manager._parallel_info_lookups[bootstrap_addr][0]
+
+    def test_a_prefill_that_never_answers_does_not_block_the_call(self):
+        addr = self.hung_prefill()
+        started = time.monotonic()
+        for _ in range(3):
+            self.assertFalse(self.manager.try_ensure_parallel_info(addr))
+            self.assertFalse(self.manager.has_parallel_info(addr))
+        self.assertLess(time.monotonic() - started, 1.0)
+        # Connected and waiting for an answer, not refused.
+        with self.assertRaises(concurrent.futures.TimeoutError):
+            self.lookup(addr).result(timeout=0.3)
+        self.assertEqual(self.manager.prefill_info_table, {})
+
+    def test_the_cache_goes_pending_failed_then_ready(self):
+        addr = "prefill:8998"
+        answers = []
+        release = threading.Event()
+
+        def get(url, timeout):
+            release.wait(5)
+            release.clear()
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        with (
+            patch(
+                "sglang.srt.disaggregation.common.conn.requests.get", side_effect=get
+            ) as http,
+            self.fake_clock(),
+        ):
+            self.assertFalse(self.manager.try_ensure_parallel_info(addr))
+            first = self.lookup(addr)
+            # Pending: nothing to take, and no second lookup while it runs.
+            self.clock.now += 1.5
+            self.assertFalse(self.manager.has_parallel_info(addr))
+            self.assertFalse(self.manager.try_ensure_parallel_info(addr))
+            self.assertIs(self.lookup(addr), first)
+            answers.append(ConnectionError("refused"))
+            release.set()
+            self.assertIsNone(first.result(5))
+            # Failed: not reported as landed; the next call starts a new one.
+            self.assertFalse(self.manager.has_parallel_info(addr))
+            self.assertFalse(self.manager.try_ensure_parallel_info(addr))
+            second = self.lookup(addr)
+            self.assertIsNot(second, first)
+            answers.append(prefill_info(None))
+            release.set()
+            self.assertIsNotNone(second.result(5))
+            # Landed: the queue may ask at once, and the answer is cached.
+            self.assertTrue(self.manager.has_parallel_info(addr))
+            self.assertTrue(self.manager.try_ensure_parallel_info(addr))
+            self.assertIn(addr, self.manager.prefill_info_table)
+            self.assertEqual(self.manager._parallel_info_lookups, {})
+            self.assertTrue(self.manager.try_ensure_parallel_info(addr))
+        self.assertEqual(http.call_count, 2)
+
+    def test_a_refused_prefill_is_looked_up_once_per_interval(self):
+        addr = "prefill:8998"
+        with (
+            patch(
+                "sglang.srt.disaggregation.common.conn.requests.get",
+                side_effect=ConnectionError("refused"),
+            ) as http,
+            self.fake_clock(),
+        ):
+            for _ in range(5):
+                for _ in range(20):
+                    self.assertFalse(self.manager.try_ensure_parallel_info(addr))
+                    self.lookup(addr).result(5)
+                    self.assertFalse(self.manager.has_parallel_info(addr))
+                self.clock.now += 1.0
+        self.assertEqual(http.call_count, 5)
+
+    def test_a_hung_prefill_leaves_a_healthy_one_alone(self):
+        hung, healthy = self.hung_prefill(), "healthy:8998"
+        real_get = requests.get
+
+        def get(url, timeout):
+            if url.startswith(f"http://{healthy}/"):
+                return prefill_info(None)
+            return real_get(url, timeout=timeout)
+
+        started = time.monotonic()
+        with patch(
+            "sglang.srt.disaggregation.common.conn.requests.get", side_effect=get
+        ):
+            self.assertFalse(self.manager.try_ensure_parallel_info(hung))
+            self.assertTrue(ensure_parallel_info(self.manager, healthy))
+            self.assertFalse(self.manager.try_ensure_parallel_info(hung))
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertEqual(list(self.manager.prefill_info_table), [healthy])
+        self.assertFalse(self.lookup(hung).done())
 
 
 class TestSpecKVLayoutBootstrap(CustomTestCase):

@@ -1,3 +1,6 @@
+import concurrent.futures
+import threading
+import time
 import unittest
 from http import HTTPStatus
 from types import SimpleNamespace
@@ -45,6 +48,17 @@ def _run_as_single_rank(test: unittest.TestCase) -> None:
     test.addCleanup(world_size.stop)
 
 
+def _lookup_queue(kv_manager, retry_interval, max_retries=15):
+    """A prealloc queue with only the prefill-lookup state."""
+    queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
+    queue._max_ensure_retries = max_retries
+    queue._ensure_retry_interval = retry_interval
+    queue._ensure_last_attempt_time = {}
+    queue._prefill_dp_rank_queries = {}
+    queue.kv_manager = kv_manager
+    return queue
+
+
 class TestDecodeQueueCleanup(CustomTestCase):
     def setUp(self):
         _run_as_single_rank(self)
@@ -57,11 +71,7 @@ class TestDecodeQueueCleanup(CustomTestCase):
         """A dead prefill fails a waiting request on that request's 15th try, a
         second apart; one that arrives during the outage keeps its own 15."""
         addr = "127.0.0.1:11500"
-        queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
-        queue._max_ensure_retries = 15
-        queue._ensure_retry_interval = 1.0
-        queue._ensure_last_attempt_time = {}
-        queue.kv_manager = MagicMock()
+        queue = _lookup_queue(MagicMock(), 1.0)
         queue.kv_manager.try_ensure_parallel_info.return_value = False
         queue.kv_manager.has_parallel_info.return_value = False
         clock = SimpleNamespace(now=0.0)
@@ -115,11 +125,7 @@ class TestDecodeQueueCleanup(CustomTestCase):
                 return self.landed
 
         addr = "127.0.0.1:11500"
-        queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
-        queue._max_ensure_retries = 15
-        queue._ensure_retry_interval = 3600
-        queue._ensure_last_attempt_time = {}
-        queue.kv_manager = BackgroundLookup()
+        queue = _lookup_queue(BackgroundLookup(), 3600)
         waiting = DecodeRequest(
             req=SimpleNamespace(rid="waiting"),
             kv_receiver=MagicMock(),
@@ -144,11 +150,7 @@ class TestDecodeQueueCleanup(CustomTestCase):
         to the address failed 14 times and left, under the same rid, is not
         aborted while the recovered prefill's lookup lands."""
         addr = "127.0.0.1:11500"
-        queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
-        queue._max_ensure_retries = 15
-        queue._ensure_retry_interval = 0
-        queue._ensure_last_attempt_time = {}
-        queue.kv_manager = MagicMock()
+        queue = _lookup_queue(MagicMock(), 0)
         queue.kv_manager.has_parallel_info.return_value = False
 
         def waiting():
@@ -188,15 +190,59 @@ class TestDecodeQueueCleanup(CustomTestCase):
                 self.tries += 1
                 return False
 
-        queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
-        queue._max_ensure_retries = 15
-        queue._ensure_retry_interval = 3600
-        queue._ensure_last_attempt_time = {}
-        queue.kv_manager = WaitingLookup()
+        queue = _lookup_queue(WaitingLookup(), 3600)
         waiting = DecodeRequest(req=SimpleNamespace(rid="waiting"), kv_receiver=None)
         for _ in range(3):
             queue._ensure_prefill_info({"127.0.0.1:11500": [waiting]})
         self.assertEqual(queue.kv_manager.tries, 1)
+
+    def test_a_dp_rank_query_never_blocks_the_pass(self):
+        """A prefill that takes the DP-rank query and never answers costs the
+        pass nothing: the query runs on the executor, and the pass that finds
+        it answered initializes the receiver."""
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+        self.addCleanup(executor.shutdown)
+        answered = threading.Event()
+        info = SimpleNamespace(dp_size=2, follow_bootstrap_room=False)
+        kv_manager = MagicMock(prefill_info_table={"127.0.0.1:11500": info})
+        kv_manager.try_ensure_parallel_info.return_value = True
+        kv_manager._ensure_prefill_recompute_executor.return_value = executor
+        queue = _lookup_queue(kv_manager, 1.0)
+        req = FakeReq(
+            rid="r",
+            bootstrap_host="127.0.0.1",
+            bootstrap_port=11500,
+            bootstrap_room=7,
+            disagg_prefill_dp_rank=None,
+        )
+        waiting = DecodeRequest(
+            req=req, kv_receiver=MagicMock(), awaiting_prefill_dp_rank=True
+        )
+        queue.queue = decode_queue(ListKind.PD_PREALLOC, [waiting])
+
+        def query(bootstrap_addr, rooms):
+            answered.wait(5)
+            return {"7": 1}
+
+        with (
+            patch(
+                "sglang.srt.disaggregation.decode.CommonKVReceiver.query_prefill_dp_ranks",
+                side_effect=query,
+            ),
+            patch.object(queue, "_init_receiver") as init_receiver,
+        ):
+            for _ in range(2):
+                started = time.monotonic()
+                queue._resolve_pending_reqs()
+                self.assertLess(time.monotonic() - started, 1.0)
+            init_receiver.assert_not_called()
+            # One query in flight for the address, not one per pass.
+            self.assertEqual(len(queue._prefill_dp_rank_queries), 1)
+            answered.set()
+            queue._prefill_dp_rank_queries["127.0.0.1:11500"][1].result(30)
+            queue._resolve_pending_reqs()
+        init_receiver.assert_called_once_with(waiting, 1)
+        self.assertEqual(queue._prefill_dp_rank_queries, {})
 
 
 class TestHeldDestinationPublication(CustomTestCase):

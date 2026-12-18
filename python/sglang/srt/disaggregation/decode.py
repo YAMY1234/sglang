@@ -1653,12 +1653,15 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             if not rooms:
                 continue
 
-            future = self.kv_manager._ensure_prefill_recompute_executor().submit(
-                CommonKVReceiver.query_prefill_dp_ranks,
-                bootstrap_addr,
-                list(rooms),
-            )
-            queries[bootstrap_addr] = (rooms, future)
+            self._submit_prefill_dp_rank_query(bootstrap_addr, rooms)
+
+    def _submit_prefill_dp_rank_query(
+        self, bootstrap_addr: str, rooms: Tuple[int, ...]
+    ) -> None:
+        future = self.kv_manager._ensure_prefill_recompute_executor().submit(
+            CommonKVReceiver.query_prefill_dp_ranks, bootstrap_addr, list(rooms)
+        )
+        self._prefill_dp_rank_queries[bootstrap_addr] = (rooms, future)
 
     def _reqs_awaiting_prefill_dp_rank(self) -> List[DecodeRequest]:
         return [d for d in self.queue.items() if d.awaiting_prefill_dp_rank]
@@ -1694,29 +1697,24 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 else:
                     need_query.append(decode_req)
 
-            # Pass 2: resolve dp rank for addrs whose info is available
+            # Pass 2: resolve dp rank for addrs whose info is available. The
+            # query runs on the executor and a later pass takes its answer, so a
+            # prefill that never answers does not block this loop.
             if need_query:
-                rooms = [decode_req.req.bootstrap_room for decode_req in need_query]
-                prefetched = self._prefill_dp_rank_queries.pop(bootstrap_addr, None)
-                prefetched_rooms = prefetched[0] if prefetched is not None else ()
-                if (
-                    prefetched is not None
-                    and tuple(rooms[: len(prefetched_rooms)]) == prefetched_rooms
-                ):
-                    room_to_rank = prefetched[1].result()
-                    remaining_rooms = rooms[len(prefetched_rooms) :]
-                    if remaining_rooms:
-                        room_to_rank.update(
-                            CommonKVReceiver.query_prefill_dp_ranks(
-                                bootstrap_addr, remaining_rooms
-                            )
-                        )
-                else:
-                    if prefetched is not None:
-                        prefetched[1].cancel()
-                    room_to_rank = CommonKVReceiver.query_prefill_dp_ranks(
-                        bootstrap_addr, rooms
+                prefetched = self._prefill_dp_rank_queries.get(bootstrap_addr)
+                if prefetched is None:
+                    self._submit_prefill_dp_rank_query(
+                        bootstrap_addr,
+                        tuple(
+                            decode_req.req.bootstrap_room for decode_req in need_query
+                        ),
                     )
+                    continue
+                if not prefetched[1].done():
+                    continue
+                del self._prefill_dp_rank_queries[bootstrap_addr]
+                # Rooms it does not answer wait for the next query.
+                room_to_rank = prefetched[1].result()
                 for decode_req in need_query:
                     prefill_dp_rank = room_to_rank.get(
                         str(decode_req.req.bootstrap_room)

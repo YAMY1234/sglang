@@ -122,6 +122,9 @@ logger = logging.getLogger(__name__)
 # fail in seconds, not waiting_timeout (urllib3 also applies it to body writes).
 REBOOTSTRAP_CONNECT_TIMEOUT_S = 5.0
 
+# A decode starts at most one parallel-info lookup of a prefill per interval.
+PARALLEL_INFO_RETRY_S = 1.0
+
 
 # Reuse a keep-alive session per bootstrap_addr for decode-side bootstrap queries
 # so we don't open a fresh TCP connection per query (that churns short-lived
@@ -514,6 +517,10 @@ class CommonKVManager(BaseKVManager):
             self.connection_lock = threading.Lock()
             self.required_prefill_response_num_table: Dict[int, int] = {}
             self.prefill_info_table: Dict[str, PrefillServerInfo] = {}
+            # bootstrap_addr -> (background parallel-info lookup, start time).
+            self._parallel_info_lookups: Dict[
+                str, Tuple[concurrent.futures.Future, float]
+            ] = {}
             self.heartbeat_failures: Dict[str, int] = {}
             self.session_pool: Dict = defaultdict(requests.Session)
             self.session_pool_lock = threading.Lock()
@@ -1754,8 +1761,8 @@ class CommonKVManager(BaseKVManager):
         self,
     ) -> concurrent.futures.ThreadPoolExecutor:
         """Lazily create the shared executor that drives PD-retract rebootstrap
-        ``/generate`` calls. One executor per (decode) kv manager, shared across
-        all receivers."""
+        ``/generate`` calls and the bootstrap lookups kept off the scheduler.
+        One executor per (decode) kv manager, shared across all receivers."""
         executor = self._prefill_recompute_executor
         if executor is not None:
             return executor
@@ -1926,12 +1933,45 @@ class CommonKVManager(BaseKVManager):
             decode_wire,
         )
 
+    def has_parallel_info(self, bootstrap_addr: str) -> bool:
+        lookup, _ = self._parallel_info_lookups.get(bootstrap_addr, (None, 0.0))
+        # A failed lookup reports nothing: its retry waits for the interval.
+        return (
+            lookup is not None
+            and lookup.done()
+            and (lookup.exception() is not None or lookup.result() is not None)
+        )
+
     def try_ensure_parallel_info(self, bootstrap_addr: str) -> bool:
-        """Single non-blocking attempt to fetch and cache prefill parallel info.
-        Returns True if info is available (cached or freshly fetched)."""
+        """Non-blocking: True once the prefill's parallel info is cached. The
+        lookup runs on the executor, so a prefill that accepts the connection
+        but never answers holds a worker, not the scheduler; a later call takes
+        its answer. Lookups start at most once per PARALLEL_INFO_RETRY_S."""
         if bootstrap_addr in self.prefill_info_table:
             return True
+        lookup, started = self._parallel_info_lookups.get(bootstrap_addr, (None, 0.0))
+        if lookup is not None and lookup.done():
+            # Re-raises a fatal mismatch the lookup found, as the inline fetch did.
+            info = lookup.result()
+            if info is not None:
+                del self._parallel_info_lookups[bootstrap_addr]
+                self.prefill_info_table[bootstrap_addr] = info
+                logger.debug(f"Prefill parallel info for [{bootstrap_addr}]: {info}")
+                return True
+        if (lookup is None or lookup.done()) and (
+            time.monotonic() - started >= PARALLEL_INFO_RETRY_S
+        ):
+            self._parallel_info_lookups[bootstrap_addr] = (
+                self._ensure_prefill_recompute_executor().submit(
+                    self._lookup_parallel_info, bootstrap_addr
+                ),
+                time.monotonic(),
+            )
+        return False
 
+    def _lookup_parallel_info(self, bootstrap_addr: str) -> Optional[PrefillServerInfo]:
+        """Fetch and check the prefill's parallel info; None if it cannot be
+        used yet. Runs on the executor and reads only this server's config."""
         info: PrefillServerInfo = None
         try:
             url = (
@@ -1951,15 +1991,15 @@ class CommonKVManager(BaseKVManager):
                 logger.error(
                     f"Failed to get prefill server info: {response.status_code}, {response.text}"
                 )
-                return False
+                return None
         except Exception as e:
             logger.error(f"Error fetching prefill server info from bootstrap: {e}")
-            return False
+            return None
 
         # Sanity checks
         if info.watermark_policy != self.kv_args.watermark_policy:
             logger.error("Watermark policy mismatch with prefill %s", bootstrap_addr)
-            return False
+            return None
         # A mismatched prefill fails only the requests routed to it: in a
         # router pool, raising here would take down this whole decode.
         if (
@@ -1972,7 +2012,7 @@ class CommonKVManager(BaseKVManager):
                 f"{self.transfer_backend}. Both servers must use the same "
                 f"--disaggregation-transfer-backend value."
             )
-            return False
+            return None
         remote_versions = decode_route_versions(
             header_vers=info.header_vers, transport_vers=info.transport_vers
         )
@@ -1985,7 +2025,7 @@ class CommonKVManager(BaseKVManager):
                 f"{remote_versions}, decode speaks {self.supported_versions} "
                 f"(Header Ver -> Transport Ver range). Upgrade the older server."
             )
-            return False
+            return None
         info.header_ver, info.transport_ver = versions
 
         if info.page_size is not None and info.page_size != self.kv_args.page_size:
@@ -2122,9 +2162,7 @@ class CommonKVManager(BaseKVManager):
                 )
 
         self._resolve_rank_mapping(info)
-        self.prefill_info_table[bootstrap_addr] = info
-        logger.debug(f"Prefill parallel info for [{bootstrap_addr}]: {info}")
-        return True
+        return info
 
     def _resolve_rank_mapping(self, info: PrefillServerInfo) -> None:
         """Compute TP/CP/PP rank mapping and store on the PrefillServerInfo object.
