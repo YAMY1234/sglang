@@ -415,6 +415,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     # destination on the same socket, so prefill knows which reports count a request.
     _headroom_dsts: int = 0
     _headroom_dsts_reported: int = 0
+    # Prefill peers (kv_manager.connection_pool entries) at the last report sent: a peer
+    # seen since has no report from this DP, and admits none of its requests until one.
+    _headroom_peers_reported: int = 0
     # Allocation passes whose first waiting request was stopped by a free request slot
     # (request row, metadata buffer, mamba state, draft staging) or by KV tokens.
     _prealloc_blocked_slot: int = 0
@@ -1977,17 +1980,21 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     def _publish_headroom(self, allocatable_tokens: int) -> None:
         """SGLANG_PD_DECODE_HEADROOM: the KV tokens and request slots this pass leaves,
         less what readied requests already wait for. Sent when it changes, after any
-        destinations sent since the last report, or when the last send failed."""
+        destinations sent since the last report, after a new prefill peer registered, or
+        when the last send failed."""
         ready = [r for r in self.queue if r.waiting_for_input]
         tokens = allocatable_tokens - sum(self._pre_alloc_fill_len(r.req) for r in ready)
         headroom = (max(0, tokens), max(0, self._free_request_slots() - len(ready)))
         dsts = self._headroom_dsts
+        peers = len(self.kv_manager.connection_pool)
         if (
             headroom != self._published_headroom
             or dsts != self._headroom_dsts_reported
+            or peers != self._headroom_peers_reported
         ) and self.kv_manager.publish_decode_headroom(*headroom):
             self._published_headroom = headroom
             self._headroom_dsts_reported = dsts
+            self._headroom_peers_reported = peers
 
     def _log_prealloc_blocked(self) -> None:
         last_t, slot, tokens = self._prealloc_blocked_logged

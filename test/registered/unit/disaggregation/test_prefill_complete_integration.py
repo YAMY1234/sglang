@@ -376,7 +376,9 @@ class TestAllocationIntegration(CustomTestCase):
             available_size=Mock(return_value=5)
         )
         publish = Mock(return_value=True)
-        queue.kv_manager = SimpleNamespace(publish_decode_headroom=publish)
+        queue.kv_manager = SimpleNamespace(
+            publish_decode_headroom=publish, connection_pool={"p0": []}
+        )
         # Only readied rooms wait for an allocation, in tokens and in request slots.
         queue._publish_headroom(1000)
         queue._publish_headroom(1000)
@@ -407,6 +409,12 @@ class TestAllocationIntegration(CustomTestCase):
         self.assertEqual(
             [c.args for c in publish.call_args_list[5:]], [(0, 2), (0, 2)]
         )
+        # A prefill peer registered since the last report has none from this DP yet: it
+        # gets one with the value unchanged.
+        queue.kv_manager.connection_pool["p1"] = []
+        queue._publish_headroom(200)
+        queue._publish_headroom(200)
+        self.assertEqual([c.args for c in publish.call_args_list[7:]], [(0, 2)])
         # A hybrid pool also needs a mamba state plus its tracking slots per request.
         pool = HybridReqToTokenPool.__new__(HybridReqToTokenPool)
         pool.available_size = Mock(return_value=8)
