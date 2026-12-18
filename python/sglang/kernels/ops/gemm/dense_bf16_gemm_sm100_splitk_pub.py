@@ -18,6 +18,7 @@ served TP sum), stores the sum over the output in place and writes the marker ba
 from __future__ import annotations
 
 import functools
+import os
 
 import cuda.bindings.driver as _cuda
 import cutlass
@@ -31,6 +32,10 @@ from cutlass.cutlass_dsl import dsl_user_op
 from sglang.kernels.ops.trtllm_cute import tep_allreduce as _tar
 
 from sglang.kernels.ops.gemm import dense_bf16_gemm_sm100_splitk as _base
+
+# RES1 SGLANG_RES1_ARD_RES (read per call, in the compile key; hcpf_ard reads the same key): the publish variant launches
+# with its own smem (accounting + 2 KB) instead of the whole SM; 2 also sets preferred_smem_carveout 100.
+_RES1_ARD_RES = int(os.environ.get("SGLANG_RES1_ARD_RES", "0") or 0)
 from sglang.kernels.ops.gemm.dense_bf16_gemm_sm100_splitk import (
     _AB_BUFFER_ALIGN_BYTES,
     _MAILBOX_ALIGN_BYTES,
@@ -55,10 +60,14 @@ class SplitKDenseGemmPubKernel(SplitKDenseGemmKernel):
     """SplitKDenseGemmKernel plus the PUB1 publish of the owner's output tile to three peer tensors; with `fuse` (AR1
     F) the owner CTAs also reduce the peers' tiles from this rank's slot (`rank` = this rank in the TP group)."""
 
-    def __init__(self, *, fuse: bool = False, rank: int = 0, **kw) -> None:
+    def __init__(self, *, fuse: bool = False, rank: int = 0, res: int = 0, **kw) -> None:
         super().__init__(**kw)
         self.fuse = bool(fuse)
         self.rank = int(rank)
+        # RES1: launch smem (whole SM unless res) and preferred_smem_carveout (res 2)
+        self.res_smem = (_base._smem_bytes(kw["tactic"], kw["tactic"].ab_stages) + 2048 if res
+                         else utils.get_smem_capacity_in_bytes("sm_100"))
+        self.carve = 100 if res == 2 else 0
         if self.fuse:
             assert self.cta_m % 8 == 0 and self.cta_n * (self.cta_m // 8) <= self.epilog_threads
 
@@ -99,6 +108,7 @@ class SplitKDenseGemmPubKernel(SplitKDenseGemmKernel):
         l2: cute.Tensor,
         stream: _cuda.CUstream,
     ):
+        carve = {"preferred_smem_carveout": self.carve} if self.carve else {}
         self.kernel(a, b, c, bias, p0, p1, p2, l0, l1, l2).launch(
             grid=(
                 cute.ceil_div(c.layout.shape[0], self.cta_m),
@@ -107,9 +117,10 @@ class SplitKDenseGemmPubKernel(SplitKDenseGemmKernel):
             ),
             block=(self.threads_per_cta, 1, 1),
             cluster=self.cluster_shape,
-            smem=cute.Int64(utils.get_smem_capacity_in_bytes("sm_100")),
+            smem=cute.Int64(self.res_smem),
             stream=stream,
             use_pdl=self.use_pdl,
+            **carve,
         )
 
     @cute.experimental.kernel
@@ -533,17 +544,23 @@ def _get_compiled_pub(
     early_trigger: int = False,
     fuse: bool = False,
     rank: int = 0,
+    res: int = 0,
 ):
     import torch
 
     with torch.cuda.device(device_index):
         a, b, c, _ = _base._make_compile_repr_tensors(dtype, False, *leading_dims)
         ps = [_base._make_compile_repr_tensors(dtype, False, *leading_dims)[2] for _ in range(6)]
+        kernel = SplitKDenseGemmPubKernel(
+            tactic=tactic, use_pdl=use_pdl, has_bias=False, early_trigger=early_trigger, fuse=fuse, rank=rank, res=res
+        )
+        if res:
+            import logging
+
+            logging.getLogger(__name__).info("RES1_PUB_RES tactic=%s res=%d smem=%d", tactic, res, kernel.res_smem)
         return cute_ext.compile(
             _bmm_no_bias_pub,
-            SplitKDenseGemmPubKernel(
-                tactic=tactic, use_pdl=use_pdl, has_bias=False, early_trigger=early_trigger, fuse=fuse, rank=rank
-            ),
+            kernel,
             a,
             b,
             c,
@@ -565,7 +582,8 @@ def compile_pub(a, b, out, pdl: bool, tactic: SplitKTactic, fuse: bool = False, 
     """Compile (outside graph capture) the publish (or, with `fuse`, the AR1 F) variant for run_splitk_dense_pub."""
     tensors = _base._to_cute_swap(a, b, out, None)
     return _get_compiled_pub(
-        a.get_device(), a.dtype, tactic, pdl, tensors[4], _trigger_mode(), bool(fuse), int(rank)
+        a.get_device(), a.dtype, tactic, pdl, tensors[4], _trigger_mode(), bool(fuse), int(rank),
+        0 if fuse else _RES1_ARD_RES,
     )
 
 
@@ -584,9 +602,14 @@ def run_splitk_dense_pub(a, b, out, pdl: bool, tactic: SplitKTactic, peers, own=
         assert out.is_contiguous() and out.shape[1] == 2560 and out.data_ptr() % 16 == 0
     with torch.cuda.device(a.device):
         tensors = _base._to_cute_swap(a, b, out, None)
+        res = 0 if own is not None else _RES1_ARD_RES
+        if res:
+            from sglang.kernels.ops.q38_engaged import log_captured
+
+            log_captured("RES1_PUB_RES", (tuple(out.shape), res), "m=%d res=%d", out.shape[0], res)
         compiled = _get_compiled_pub(
             a.get_device(), a.dtype, tactic, pdl, tensors[4], _trigger_mode(), own is not None,
-            int(rank) if own is not None else 0,
+            int(rank) if own is not None else 0, res,
         )
         pts = [_base._from_dlpack_dynamic(_swap_c(p), tensors[4][2]) for p in (views if own is not None else
                                                                                  views + views)]

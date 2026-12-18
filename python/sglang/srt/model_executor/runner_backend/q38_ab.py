@@ -107,6 +107,11 @@ KEYS = {
     "SGLANG_TRIG1_CORE_LATE": [("sglang.kernels.ops.attention.q38_mkgdn", "_TRIG1_CORE_LATE", _b())],
     "SGLANG_TRIG1_ARD_LATE": [("sglang.kernels.ops.gemm.hcpf_ard", "_TRIG1_ARD_LATE", _b())],
     "SGLANG_TRIG1_DENSE_TAW": [],
+    # RES1: PUB1 split-K GEMM + ARD v2 launch with their own smem (1) and carveout 100 (2), so ARD can be resident
+    "SGLANG_RES1_ARD_RES": [("sglang.kernels.ops.gemm.hcpf_ard", "_RES1_ARD_RES",
+                             lambda v: int(("0" if v is None else v) or 0)),
+                            ("sglang.kernels.ops.gemm.dense_bf16_gemm_sm100_splitk_pub", "_RES1_ARD_RES",
+                             lambda v: int(("0" if v is None else v) or 0))],
     # QSA4: K14 MTP draft decode at TEP, and its fused cast + gate form
     "SGLANG_K14_MTP_POOL_DECODE": [("sglang.srt.layers.attention.qwen_sparse_attn_backend", "_K14_MTP_POOL_DECODE", _b())],
     "SGLANG_QSA4_K14_TEP": [("sglang.srt.layers.attention.qwen_sparse_attn_backend", "_QSA4_K14_TEP", _b())],

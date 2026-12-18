@@ -436,6 +436,10 @@ HK_CTR = 0
 # TRIG1 SGLANG_TRIG1_ARD_LATE (read per call, in the compile key): ARD v2 releases its PDL dependents (the HC split-K)
 # after its own griddepcontrol.wait instead of once warp 0 has issued the weight TMAs (same bits: they still wait).
 _TRIG1_ARD_LATE = os.environ.get("SGLANG_TRIG1_ARD_LATE", "0") == "1"
+# RES1 SGLANG_RES1_ARD_RES (read per call, in the compile key): ARD v2 and the PUB1 split-K GEMM before it launch with
+# their own smem (accounting + 2 KB) instead of the whole SM, so ARD's CTAs can be resident beside the pub's. 2 also
+# sets preferred_smem_carveout 100 on both (one smem config on every SM). Launch parameters only: same bits.
+_RES1_ARD_RES = int(os.environ.get("SGLANG_RES1_ARD_RES", "0") or 0)
 HK_N = 4096
 HK_PTS = 16
 HK_CTAS = 80
@@ -2418,12 +2422,14 @@ class SplitKArdKernel(SplitKDenseGemmKernel):
         self.peers = [p for p in range(4) if p != rank]
         self.npin = npin
         self.ge = ge  # HCK6 GE: the gate warp forms its dots before the rstd barrier (v2 only)
+        self.carve = 0  # RES1: preferred_smem_carveout (0 = unset)
 
     @cute.experimental.jit
     def __call__(self, a: cute.Tensor, b: cute.Tensor, c: cute.Tensor, f_rstd: cute.Tensor, f_inj: cute.Tensor,
                  f_part: cute.Tensor, f_yw: cute.Tensor, d_x: cute.Tensor, d_slot: cute.Tensor, d_res: cute.Tensor,
                  d_pprev: cute.Tensor, d_normw: cute.Tensor, d_comb: cute.Tensor, d_y: cute.Tensor,
                  d_cnt: cute.Tensor, stream: _cuda.CUstream):
+        carve = {"preferred_smem_carveout": self.carve} if self.carve else {}
         self.kernel(a, b, c, f_rstd, f_inj, f_part, f_yw, d_x, d_slot, d_res, d_pprev, d_normw, d_comb, d_y,
                     d_cnt).launch(
             grid=(
@@ -2436,6 +2442,7 @@ class SplitKArdKernel(SplitKDenseGemmKernel):
             smem=cute.Int64(self.launch_smem),
             stream=stream,
             use_pdl=self.use_pdl,
+            **carve,
         )
 
     @cute.experimental.kernel
@@ -2799,6 +2806,34 @@ _ARD2_BAR_E = 10  # warps 4-7: trees -> rstd
 def ard2_warps(rows: int) -> int:
     """v2 CTA warps for rows: 8 role warps, more when 80 * rows vectors need more threads (one vector each)."""
     return max(8, (80 * rows + 31) // 32)
+
+
+def ard2_smem_bytes(k) -> int:
+    """RES1: SplitKArd2Kernel.kernel's smem allocations in order (each aligned as allocated), from offset 0."""
+    def up(c, a):
+        return (c + a - 1) // a * a
+
+    st = k.num_ab_stage
+    c = up(0, _AB_BUFFER_ALIGN_BYTES) + k.cta_m * k.cta_k * _AB_ELEMENT_BYTES * st
+    c = up(c, _AB_BUFFER_ALIGN_BYTES) + k.cta_n * k.cta_k * _AB_ELEMENT_BYTES * st
+    for n in (st, st, 1, 1, 1):  # full, empty, tma_epilog, mma_epilog, tmem_alloc
+        c = up(c, _MBARRIER_BYTES) + n * _MBARRIER_BYTES
+    c = up(c, _TMEM_POINTER_BYTES) + _TMEM_POINTER_BYTES
+    c = up(c, _MAILBOX_ALIGN_BYTES) + k.mailbox_elements * _FP32_BYTES
+    c = up(c, _MBARRIER_BYTES) + _MBARRIER_BYTES  # bar_reduce
+    c = up(c, _GATE_TILE_ALIGN_BYTES) + k.cta_m * k.cta_n * _FP32_BYTES  # fold_tile
+    c = up(c, _GATE_TILE_ALIGN_BYTES) + k.cta_n * _FP32_BYTES  # fold_rstd
+    c = up(c, 16) + k.fold_rows * _FOLD_HIDDEN // 8 * _FP32_BYTES  # leaf
+    c = up(c, 16) + k.fold_rows * 16 * _FP32_BYTES  # ssw
+    c = up(c, _MBARRIER_BYTES) + _MBARRIER_BYTES  # bar_ss
+    if k.pw:
+        c = up(c, 16) + 16
+    if k.ge == 2:
+        c = up(c, 128) + _FOLD_HC * 320 * 4
+        c = up(c, _MBARRIER_BYTES) + _MBARRIER_BYTES
+    if k.hk:
+        c = up(c, 16) + 64 * 8
+    return c
 
 
 @dsl_user_op
@@ -3393,8 +3428,9 @@ def run_splitk_dense_silu_ard(x, slot_buf, res, pprev, normw, b, out, tactic: Sp
         nw, pr = nw or ard2_warps(rows), rows
         v2x = (0, 0, 2, 1, 0)
     late = bool(_TRIG1_ARD_LATE and ver != 1)
+    res = _RES1_ARD_RES if ver != 1 else 0
     key = (ver, nw, pr, rs, sgf, int(rank), npin, fr, x.dtype, tactic, float(scale), float(eps), cute_tensors[4],
-           HK_RING if ver != 1 else 0, v2x, late)
+           HK_RING if ver != 1 else 0, v2x, late, res)
     compiled = _ARD_COMPILE_CACHE.get(key)
     if compiled is None:
         kw = dict(rank=int(rank), npin=npin, tactic=tactic, use_pdl=True, has_bias=False, epilogue_mode="silu",
@@ -3408,6 +3444,13 @@ def run_splitk_dense_silu_ard(x, slot_buf, res, pprev, normw, b, out, tactic: Sp
         else:
             kernel = SplitKArd2Kernel(warps=nw, prod_rows=pr, leaf=v2x[0], tsw=v2x[1], ge=v2x[2], acc_k=v2x[3],
                                       pw=v2x[4], late=late, **kw)
+            if res:
+                kernel.launch_smem = ard2_smem_bytes(kernel) + 2048
+                kernel.carve = 100 if res == 2 else 0
+                import logging
+
+                logging.getLogger(__name__).info("RES1_ARD_RES rows=%d warps=%d res=%d smem=%d", rows, nw, res,
+                                                 kernel.launch_smem)
         f32, bf = _torch.float32, _torch.bfloat16
         nn, kk = 8, _CTA_K * 80
 
@@ -3433,6 +3476,10 @@ def run_splitk_dense_silu_ard(x, slot_buf, res, pprev, normw, b, out, tactic: Sp
         _ARD_COMPILE_CACHE[key] = compiled
     if compile_only:  # eager warmup outside capture: an eager launch would wait for a publish that never comes
         return out
+    if res:
+        from sglang.kernels.ops.q38_engaged import log_captured
+
+        log_captured("RES1_ARD_RES", (rows, res), "rows=%d res=%d", rows, res)
     stream = _cuda.CUstream(_torch.cuda.current_stream(x.device).cuda_stream)
     compiled(*cute_tensors[:3], _from_dlpack_dynamic(rstd, 1, 16), _from_dlpack_dynamic(inject, 1, 16),
              _from_dlpack_dynamic(part, 1, 16), _from_dlpack_dynamic(yw, 1, 16), _from_dlpack_dynamic(x, 1, 16),
