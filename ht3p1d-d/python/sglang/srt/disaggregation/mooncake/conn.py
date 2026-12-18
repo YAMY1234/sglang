@@ -329,6 +329,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         self._xt_lock = threading.Lock()
         self._xt_first: Dict[int, float] = {}
         self._xt_stats = self._new_transfer_time_stats()
+        # Decode: per room [metadata sent, first prefill rank done, all done].
+        self._xr: Dict[int, List[Optional[float]]] = {}
+        self._xr_stats = self._new_receive_time_stats()
         # Checked in every role, so a bad value fails startup rather than a
         # later decode -> prefill role switch.
         self.enable_failed_session_probe = envs.SGLANG_ENABLE_FAILED_SESSION_PROBE.get()
@@ -1676,6 +1679,64 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         return dict(
             span=[], wait=[], send=[], event=[], workers=defaultdict(int),
             busy=defaultdict(float), ready_at_enqueue=0, since=time.perf_counter(),
+        )
+
+    @staticmethod
+    def _new_receive_time_stats() -> dict:
+        return dict(first=[], done=[], notice=[], total=[], since=time.perf_counter())
+
+    def note_metadata_sent(self, room: int) -> None:
+        with self._xt_lock:
+            self._xr[room] = [time.perf_counter(), None, None]
+
+    def _note_prefill_success(self, room: int) -> None:
+        now = time.perf_counter()
+        with self._xt_lock:
+            t = self._xr.get(room)
+            if t is None:
+                return
+            if t[1] is None:
+                t[1] = now
+            if t[2] is None and self.request_status.get(room) == KVPoll.Success:
+                t[2] = now
+
+    def note_transferred(self, room: int) -> None:
+        """Decode residence split: metadata sent -> each prefill rank done -> this
+        scheduler pops the room."""
+        now = time.perf_counter()
+        with self._xt_lock:
+            t = self._xr.pop(room, None)
+            if t is None or t[2] is None:
+                return
+            st = self._xr_stats
+            st["first"].append(t[1] - t[0])
+            st["done"].append(t[2] - t[0])
+            st["notice"].append(now - t[2])
+            st["total"].append(now - t[0])
+            elapsed = now - st["since"]
+            if elapsed < self._xt_interval:
+                return
+            self._xr_stats = self._new_receive_time_stats()
+            self._xr = {r: v for r, v in self._xr.items() if now - v[0] < 600}
+
+        def q(v: List[float], p: float) -> str:
+            v = sorted(v)
+            return "p50 %.1f p90 %.1f mean %.1f" % (
+                1e3 * v[len(v) // 2],
+                1e3 * v[min(len(v) - 1, int(0.9 * len(v)))],
+                1e3 * sum(v) / len(v),
+            )
+
+        logger.info(
+            "PD receive time over %.0f s: %d requests, metadata sent -> first prefill "
+            "rank done ms %s; -> all prefill ranks done ms %s; all done -> popped ms %s; "
+            "metadata sent -> popped ms %s",
+            elapsed,
+            len(st["total"]),
+            q(st["first"]),
+            q(st["done"]),
+            q(st["notice"]),
+            q(st["total"]),
         )
 
     def _record_transfer_time(
@@ -3739,6 +3800,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     prefill_rank=prefill_rank,
                     failure_reason=reason,
                 )
+                if self._xt_interval > 0 and status == KVPoll.Success:
+                    self._note_prefill_success(room)
 
         t = threading.Thread(target=decode_thread, daemon=True)
         t.start()

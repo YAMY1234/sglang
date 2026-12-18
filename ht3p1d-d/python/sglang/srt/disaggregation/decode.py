@@ -1936,6 +1936,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             self._submit_prefill_recompute(decode_req)
         self._num_published_destinations += 1
         decode_req.req.time_stats.set_decode_transfer_queue_entry_time()
+        kv_mgr = decode_req.kv_receiver.kv_mgr
+        if getattr(kv_mgr, "_xt_interval", 0) > 0:
+            kv_mgr.note_metadata_sent(decode_req.req.bootstrap_room)
 
     def _pre_alloc_host(self, decode_req: DecodeRequest) -> bool:
         seq_len = len(decode_req.req.origin_input_ids)
@@ -3004,6 +3007,9 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                         decode_req
                     ):
                         continue
+                kv_mgr = decode_req.kv_receiver.kv_mgr
+                if getattr(kv_mgr, "_xt_interval", 0) > 0:
+                    kv_mgr.note_transferred(decode_req.req.bootstrap_room)
                 self._commit_transfer_to_req(decode_req)
                 indices_to_remove.add(i)
                 # Check if request was aborted due to corruption
