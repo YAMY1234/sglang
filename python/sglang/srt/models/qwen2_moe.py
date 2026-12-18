@@ -246,6 +246,9 @@ def get_num_shared_experts(config: PretrainedConfig) -> int:
 _SHARED_EXPERT_FIRST = os.environ.get("SGLANG_Q38_SHARED_EXPERT_FIRST", "0") == "1"
 # MOEC2: shared-expert act_and_mul + down in one PDL kernel at 1-16 rows (q38_shared_down).
 _Q38_SHARED_DOWN = os.environ.get("SGLANG_Q38_SHARED_DOWN_ACT", "0") == "1"
+# DMOE2: the same fused act + down on the MTP draft layer only, so the side-stream shared expert stops taking 160 whole
+# SMs (cuBLAS nvjet) inside the routed FC1 window. q38_ab key (module attribute, read per call).
+_DMOE2_SDA_DRAFT = os.environ.get("SGLANG_DMOE2_SDA_DRAFT", "0") == "1"
 
 
 def can_fuse_shared_expert(
@@ -316,6 +319,7 @@ class Qwen2MoeMLP(nn.Module):
                 f"Unsupported activation: {hidden_act}. Only silu is supported for now."
             )
         self.act_fn = SiluAndMul()
+        self._dmoe2_draft = False  # set by Qwen2MoeSparseMoeBlock on the MTP layer's shared expert
         # Set externally (see qwen3_5.py) when both projections are NVFP4 and
         # the FlashInfer fused SiLU+mul+FP4-quant kernel is available. The
         # fused path replaces act_fn + the down_proj input quantization with a
@@ -361,11 +365,15 @@ class Qwen2MoeMLP(nn.Module):
             if act is not None:
                 x, _ = self.down_proj(act)
                 return x
-        if _Q38_SHARED_DOWN:
+        if _Q38_SHARED_DOWN or (_DMOE2_SDA_DRAFT and self._dmoe2_draft):
             from sglang.kernels.ops.moe.q38_shared_down import forward_mlp
 
             out = forward_mlp(self, x)
             if out is not None:
+                if _DMOE2_SDA_DRAFT and self._dmoe2_draft:
+                    from sglang.kernels.ops.q38_engaged import log_captured
+
+                    log_captured("DMOE2_SDA", x.shape[0], "rows=%d", x.shape[0])
                 return out
         gate_up, _ = self.gate_up_proj(x)
         if self._enable_silu_fp4_quant_fusion and not isinstance(gate_up, tuple):
@@ -556,6 +564,8 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             )
             self.top_k = config.num_experts_per_tok
         self.is_nextn = is_nextn
+        if self.shared_expert is not None:
+            self.shared_expert._dmoe2_draft = is_nextn
         self._mrg = os.environ.get("SGLANG_Q38_MERGE_ROUTER_GATEUP", "0") == "1"
         self._mrg_built = False
         self._mrg_logits = None

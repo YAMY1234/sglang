@@ -77,6 +77,8 @@ _PDL_MODS = _PDL_EARLY_MODS + [
                      "speculative.q38_mk_mtp.metadata", "activation.softcap")] + ["sglang.srt.models.qwen4_exp"]
 
 KEYS = {
+    # DMOE2: MOEC2 fused shared act + down on the MTP draft layer only
+    "SGLANG_DMOE2_SDA_DRAFT": [("sglang.srt.models.qwen2_moe", "_DMOE2_SDA_DRAFT", _b())],
     # GLUE8: PLE prep / gather (1) and the hidden-independent PLE chain (2) on the PLE prefetch stream
     "SGLANG_GLUE8_PLE_EARLY": [("sglang.srt.models.qwen4_exp", "_GLUE8_PLE_EARLY",
                                 lambda v: int(("0" if v is None else v) or 0))],
