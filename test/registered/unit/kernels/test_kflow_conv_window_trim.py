@@ -6,7 +6,11 @@ committed accept lengths 1..q) run on a W = 10 and a W = q + 2 window holding th
 state, records and window columns 0..q + 1 must match bit for bit, and W = 10's columns q + 2.. must stay untouched.
 A positive control changes column q + 1 of a pending-q slot and must change that request's output.
 
-GPU (VR200 / GB300) with the served KdaFlow env words; run directly: python test_kflow_conv_window_trim.py [n,..] [mx n,..]
+Landing: a P's standard conv wire landed by MambaPool.land_kda_conv_wire into W = 10 and W = q + 2 pools whose stale
+windows differ, then the same chained verifies, compares the same tensors for the landed slots.
+
+GPU (VR200 / GB300) with the served KdaFlow env words; run directly:
+python test_kflow_conv_window_trim.py [n,..] [mx n,..] [landing n,..]
 """
 
 import os
@@ -178,6 +182,96 @@ def check(n, mx=False, seed=0, w_small=Q + 2, log=print):
     return fails
 
 
+def _pool(w):
+    """The decode MambaPool of the served KDA layout at window w: 2 layers, 24 heads a rank, KdaFlow, std conv wire."""
+    from sglang.srt.configs.mamba_utils import KimiLinearCacheParams, KimiLinearStateShape, Mamba2StateDType
+    from sglang.srt.environ import envs
+    from sglang.srt.mem_cache.memory_pool import MambaPool
+
+    with envs.SGLANG_K31_KDA_KFLOW.override(True), envs.SGLANG_K31_KDA_CONV_DS_WINDOW.override(
+        w
+    ), envs.SGLANG_K31_KDA_CONV_STD_WIRE.override(True), envs.SGLANG_OPT_KDA_PENDING_FOLD.override(True):
+        params = KimiLinearCacheParams(
+            dtype=Mamba2StateDType(conv=torch.bfloat16, temporal=torch.float32),
+            layers=[0, 1],
+            shape=KimiLinearStateShape.create(tp_world_size=4, num_heads=4 * HEADS, head_dim=K, conv_kernel_size=4),
+        )
+        return MambaPool(size=SLOTS - 1, spec_state_size=SLOTS - 1, cache_params=params, mamba_layer_ids=[0, 1],
+                         device="cuda", speculative_num_draft_tokens=Q, enable_linear_replayssm_spec=True,
+                         linear_replayssm_cache_len=8)
+
+
+def check_landing(n, mx=False, seed=0, w_small=Q + 2, control=False, log=print):
+    """A P's standard conv wire landed (MambaPool.land_kda_conv_wire) into a W = 10 and a W = w_small pool whose windows
+    and pending rows hold different stale values of a finished owner; admission resets pending, then chained verifies.
+    Returns failure strings (empty = bitwise). control: tap 2 of request 0's wire differs in the small pool only."""
+    dev = torch.device("cuda")
+    g = torch.Generator(device=dev).manual_seed(7000 + 1000 * seed + n)
+    weights = _weights(dev, g)
+    idx = (torch.randperm(SLOTS - 1, generator=g, device=dev)[:n] + 1).to(torch.int32)
+    s64 = idx.long()
+    state0 = torch.randn((SLOTS, HEADS, K, K), generator=g, device=dev) * 0.05
+    wire = torch.randn((2, SLOTS, 3, 3 * DIM), generator=g, device=dev).to(torch.bfloat16)
+    pools, arms, tails, fails = {}, {}, {}, []
+    for w in (SERVED_W, w_small):
+        pool = pools[w] = _pool(w)
+        mc = pool.mamba_cache
+        assert tuple(mc.conv[0].shape) == (2, SLOTS, 3 * DIM, w), mc.conv[0].shape
+        for conv in mc.conv:  # stale window of a finished owner
+            conv.copy_(torch.randn(conv.shape, generator=g, device=dev).to(conv.dtype))
+        pool.kda_fold_pending.copy_(torch.randint(1, Q + 1, pool.kda_fold_pending.shape, generator=g, device=dev,
+                                                  dtype=torch.int32))
+        mc.temporal[0].copy_(state0)
+        pool.reset_kda_pending(idx)  # admission of a fresh slot (side stream)
+        torch.cuda.synchronize()
+        pool.kda_conv_wire[0].copy_(wire)  # the P's transfer into the landing buffer
+        if control and w == w_small:
+            pool.kda_conv_wire[0][0, int(idx[0]), 2] += 1.0
+        pool.land_kda_conv_wire(idx)
+        torch.cuda.synchronize()
+        landed = mc.conv[0][:, s64, :, :3]
+        if not _same(landed, pool.kda_conv_wire[0][:, s64].transpose(-1, -2)):
+            fails.append(f"n={n} W={w}: landed columns 0..2 != wire")
+        if int(pool.kda_fold_pending[s64].abs().sum().item()):
+            fails.append(f"n={n} W={w}: pending not reset at admission")
+        tails[w] = mc.conv[0][0, s64, :, w_small:].clone()
+        arms[w] = _Arm(w, mc.conv[0][0], mc.temporal[0], weights, dev)
+    big, small = arms[SERVED_W], arms[w_small]
+    rows = n * Q
+    for step in range(1 if control else STEPS):
+        y = torch.randn((rows, 12288 + 2 * K), generator=g, device=dev).to(torch.bfloat16)
+        ops = dict(x=y[:, :9216], gate=y[:, 9216:12288], f_a=y[:, 12288:12288 + K], beta=y[:, 12288 + K:12288 + K + HEADS])
+        if step:
+            acc = torch.randint(1, Q + 1, (n,), generator=g, device=dev, dtype=torch.int32)
+            acc[0] = Q
+            for pool in pools.values():
+                pool.kda_fold_pending[s64] = acc
+        a = big.run(ops, idx, pools[SERVED_W].kda_fold_pending, mx)
+        b = small.run(ops, idx, pools[w_small].kda_fold_pending, mx)
+        torch.cuda.synchronize()
+        if control:
+            moved, rest = not _same(a[0][:Q], b[0][:Q]), _same(a[0][Q:], b[0][Q:])
+            log(f"  landing n={n} mx={mx} control: request 0 output moved={moved}, other requests equal={rest}")
+            if not moved or not rest:
+                fails.append(f"landing n={n} mx={mx}: control moved={moved} rest_equal={rest}")
+            break
+        for name, u, v in zip(["out"] if not mx else ["staged", "mx_bytes", "mx_scales"], a, b):
+            if not _same(u, v):
+                fails.append(f"landing n={n} mx={mx} step={step}: {name} differs")
+        if not _same(big.state[s64], small.state[s64]):
+            fails.append(f"landing n={n} mx={mx} step={step}: state differs")
+        for name, u, v in zip(("corr", "kg"), big.records, small.records):
+            if not _same(u[s64], v[s64]):
+                fails.append(f"landing n={n} mx={mx} step={step}: records {name} differ")
+        if not _same(big.conv[s64, :, :w_small], small.conv[s64]):
+            fails.append(f"landing n={n} mx={mx} step={step}: window columns 0..{w_small - 1} differ")
+        if not _same(big.conv[s64, :, w_small:], tails[SERVED_W]):
+            fails.append(f"landing n={n} mx={mx} step={step}: W=10 columns {w_small}.. were written")
+        log(f"  landing n={n} mx={mx} step={step} pend={pools[w_small].kda_fold_pending[s64][:4].tolist()} fails={len(fails)}")
+    log(f"  landing n={n} mx={mx}{' control' if control else ''}: {'OK' if not fails else 'FAIL'}")
+    return fails
+
+
 class TestKflowConvWindowTrim(unittest.TestCase):
     @unittest.skipUnless(torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10, "needs sm_100+")
     def test_window_q_plus_2_is_bitwise_served(self):
@@ -185,6 +279,14 @@ class TestKflowConvWindowTrim(unittest.TestCase):
         for n in (1, 26, 27, 120):
             fails += check(n)
         fails += check(120, mx=True)
+        self.assertEqual(fails, [])
+
+    @unittest.skipUnless(torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10, "needs sm_100+")
+    def test_landing_into_window_q_plus_2(self):
+        fails = []
+        for n in (1, 27, 120):
+            fails += check_landing(n) + check_landing(n, control=True)
+        fails += check_landing(120, mx=True)
         self.assertEqual(fails, [])
 
 
@@ -199,6 +301,9 @@ if __name__ == "__main__":
             allf += check(n)
         for n in mxs:
             allf += check(n, mx=True)
+        lands = [int(v) for v in sys.argv[3].split(",") if v] if len(sys.argv) > 3 else []
+        for n in lands:
+            allf += check_landing(n) + check_landing(n, control=True) + check_landing(n, mx=True)
         for f in allf:
             print("FAIL", f)
         print("ALL OK" if not allf else f"FAILED {len(allf)}", flush=True)
