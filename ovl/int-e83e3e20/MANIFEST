@@ -1,0 +1,13 @@
+CURVE-INT overlay int-e83e3e20
+base e4ecc503f1080792e5d37be91f5504e552c52c0f (image qwen38-fn-vr200-e4ecc50)
+rev e83e3e208b5cab81ec6f12ce3d7045d11270628f (YAMY1234/sglang q38fn-rubin-curve-int)
+files 20
+commits:
+e83e3e208b5 [HiCache] dtier: decode-DRAM evict tier on the prefill's Mooncake L3 path
+fa7f2147b48 [PD] prefill_complete: accept prefill HiCache L3 write-back
+5ae119da477 [PD] Decode prompt-id elision
+d19858406fd [Qwen3.8-FN] HiCache: victim-scoped write-back fence (SGLANG_HICACHE_WRITE_BACK_VICTIM_FENCE, default off)
+014eb8049ca q38fn-rubin RB3: issue a parked prefill's KV send from the bootstrap thread and publish its Success from the transfer worker
+89d7ad120da [PD] Decode DP rank bound at prefill completion (rankbind2)
+d785c894e93 Qwen4 PLE: env-configurable cuDNN-shape envelope for 64K prefill chunks
+6cf96f1e618 [PD] prefill_complete: accept Mamba and QSA state pools
