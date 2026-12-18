@@ -63,8 +63,9 @@ _STATE = {"active_allocated": "A", "active_pending_free": "P", "inactive": "f"}
 
 def layout(segs, stream, pool, big: int = 8 << 20, n: int = 160) -> str:
     """Blocks of one stream's pool in address order: A allocated, P freed but waiting on a
-    stream event, f free; blocks under 8 MiB are summed per state."""
-    parts, small = [], defaultdict(lambda: [0, 0])
+    stream event, f free; blocks under 8 MiB are summed per state, and (trace level 2) the
+    allocated ones also per allocating frame."""
+    parts, small, sites = [], defaultdict(lambda: [0, 0]), defaultdict(lambda: [0, 0])
     free_max = 0
     for seg in sorted((s for s in segs if s["stream"] == stream and s["segment_type"] == pool), key=lambda s: s["address"]):
         for b in seg["blocks"]:
@@ -74,6 +75,10 @@ def layout(segs, stream, pool, big: int = 8 << 20, n: int = 160) -> str:
             if b["size"] < big:
                 small[st][0] += 1
                 small[st][1] += b["size"]
+                if st == "A" and b.get("frames"):
+                    site = sites[_stack(b["frames"], 1)]
+                    site[0] += 1
+                    site[1] += b["size"]
                 continue
             where = _stack(b.get("frames", []), 1) if st != "f" else ""
             parts.append(f"{st}{b['size'] >> 20}" + (f"@{where}" if where else ""))
@@ -82,6 +87,10 @@ def layout(segs, stream, pool, big: int = 8 << 20, n: int = 160) -> str:
         f"largest free {free_max >> 20} MiB; under 8 MiB "
         + " ".join(f"{st} {c}/{sz >> 20} MiB" for st, (c, sz) in sorted(small.items()))
         + "; blocks MiB: " + " ".join(parts[:n]) + more
+        + "".join(
+            f"; under 8 MiB A at {site} {c}/{sz >> 10} KiB"
+            for site, (c, sz) in sorted(sites.items(), key=lambda kv: -kv[1][1])[:4]
+        )
     )
 
 
