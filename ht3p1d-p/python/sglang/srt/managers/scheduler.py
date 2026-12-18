@@ -2327,7 +2327,7 @@ class Scheduler(
         def z(*shape, dtype=i64):
             return torch.zeros(shape, dtype=dtype, device=dev)
 
-        counts = dict.fromkeys(("idxk", "alloc", "p2c", "kvidx", "mla", "pack", "cvfe", "qb8"), 0)
+        counts = dict.fromkeys(("idxk", "alloc", "p2c", "kvidx", "mla", "pack", "paged", "cvfe", "qb8"), 0)
         import triton.knobs
 
         loads = [0]
@@ -2416,7 +2416,7 @@ class Scheduler(
         # 1, % 16 == 0 or other. Reads and writes the scratch only.
         import numpy as np
 
-        from sglang.srt.disaggregation.common.dcp_pack import pack_dcp_row_segments
+        from sglang.srt.disaggregation.common.dcp_pack import PagedSegment, pack_dcp_row_segments
         from sglang.srt.disaggregation.common.staging_buffer import StagingBuffer
 
         sb = StagingBuffer(4096, str(dev), dev.index)
@@ -2427,6 +2427,21 @@ class Scheduler(
                 if pack_dcp_row_segments(sb, segs) is None:
                     raise RuntimeError("K31 P Triton preload: pack_dcp_row_segments declined")
                 counts["pack"] += 1
+        # DSA index-K rows in decode's page layout (copy_paged_rows_into_pack, same wrapper and
+        # buffer): PAGE_ROWS is this pool's page size; num_rows is 1, % 16 == 0 or other, and the
+        # int64 src_rows / out_rows views start at row offsets r and r + n of one tensor, so their
+        # 16 B alignment is the parity of r and r + n. r in (1, 2) x n in (1, 16, 17, 18) loads all 8.
+        page_rows = pool.page_size
+        page_nbytes = 8 * page_rows
+        for n in (1, 16, 17, 18):
+            rows = np.arange(n, dtype=np.int64)
+            region = page_nbytes * -(-n // page_rows)
+            psb = sb if sb.fits(2 * 8 + region) else StagingBuffer(2 * 8 + region, str(dev), dev.index)
+            for r in (1, 2):
+                paged = PagedSegment([src], rows, rows, region, page_rows, page_nbytes, [(0, 8)])
+                if pack_dcp_row_segments(psb, [([src], np.arange(r), [8])], paged) is None:
+                    raise RuntimeError("K31 P Triton preload: paged pack_dcp_row_segments declined")
+                counts["paged"] += 1
 
         # Paths the P warmup batch never takes. KDA conv front-end track rows
         # (>= K31PF_CONVFE_MIN_ROWS with a track mask): one key (k31_convfe v0.4
