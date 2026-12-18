@@ -1914,7 +1914,11 @@ class SchedulerDisaggregationPrefillMixin:
     def _apply_deferred_frees(self: Scheduler, req: Req) -> None:
         frees = getattr(req, "disagg_deferred_frees", None)
         if frees:
-            self.tree_cache.apply_deferred_frees(frees)
+            if req.fsf_forward is None:
+                self.tree_cache.apply_deferred_frees(frees)
+            else:
+                with self.tree_cache.forward_clock.request(req.fsf_forward):
+                    self.tree_cache.apply_deferred_frees(frees)
         req.disagg_deferred_frees = None
 
     def _pp_pd_init_local_release(

@@ -40,6 +40,7 @@ from sglang.srt.model_executor.forward_batch_info import (
 from sglang.srt.observability.req_time_stats import set_time_batch
 from sglang.srt.managers import pp_bubble_diag, pp_ce_push, pp_decouple
 from sglang.srt.managers.pp_decouple import PPRecvInbox, PPSendWindow, PPSendWindows
+from sglang.srt.mem_cache.allocator.forward_safe_free import arm_forward_safe_frees
 from sglang.srt.observability.scheduler_stage_metrics import (
     SCHEDULER_STAGE_BUILD_BATCH,
     SCHEDULER_STAGE_DISAGG_BOOKKEEPING,
@@ -337,6 +338,8 @@ class SchedulerPPMixin:
         )
         self._wd_init(release_relay=release_relay)
         fence_reads = self._pp_fence_init()
+        # An external linker whose loads write allocated slots off-stream: frees held until safe, no load fence.
+        fsf = arm_forward_safe_frees(self)
         local_release = self._pp_local_release_rounds > 0
         decoupled = self._pp_maybe_init_decouple()
         self._pp_check_proxy_batch = envs.SGLANG_PP_CHECK_PROXY_BATCH.get()
@@ -466,6 +469,8 @@ class SchedulerPPMixin:
                 if cur_batch:
                     if self.enable_staging:
                         self.maybe_prefetch_staging_for_batch(cur_batch)
+                    if fsf is not None:
+                        fsf.begin_launch()
                     result, self.launch_event = self._pp_launch_batch(
                         mb_id,
                         cur_batch,
@@ -473,6 +478,8 @@ class SchedulerPPMixin:
                         self.mb_metadata,
                         self.last_rank_comm_queue,
                     )
+                    if fsf is not None:
+                        fsf.launched(cur_batch.reqs, self.launch_event)
                     if fence_reads:
                         # SGLANG_PP_PD_FENCE_TRANSFER_READS: the forward-end event every later
                         # KV read of these rows waits for (before the early send takes it).
