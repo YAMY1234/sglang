@@ -1165,11 +1165,6 @@ class SchedulerPPMixin:
     def _pp_log_state_digest(
         self: Scheduler, epoch: int, batch_log: pp_decouple.PPBatchLog
     ) -> None:
-        sizes, tensors = pp_decouple.collect_pp_state(
-            token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
-            req_to_token_pool=self.req_to_token_pool,
-            tree_cache=self.tree_cache,
-        )
         live_reqs = [
             req for batch in self.mbs if batch is not None for req in batch.reqs
         ]
@@ -1180,14 +1175,21 @@ class SchedulerPPMixin:
         parts = {
             "batches": batch_log.hexdigest(),
             "slots": pp_decouple.slot_map_digest(live_reqs),
-            # Free-page order and tree values: these differ across stages on the
-            # lockstep loop too once load is heavy, so they are informational.
-            "device": pp_decouple.pp_state_digest(sizes=sizes, tensors=tensors),
-            # Pool and tree sizes in the clear: a stage-local tree change shows here
-            # beats before a request's prefix match differs and the batches split.
-            "sizes": ",".join(map(str, sizes)),
             "flags": pp_decouple.parked_flags_digest(self.disagg_prefill_inflight_queue),
         }
+        # Free-page order and tree values: informational (they differ across stages
+        # under load too). Opt-in: the tree flatten allocates a tree-sized device tensor
+        # and each tensor is copied to the host, on the serving path.
+        if os.environ.get("SGLANG_DEBUG_PP_STATE_DIGEST_DEVICE", "0") == "1":
+            sizes, tensors = pp_decouple.collect_pp_state(
+                token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
+                req_to_token_pool=self.req_to_token_pool,
+                tree_cache=self.tree_cache,
+            )
+            parts["device"] = pp_decouple.pp_state_digest(sizes=sizes, tensors=tensors)
+            # Pool and tree sizes in the clear: a stage-local tree change shows here
+            # beats before a request's prefix match differs and the batches split.
+            parts["sizes"] = ",".join(map(str, sizes))
         record = pp_decouple.PPStateDigest(
             pp_rank=get_parallel().pp_rank,
             dp_rank=get_parallel().attn_dp_rank,
