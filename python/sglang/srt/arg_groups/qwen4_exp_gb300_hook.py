@@ -433,6 +433,8 @@ _RUBIN_TP_C1_DEFAULTS = {
     # Rank-balanced MoE: every EP rank holds all 512 experts and runs a quarter of each verify step's routed union
     # (same bits as EP). 0 turns it off.
     "SGLANG_Q38_MOE_RB": "1",
+    # QSA block top-k from FG's published per-CTA cuts (MKS, qsa_mks.py; same ids as SBI). 0 turns it off.
+    "SGLANG_QSA_MKS": "1",
 }
 
 _RUBIN_TP_DEFAULTS = {

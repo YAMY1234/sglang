@@ -263,6 +263,8 @@ _Q38C_MK_QSA = os.environ.get("SGLANG_Q38C_MK_QSA", "0") == "1"
 # a fixed grid of _QSA11_FG_CTAS CTAs per group with the keys gathered before the wait (fold_score_fg.py).
 _QSA11_FG_CTAS = 48
 _QSA11_FG_PV = 3  # fold_score_fg PV bits (7 = keys in TMEM)
+# MKS: FG publishes each CTA's cut of the 4 verify rows and qsa_mks.select replaces SBI (same ids; qsa_mks.py)
+_QSA_MKS = _qsa_env_flag("SGLANG_QSA_MKS", "0")
 # qsa/prefill_select.py: the same prefill selection with fewer, fuller launches.
 _QSA_PREFILL_FAST_SELECT = _qsa_env_flag("SGLANG_ENABLE_QSA_PREFILL_FAST_SELECT", "0")
 
@@ -326,7 +328,13 @@ class QSAIndexer(MultiPlatformOp):
         self._rope_axis_map_cache = None
         self._qpf_shadow_q_ref = None
         self._fs_pending = None
+        self._mks_live = None
+        self._mks_state = None
         if torch.cuda.is_available() and is_sm107_tep():
+            from sglang.srt.layers.attention.qsa import qsa_mks as MK
+
+            # Outside any graph: the epoch is initialized once and only the kernels move it.
+            self._mks_state = MK.State(torch.device("cuda", torch.cuda.current_device()))
             # Compile before any graph capture.
             from sglang.srt.layers.attention.qsa import fold_score as FS
 
@@ -1142,7 +1150,9 @@ class QSAIndexer(MultiPlatformOp):
         from sglang.srt.layers.attention.qsa import fold_score_fg as FG
 
         if FG.fits(_QSA11_FG_CTAS, pt.shape[1]):
-            FG.fold_score(*fs_call, ctas=_QSA11_FG_CTAS, pv=_QSA11_FG_PV)
+            mks = self._mks_engage(logits) if _QSA_MKS else None
+            FG.fold_score(*fs_call, ctas=_QSA11_FG_CTAS, pv=_QSA11_FG_PV, mks=mks)
+            self._mks_live = mks  # select_decode_tokens runs qsa_mks.select on it (one select per publish)
             return logits
         FS.fold_score(*fs_call)
         if not getattr(self, "_fs_logged", False):
@@ -1150,6 +1160,20 @@ class QSAIndexer(MultiPlatformOp):
                         max_model_len, tuple(fs_args["positions"].shape))
             self._fs_logged = True
         return logits
+
+    def _mks_engage(self, logits):
+        """The MKS state when SBI (cluster_topk._topk1) would select these logits, else None."""
+        from sglang.kernels.ops.trtllm_cute import qsa_topk_fast as _fast
+        from sglang.srt.layers.attention.qsa import qsa_mks as MK
+
+        if not (self._mks_state is not None and logits.shape[0] == 4 and _QSA11_FG_CTAS == MK.CS
+                and logits.shape[1] <= 65536 and _fast.supports(logits, self.block_topk)):
+            return None
+        if not getattr(self, "_mks_logged", False):
+            logger.info("QSA_MKS_ENGAGED layer=%s rows=4 slots=%d width=%d", self.layer_id, self._mks_state.slots,
+                        logits.shape[1])
+            self._mks_logged = True
+        return self._mks_state
 
     def select_decode_tokens(
         self,
@@ -1253,7 +1277,12 @@ class QSAIndexer(MultiPlatformOp):
             )
 
             block_indices = None
-            if is_sm103_tep() and not use_mk:
+            mks, self._mks_live = self._mks_live, None
+            if mks is not None:  # MKS: FG published its cut; same block set as block_topk
+                from sglang.srt.layers.attention.qsa import qsa_mks as MK
+
+                block_indices = MK.select(logits, compressed_lengths, self.block_topk, mks)
+            elif is_sm103_tep() and not use_mk:
                 # Ahead of the split / sampled-verify top-k: the same top-512 block set.
                 from sglang.srt.layers.attention.qsa.cluster_topk import block_topk
 
