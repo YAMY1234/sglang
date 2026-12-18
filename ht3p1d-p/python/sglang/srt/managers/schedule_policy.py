@@ -75,6 +75,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     zero_match_result,
 )
 from sglang.srt.mem_cache.common import match_kv_cache, touch_waiting_prefix
+from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
 from sglang.srt.mem_cache.prefill_budget import park_chunked_prefill_enabled
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey, TreeNode
 from sglang.srt.mem_cache.unified_cache.components import (
@@ -1324,6 +1325,20 @@ class PrefillAdder:
             self.rem_mamba_slots = self.token_to_kv_pool_allocator.mamba_allocator.schedulable_available_size()
             if self.is_hybrid_ssm_cache:
                 self.rem_mamba_slots += self.tree_cache.mamba_evictable_size()
+        # A static Mamba pool (--max-mamba-cache-size) is counted in slots: what
+        # alloc_req_slots and a fork state (req.kv_fork_at) take, against what is
+        # free now; slots held past a release (kv_detached, kv_fork) are not free.
+        self.rem_state_slots = None
+        state_pool = getattr(tree_cache, "req_to_token_pool", None)
+        if not self._mamba_slot_cost and isinstance(state_pool, HybridReqToTokenPool):
+            self.rem_state_slots = state_pool.mamba_allocator.available_size()
+            if self.is_hybrid_ssm_cache and not getattr(tree_cache, "request_mamba_only", False):
+                self.rem_state_slots += self.tree_cache.mamba_evictable_size()
+            self._state_track_slots = (
+                state_pool.mamba_initial_tracking_slots
+                if state_pool.enable_mamba_extra_buffer
+                else 0
+            )
 
         self.priority_scheduling_preemption_threshold = (
             priority_scheduling_preemption_threshold
@@ -1459,6 +1474,17 @@ class PrefillAdder:
             slots += req.mamba_host_hit_length
         return slots * self._mamba_slot_cost
 
+    def _static_state_slots(self, req: Req, extend_end: int) -> int:
+        """Static-pool state slots an extend up to ``extend_end`` takes:
+        HybridReqToTokenPool.alloc's, and the fork slot when it reaches kv_fork_at."""
+        n = int(not req.kv.holds_mamba)
+        if req.kv.mamba_ping_pong_track_buffer is None:
+            n += self._state_track_slots
+        fork_at = req.kv_fork_at
+        if fork_at is not None and req.kv_fork is None and req.prefix_len < fork_at <= extend_end:
+            n += 1
+        return n
+
     def _request_slot_reserve_for_req(
         self, req: Req, *, extend_input_len: Optional[int] = None
     ) -> int:
@@ -1547,6 +1573,8 @@ class PrefillAdder:
         # cover a mamba slot, which needs mamba-recoverable bytes (see __init__).
         if not no_token and self.rem_mamba_slots is not None:
             no_token = self.rem_mamba_slots <= 0
+        if not no_token and self.rem_state_slots is not None:
+            no_token = self.rem_state_slots <= 0
         if no_token:
             return AddReqResult.NO_TOKEN
 
@@ -1896,6 +1924,8 @@ class PrefillAdder:
             raise RuntimeError("chunked request exceeds the sharded assembly scratch")
         req.extend_end = req.prefix_len + new_len
         self.can_run_list.append(req)
+        if self.rem_state_slots is not None:  # (its fork slot: taken if free, else skipped)
+            self.rem_state_slots -= self._static_state_slots(req, req.extend_end)
         self._update_prefill_budget(
             0,
             req.extend_len,
@@ -2144,6 +2174,10 @@ class PrefillAdder:
                 ):
                     self.tree_cache.buffer_pipeline.defer_staged_admission(req, "mamba")
                 return AddReqResult.NO_TOKEN
+        if self.rem_state_slots is not None and self.rem_state_slots < self._static_state_slots(
+            req, len(req.full_untruncated_fill_ids)
+        ):
+            return AddReqResult.NO_TOKEN
         request_slot_reserve = self._request_slot_reserve_for_req(req)
         total_tokens += request_slot_reserve
 
@@ -2426,6 +2460,8 @@ class PrefillAdder:
         self.can_run_list.append(req)
         if admission.is_chunked:
             self.new_chunked_req = req
+        if self.rem_state_slots is not None:
+            self.rem_state_slots -= self._static_state_slots(req, req.extend_end)
         self._update_prefill_budget(
             admission.prefix_len,
             admission.extend_len,
