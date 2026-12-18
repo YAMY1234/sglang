@@ -4648,8 +4648,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         decode_prefix_len: Optional[int],
         is_dummy: bool,
         device_kv_indices: Optional[npt.NDArray[np.int32]] = None,
+        state_deferred: bool = False,
     ) -> List[bytes]:
-        return [
+        message = [
             str(bootstrap_room).encode("ascii"),
             self.local_ip.encode("ascii"),
             str(self.rank_port).encode("ascii"),
@@ -4665,6 +4666,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             if not is_dummy and device_kv_indices is not None
             else b"",
         ]
+        if state_deferred and not is_dummy:
+            # SGLANG_PD_MAMBA_STATE_LAST: the mamba slot follows in STATE_DST.
+            message.append(b"1")
+        return message
 
 
 class MooncakeKVSender(CommonKVSender):
@@ -4721,7 +4726,28 @@ class MooncakeKVSender(CommonKVSender):
 
 
 class MooncakeKVReceiver(CommonKVReceiver):
-    pass
+    def kv_landed(self) -> bool:
+        """SGLANG_PD_MAMBA_STATE_LAST: the trigger stages' KV landed on this rank."""
+        return self.kv_mgr.state_last_rooms[self.bootstrap_room].triggered
+
+    def send_state_destinations(self, state_indices: List) -> None:
+        """SGLANG_PD_MAMBA_STATE_LAST: the mamba slot bound at the trigger, to every
+        prefill rank that took this rank's destinations."""
+        message = [
+            STATE_DST_TAG,
+            str(self.bootstrap_room).encode("ascii"),
+            self.kv_mgr.get_session_id().encode("ascii"),
+            pack_int_lists(state_indices, "i"),
+        ]
+        for bootstrap_info in self.bootstrap_infos:
+            if bootstrap_info["is_dummy"]:
+                continue
+            if not self._send_bootstrap_message(
+                bootstrap_info=bootstrap_info,
+                message=message,
+                operation="send_state_destinations",
+            ):
+                return
 
 
 class MooncakeKVBootstrapServer(CommonKVBootstrapServer):
