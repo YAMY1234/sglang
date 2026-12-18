@@ -37,6 +37,7 @@ from sglang.srt.disaggregation.mooncake.conn import (
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
 from sglang.srt.disaggregation.utils import poll_and_all_reduce_state_last
 from sglang.srt.environ import envs
+from sglang.srt.managers.io_struct import DecodeHeadroomReq
 from sglang.srt.managers.schedule_batch import FINISH_ABORT, Req, ReqKvInfo
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.mem_cache.base_prefix_cache import (
@@ -407,6 +408,17 @@ class TestAllocationIntegration(CustomTestCase):
         self.assertEqual(
             [c.args for c in publish.call_args_list[1:]],
             [(600, 2), (600, 2), (600, 0), (0, 2)],
+        )
+        # Destinations sent since the last report: reported again, so prefill learns
+        # the report counts them; a dropped one is retried.
+        queue._headroom_dsts += 1
+        publish.return_value = False
+        queue._publish_headroom(200)
+        publish.return_value = True
+        queue._publish_headroom(200)
+        queue._publish_headroom(200)
+        self.assertEqual(
+            [c.args for c in publish.call_args_list[5:]], [(0, 2), (0, 2)]
         )
         # A hybrid pool also needs a mamba state plus its tracking slots per request.
         pool = HybridReqToTokenPool.__new__(HybridReqToTokenPool)
@@ -1589,15 +1601,24 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
             disagg_admit_noted=False,
             disagg_admit_stash=None,
             disagg_admit_resulted=False,
+            disagg_headroom_counted=False,
+            bootstrap_room=sum(rid.encode()),
             to_finish=None,
             finished_reason=None,
         )
         base.update(fields)
         return SimpleNamespace(**base)
 
-    def _admit_queue(self):
+    def _admit_queue(self, headroom=None):
         return SimpleNamespace(
-            admit_unbound=[], admit_inflight=[], park_waits=[0] * 6, park_wait_sum=0.0
+            admit_unbound=[],
+            admit_inflight=[],
+            park_waits=[0] * 6,
+            park_wait_sum=0.0,
+            kv_manager=SimpleNamespace(
+                decode_headroom={} if headroom is None else headroom,
+                decode_headroom_stamps={},
+            ),
         )
 
     @unittest.skipUnless(
@@ -1679,16 +1700,14 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
     def test_decode_headroom_credit_is_relayed_and_spent_alike_on_every_stage(self):
         first = SchedulerDisaggregationPrefillMixin()
         headroom = {}
-        first.disagg_prefill_bootstrap_queue = SimpleNamespace(
-            kv_manager=SimpleNamespace(decode_headroom=headroom)
-        )
+        first.disagg_prefill_bootstrap_queue = self._admit_queue(headroom)
         # No report yet: nothing relayed, and admission stays ungated.
         self.assertEqual(first._pp_pd_headroom_snapshot(), [])
         headroom[b"decode:20"] = (1, 300, 2)
         headroom[b"decode:21"] = (4, 0, 0)
         [snapshot] = first._pp_pd_headroom_snapshot()
         # The sum: a request that lands on the full DP parks until it frees.
-        self.assertEqual((snapshot.credit, snapshot.slots), (300, 2))
+        self.assertEqual((snapshot.credit, snapshot.slots, snapshot.counted), (300, 2, []))
         self.assertEqual(first._pp_pd_headroom_snapshot(), [])
         for _ in range(self.STAGES):
             stage = SchedulerDisaggregationPrefillMixin()
@@ -1702,20 +1721,54 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
             stage._pp_pd_note_admitted(batch)
             # A later chunk of the same requests is not admitted again.
             stage._pp_pd_note_admitted(batch)
-            # Admission spends the report less what decode has no destinations for yet:
-            # a report sent before decode saw a and b does not count them.
+            # Admission spends the report less what no report counts yet.
             self.assertEqual((stage._decode_credit, stage._decode_slot_credit), (300, 2))
             self.assertEqual(stage._pp_pd_decode_inflight(), (150, 2))
-            # The relayed binding and an abort leave the set (decode's report counts a
-            # bound request; an aborted one frees its room).
+            # Bound by the relayed poll (decode allocated a) but the last report predates
+            # the allocation: a's room is still not in the credit.
             a.pending_bootstrap = False
+            stage.handle_decode_headroom(snapshot)
+            self.assertEqual(stage._pp_pd_decode_inflight(), (150, 2))
+            # A report that counts a; b aborted frees its room.
+            stage.handle_decode_headroom(
+                DecodeHeadroomReq(credit=200, slots=1, counted=["a"])
+            )
             self.assertEqual(stage._pp_pd_decode_inflight(), (50, 1))
             b.to_finish = FINISH_ABORT()
             self.assertEqual(stage._pp_pd_decode_inflight(), (0, 0))
-        # A newer report replaces the credit; decode has counted what it allocated.
-        headroom[b"decode:20"] = (2, 120, 1)
+            self.assertEqual(stage.disagg_prefill_bootstrap_queue.kv_manager.decode_headroom_stamps, {})
+
+    @unittest.skipUnless(
+        hasattr(SchedulerDisaggregationPrefillMixin, "_pp_pd_headroom_snapshot"),
+        "this tree has no decode headroom gate (P overlay)",
+    )
+    def test_decode_report_counts_a_request_only_after_its_destinations(self):
+        mgr = MooncakeKVManager.__new__(MooncakeKVManager)
+        mgr.decode_headroom = {b"10.0.0.1:7000": (3, 400, 4)}
+        mgr.decode_headroom_stamps = {}
+        info = lambda port: SimpleNamespace(endpoint="10.0.0.1", dst_port=port)
+        # Only admitted rooms are stamped, each decode rank with its last report.
+        mgr._stamp_decode_headroom(9, info(7000))
+        self.assertEqual(mgr.decode_headroom_stamps, {})
+        mgr.decode_headroom_stamps[9] = {}
+        mgr._stamp_decode_headroom(9, info(7000))
+        mgr._stamp_decode_headroom(9, info(7001))  # a decode rank that does not report
+        self.assertEqual(
+            mgr.decode_headroom_stamps, {9: {b"10.0.0.1:7000": 3, b"10.0.0.1:7001": 0}}
+        )
+        first = SchedulerDisaggregationPrefillMixin()
+        queue = self._admit_queue()
+        queue.kv_manager = mgr
+        first.disagg_prefill_bootstrap_queue = queue
+        r = self._admit_req("r", bootstrap_room=9)
+        queue.admit_inflight = [r]
+        # Report 3 came before r's destinations: it does not count r.
         [snapshot] = first._pp_pd_headroom_snapshot()
-        self.assertEqual((snapshot.credit, snapshot.slots), (120, 1))
+        self.assertEqual(snapshot.counted, [])
+        # Decode's next report (sent after the destinations) does.
+        mgr.decode_headroom[b"10.0.0.1:7000"] = (4, 300, 3)
+        [snapshot] = first._pp_pd_headroom_snapshot()
+        self.assertEqual(snapshot.counted, ["r"])
 
     @unittest.skipUnless(
         hasattr(SchedulerDisaggregationPrefillMixin, "_pp_pd_note_admitted"),

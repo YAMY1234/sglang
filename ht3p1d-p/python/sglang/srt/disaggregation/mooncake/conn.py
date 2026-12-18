@@ -792,6 +792,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     supports_role_switch = True
     # Bootstrap thread defers the ABORT ack until the transfer worker drains.
     supports_deferred_decode_kv_release = True
+    # SGLANG_PD_DECODE_HEADROOM (set by the prefill loop): admitted room -> {decode rank
+    # b"ip:port": sequence of its last headroom report received before its destinations}.
+    # Decode reports after every destination on the same socket, so a report with a
+    # higher sequence counts the room.
+    decode_headroom_stamps: Optional[Dict[int, Dict[bytes, int]]] = None
 
     def __init__(
         self,
@@ -4285,6 +4290,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         except Exception as exc:
             logger.debug("Failed to send ABORT_ACK for room %s: %s", room, exc)
 
+    def _stamp_decode_headroom(self, room: int, info: TransferInfo) -> None:
+        stamps = self.decode_headroom_stamps
+        entry = stamps.get(room) if stamps is not None else None
+        if entry is not None:
+            key = f"{info.endpoint}:{info.dst_port}".encode("ascii")
+            entry[key] = self.decode_headroom.get(key, (0, 0, 0))[0]
+
     def start_prefill_thread(self):
         recv = self._make_worker_recv(self.server_socket)
 
@@ -4357,6 +4369,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             failure_reason="Decode defers the mamba state "
                             "(SGLANG_PD_MAMBA_STATE_LAST); this prefill does not",
                         )
+                    self._stamp_decode_headroom(room, info)
                     # NOTE: after bootstrapping we can mark the req as waiting for input
                     if len(self.transfer_infos[room]) == required_dst_info_num:
                         self.resolve_kv_replica_factor(self.transfer_infos[room])

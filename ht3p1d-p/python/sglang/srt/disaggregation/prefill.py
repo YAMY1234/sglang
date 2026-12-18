@@ -335,8 +335,7 @@ class PrefillBootstrapQueue:
         # the queue (PP0's poll, relayed), and those bound by this pass's poll.
         self.admit_unbound: List[Req] = []
         self.just_bound: List[Req] = []
-        # SGLANG_PD_DECODE_HEADROOM: admitted requests decode has not given destinations to
-        # (unbound or parked). Decode's report does not count them yet.
+        # SGLANG_PD_DECODE_HEADROOM: admitted requests no relayed decode report counts yet.
         self.admit_inflight: List[Req] = []
         self.park_waits = [0] * (len(PARK_WAIT_BOUNDS) + 1)
         self.park_wait_sum = 0.0
@@ -759,7 +758,7 @@ class SchedulerDisaggregationPrefillMixin:
     # event_loop_pp_disagg_prefill): admission stops when decode's relayed credit is spent.
     _pp_headroom_gate: bool = False
     # KV tokens and requests decode can still take, from the last relayed DecodeHeadroomReq;
-    # admission spends it less what decode has not yet given destinations to. None until the
+    # admission spends it less the admitted requests no report counts yet. None until the
     # first report.
     _decode_credit: Optional[int] = None
     _decode_slot_credit: int = 0
@@ -1975,23 +1974,26 @@ class SchedulerDisaggregationPrefillMixin:
             queue.admit_unbound.append(req)
             if self._pp_headroom_gate:
                 queue.admit_inflight.append(req)
+                # Before decode can see the request: its destinations get stamped.
+                queue.kv_manager.decode_headroom_stamps[req.bootstrap_room] = {}
             self._pp_admit_noted += 1
             req.disagg_kv_sender.mark_admitted()
 
     def _pp_pd_decode_inflight(self: Scheduler) -> Tuple[int, int]:
-        """KV tokens and requests this prefill admitted that decode has not given
-        destinations to. Decode's report may not count them yet (a report sent before
-        decode saw their readiness), so the credit covers them first; a report that does
-        count them is spent twice for at most a pass. Same on every stage: binding and
-        aborts follow the consensus."""
+        """KV tokens and requests this prefill admitted that no relayed decode report
+        counts yet, bound or not: a report decode sent before allocating one leaves its
+        room in the credit. Same on every stage: the relayed reports and aborts decide."""
         queue = self.disagg_prefill_bootstrap_queue
-        queue.admit_inflight = [
-            req
-            for req in queue.admit_inflight
-            if req.pending_bootstrap and not is_aborted(req)
-        ]
-        tokens = sum(len(req.origin_input_ids) for req in queue.admit_inflight)
-        return tokens, len(queue.admit_inflight)
+        stamps = queue.kv_manager.decode_headroom_stamps
+        kept = []
+        for req in queue.admit_inflight:
+            if req.disagg_headroom_counted or is_aborted(req):
+                stamps.pop(req.bootstrap_room, None)
+            else:
+                kept.append(req)
+        queue.admit_inflight = kept
+        tokens = sum(len(req.origin_input_ids) for req in kept)
+        return tokens, len(kept)
 
     def _pp_pd_log_admit_stats(self: Scheduler) -> None:
         now = time.monotonic()
@@ -2004,7 +2006,8 @@ class SchedulerDisaggregationPrefillMixin:
             "PP PD prefill admission (cumulative): %d admitted with decode told to "
             "allocate, %d parked (result before decode's destinations), %d passes held "
             "by decode headroom; park wait n %d, mean %.3f s, per bound %s s: %s; decode "
-            "credit %s tokens / %s requests.",
+            "credit %s tokens / %s requests, %d admitted not yet counted by a report "
+            "(%d of them bound).",
             self._pp_admit_noted,
             self._pp_admit_parked,
             self._decode_credit_holds,
@@ -2014,6 +2017,8 @@ class SchedulerDisaggregationPrefillMixin:
             "/".join(map(str, queue.park_waits)),
             self._decode_credit,
             self._decode_slot_credit,
+            len(queue.admit_inflight),
+            sum(not req.pending_bootstrap for req in queue.admit_inflight),
         )
 
     def _pp_pd_headroom_snapshot(self: Scheduler) -> List[DecodeHeadroomReq]:
@@ -2021,23 +2026,39 @@ class SchedulerDisaggregationPrefillMixin:
         relayed with the requests so every stage admits against it in the same pass.
         The sum, not the smallest DP times the count: a request that lands on a full DP
         parks until it frees, while the smallest would stop all admission."""
-        reports = list(
-            self.disagg_prefill_bootstrap_queue.kv_manager.decode_headroom.values()
-        )
-        seq_sum = sum(seq for seq, _, _ in reports)
-        if not reports or seq_sum == self._headroom_seq_sum:
+        queue = self.disagg_prefill_bootstrap_queue
+        headroom = dict(queue.kv_manager.decode_headroom)
+        seq_sum = sum(seq for seq, _, _ in headroom.values())
+        if not headroom or seq_sum == self._headroom_seq_sum:
             return []
         self._headroom_seq_sum = seq_sum
+        # A request is counted once its decode rank reported after its destinations
+        # (stamps read after the copy: a later stamp only holds a request back).
+        stamps = queue.kv_manager.decode_headroom_stamps
+        counted = [
+            req.rid
+            for req in queue.admit_inflight
+            if any(
+                headroom.get(key, (0, 0, 0))[0] > seq
+                for key, seq in tuple(stamps.get(req.bootstrap_room, {}).items())
+            )
+        ]
         return [
             DecodeHeadroomReq(
-                credit=sum(tokens for _, tokens, _ in reports),
-                slots=sum(slots for _, _, slots in reports),
+                credit=sum(tokens for _, tokens, _ in headroom.values()),
+                slots=sum(slots for _, _, slots in headroom.values()),
+                counted=counted,
             )
         ]
 
     def handle_decode_headroom(self: Scheduler, recv_req: DecodeHeadroomReq) -> None:
         self._decode_credit = recv_req.credit
         self._decode_slot_credit = recv_req.slots
+        if recv_req.counted:
+            counted = set(recv_req.counted)
+            for req in self.disagg_prefill_bootstrap_queue.admit_inflight:
+                if req.rid in counted:
+                    req.disagg_headroom_counted = True
 
     def _pp_pd_stash_admitted(
         self: Scheduler,
@@ -2227,7 +2248,11 @@ class SchedulerDisaggregationPrefillMixin:
             self._pp_ready_at_admit
             and envs.SGLANG_PD_DECODE_HEADROOM.get()
             and isinstance(kv_mgr, CommonKVManager)
+            # Its bootstrap thread stamps decode's destinations (mooncake).
+            and hasattr(kv_mgr, "decode_headroom_stamps")
         )
+        if self._pp_headroom_gate:
+            kv_mgr.decode_headroom_stamps = {}
         if envs.SGLANG_PP_PD_READY_AT_ADMIT.get() and not self._pp_ready_at_admit:
             logger.warning(
                 "SGLANG_PP_PD_READY_AT_ADMIT ignored: it needs "
