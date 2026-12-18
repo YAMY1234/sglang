@@ -2301,6 +2301,9 @@ class DecodeHeadroomReq(BaseReq, kw_only=True):
     # take, from PP0's latest reports; every stage admits against them in the pass they arrive.
     credit: int = 0
     slots: int = 0
+    # Admitted requests whose allocation these reports count (decode reported after
+    # their destinations).
+    counted: List[str] = msgspec.field(default_factory=list)
 
 
 class AbortReq(BaseReq, kw_only=True):

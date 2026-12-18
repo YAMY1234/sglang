@@ -407,6 +407,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     # SGLANG_PD_DECODE_HEADROOM (set in __init__) and the last (tokens, request slots) sent.
     publish_headroom: bool = False
     _published_headroom: Optional[Tuple[int, int]] = None
+    # Destinations sent, and their count at the last report sent: a report follows every
+    # destination on the same socket, so prefill knows which reports count a request.
+    _headroom_dsts: int = 0
+    _headroom_dsts_reported: int = 0
     # Allocation passes whose first waiting request was stopped by a free request slot
     # (request row, metadata buffer, mamba state, draft staging) or by KV tokens.
     _prealloc_blocked_slot: int = 0
@@ -1968,15 +1972,18 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
     def _publish_headroom(self, allocatable_tokens: int) -> None:
         """SGLANG_PD_DECODE_HEADROOM: the KV tokens and request slots this pass leaves,
-        less what readied requests already wait for. Sent when it changes or the last
-        send failed."""
+        less what readied requests already wait for. Sent when it changes, after any
+        destinations sent since the last report, or when the last send failed."""
         ready = [r for r in self.queue if r.waiting_for_input]
         tokens = allocatable_tokens - sum(self._pre_alloc_fill_len(r.req) for r in ready)
         headroom = (max(0, tokens), max(0, self._free_request_slots() - len(ready)))
-        if headroom != self._published_headroom and self.kv_manager.publish_decode_headroom(
-            *headroom
-        ):
+        dsts = self._headroom_dsts
+        if (
+            headroom != self._published_headroom
+            or dsts != self._headroom_dsts_reported
+        ) and self.kv_manager.publish_decode_headroom(*headroom):
             self._published_headroom = headroom
+            self._headroom_dsts_reported = dsts
 
     def _log_prealloc_blocked(self) -> None:
         last_t, slot, tokens = self._prealloc_blocked_logged
@@ -2030,6 +2037,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         ):
             self._submit_prefill_recompute(decode_req)
         self._num_published_destinations += 1
+        self._headroom_dsts += 1
         decode_req.req.time_stats.set_decode_transfer_queue_entry_time()
 
     def _pre_alloc_host(self, decode_req: DecodeRequest) -> bool:
