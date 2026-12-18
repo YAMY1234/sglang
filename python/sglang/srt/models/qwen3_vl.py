@@ -40,7 +40,7 @@ from sglang.srt.layers.attention.vision import (
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
 from sglang.srt.layers.conv import Conv3dLayer
 from sglang.srt.layers.dp_attention import (
-    is_dp_attention_enabled,
+    attn_tp_reduces,
     reject_attn_tp_shard_with_tp_reduce,
 )
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
@@ -151,7 +151,7 @@ class Qwen3_VisionMLP(nn.Module):
         reject_attn_tp_shard_with_tp_reduce(
             type(self).__name__,
             shard_tp_size=tp_size,
-            reduces_over_attn_tp=is_dp_attention_enabled(),
+            reduces_over_attn_tp=attn_tp_reduces(),
             multimodal_encoder=True,
             hint=", or --mm-enable-dp-encoder where the model supports it",
         )
@@ -171,7 +171,7 @@ class Qwen3_VisionMLP(nn.Module):
             quant_config=quant_config,
             prefix=add_prefix("linear_fc2", prefix),
             parallel_group=parallel_group,
-            use_dp_attention_reduce=is_dp_attention_enabled(),
+            use_dp_attention_reduce=attn_tp_reduces(),
         )
         self.act = ACT2FN[hidden_act]
 
@@ -245,7 +245,7 @@ class Qwen3_VisionBlock(nn.Module):
             quant_config=quant_config,
             prefix=add_prefix("attn", prefix),
             use_data_parallel=use_data_parallel,
-            use_dp_attention_reduce=is_dp_attention_enabled(),
+            use_dp_attention_reduce=attn_tp_reduces(),
             workspace_buffer=workspace_buffer,
         )
         self.mlp = Qwen3_VisionMLP(
@@ -327,7 +327,7 @@ class Qwen3VLMoeVisionPatchMerger(nn.Module):
             reject_attn_tp_shard_with_tp_reduce(
                 type(self).__name__,
                 shard_tp_size=tp_size,
-                reduces_over_attn_tp=is_dp_attention_enabled(),
+                reduces_over_attn_tp=attn_tp_reduces(),
                 multimodal_encoder=True,
                 hint=", or --mm-enable-dp-encoder where the model supports it",
             )
@@ -348,7 +348,7 @@ class Qwen3VLMoeVisionPatchMerger(nn.Module):
                 quant_config=quant_config,
                 prefix=add_prefix("linear_fc2", prefix),
                 parallel_group=parallel_group,
-                use_dp_attention_reduce=is_dp_attention_enabled(),
+                use_dp_attention_reduce=attn_tp_reduces(),
             )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -402,7 +402,7 @@ class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
                 self.hidden_size,
                 quant_config=quant_config,
                 enable_tp=not use_data_parallel,
-                use_attn_tp_group=is_dp_attention_enabled() and not use_data_parallel,
+                use_attn_tp_group=attn_tp_reduces() and not use_data_parallel,
                 prefix=add_prefix("pos_embed", prefix),
             )
         else:

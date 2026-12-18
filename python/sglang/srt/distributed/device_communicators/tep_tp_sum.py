@@ -100,8 +100,8 @@ def _eligible(group, x) -> bool:
     from sglang.srt.layers.dp_attention import d1_w4_group
 
     w4 = d1_w4_group()
-    if w4 is not None:  # D1: the attention-side sums run on the W4 group
-        return group is w4
+    if w4 is not None:  # D1: the attention-side sums run on the W group, a TEP4 kernel only at width 4
+        return group is w4 and w4.world_size == 4
     return dist.get_world_size() == 4 and group.rank_in_group == dist.get_rank()
 
 
