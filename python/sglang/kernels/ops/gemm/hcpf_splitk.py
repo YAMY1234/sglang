@@ -513,6 +513,160 @@ def _fence_acq_rel_gpu(*, loc=None, ip=None) -> None:
     llvm.inline_asm(None, [], "fence.acq_rel.gpu;", "~{memory}", has_side_effects=True, is_align_stack=False,
                     asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
 
+
+# ---------------------------------------------------------------- MOEC25 design 2 (d2, rig): combine into down'
+# down' polls the finred ring itself and rebuilds hcpf_finred_w's per-rank partials, rank-order sum and fold with the
+# same fp32 operations (explicit .rn PTX, no contraction the C++ did not have), so y / comb / y_w / ss stay bitwise.
+D2_STRIDE = 8 * 2560 * 2   # bytes between two sources of one ring slot ([14][MAXR 8][2560] bf16)
+D2_RED_BYTES = 16 * 4 * 20 * 16   # bytes each CTA receives on bar_red: 16 ranks x 4 rows x 20 vectors x 16 B
+D2_PRE_BYTES = 4 * 5120 + 5120 + 4 * 256   # bulk prefetch: res rows of branch b, norm w of b, part
+_D2_BUILD_BARRIER_ID = 9   # 192 threads (warps 1, 3, 4-7): B stages written
+_D2_SS_BARRIER_ID = 10     # 192 threads: ss partials in smem
+_D2_GATE_BARRIER_ID = 11   # 192 threads: worker 0's row gates in smem
+
+
+@dsl_user_op
+def _d2_poll14(addr: Int64, *, loc=None, ip=None):
+    """The 14 ring vectors of one (row, 8 columns) with ld.volatile, again until no 16-bit lane is bf16 -0.0 (the
+    not-written marker; exact zero-lane test (t - 0x10001) & ~t & 0x80008000 on t = w ^ 0x80008000); trap after 2^24."""
+    body = ["{", ".reg .b32 t, z, acc;", ".reg .pred p;", ".reg .u32 n;", "mov.u32 n, 0;", "D2POLL:"]
+    for s_ in range(14):
+        body.append(f"ld.volatile.global.v4.b32 {{${4 * s_}, ${4 * s_ + 1}, ${4 * s_ + 2}, ${4 * s_ + 3}}}, "
+                    f"[$56+{D2_STRIDE * s_}];")
+    body.append("mov.b32 acc, 0;")
+    for w_ in range(56):
+        body += [f"xor.b32 t, ${w_}, 0x80008000;", "sub.u32 z, t, 0x00010001;", "not.b32 t, t;", "and.b32 z, z, t;",
+                 "or.b32 acc, acc, z;"]
+    body += ["and.b32 acc, acc, 0x80008000;", "setp.eq.u32 p, acc, 0;", "@p bra D2DONE;", "add.u32 n, n, 1;",
+             "setp.gt.u32 p, n, 16777216;", "@p trap;", "bra D2POLL;", "D2DONE:", "}"]
+    res = _fasm(llvm.StructType.get_literal([T.i32()] * 56), [addr.ir_value(loc=loc, ip=ip)], "\n".join(body),
+                ",".join(["=&r"] * 56) + ",l", loc, ip)
+    return [Int32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(56)]
+
+
+@dsl_user_op
+def _fma_rn(a: Float32, b: Float32, c: Float32, *, loc=None, ip=None) -> Float32:
+    return Float32(_fasm(T.f32(), [x.ir_value(loc=loc, ip=ip) for x in (a, b, c)], "fma.rn.f32 $0, $1, $2, $3;",
+                         "=f,f,f,f", loc, ip))
+
+
+@dsl_user_op
+def _add_rn(a: Float32, b: Float32, *, loc=None, ip=None) -> Float32:
+    return Float32(_fasm(T.f32(), [x.ir_value(loc=loc, ip=ip) for x in (a, b)], "add.rn.f32 $0, $1, $2;",
+                         "=f,f,f", loc, ip))
+
+
+@dsl_user_op
+def _mul_rn(a: Float32, b: Float32, *, loc=None, ip=None) -> Float32:
+    return Float32(_fasm(T.f32(), [x.ir_value(loc=loc, ip=ip) for x in (a, b)], "mul.rn.f32 $0, $1, $2;",
+                         "=f,f,f", loc, ip))
+
+
+@dsl_user_op
+def _bf16x2_rn(lo: Float32, hi: Float32, *, loc=None, ip=None) -> Int32:
+    """__float22bfloat162_rn: low half = bf16(lo), high half = bf16(hi)."""
+    return Int32(_fasm(T.i32(), [x.ir_value(loc=loc, ip=ip) for x in (hi, lo)], "cvt.rn.bf16x2.f32 $0, $1, $2;",
+                       "=r,f,f", loc, ip))
+
+
+@dsl_user_op
+def _ld_b32_cg(addr: Int64, *, loc=None, ip=None) -> Int32:
+    return Int32(_fasm(T.i32(), [addr.ir_value(loc=loc, ip=ip)], "ld.global.cg.b32 $0, [$1];", "=r,l", loc, ip))
+
+
+@dsl_user_op
+def _ld_f32_cg(addr: Int64, *, loc=None, ip=None) -> Float32:
+    return Float32(_fasm(T.f32(), [addr.ir_value(loc=loc, ip=ip)], "ld.global.cg.f32 $0, [$1];", "=f,l", loc, ip))
+
+
+@dsl_user_op
+def _ld_u64(addr: Int64, *, loc=None, ip=None) -> Int64:
+    return Int64(_fasm(T.i64(), [addr.ir_value(loc=loc, ip=ip)], "ld.global.u64 $0, [$1];", "=l,l", loc, ip))
+
+
+@dsl_user_op
+def _ld_bf16_cg_f32(addr: Int64, *, loc=None, ip=None) -> Float32:
+    """One bf16 through L2 (.cg), widened exactly to fp32."""
+    return Float32(_fasm(T.f32(), [addr.ir_value(loc=loc, ip=ip)],
+                         "{\n.reg .b16 h, z;\n.reg .b32 t;\nld.global.cg.b16 h, [$1];\nmov.b16 z, 0;\nmov.b32 t, {z, h};\n"
+                         "mov.b32 $0, t;\n}\n", "=f,l", loc, ip))
+
+
+@dsl_user_op
+def _ld_shared_v4_b32(addr: Int32, *, loc=None, ip=None):
+    res = _fasm(llvm.StructType.get_literal([T.i32()] * 4), [addr.ir_value(loc=loc, ip=ip)],
+                "ld.shared.v4.b32 {$0, $1, $2, $3}, [$4];", "=r,=r,=r,=r,r", loc, ip)
+    return tuple(Int32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(4))
+
+
+@dsl_user_op
+def _gt64(*, loc=None, ip=None) -> Int64:
+    return Int64(_fasm(T.i64(), [], "mov.u64 $0, %globaltimer;", "=l", loc, ip))
+
+
+@dsl_user_op
+def _st_u64(addr: Int64, v: Int64, *, loc=None, ip=None) -> None:
+    _fasm(None, [addr.ir_value(loc=loc, ip=ip), v.ir_value(loc=loc, ip=ip)], "st.global.u64 [$0], $1;", "l,l", loc, ip)
+
+
+@dsl_user_op
+def _ld_shared_f32(addr: Int32, *, loc=None, ip=None) -> Float32:
+    return Float32(_fasm(T.f32(), [addr.ir_value(loc=loc, ip=ip)], "ld.shared.f32 $0, [$1];", "=f,r", loc, ip))
+
+
+@dsl_user_op
+def _bulk_g2s(dst: Int32, src: Int64, nbytes: Int32, mbar: Int32, *, loc=None, ip=None) -> None:
+    """1-D bulk copy global -> own smem, completing nbytes of tx on mbar (16-B aligned, nbytes % 16 == 0)."""
+    _fasm(None, [x.ir_value(loc=loc, ip=ip) for x in (dst, src, nbytes, mbar)],
+          "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [$0], [$1], $2, [$3];", "r,l,r,r", loc, ip)
+
+
+@dsl_user_op
+def _st_v4_b32(addr: Int64, a: Int32, b: Int32, c: Int32, d: Int32, *, loc=None, ip=None) -> None:
+    _fasm(None, [addr.ir_value(loc=loc, ip=ip)] + [x.ir_value(loc=loc, ip=ip) for x in (a, b, c, d)],
+          "st.global.v4.b32 [$0], {$1, $2, $3, $4};", "l,r,r,r,r", loc, ip)
+
+
+@dsl_user_op
+def _st_volatile_mark(addr: Int64, *, loc=None, ip=None) -> None:
+    _fasm(None, [addr.ir_value(loc=loc, ip=ip)],
+          "{\n.reg .b32 m;\nmov.b32 m, 0x80008000;\nst.volatile.global.v4.b32 [$0], {m, m, m, m};\n}\n", "l", loc, ip)
+
+
+@dsl_user_op
+def _st_async_v4_words(saddr: Int32, w0: Int32, w1: Int32, w2: Int32, w3: Int32, mbar: Int32, peer: Int32, *,
+                       loc=None, ip=None) -> None:
+    """st.async of 16 B into the same smem offset of cluster rank peer, crediting its mbarrier at mbar's offset."""
+    _fasm(None, [x.ir_value(loc=loc, ip=ip) for x in (saddr, w0, w1, w2, w3, mbar, peer)],
+          "{\n.reg .b32 ra, rb;\nmapa.shared::cluster.u32 ra, $0, $6;\nmapa.shared::cluster.u32 rb, $5, $6;\n"
+          "st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.b32 [ra], {$1, $2, $3, $4}, [rb];\n}\n",
+          "r,r,r,r,r,r,r", loc, ip)
+
+
+@dsl_user_op
+def _bar_sync(bid: int, n: int, *, loc=None, ip=None) -> None:
+    _fasm(None, [], f"bar.sync {bid}, {n};", "", loc, ip)
+
+
+@dsl_user_op
+def _d2_gate(tot: Float32, *, loc=None, ip=None) -> Float32:
+    """finred's gate 2 / (1 + expf(-tot / 4)): libdevice __nv_expf as nvcc / CuTe DSL lower it (the final scale
+    multiply contracted with the + 1, as in the DSL lowering; D2_GATE_NOFUSE=1 keeps them separate)."""
+    tail = ("mul.rn.f32 e, x2, sc;\nadd.rn.f32 d, e, 0f3F800000;\n" if D2_GATE_NOFUSE
+            else "fma.rn.f32 d, x2, sc, 0f3F800000;\n")
+    return Float32(_fasm(
+        T.f32(), [tot.ir_value(loc=loc, ip=ip)],
+        "{\n.reg .f32 x, t, s, j, jm, a, b, x2, sc, e, d;\n.reg .b32 jb;\n"
+        "mul.f32 x, $1, 0fBE800000;\nfma.rn.f32 t, x, 0f3BBB989D, 0f3F000000;\ncvt.sat.f32.f32 s, t;\n"
+        "fma.rm.f32 j, s, 0f437C0000, 0f4B400001;\nadd.f32 jm, j, 0fCB40007F;\nneg.f32 jm, jm;\n"
+        "fma.rn.f32 a, x, 0f3FB8AA3B, jm;\nfma.rn.f32 b, x, 0f32A57060, a;\nmov.b32 jb, j;\nshl.b32 jb, jb, 23;\n"
+        "mov.b32 sc, jb;\nex2.approx.ftz.f32 x2, b;\n" + tail + "div.rn.f32 $0, 0f40000000, d;\n}\n",
+        "=f,f", loc, ip))
+
+
+#: MOEC25 d2: 1 = the gate's final multiply and + 1 as separate .rn ops (if the served nvcc build did not contract)
+D2_GATE_NOFUSE = int(os.environ.get("SGLANG_MOEC25_D2_NOFUSE", "0"))
+
 #: Alignment of the gate epilogue SMEM tile.
 _GATE_TILE_ALIGN_BYTES = 16
 
@@ -546,7 +700,21 @@ class SplitKDenseGemmKernel:
         padk: int = 0,
         ts: int = 0,
         rel: int = 0,
+        d2: int = 0,
+        rmk: int = 0,
     ) -> None:
+        # MOEC25 d2 (fold down, rig): combine finred into down' (moec25/README.md). The x slot carries an int64 table
+        # [ring slot base, tids, weights, shared gate, residual, part, norm weight, y, comb, yw, ss]; the B operand
+        # (y_w) is built in smem from the ring; rows <= 4. rmk (fold up, rig): after its grid wait, warp 3 re-marks the
+        # ring slot named by the int64 table [slot base, rows] in the dead mSS slot (the d2 readers' clean-up).
+        self.d2 = int(d2)
+        self.rmk = int(rmk)
+        if d2 and not (fold == "down" and tactic.split_k == 16 and tactic.mma_n == 8 and tactic.ab_stages >= 5
+                       and fold_rows <= 4 and fold_slots == 16 and fold_npp == 10 and not bld and not rs and not ko
+                       and not stamp):
+            raise ValueError("d2 needs fold down, split_k 16, mma_n 8, >= 5 stages, rows <= 4, slots 16, no bld/rs/ko")
+        if rmk and not (fold == "up" and not rel):
+            raise ValueError("rmk needs fold up without rel")
         # MOEC15 rel (fold up only): after the gate epilogue's x stores each CTA counts itself on aux word REL_CNT of
         # the MoE layer's table buffer (passed in the dead mSS slot); the last one clears it and sets the LL quant
         # flag word, so the MoE engine's x acquire waits on this grid's end (front-less MoE hop).
@@ -830,6 +998,19 @@ class SplitKDenseGemmKernel:
             fold_tile = mailbox
             fold_rstd = mailbox
 
+        if cutlass.const_expr(self.d2 != 0):
+            # MOEC25 d2: red (y) of all 2560 columns x 4 rows from the 16 cluster ranks, its mbarrier, ss partials
+            # [0, 20480) red; [20480, +26624) prefetch of res (4 rows x 5120 B), norm w (5120 B), part (4 x 256 B)
+            d2_red = cute_ext.allocate(Int32, cute.AddressSpace.smem, cute.make_layout(4 * 1280 + D2_PRE_BYTES // 4),
+                                       alignment=128)
+            d2_bar = cute_ext.allocate(cutlass.Int64, cute.AddressSpace.smem, cute.make_layout(2),
+                                       alignment=_MBARRIER_BYTES).iterator
+            d2_ss = cute_ext.allocate(cutlass.Float32, cute.AddressSpace.smem, cute.make_layout(48), alignment=16)
+        else:
+            d2_red = mailbox
+            d2_bar = bar_mma_epilog
+            d2_ss = mailbox
+
         if warp_idx == 0:
             with cute.arch.elect_one():
                 for i in range(stages):
@@ -846,6 +1027,9 @@ class SplitKDenseGemmKernel:
                 if cutlass.const_expr(self.split_k > 1):
                     # Owner arrival plus peer transaction-byte credits.
                     cute.arch.mbarrier_init(bar_reduce, 1)
+                if cutlass.const_expr(self.d2 != 0):
+                    cute.arch.mbarrier_init(d2_bar, 1)
+                    cute.arch.mbarrier_init(d2_bar + 1, 1)
 
         cute.arch.mbarrier_init_fence()
         if cutlass.const_expr(self.split_k > 1):
@@ -867,6 +1051,8 @@ class SplitKDenseGemmKernel:
 
         # Warp 3 is idle (fold down: the bidx-0 CTAs' warp 3 forms the next gate partials); warps 4-7 run the epilogue.
         if warp_idx == 0:
+            if cutlass.const_expr(self.d2 == 2):
+                self._d2st(mX, 0, _gt64())
             self.dma_warp(
                 bar_a,
                 bar_empty,
@@ -879,7 +1065,11 @@ class SplitKDenseGemmKernel:
                 True,
             )
         elif warp_idx == 1:
-            if cutlass.const_expr(self.bld != 0):
+            if cutlass.const_expr(self.d2 != 0):
+                self.d2_build(Int32(0), sB, bar_full, mX, mSS, mYw, d2_red, d2_bar, d2_ss, split_rank, bidx)
+                # off the path: this grid completes only after the FC engine has (PDL transitivity for up')
+                cute.arch.griddepcontrol_wait()
+            elif cutlass.const_expr(self.bld != 0):
                 self.bld_b_warp(mB, sB, bar_full, bar_empty, n_idx, k_tile_start, k_tile_count)
             else:
                 self.dma_warp(
@@ -909,10 +1099,18 @@ class SplitKDenseGemmKernel:
                 k_tile_count,
             )
         elif warp_idx == 3:
+            inj_pre = None
+            if cutlass.const_expr(self.d2 != 0):
+                inj_pre = self._d2_inj(mInj, mYw, split_rank)   # weights: before the build, off the tail
+                self.d2_build(Int32(1), sB, bar_full, mX, mSS, mYw, d2_red, d2_bar, d2_ss, split_rank, bidx)
+            if cutlass.const_expr(self.rmk != 0):
+                self.rmk_warp(mSS)
             if cutlass.const_expr(self.fold == "down" and not (self.ko & 4)):
                 if bidx == 0:
                     self.fold_gate_warp(mSS, mRstd, mInj, mPart, mYw, split_rank, n_idx,
-                                        cute.size(mA, mode=[1]) // self.split_k)
+                                        cute.size(mA, mode=[1]) // self.split_k, d2_ss, inj_pre, sB)
+                    if cutlass.const_expr(self.d2 == 2):
+                        self._d2st(mX, 1, _gt64())
             if cutlass.const_expr(self.ko & 16):
                 cute.arch.griddepcontrol_wait()
         elif warp_idx >= 4:
@@ -939,6 +1137,12 @@ class SplitKDenseGemmKernel:
                 mRstd,
                 fold_tile,
                 fold_rstd,
+                sB,
+                bar_full,
+                mYw,
+                d2_red,
+                d2_bar,
+                d2_ss,
             )
 
     @cute.experimental.jit
@@ -952,6 +1156,9 @@ class SplitKDenseGemmKernel:
         split_rank: cutlass.Int32,
         n_idx: cutlass.Int32,
         k_split: cutlass.Int32,
+        d2_ss,
+        inj_pre=None,
+        sB=None,
     ):
         """Next gate partials: slot q of [rows, slots, 4] = rstd[row, b] * sum_k y_w[row, k] * inject[c, k] over the
         slot's K span (slots 16: this split's 640 columns; slots 8: the even split's and its neighbour's 1280, the
@@ -978,22 +1185,37 @@ class SplitKDenseGemmKernel:
         wl = cutlass.select_(lane < tail, Float32(1.0), Float32(0.0)) if tail != 0 else Float32(1.0)
         inj_base = mInj.iterator.toint()
         inj = []
-        for c in cutlass.range_constexpr(_FOLD_HC):
-            for vi in cutlass.range_constexpr(nlv):
-                inj.append(_ld_v4_b32(inj_base + (Int64(c) * Int64(kdim) + Int64(k0 + vecs[vi] * 8)) * Int64(2)))
-        cute.arch.griddepcontrol_wait()
+        if cutlass.const_expr(inj_pre is not None):
+            inj = inj_pre
+        else:
+            for c in cutlass.range_constexpr(_FOLD_HC):
+                for vi in cutlass.range_constexpr(nlv):
+                    inj.append(_ld_v4_b32(inj_base + (Int64(c) * Int64(kdim) + Int64(k0 + vecs[vi] * 8)) * Int64(2)))
+        if cutlass.const_expr(self.d2 == 0):
+            cute.arch.griddepcontrol_wait()
         yw_base = mYw.iterator.toint()
         yws = []
         for j in cutlass.range_constexpr(self.fold_rows):
             row_j = cutlass.select_(n_idx * self.cta_n + j < rows, n_idx * self.cta_n + j, rows - 1)
             for vi in cutlass.range_constexpr(nlv):
-                yws.append(_ld_v4_b32(yw_base + (Int64(row_j) * Int64(kdim) + Int64(k0 + vecs[vi] * 8)) * Int64(2)))
+                if cutlass.const_expr(self.d2 != 0):
+                    # MOEC25 d2: this split's y_w is in the B stages (bld layout; rows past the end are zero, unused)
+                    kv = vecs[vi]
+                    yws.append(_ld_shared_v4_b32(sB.iterator.toint() + (kv // Int32(16)) * Int32(_BLD_STAGE_BYTES)
+                                                 + ((kv % Int32(16)) // Int32(8)) * Int32(1024) + Int32(j * 128)
+                                                 + ((kv % Int32(8)) ^ Int32(j)) * Int32(16)))
+                else:
+                    yws.append(_ld_v4_b32(yw_base + (Int64(row_j) * Int64(kdim) + Int64(k0 + vecs[vi] * 8))
+                                          * Int64(2)))
         row_l = n_idx * self.cta_n + lane % self.cta_n
         row_ok = row_l < rows
         row_c = cutlass.select_(row_ok, row_l, rows - 1)
         tot = Float32(0.0)
         for p in cutlass.range_constexpr(self.fold_npp):
-            tot = tot + mSS[row_c, p * _FOLD_HC + branch]
+            if cutlass.const_expr(self.d2 != 0):
+                tot = tot + d2_ss[row_c * Int32(10) + Int32(p)]
+            else:
+                tot = tot + mSS[row_c, p * _FOLD_HC + branch]
         rstd = cutlass.select_(row_ok, _rsqrt_f32(_div_rn(tot, Float32(_FOLD_HIDDEN)) + self.fold_eps), Float32(0.0))
         if split_rank % spb == 0:
             if lane < self.cta_n:
@@ -1036,6 +1258,272 @@ class SplitKDenseGemmKernel:
         if cutlass.const_expr(self.stamp != 0):
             if lane == 0:
                 self._st(12)
+
+    @cute.experimental.jit
+    def d2_build(self, wk6: cutlass.Int32, sB: cute.Tensor, bar_full, mX: cute.Tensor, mSS: cute.Tensor,
+                 mYw: cute.Tensor, d2_red, d2_bar, d2_ss, split_rank: cutlass.Int32, bidx: cutlass.Int32):
+        """MOEC25 d2 B producer (warps 1, 3, 4-7 = workers 0..5). Poll phase (workers 2-5 = row e, lanes < 20): the 14
+        ring vectors of (row, 8 columns) for this rank's 160-column chunk, every rank's partial as hcpf_finred_w builds
+        it, the rank-order sum (y), broadcast to the 16 cluster ranks (st.async on d2_bar). Fold phase (all six):
+        40 tasks (row, finred slice g); lane l owns branch vector 32 g + l as finred_w's lane does: comb, sum of squares
+        (fma chain, xor tree) -> ss[row][g]; y_w of this split's 640 columns into the B stages (tasks of the first two
+        rounds), comb / y_w to global from the bidx-0 cluster. Then one thread arrives on the 5 B stages."""
+        lane = cute.arch.lane_idx()
+        rows = cute.size(mSS, mode=[0])
+        tab = mX.iterator.toint()
+        ring = _ld_u64(tab)
+        tids_p = _ld_u64(tab + Int64(8))
+        wts_p = _ld_u64(tab + Int64(16))
+        sg_p = _ld_u64(tab + Int64(24))
+        res_p = _ld_u64(tab + Int64(32))
+        part_p = _ld_u64(tab + Int64(40))
+        nw_p = _ld_u64(tab + Int64(48))
+        y_p = _ld_u64(tab + Int64(56))
+        comb_p = _ld_u64(tab + Int64(64))
+        yw_p = _ld_u64(tab + Int64(72))
+        b = split_rank // Int32(4)
+        q = split_rank % Int32(4)
+        red_base = d2_red.iterator.toint()
+        bar_s = d2_bar.toint()
+        pre = red_base + Int32(20480)
+        if wk6 == Int32(0):
+            # the fold's global inputs (ready before this grid) by bulk copy while the poll waits on the ring
+            if lane == Int32(0):
+                cute.arch.mbarrier_arrive_and_expect_tx(d2_bar + 1, rows * Int32(5376) + Int32(5120))
+                pb = (d2_bar + 1).toint()
+                for rr in cutlass.range(rows, unroll=1):
+                    _bulk_g2s(pre + rr * Int32(5120), res_p + Int64((rr * Int32(4) + b) * Int32(5120)), Int32(5120), pb)
+                _bulk_g2s(pre + Int32(20480), nw_p + Int64(b * Int32(5120)), Int32(5120), pb)
+                _bulk_g2s(pre + Int32(25600), part_p, rows * Int32(256), pb)
+        if wk6 >= Int32(2):
+            e = wk6 - Int32(2)
+            rc = cutlass.select_(e < rows, e, rows - 1)
+            own = []
+            wk = []
+            for k in cutlass.range_constexpr(10):
+                own.append(_ld_b32_cg(tids_p + Int64((rc * Int32(10) + Int32(k)) * Int32(4))) >> Int32(7))
+                wk.append(_ld_bf16_cg_f32(wts_p + Int64((rc * Int32(10) + Int32(k)) * Int32(2))))
+            sg = _ld_f32_cg(sg_p + Int64(rc * Int32(4)))
+            uu = cutlass.select_(lane < Int32(20), lane, Int32(19))
+            col = split_rank * Int32(160) + uu * Int32(8)
+            wd = _d2_poll14(ring + Int64((rc * Int32(2560) + col) * Int32(2)))
+            if cutlass.const_expr(self.d2 == 2):
+                if wk6 == Int32(2):
+                    self._d2st(mX, 2, _gt64())
+            parts = []
+            for rr in cutlass.range_constexpr(4):
+                acc = [Float32(0.0)] * 8
+                for k in cutlass.range_constexpr(10):
+                    if own[k] == Int32(rr):
+                        for j in cutlass.range_constexpr(4):
+                            lo, hi = _bf16x2_f32(wd[4 * k + j])
+                            acc[2 * j] = _fma_rn(lo, wk[k], acc[2 * j])
+                            acc[2 * j + 1] = _fma_rn(hi, wk[k], acc[2 * j + 1])
+                pw = []
+                for j in cutlass.range_constexpr(4):
+                    rlo, rhi = _bf16x2_f32(_bf16x2_rn(acc[2 * j], acc[2 * j + 1]))
+                    slo, shi = _bf16x2_f32(wd[4 * (10 + rr) + j])
+                    w_ = _bf16x2_rn(_fma_rn(sg, slo, rlo), _fma_rn(sg, shi, rhi))
+                    pw.append(cutlass.select_(w_ == Int32(0), Int32(0x8000), w_))  # Lamport clear_pos_zero (b32)
+                parts.append(pw)
+            red = []
+            for j in cutlass.range_constexpr(4):
+                a_lo, a_hi = _bf16x2_f32(parts[0][j])
+                for rr in cutlass.range_constexpr(1, 4):
+                    lo, hi = _bf16x2_f32(parts[rr][j])
+                    a_lo = _add_rn(a_lo, lo)
+                    a_hi = _add_rn(a_hi, hi)
+                red.append(_bf16x2_rn(a_lo, a_hi))
+            if lane < Int32(20):
+                if bidx == Int32(0):
+                    if e < rows:
+                        _st_v4_b32(y_p + Int64((e * Int32(2560) + col) * Int32(2)), red[0], red[1], red[2], red[3])
+                sa = red_base + (e * Int32(1280) + split_rank * Int32(80) + lane * Int32(4)) * Int32(4)
+                for peer in cutlass.range_constexpr(16):
+                    _st_async_v4_words(sa, red[0], red[1], red[2], red[3], bar_s, Int32(peer))
+            if wk6 == Int32(2):
+                if lane == Int32(0):
+                    cute.arch.mbarrier_arrive_and_expect_tx(d2_bar, D2_RED_BYTES)
+        else:
+            # workers 0-1: zero the dead rows 4..7 of the 5 B stages (the TMA's OOB fill)
+            sbase = sB.iterator.toint()
+            zero = Int32(0)
+            for t in cutlass.range_constexpr(5):
+                idx = wk6 * Int32(32) + lane + Int32(64 * t)
+                zr = Int32(4) + idx // Int32(80)
+                kv = idx % Int32(80)
+                so = (sbase + (kv // Int32(16)) * Int32(_BLD_STAGE_BYTES) + ((kv % Int32(16)) // Int32(8)) * Int32(1024)
+                      + zr * Int32(128) + ((kv % Int32(8)) ^ zr) * Int32(16))
+                _st_shared_v4_b32(so, zero, zero, zero, zero)
+        if wk6 == Int32(0):
+            # worker 0 (idle while the poll warps wait on the ring): the 4 row gates into d2_ss[40..43]
+            cute.arch.mbarrier_wait(d2_bar + 1, Int32(0))
+            for rr in cutlass.range_constexpr(4):
+                rcr = cutlass.select_(Int32(rr) < rows, Int32(rr), rows - 1)
+                tot = Float32(0.0)
+                for sl in cutlass.range_constexpr(16):
+                    tot = _add_rn(tot, _ld_shared_f32(pre + Int32(25600) + ((rcr * Int32(16) + Int32(sl)) * Int32(4)
+                                                                            + b) * Int32(4)))
+                gt = _d2_gate(tot)
+                if lane == Int32(0):
+                    d2_ss[Int32(40 + rr)] = gt
+        if wk6 == Int32(1):
+            cute.arch.mbarrier_wait(d2_bar + 1, Int32(0))
+        if cutlass.const_expr(self.d2 == 2):
+            if wk6 == Int32(2):
+                self._d2st(mX, 3, _gt64())
+        _mbarrier_wait_acquire_cluster(d2_bar, Int32(0))
+        _bar_sync(_D2_GATE_BARRIER_ID, 192)
+        if cutlass.const_expr(self.d2 == 2):
+            if wk6 == Int32(2):
+                self._d2st(mX, 4, _gt64())
+        g4 = []
+        for k in cutlass.range_constexpr(4):
+            g4.append(d2_ss[Int32(40 + k)])
+        gfirst = (Int32(5) * q) // Int32(2)
+        sbase2 = sB.iterator.toint()
+        # 7 task rounds in two branch-free batches (rounds 0-3 hold the B rounds 0-1, then 4-6) so the tasks of a
+        # batch interleave; per task the arithmetic is finred_w's, unchanged
+        for bt in cutlass.range_constexpr(2):
+            rounds = [0, 1, 2, 3] if bt == 0 else [4, 5, 6]
+            T = []
+            for i in rounds:
+                jt = wk6 + Int32(6 * i)
+                ok = jt < Int32(40)
+                jc = cutlass.select_(ok, jt, wk6) if i == 6 else jt
+                r = jc % Int32(4)
+                g = (gfirst + jc // Int32(4)) % Int32(10)
+                live = r < rows
+                rc2 = cutlass.select_(live, r, rows - 1)
+                gate = cutlass.select_(r == Int32(0), g4[0], cutlass.select_(
+                    r == Int32(1), g4[1], cutlass.select_(r == Int32(2), g4[2], g4[3])))
+                vv = g * Int32(32) + lane
+                col2 = vv * Int32(8)
+                redw = _ld_shared_v4_b32(red_base + (r * Int32(1280) + vv * Int32(4)) * Int32(4))
+                resw = _ld_shared_v4_b32(pre + rc2 * Int32(5120) + col2 * Int32(2))
+                nww = _ld_shared_v4_b32(pre + Int32(20480) + col2 * Int32(2))
+                T.append([i, ok, r, g, live, gate, vv, col2, redw, resw, nww])
+            A2 = []
+            CW = []
+            YW = []
+            for t in T:
+                gate, redw, resw, nww = t[5], t[8], t[9], t[10]
+                a2 = Float32(0.0)
+                cw = []
+                yw = []
+                for jj in cutlass.range_constexpr(4):
+                    rx, ry = _bf16x2_f32(resw[jj])
+                    yx, yy = _bf16x2_f32(redw[jj])
+                    c_ = _bf16x2_rn(_fma_rn(gate, yx, rx), _fma_rn(gate, yy, ry))
+                    cx, cy = _bf16x2_f32(c_)
+                    a2 = _fma_rn(cx, cx, a2)
+                    a2 = _fma_rn(cy, cy, a2)
+                    wlo, whi = _bf16x2_f32(nww[jj])
+                    yw.append(_bf16x2_rn(_mul_rn(cx, _add_rn(Float32(1.0), wlo)),
+                                         _mul_rn(cy, _add_rn(Float32(1.0), whi))))
+                    cw.append(c_)
+                A2.append(a2)
+                CW.append(cw)
+                YW.append(yw)
+            for lvl in cutlass.range_constexpr(5):
+                for k in cutlass.range_constexpr(len(T)):
+                    A2[k] = _add_rn(A2[k], cute.arch.shuffle_sync_bfly(A2[k], offset=16 >> lvl))
+            for k in cutlass.range_constexpr(len(T)):
+                i, ok, r, g, live, vv, col2 = T[k][0], T[k][1], T[k][2], T[k][3], T[k][4], T[k][6], T[k][7]
+                yw, cw = YW[k], CW[k]
+                if lane == Int32(0):
+                    if ok:
+                        d2_ss[r * Int32(10) + g] = A2[k]
+                if cutlass.const_expr(i < 2):
+                    kv2 = vv - q * Int32(80)
+                    if kv2 >= Int32(0):
+                        if kv2 < Int32(80):
+                            so2 = (sbase2 + (kv2 // Int32(16)) * Int32(_BLD_STAGE_BYTES)
+                                   + ((kv2 % Int32(16)) // Int32(8)) * Int32(1024) + r * Int32(128)
+                                   + ((kv2 % Int32(8)) ^ r) * Int32(16))
+                            zz = Int32(0)
+                            _st_shared_v4_b32(so2, cutlass.select_(live, yw[0], zz), cutlass.select_(live, yw[1], zz),
+                                              cutlass.select_(live, yw[2], zz), cutlass.select_(live, yw[3], zz))
+                            if bidx == Int32(0):
+                                if live:
+                                    go = Int64(((r * Int32(4) + b) * Int32(2560) + col2) * Int32(2))
+                                    _st_v4_b32(yw_p + go, yw[0], yw[1], yw[2], yw[3])
+                                    _st_v4_b32(comb_p + go, cw[0], cw[1], cw[2], cw[3])
+            if cutlass.const_expr(bt == 0):
+                _fence_async_smem()
+                _bar_sync(_D2_BUILD_BARRIER_ID, 192)
+                if wk6 == Int32(0):
+                    if lane == Int32(0):
+                        for st in cutlass.range_constexpr(5):
+                            cute.arch.mbarrier_arrive(bar_full + st)
+                    if cutlass.const_expr(self.d2 == 2):
+                        self._d2st(mX, 5, _gt64())
+        _bar_sync(_D2_SS_BARRIER_ID, 192)
+        if cutlass.const_expr(self.d2 == 2):
+            if wk6 == Int32(2):
+                self._d2st(mX, 6, _gt64())
+        if bidx == Int32(0):
+            if q == Int32(0):
+                if wk6 >= Int32(2):
+                    et = (wk6 - Int32(2)) * Int32(32) + lane
+                    if et < Int32(40):
+                        rr2 = et // Int32(10)
+                        if rr2 < rows:
+                            mSS[rr2, (et % Int32(10)) * Int32(4) + b] = d2_ss[et]
+
+    @cute.experimental.jit
+    def _d2_inj(self, mInj: cute.Tensor, mYw: cute.Tensor, split_rank: cutlass.Int32):
+        """MOEC25 d2: fold_gate_warp's inject span loads (slots 16: this split's 640 columns), same order."""
+        lane = cute.arch.lane_idx()
+        kdim = cute.size(mYw, mode=[1])
+        ksplit = cutlass.const_expr(_FOLD_HC * _FOLD_HIDDEN // self.split_k)
+        pair = cutlass.const_expr(self.split_k // self.fold_slots)
+        span_vecs = cutlass.const_expr(ksplit * pair // 8)
+        nlv = cutlass.const_expr((span_vecs + 31) // 32)
+        tail = cutlass.const_expr(span_vecs % 32)
+        k0 = (split_rank // pair) * (ksplit * pair)
+        vecs = []
+        for vi in cutlass.range_constexpr(nlv):
+            if cutlass.const_expr(vi == nlv - 1 and tail != 0):
+                vecs.append(cutlass.select_(lane < tail, lane + 32 * vi, lane))
+            else:
+                vecs.append(lane + 32 * vi)
+        inj_base = mInj.iterator.toint()
+        inj = []
+        for c in cutlass.range_constexpr(_FOLD_HC):
+            for vi in cutlass.range_constexpr(nlv):
+                inj.append(_ld_v4_b32(inj_base + (Int64(c) * Int64(kdim) + Int64(k0 + vecs[vi] * 8)) * Int64(2)))
+        return inj
+
+    @cute.experimental.jit
+    def _d2st(self, mX: cute.Tensor, p: int, t):
+        """MOEC25 d2 == 2: lane 0 stores globaltimer t at [cta][p] of the layer's stamp row (table entry 11)."""
+        if cute.arch.lane_idx() == Int32(0):
+            gdx, gdy, gdz = cute.arch.grid_dim()
+            bx, by, bz = cute.arch.block_idx()
+            sb = _ld_u64(mX.iterator.toint() + Int64(88))
+            _st_u64(sb + (Int64(bx + gdx * by) * Int64(8) + Int64(p)) * Int64(8), t)
+
+    @cute.experimental.jit
+    def rmk_warp(self, mSS: cute.Tensor):
+        """MOEC25 rmk (fold up): after the grid wait (down' and its ring reads complete), re-mark the ring slot named
+        by the int64 table [slot base, rows] in the mSS slot: [14 sources][rows][2560] back to bf16 -0.0."""
+        cute.arch.griddepcontrol_wait()
+        lane = cute.arch.lane_idx()
+        tab = mSS.iterator.toint()
+        base = _ld_u64(tab)
+        nrow = Int32(_ld_u64(tab + Int64(8)))
+        gdx, gdy, gdz = cute.arch.grid_dim()
+        bx, by, bz = cute.arch.block_idx()
+        cid = bx + gdx * (by + gdy * bz)
+        ncta = gdx * gdy * gdz
+        per = nrow * Int32(320)
+        total = Int32(14) * per
+        for idx in cutlass.range(cid * Int32(32) + lane, total, ncta * Int32(32), unroll=1):
+            s_ = idx // per
+            rem = idx % per
+            _st_volatile_mark(base + Int64(((s_ * Int32(8) + rem // Int32(320)) * Int32(2560)
+                                            + (rem % Int32(320)) * Int32(8)) * Int32(2)))
 
     def _st(self, p):
         """HCK2 rig: stamp point p of this CTA (one thread calls it)."""
@@ -1284,8 +1772,27 @@ class SplitKDenseGemmKernel:
         mRstd: cute.Tensor,
         fold_tile,
         fold_rstd,
+        sB,
+        bar_full,
+        mYw,
+        d2_red,
+        d2_bar,
+        d2_ss,
     ):
-        if cutlass.const_expr(self.fold == "down"):
+        if cutlass.const_expr(self.d2 != 0):
+            # MOEC25 d2: build y_w from the ring (B stages), then rstd from the in-CTA ss partials (finred's tree)
+            self.d2_build(Int32(2) + epi_tid // Int32(32), sB, bar_full, mX, mSS, mYw, d2_red, d2_bar, d2_ss,
+                          split_rank, bidx)
+            if epi_tid < self.cta_n:
+                rows = cute.size(mSS, mode=[0])
+                row_ok = epi_tid < rows
+                row_c = cutlass.select_(row_ok, epi_tid, rows - 1)
+                tot = Float32(0.0)
+                for p in cutlass.range_constexpr(self.fold_npp):
+                    tot = tot + d2_ss[row_c * Int32(10) + Int32(p)]
+                fold_rstd[epi_tid] = cutlass.select_(
+                    row_ok, _rsqrt_f32(_div_rn(tot, Float32(_FOLD_HIDDEN)) + self.fold_eps), Float32(0.0))
+        elif cutlass.const_expr(self.fold == "down"):
             # rstd of this split's branch for the tile's rows, before the MMA completes.
             if cutlass.const_expr(not (self.ko & 16)):
                 cute.arch.griddepcontrol_wait()
@@ -1577,6 +2084,9 @@ class SplitKDenseGemmKernel:
                     cute_ext.partition_and_copy(thr_t2r, rD, gD_epi[None, None, 0, 0])
 
         # The reduction mbarrier covers remote stores; no cluster barrier needed.
+        if cutlass.const_expr(self.d2 == 2):
+            if epi_tid < Int32(32):
+                self._d2st(mX, 7, _gt64())
 
     @cute.experimental.jit
     def fold_reduce_store(
@@ -1844,6 +2354,68 @@ def _bmm_fold_down(
 
 
 @cute.experimental.jit
+def _bmm_fold_down_d2(
+    gemm_op: cutlass.Constexpr,
+    a: cute.Tensor,
+    b: cute.Tensor,
+    c: cute.Tensor,
+    ss: cute.Tensor,
+    rstd: cute.Tensor,
+    inj: cute.Tensor,
+    part: cute.Tensor,
+    yw: cute.Tensor,
+    tab: cute.Tensor,
+    stream: _cuda.CUstream,
+):
+    """MOEC25 d2: _bmm_fold_down with the int64 d2 table in the (dead) x slot."""
+    c = cute.make_tensor(c.iterator, cute.select(c.layout, mode=[1, 2, 0]))
+    gemm_op(
+        cute.make_tensor(a.iterator, cute.select(a.layout, mode=[1, 2, 0])),
+        cute.make_tensor(b.iterator, cute.select(b.layout, mode=[2, 1, 0])),
+        c,
+        cute.make_tensor(c.iterator, cute.select(c.layout, mode=[0, 1, 2])),
+        tab,
+        c,
+        ss,
+        rstd,
+        inj,
+        part,
+        yw,
+        stream,
+    )
+
+
+@cute.experimental.jit
+def _bmm_fold_up_rmk(
+    gemm_op: cutlass.Constexpr,
+    a: cute.Tensor,
+    b: cute.Tensor,
+    c: cute.Tensor,
+    x: cute.Tensor,
+    out: cute.Tensor,
+    rstd: cute.Tensor,
+    rmk: cute.Tensor,
+    stream: _cuda.CUstream,
+):
+    """MOEC25 rmk: _bmm_fold_up with the int64 re-mark table [slot base, rows] in the dead mSS slot."""
+    c = cute.make_tensor(c.iterator, cute.select(c.layout, mode=[1, 2, 0]))
+    gemm_op(
+        cute.make_tensor(a.iterator, cute.select(a.layout, mode=[1, 2, 0])),
+        cute.make_tensor(b.iterator, cute.select(b.layout, mode=[2, 1, 0])),
+        c,
+        cute.make_tensor(c.iterator, cute.select(c.layout, mode=[0, 1, 2])),
+        x,
+        out,
+        rmk,
+        rstd,
+        c,
+        c,
+        c,
+        stream,
+    )
+
+
+@cute.experimental.jit
 def _bmm_fold_up(
     gemm_op: cutlass.Constexpr,
     a: cute.Tensor,
@@ -2029,6 +2601,8 @@ def _get_compiled_splitk_kernel(
     bld_ok: bool = False,
     fold_kreal: int = 0,
     rel: int = 0,
+    d2: int = 0,
+    rmk: int = 0,
 ):
     # LLGF1: launch with the smem the kernel allocates (its own accounting + gate tile + 1 KB) instead of the whole
     # SM, so PDL successors can become resident beside it. Read per call (q38_ab key); same code and bits.
@@ -2053,6 +2627,8 @@ def _get_compiled_splitk_kernel(
     ts = int(os.environ.get("SGLANG_HCX1_TS", "0")) if (fold == "up" and tactic.mma_m == 128 and tactic.mma_n == 8
                                                          and tactic.split_k == 1 and tactic.ab_stages >= 3) else 0
     key = (
+        d2,
+        rmk,
         rel,
         ko,
         bld,
@@ -2107,6 +2683,8 @@ def _get_compiled_splitk_kernel(
         padk=padk,
         ts=ts,
         rel=rel,
+        d2=d2,
+        rmk=rmk,
     )
     if real_smem:
         need = _smem_bytes(tactic, tactic.ab_stages)
@@ -2121,8 +2699,15 @@ def _get_compiled_splitk_kernel(
     if rel:
         compile_tensors = compile_tensors + (_from_dlpack_dynamic(_torch.zeros(128, dtype=_torch.int32, device="cuda"),
                                                                   0, 4),)
+    if d2 or rmk:
+        compile_tensors = compile_tensors + (_from_dlpack_dynamic(_torch.zeros(16, dtype=_torch.int64, device="cuda"),
+                                                                  0, 8),)
     stream = _cuda.CUstream(_torch.cuda.current_stream().cuda_stream)
-    if fold == "down":
+    if fold == "down" and d2:
+        compiled = cute_ext.compile(_bmm_fold_down_d2, kernel, *compile_tensors, stream)
+    elif fold == "up" and rmk:
+        compiled = cute_ext.compile(_bmm_fold_up_rmk, kernel, *compile_tensors, stream)
+    elif fold == "down":
         compiled = cute_ext.compile(_bmm_fold_down, kernel, *compile_tensors, stream)
     elif fold == "up" and rel:
         compiled = cute_ext.compile(_bmm_fold_up_rel, kernel, *compile_tensors, stream)
@@ -2325,7 +2910,7 @@ def run_splitk_dense_silu_mask(
 
 
 def run_splitk_dense_silu_fold(a, b, out, pdl: bool, tactic: SplitKTactic, scale: float, ss, rstd, inject, part,
-                               *, npp: int, eps: float, slots: int = 16, max_m: int = _MAX_M):
+                               *, npp: int, eps: float, slots: int = 16, max_m: int = _MAX_M, d2tab=None):
     """LLHC2 fold down: ``out = bf16(silu(scale * sum_s rstd[:, b(s)] * (A @ B)_s))`` with A = y_w [M, 4 * 2560],
     ss [M, npp * 4] fp32 sum-of-squares partials, rstd [M, 4] fp32 (written), inject [4, 4 * 2560] bf16 and part
     [M, split_k * 4] fp32 (written: the next read's gate partials)."""
@@ -2349,16 +2934,19 @@ def run_splitk_dense_silu_fold(a, b, out, pdl: bool, tactic: SplitKTactic, scale
         fold_eps=eps,
         fold_slots=slots,
         fold_rows=next(r for r in (1, 2, 4, 8) if r >= min(m, 8)),
-        bld_ok=a.stride(0) == k and m <= 8 and k == tactic.split_k * 5 * _CTA_K,
+        bld_ok=(d2tab is None) and a.stride(0) == k and m <= 8 and k == tactic.split_k * 5 * _CTA_K,
+        d2=0 if d2tab is None else (2 if os.environ.get("SGLANG_MOEC25_D2_STAMP", "0") == "1" else 1),
     )
     stream = _cuda.CUstream(_torch.cuda.current_stream(a.device).cuda_stream)
+    extra = () if d2tab is None else (_from_dlpack_dynamic(d2tab, 0, 8),)
     compiled(*cute_tensors[:3], _from_dlpack_dynamic(ss, 1, 16), _from_dlpack_dynamic(rstd, 1, 16),
-             _from_dlpack_dynamic(inject, 1), _from_dlpack_dynamic(part, 1, 16), _from_dlpack_dynamic(a, 1), stream)
+             _from_dlpack_dynamic(inject, 1), _from_dlpack_dynamic(part, 1, 16), _from_dlpack_dynamic(a, 1), *extra,
+             stream)
     return out
 
 
 def run_splitk_dense_gate_fold(a, b, x, out, pdl: bool, tactic: SplitKTactic, scale: float, group: int, rstd,
-                               k_real: int = 0, rel=None, rel_mode: int = 1):
+                               k_real: int = 0, rel=None, rel_mode: int = 1, rmk=None):
     """LLHC2 fold up: run_splitk_dense_gate with ``xv = fp32(x[m, g * hs + j]) * rstd[m, g]`` (x = y_w). k_real > 0:
     columns k_real.. of a and b are zero (HCX1 PADK may skip their MMAs). rel (MOEC15, int32 [128] = the MoE layer's
     table aux words): release the engine's x acquire from this grid's end (REL_FLAG / REL_CNT)."""
@@ -2380,9 +2968,12 @@ def run_splitk_dense_gate_fold(a, b, x, out, pdl: bool, tactic: SplitKTactic, sc
         bld_ok=a.stride(0) == k and m <= 8 and k == 3 * _CTA_K,
         fold_kreal=k_real if k - _CTA_K < k_real < k else 0,
         rel=0 if rel is None else rel_mode,
+        rmk=0 if rmk is None else 1,
     )
     stream = _cuda.CUstream(_torch.cuda.current_stream(a.device).cuda_stream)
     extra = () if rel is None else (_from_dlpack_dynamic(rel, 0, 4),)
+    if rmk is not None:
+        extra = (_from_dlpack_dynamic(rmk, 0, 8),)
     compiled(*cute_tensors[:3], _from_dlpack_dynamic(x, 1), _from_dlpack_dynamic(out, 1),
              _from_dlpack_dynamic(rstd, 1, 16), *extra, stream)
     return out
