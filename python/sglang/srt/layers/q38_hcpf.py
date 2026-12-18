@@ -38,6 +38,81 @@ _pend = None  # (yw, ss, next read)
 _warm: set = set()
 _ard_warm: set = set()  # (rows, npin, rank) with hcpf_ard compiled
 _ARD_CNT: dict = {}  # device -> hcpf_ard reader counters (int32 [16], allocated outside capture)
+_HK = None  # XG probe state (SGLANG_HCK4_STAMP=<dir>): (device, counters, ring, dir)
+
+
+def hk_setup(dev):
+    """XG probe (ARD v2 ring, port of the PUB1 host side): allocate the ring and its call counter (eager, before any
+    capture), point hcpf_ard at them and start a thread that copies them to <dir> at wall-clock multiples of
+    SGLANG_HCK4_PERIOD s once the counter passes SGLANG_HCK4_START, SGLANG_HCK4_DUMPS times. Per CTA it copies the
+    globaltimer of pts 0, 1, 2, 15, both words of pt 16 (slot base, smid | rows << 16) and the warp pts 17.."""
+    global _HK
+    d = os.environ.get("SGLANG_HCK4_STAMP", "")
+    if not d or _HK is not None:
+        return
+    import threading
+
+    from sglang.kernels.ops.gemm import hcpf_ard as A
+
+    assert not torch.cuda.is_current_stream_capturing(), "XG probe ring first built in capture"
+    dev = torch.device(dev)
+    ctr = torch.zeros(16, dtype=torch.int32, device=dev)
+    ard = torch.zeros(A.HK_N * A.HK_CTAS * A.HK_PTS * 2, dtype=torch.int64, device=dev)
+    A.HK_RING, A.HK_CTR = ard.data_ptr(), ctr.data_ptr()
+    rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+    _HK = (dev, ctr, ard, d)
+    os.makedirs(d, exist_ok=True)
+    threading.Thread(target=_hk_loop, args=(dev, ctr, ard, d, rank), daemon=True).start()
+    print(f"XG_STAMP rank={rank} dir={d} ard={ard.numel() * 8 >> 20}MB n={A.HK_N} pts={A.HK_PTS} xw={A.HK_XW}",
+          flush=True)
+
+
+def _hk_loop(dev, ctr, ard, d, rank):
+    import ctypes
+    import json
+    import time
+
+    from sglang.kernels.ops.gemm import hcpf_ard as A
+
+    m = ctypes.c_int(2)  # CU_STREAM_CAPTURE_MODE_RELAXED for this thread: its copies and syncs never break a capture
+    rc = ctypes.CDLL("libcuda.so.1").cuThreadExchangeStreamCaptureMode(ctypes.byref(m))
+    print(f"XG_STAMP rank={rank} loop capture mode relaxed rc={rc} was={m.value}", flush=True)
+    torch.cuda.set_device(dev)
+    st = torch.cuda.Stream(dev)
+    hc = torch.empty(16, dtype=torch.int32, pin_memory=True)
+    n, nc, npt, xw = A.HK_N, A.HK_CTAS, A.HK_PTS, A.HK_XW
+    pts = [0, 1, 2, 15] + list(range(17, 17 + xw))
+    ia = torch.tensor(pts, device=dev)
+    ring = ard.view(n, nc, npt, 2)
+    host = torch.empty(n * nc * (len(pts) + 2), dtype=torch.int64, pin_memory=True)
+    start = int(os.environ.get("SGLANG_HCK4_START", "5000"))
+    ndump = int(os.environ.get("SGLANG_HCK4_DUMPS", "3"))
+    period = float(os.environ.get("SGLANG_HCK4_PERIOD", "4"))
+    nd, tg = 0, (int(time.time() / period) + 1) * period  # grid times k * period: the same on every rank of the node
+    while nd < ndump:
+        while tg < time.time():
+            tg += period
+        while (dt := tg - time.time()) > 0:
+            time.sleep(dt if dt < 0.002 else min(dt - 0.001, 0.5))
+        t0 = time.time()
+        with torch.cuda.stream(st):
+            hc.copy_(ctr, non_blocking=True)
+        st.synchronize()
+        c0 = hc.tolist()
+        if c0[0] < start:
+            continue
+        with torch.cuda.stream(st):
+            b = torch.cat([ring[:, :, 16, :], ring[:, :, :, 0].index_select(2, ia)], 2)
+            host.copy_(b.reshape(-1), non_blocking=True)
+            hc.copy_(ctr, non_blocking=True)
+        st.synchronize()
+        c1 = hc.tolist()
+        host.numpy().tofile(os.path.join(d, f"xg-r{rank}-d{nd}.bin"))
+        with open(os.path.join(d, f"xg-r{rank}-d{nd}.json"), "w") as f:
+            json.dump({"rank": rank, "ctr_before": c0[0], "ctr_after": c1[0], "t": t0, "tg": tg,
+                       "copy_s": time.time() - t0, "n": n, "ctas": nc, "cols": ["slot", "smid_rows"] + pts}, f)
+        nd += 1
+    print(f"XG_STAMP rank={rank} dumps done {nd}", flush=True)
 
 
 def _ard_on() -> bool:
@@ -158,6 +233,7 @@ def _ard_compile(R, hc):
     rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
     if dev not in _ARD_CNT:
         _ARD_CNT[dev] = A.ard_counter(dev)
+    hk_setup(dev)
     td, _ = _tactics(hc, rows)
     w_down = hc.input_mix_weight_down.weight.data
     low = w_down.shape[0]

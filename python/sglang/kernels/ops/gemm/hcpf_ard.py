@@ -429,12 +429,13 @@ STAMP_UP_OFF = STAMP_CTAS * STAMP_PTS * 16
 #: at CTA start, bumped by CTA (0, 0) after its stores. Points: 0 wait return, 1 last warp's poll return (max clock64
 #: over the CTA's warps), 2 B-ready, 3 MMA committed, 4 leaves landed, 5 rstd, 6 MMA done seen, 7 TMEM loaded,
 #: 8 staged, 9 sent (peer) / received (owner), 10 owner sum, 11 stores (owner) or = 9, 12 gate warp end, 13/14 epilogue
-#: thread 127 / 64 end, 15 CTA start.
+#: thread 127 / 64 end, 15 CTA start; XG probe: 16 (slot base, smid | rows << 16), 17.. each producer warp's poll return.
 HK_RING = 0
 HK_CTR = 0
-HK_N = 4096
-HK_PTS = 16
+HK_N = 2048
+HK_PTS = 32
 HK_CTAS = 80
+HK_XW = HK_PTS - 17  # warp points kept
 
 
 @dsl_user_op
@@ -513,6 +514,24 @@ def _hk_maxw(saddr: Int32, nw: int, base_p: Int64, seq: Int32, cy: int, *, loc=N
     _fasm(None, [base_p.ir_value(loc=loc, ip=ip), seq.ir_value(loc=loc, ip=ip), saddr.ir_value(loc=loc, ip=ip)],
           _hk_addr_text(cy) + ".reg .pred wp;\n.reg .u64 wt, wc, mt, mc;\nmov.u64 mt, 0;\nmov.u64 mc, 0;\n" + body
           + "st.global.v2.u64 [ha], {mt, mc};\n}\n", "l,r,r", loc, ip)
+
+
+@dsl_user_op
+def _hk_st_sm(base_p: Int64, seq: Int32, cy: int, a: Int64, r: Int32, *, loc=None, ip=None) -> None:
+    """Ring stamp of (a, smid | r << 16): this CTA's slot base and SM (XG probe)."""
+    _fasm(None, [base_p.ir_value(loc=loc, ip=ip), seq.ir_value(loc=loc, ip=ip), a.ir_value(loc=loc, ip=ip),
+                 r.ir_value(loc=loc, ip=ip)],
+          _hk_addr_text(cy) + ".reg .u32 xm, xr;\n.reg .u64 xw;\nmov.u32 xm, %smid;\nshl.b32 xr, $3, 16;\n"
+          "or.b32 xm, xm, xr;\ncvt.u64.u32 xw, xm;\nst.global.v2.u64 [ha], {$2, xw};\n}\n", "l,r,l,r", loc, ip)
+
+
+@dsl_user_op
+def _hk_cpw(saddr: Int32, nw: int, base_p: Int64, seq: Int32, cy: int, *, loc=None, ip=None) -> None:
+    """Ring stamps base_p + 16 w of the nw smem warp slots at saddr (every warp's poll return; XG probe)."""
+    body = "".join(f"ld.shared.v2.u64 {{wt, wc}}, [$2+{16 * w}];\nst.global.v2.u64 [ha+{16 * w}], {{wt, wc}};\n"
+                   for w in range(nw))
+    _fasm(None, [base_p.ir_value(loc=loc, ip=ip), seq.ir_value(loc=loc, ip=ip), saddr.ir_value(loc=loc, ip=ip)],
+          _hk_addr_text(cy) + ".reg .u64 wt, wc;\n" + body + "}\n", "l,r,r", loc, ip)
 
 
 #: HCK2 SGF: d below this takes the branch-free reciprocal (normal result, no rcp.rn slow path).
@@ -3326,6 +3345,8 @@ class SplitKArd2Kernel(SplitKArdKernel):
                 _hk_maxw(self._hkw, pt // 32, Int64(self.hk + 16), self._hk_seq, 5)
                 _hk_st_tc(Int64(self.hk), self._hk_seq, 5, hk_wt[0], hk_wt[1])
                 _hk_st_tc(Int64(self.hk + 15 * 16), self._hk_seq, 5, self._hk_t0[0], self._hk_t0[1])
+                _hk_st_sm(Int64(self.hk + 16 * 16), self._hk_seq, 5, s0, Int32(rows))
+                _hk_cpw(self._hkw, min(pt // 32, HK_XW), Int64(self.hk + 17 * 16), self._hk_seq, 5)
 
     @cute.experimental.jit
     def ard2_p1_merge(self, tid, warp_idx, pa, pk, pv):
