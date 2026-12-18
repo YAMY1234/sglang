@@ -164,6 +164,17 @@ class PrimsTSSparseMLA:
         self._qo_indptr: dict[tuple[int, int, int, bool], torch.Tensor] = {}
         # set only while prebuild() plans: the one workspace those plans share
         self._workspace: Optional[torch.Tensor] = None
+        # reserve_rows(): fixed out / lse storage that every forward reuses
+        self._out_region: Optional[torch.Tensor] = None
+        self._lse_region: Optional[torch.Tensor] = None
+
+    def reserve_rows(self, rows: int, heads: int) -> float:
+        """Fixed out / lse storage for forwards of up to ``rows`` x ``heads`` (MiB returned), reused by every layer
+        and forward instead of a new allocation each call. Valid while each forward's out / lse is consumed on the
+        calling stream before the next forward call: on P the same layer's w_vc bmm reads out and nothing reads lse."""
+        self._out_region = torch.empty(rows * heads * 512, dtype=torch.bfloat16, device=self.device)
+        self._lse_region = torch.empty(rows * heads, dtype=torch.float32, device=self.device)
+        return round((self._out_region.nbytes + self._lse_region.nbytes) / 2**20, 1)
 
     def _plan_args(self, rows: int, heads: int, width: int):
         """(key, packed, plan args, plan kwargs) of the plan serving ``rows`` rows."""
@@ -246,8 +257,12 @@ class PrimsTSSparseMLA:
         Returns BF16 [rows, H, 512] and natural-log LSE [rows, H] (-inf, zero
         output for a row with no keys)."""
         rows, heads, head_dim = q.shape
-        out = torch.empty((rows, heads, 512), dtype=torch.bfloat16, device=q.device)
-        lse = torch.empty((rows, heads), dtype=torch.float32, device=q.device)
+        if self._lse_region is not None and rows * heads <= self._lse_region.numel():
+            out = self._out_region[: rows * heads * 512].view(rows, heads, 512)
+            lse = self._lse_region[: rows * heads].view(rows, heads)
+        else:
+            out = torch.empty((rows, heads, 512), dtype=torch.bfloat16, device=q.device)
+            lse = torch.empty((rows, heads), dtype=torch.float32, device=q.device)
         if rows == 0:
             return out, lse
         width = indices.shape[1]
@@ -400,11 +415,16 @@ def k31_prefill_jit_warm(*, device: torch.device, heads: int, index_topk: int, m
 
 
 def k31_p_prebuild(prims: PrimsTSSparseMLA, *, heads: int, index_topk: int, max_rows: int) -> Optional[dict]:
-    """K31 P zeroalloc (SGLANG_K31_P_PRIMS_TS_PREBUILD, default on): make every plan a prefill extend
-    can reach before READY (PrimsTSSparseMLA.prebuild), so serving never maps a plan workspace."""
-    if os.environ.get("SGLANG_K31_P_PRIMS_TS_PREBUILD", "1") != "1":
+    """K31 P zeroalloc, before READY: make every plan a prefill extend can reach (SGLANG_K31_P_PRIMS_TS_PREBUILD,
+    default on; PrimsTSSparseMLA.prebuild), and reserve out / lse for ``max_rows`` rows (SGLANG_K31_P_PRIMS_TS_OUT_REGION,
+    default on; reserve_rows), so serving maps neither a plan workspace nor an output."""
+    info = {}
+    if os.environ.get("SGLANG_K31_P_PRIMS_TS_PREBUILD", "1") == "1":
+        info.update(prims.prebuild(_k31_served_shapes(heads=heads, index_topk=index_topk, max_rows=max_rows)[1]))
+    if os.environ.get("SGLANG_K31_P_PRIMS_TS_OUT_REGION", "1") == "1":
+        info.update(region_rows=max_rows, region_mib=prims.reserve_rows(max_rows, heads))
+    if not info:
         return None
-    info = prims.prebuild(_k31_served_shapes(heads=heads, index_topk=index_topk, max_rows=max_rows)[1])
     logger.info("K31 P prims_ts plans prebuilt: %s", info)
     return info
 

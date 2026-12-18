@@ -791,6 +791,8 @@ K31HT_KDA_MXO_CALLS = [0, 0]
 # mlq = one MLA input quantize shared by fused_qkv_a_proj_with_mqa and g_proj; lnq = latent MoE routed RMSNorm -> routed_expert_up_proj.
 # K31PF_PQF_CHECK=N (TEST-ONLY, never in a served kit): the first N engaged eager calls per site and process also run the stock pair
 # (twice, A/A) and a planted fused input through the same consumer and log byte-mismatch counts of the consumer outputs.
+# K31 P zeroalloc (SGLANG_K31_P_GATE_INPLACE, default on): the MLA output gate writes over its input (see _gated_o_proj_forward).
+_K31_P_GATE_INPLACE = os.environ.get("SGLANG_K31_P_GATE_INPLACE", "1") == "1"
 _K31PF_PQF_RAW = os.environ.get("K31PF_PQF", "").strip()
 _K31PF_PQF = frozenset(t for t in _K31PF_PQF_RAW.replace(" ", "").split(",") if t)
 if not _K31PF_PQF <= {"mgq", "situq", "mlq", "lnq"}:
@@ -4217,7 +4219,10 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
                     if mla_output_gate.covered(x, gate):
                         # One kernel for x * sigmoid(gate); double rounding
                         # matches the unfused pair bit-for-bit.
-                        x = mla_output_gate.kimi_k3_mla_output_gate(x, gate)
+                        # K31 P zeroalloc: an x owning its storage is the caller's fresh attn_bmm_output, which only
+                        # o_proj reads after the gate, so the gate writes over it instead of mapping a new output.
+                        inplace = _K31_P_GATE_INPLACE and x._base is None
+                        x = mla_output_gate.kimi_k3_mla_output_gate(x, gate, out=x if inplace else None)
                     else:
                         x = x * torch.sigmoid(gate)
                 elif self._gate_pending_stream is not None:
