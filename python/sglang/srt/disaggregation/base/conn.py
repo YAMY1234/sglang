@@ -203,6 +203,12 @@ class BaseKVManager(ABC):
         queued or held for, by its name. A backend that does not count has none."""
         return {}
 
+    def slice_cap_stats(self) -> Tuple[int, float, int]:
+        """Sends that waited for their decode rank's in-flight slice cap, the
+        seconds they waited, and the most slices in flight to one decode rank,
+        since start. A backend without the cap has none."""
+        return 0, 0.0, 0
+
     @abstractmethod
     def __init__(
         self,

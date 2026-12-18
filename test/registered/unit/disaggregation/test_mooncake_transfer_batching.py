@@ -13,13 +13,14 @@ import torch
 
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
 from sglang.srt.disaggregation.common.utils import (
+    PeerSliceBudget,
     TransferKVChunk,
     TransferScheduler,
     contiguous_units,
     group_concurrent_contiguous,
 )
 from sglang.srt.disaggregation.mode import DisaggregationMode
-from sglang.srt.disaggregation.mooncake.buffers import group_units
+from sglang.srt.disaggregation.mooncake.buffers import PEER_STAGING_KEY, group_units
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager, MooncakeKVSender
 from sglang.srt.disaggregation.transport.base import Copy, Result, Status
 from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
@@ -411,6 +412,320 @@ class TestMooncakeTransferScheduler(CustomTestCase):
         MooncakeKVManager.transfer_worker(manager, queue, MagicMock())
 
         manager.send_kvcache.assert_called_once()
+
+
+class TestMooncakeSliceCap(CustomTestCase):
+    """SGLANG_MOONCAKE_MAX_SLICES_PER_PEER: sends to one decode rank, counted in
+    Mooncake slices, wait while they would pass the cap."""
+
+    def wait_until(self, condition):
+        deadline = time.monotonic() + 10
+        while not condition():
+            self.assertLess(time.monotonic(), deadline, "condition not met")
+            time.sleep(0.01)
+
+    @staticmethod
+    def _manager(engine, *, max_slices, slice_size=4, failed=None):
+        failed = set() if failed is None else failed
+        manager = SimpleNamespace(
+            _slice_budget=PeerSliceBudget(
+                max_slices, slice_size, peer_failed=failed.__contains__
+            ),
+            engine=engine,
+        )
+        manager._hold_slices = partial(MooncakeKVManager._hold_slices, manager)
+        attach_mooncake_transport(
+            manager,
+            engine,
+            kv=[1000],
+            staging=[3000],
+            peer_kv=[5000],
+            peer_staging=7000,
+            sessions=("d1", "d2"),
+        )
+        return manager
+
+    @staticmethod
+    def _kv_copy(manager, *lengths):
+        return Copy(
+            src=manager._local_keys.kv[0],
+            dst=manager._peers["d1"].keys.kv[0],
+            ranges=np.array([[16 * i, 16 * i, n] for i, n in enumerate(lengths)])
+            .astype(np.uint64)
+            .reshape(-1, 3),
+        )
+
+    @staticmethod
+    def _start(target, *args):
+        thread = Thread(target=target, args=args, daemon=True)
+        thread.start()
+        return thread
+
+    def test_a_decode_rank_holds_at_most_its_cap_and_other_ranks_never_wait(self):
+        """A block counts ceil(length / slice size) slices. Writes to d1 wait while
+        its slices in flight would pass the cap; writes to d2 go meanwhile."""
+        lock, release = Lock(), Event()
+        inflight, most = defaultdict(int), defaultdict(int)
+
+        def write(session, blocks):
+            slices = sum(-(-length // 4) for _, _, length in blocks)
+            with lock:
+                inflight[session] += slices
+                most[session] = max(most[session], inflight[session])
+            if session == "d1":
+                release.wait(10)
+            with lock:
+                inflight[session] -= slices
+            return 0
+
+        manager = self._manager(engine_writes(write), max_slices=8)
+        budget = manager._slice_budget
+        # Two blocks of two 4-byte slices each: two writes fill the cap of 8.
+        copy = self._kv_copy(manager, 6, 8)
+        results = defaultdict(list)
+
+        def send(session, times):
+            for _ in range(times):
+                ret = MooncakeKVManager._transfer_copies(manager, session, [copy])
+                results[session].append(ret)
+
+        d1 = [self._start(send, "d1", 1) for _ in range(5)]
+        try:
+            self.wait_until(
+                lambda: inflight["d1"] == 8 and len(budget._waiting.get("d1", ())) == 3
+            )
+            d2 = self._start(send, "d2", 5)
+            d2.join(10)
+            self.assertEqual(results["d2"], [0] * 5)
+            self.assertEqual((inflight["d1"], len(results["d1"])), (8, 0))
+        finally:
+            release.set()
+            for thread in d1:
+                thread.join(10)
+
+        self.assertEqual(results["d1"], [0] * 5)
+        self.assertEqual((most["d1"], most["d2"], budget.peak_slices), (8, 4, 8))
+        self.assertEqual((budget._inflight, budget._waiting, budget.waits), ({}, {}, 3))
+
+    def test_a_capped_decode_rank_ties_up_only_its_own_workers(self):
+        """A send waits for its decode rank's cap inside a transfer worker that
+        holds one of the decode's K slots, so a decode whose sends hang still
+        holds at most K workers and the other decode's rooms all go out."""
+        k = 2
+        hung, healthy = range(20), range(100, 105)
+        manager, _ = TestMooncakeEarlySend._worker(None, rooms=(*hung, *healthy))
+        peer = manager.transfer_infos[hung[0]]["peer"]
+        for room in (*hung, *healthy):
+            session = "hung" if room in hung else "healthy"
+            manager.transfer_infos[room] = {
+                session: SimpleNamespace(
+                    **{**vars(peer), "mooncake_session_id": session}
+                )
+            }
+            manager.decode_kv_args_table[session] = manager.decode_kv_args_table["peer"]
+        lock, release = Lock(), Event()
+        in_flight, healthy_sent = [0], [0]
+
+        def write(session, blocks):
+            with lock:
+                if session == "healthy":
+                    healthy_sent[0] += 1
+                    return 0
+                in_flight[0] += 1
+            release.wait(10)
+            with lock:
+                in_flight[0] -= 1
+            return 0
+
+        vars(manager).update(
+            engine=engine_writes(write),
+            _slice_budget=PeerSliceBudget(
+                1, 4, peer_failed=manager.failed_sessions.__contains__
+            ),
+        )
+        manager._hold_slices = partial(MooncakeKVManager._hold_slices, manager)
+        manager.send_kvcache.side_effect = lambda session, *args, **kwargs: (
+            MooncakeKVManager._send_raw_blocks(manager, session, [(0, 0, 4)])
+        )
+        queue = TransferScheduler(
+            max_inflight_per_target=k,
+            target_of=partial(MooncakeKVManager._transfer_target, manager),
+        )
+        for room in (*hung, *healthy):
+            queue.put(TransferKVChunk(room, [0], slice(0, 1), False, None, None))
+        workers = _start_workers(manager, queue, 2 * k)
+        budget = manager._slice_budget
+        try:
+            self.wait_until(
+                lambda: (
+                    healthy_sent[0] == len(healthy)
+                    and in_flight[0] == 1
+                    and len(budget._waiting.get("hung", ())) == k - 1
+                )
+            )
+        finally:
+            release.set()
+            queue.close()
+            for worker in workers:
+                worker.join(10)
+
+        self.assertEqual((budget._inflight, budget._waiting), ({}, {}))
+
+    def test_an_oversize_write_goes_once_its_rank_is_idle_and_keeps_its_turn(self):
+        """A write larger than the cap waits until nothing is in flight to its
+        rank, then goes alone; a later write that would fit waits behind it."""
+        budget = PeerSliceBudget(8, 1, peer_failed=lambda peer: False)
+        admitted, gates = [], {name: Event() for name in ("first", "big", "later")}
+
+        def write(name, slices):
+            with budget.hold("d1", slices) as ok:
+                admitted.append((name, ok, budget._inflight["d1"]))
+                gates[name].wait(10)
+
+        threads = [self._start(write, "first", 4)]
+        self.wait_until(lambda: len(admitted) == 1)
+        threads.append(self._start(write, "big", 20))
+        self.wait_until(lambda: len(budget._waiting.get("d1", ())) == 1)
+        threads.append(self._start(write, "later", 2))
+        self.wait_until(lambda: len(budget._waiting.get("d1", ())) == 2)
+        try:
+            gates["first"].set()
+            self.wait_until(lambda: len(admitted) == 2)
+            time.sleep(0.1)
+            self.assertEqual(len(admitted), 2)
+            gates["big"].set()
+            self.wait_until(lambda: len(admitted) == 3)
+        finally:
+            for name, gate in gates.items():
+                gate.set()
+            for thread in threads:
+                thread.join(10)
+
+        self.assertEqual(
+            admitted, [("first", True, 4), ("big", True, 20), ("later", True, 2)]
+        )
+        self.assertEqual(
+            (budget._inflight, budget._waiting, budget.waits, budget.peak_slices),
+            ({}, {}, 2, 20),
+        )
+
+    def test_a_write_frees_its_slices_however_it_ends(self):
+        """A send that succeeds, fails or raises frees its slices, and the send
+        waiting behind it goes."""
+        for outcome in ("done", "failed", "raised"):
+            with self.subTest(outcome):
+                release, calls = Event(), []
+
+                def write(session, blocks):
+                    calls.append(session)
+                    if len(calls) > 1:
+                        return 0
+                    release.wait(10)
+                    if outcome == "raised":
+                        raise RuntimeError("engine raised")
+                    return 0 if outcome == "done" else -1
+
+                manager = self._manager(engine_writes(write), max_slices=1)
+                copy = self._kv_copy(manager, 4)
+                results = {}
+
+                def send(name):
+                    try:
+                        ret = MooncakeKVManager._transfer_copies(manager, "d1", [copy])
+                    except RuntimeError as e:
+                        ret = str(e)
+                    results[name] = ret
+
+                first = self._start(send, "first")
+                self.wait_until(lambda: len(calls) == 1)
+                second = self._start(send, "second")
+                budget = manager._slice_budget
+                self.wait_until(lambda: "d1" in budget._waiting)
+                release.set()
+                for thread in (first, second):
+                    thread.join(10)
+
+                expected = {"done": 0, "failed": -1, "raised": "engine raised"}
+                self.assertEqual(results, {"first": expected[outcome], "second": 0})
+                self.assertEqual((budget._inflight, budget._waiting), ({}, {}))
+
+    def test_sends_queued_for_a_failed_rank_give_up_without_writing(self):
+        """Once the rank's session is blacklisted, the sends waiting for its cap
+        fail without reaching the engine, as the worker's session check would."""
+        release, calls, failed = Event(), [], set()
+
+        def write(session, blocks):
+            calls.append(session)
+            release.wait(10)
+            return -1
+
+        manager = self._manager(engine_writes(write), max_slices=1, failed=failed)
+        copy = self._kv_copy(manager, 4)
+        results = []
+
+        def send():
+            results.append(MooncakeKVManager._transfer_copies(manager, "d1", [copy]))
+
+        threads = [self._start(send)]
+        self.wait_until(lambda: len(calls) == 1)
+        threads += [self._start(send), self._start(send)]
+        budget = manager._slice_budget
+        self.wait_until(lambda: len(budget._waiting.get("d1", ())) == 2)
+        failed.add("d1")
+        release.set()
+        for thread in threads:
+            thread.join(10)
+
+        self.assertEqual((calls, results), (["d1"], [-1, -1, -1]))
+        self.assertEqual((budget._inflight, budget._waiting, budget.waits), ({}, {}, 2))
+
+    def test_staging_bulk_raw_blocks_and_pending_writes_count_their_slices(self):
+        """A staging bulk write and a gathered raw-block write count their large
+        blocks by slice size; a write counts until its status is final, so a
+        scatter write counts until it drains."""
+        seen = []
+
+        def write(session, blocks):
+            seen.append(manager._slice_budget._inflight[session])
+            return 0
+
+        manager = self._manager(engine_writes(write), max_slices=100, slice_size=8)
+        staging = Copy(
+            src=manager._staging_keys[3000],
+            dst=PEER_STAGING_KEY,
+            ranges=np.array([[0, 0, 64], [64, 64, 65]], dtype=np.uint64),
+        )
+        self.assertEqual(
+            MooncakeKVManager._transfer_copies(manager, "d1", [staging]), 0
+        )
+        self.assertEqual(
+            MooncakeKVManager._send_raw_blocks(manager, "d2", [(1, 2, 17), (3, 4, 8)]),
+            0,
+        )
+        # 64 B = 8 slices and 65 B = 9; 17 B = 3 and 8 B = 1.
+        self.assertEqual(seen, [17, 4])
+
+        status, release = Event(), Event()
+
+        def drain(handles):
+            status.set()
+            release.wait(10)
+            return Result(Status.DONE)
+
+        manager.transport = MagicMock(
+            write_all=MagicMock(return_value=[object()]),
+            status_all=MagicMock(side_effect=drain),
+        )
+        sender = self._start(
+            MooncakeKVManager._transfer_copies, manager, "d1", [staging]
+        )
+        try:
+            self.assertTrue(status.wait(10))
+            self.assertEqual(manager._slice_budget._inflight, {"d1": 17})
+        finally:
+            release.set()
+            sender.join(10)
+        self.assertEqual(manager._slice_budget._inflight, {})
 
 
 class TestMooncakeTransferBatching(unittest.TestCase):

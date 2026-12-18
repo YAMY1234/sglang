@@ -789,6 +789,9 @@ class SchedulerMetricsReporter:
                     for name, (inflight, done) in send_targets.items()
                 )
                 msg += ", "
+            cap_waits, cap_wait_s, cap_peak = kv_manager.slice_cap_stats()
+            if cap_peak:
+                msg += f"#slice-cap-wait: {cap_waits} ({cap_wait_s:.2f} s), peak {cap_peak}, "
 
         if (
             get_disagg().language_only
