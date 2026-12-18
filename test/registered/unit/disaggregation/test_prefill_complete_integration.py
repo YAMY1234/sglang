@@ -37,7 +37,6 @@ from sglang.srt.disaggregation.mooncake.conn import (
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
 from sglang.srt.disaggregation.utils import poll_and_all_reduce_state_last
 from sglang.srt.environ import envs
-from sglang.srt.managers.io_struct import DecodeHeadroomReq
 from sglang.srt.managers.schedule_batch import FINISH_ABORT, Req, ReqKvInfo
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.mem_cache.base_prefix_cache import (
@@ -1540,11 +1539,24 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
         self.assertFalse(req.pending_bootstrap)
         sender.pop_decode_prefix_len.assert_called_once()
         sender.init.assert_called_once_with(3, 7)
-        # A parked request records its wait for the destinations once.
-        queue.park_waits, queue.park_wait_sum = [0] * 6, 0.0
+
+    @unittest.skipUnless(
+        hasattr(SchedulerDisaggregationPrefillMixin, "_pp_pd_log_admit_stats"),
+        "this tree has no park-wait histogram (P overlay)",
+    )
+    def test_parked_request_records_its_wait_for_destinations_once(self):
+        from sglang.srt.disaggregation.prefill import PrefillBootstrapQueue
+
+        queue = SimpleNamespace(
+            ensure_metadata_buffer=lambda r: True,
+            _num_pages_to_send=lambda r, prefix: 3,
+            park_waits=[0] * 6,
+            park_wait_sum=0.0,
+        )
+        queue.bind_destinations = MethodType(PrefillBootstrapQueue.bind_destinations, queue)
         parked = SimpleNamespace(
             pending_bootstrap=True,
-            disagg_kv_sender=sender,
+            disagg_kv_sender=Mock(),
             metadata_buffer_index=8,
             time_stats=Mock(),
             disagg_parked_at=time.perf_counter() - 2,
@@ -1698,6 +1710,8 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
         "this tree has no decode headroom gate (P overlay)",
     )
     def test_decode_headroom_credit_is_relayed_and_spent_alike_on_every_stage(self):
+        from sglang.srt.managers.io_struct import DecodeHeadroomReq
+
         first = SchedulerDisaggregationPrefillMixin()
         headroom = {}
         first.disagg_prefill_bootstrap_queue = self._admit_queue(headroom)
