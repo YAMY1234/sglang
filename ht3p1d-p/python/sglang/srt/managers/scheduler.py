@@ -5476,6 +5476,36 @@ class Scheduler(
 
         return NextBatchPlan(batch_to_run=ret, running_batch=running_batch)
 
+    def _admit_full_reason(
+        self, running_bs: int, running_batch: ScheduleBatch, num_held_rows: int = 0
+    ) -> str:
+        """pp_bubble_diag: which cap filled the batch, the micro-batch size or the request rows."""
+        rows = self.req_to_token_pool.available_size() + num_held_rows
+        rows -= self.beam_coordinator.pending_member_rows(running_batch)
+        if get_parallel().pp_max_micro_batch_size - running_bs <= rows:
+            return "mbcap"
+        return "rows"
+
+    def _admit_result_reason(self, res, added: bool, adder) -> str:
+        """pp_bubble_diag: name the add_one_req verdict that ended the loop. `added`: the
+        candidate went in and spent the budget; else it was refused."""
+        if res == AddReqResult.NO_TOKEN:
+            if adder.rem_mamba_slots is not None and adder.rem_mamba_slots <= 0:
+                return "kv_mamba_after" if added else "kv_mamba"
+            return "kv_after" if added else "kv"
+        if added:
+            return "budget"
+        if adder.new_chunked_req is not None:
+            return "chunk_second"
+        if self.chunked_req is not None:
+            return "chunk_one"
+        return "other"
+
+    def _note_admit_stop(self, reason: str) -> None:
+        diag = pp_bubble_diag.get()
+        if diag is not None:
+            diag.note_stop(reason, self.req_to_token_pool.available_size())
+
     def get_num_allocatable_reqs(
         self,
         running_bs: int,
@@ -5550,6 +5580,7 @@ class Scheduler(
         if (
             running_batch.batch_is_full or len(self.waiting_queue) == 0
         ) and self.chunked_req is None:
+            self._note_admit_stop("flag" if running_batch.batch_is_full else "empty")
             return None, running_batch
 
         running_bs = len(running_batch.reqs)
@@ -5564,6 +5595,7 @@ class Scheduler(
                 ),
             )
         ):
+            self._note_admit_stop("delayer")
             return None, running_batch
 
         # A chunked request skips this check: it keeps its req_to_token row across
@@ -5575,6 +5607,7 @@ class Scheduler(
             and not self.enable_priority_preemption
         ):
             running_batch.batch_is_full = True
+            self._note_admit_stop(self._admit_full_reason(running_bs, running_batch))
             return None, running_batch
 
         # Get priority queue
@@ -5685,11 +5718,14 @@ class Scheduler(
             and (self.enable_hicache_storage or self.enable_lmcache)
             else None
         )
+        # Why the loop below stops admitting (pp_bubble_diag); "drained" = queue ran out.
+        stop = "drained"
         # Get requests from the waiting queue to a new prefill batch
         for req in self.waiting_queue:
             # A spent pass budget admits no one, even before the first
             # candidate: the resumed chunk or mixed decode rows can spend it.
             if chunk_parked or adder.budget_state() == AddReqResult.OTHER:
+                stop = "parked" if chunk_parked else "budget"
                 break
             if self.enable_lora and not self.can_schedule_lora_req(req, running_loras):
                 continue
@@ -5720,6 +5756,9 @@ class Scheduler(
                 if not self.enable_priority_preemption or not adder.preempt_to_schedule(
                     req
                 ):
+                    stop = self._admit_full_reason(
+                        running_bs, running_batch, num_held_rows
+                    )
                     break
 
             # An external cache linker (a plugin's) answers here too: a request
@@ -5735,6 +5774,7 @@ class Scheduler(
                     )
                 req.time_stats.observe_storage_prefetch_ready(prefetch_done)
                 if not prefetch_done:
+                    stop = "drained_skip"
                     if spf_held_now is not None:
                         spf_held_now.add(req.rid)
                     diag = pp_bubble_diag.get()
@@ -5802,12 +5842,14 @@ class Scheduler(
                 added = len(adder.can_run_list) > 0 and req is adder.can_run_list[-1]
                 if not added:
                     self._revert_unadmitted_mamba(req)
+                stop = self._admit_result_reason(res, added, adder)
                 break
 
         if mamba_allocator is not None:
             mamba_allocator.alloc_group_end()
         if spf_held_now is not None:
             self._spf_prefetch_held = spf_held_now
+        self._note_admit_stop(stop)
 
         # Update waiting queue
         can_run_list: List[Req] = adder.can_run_list
@@ -5825,6 +5867,7 @@ class Scheduler(
                     adder, prior_chunked_req, prior_chunk_end
                 )
         if kv_shortfall > 0:
+            self._note_admit_stop("kv_shortfall")
             return None, running_batch
 
         can_run_set = set(can_run_list)

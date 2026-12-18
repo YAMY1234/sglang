@@ -1301,5 +1301,87 @@ class TestHiCacheLoadRing(CustomTestCase):
         self.assertEqual(len(counter.events), 9)
         self.assertEqual([counter.update_producer() for _ in range(10)], list(range(9)) + [0])
 
+
+class TestPPAdmitStops(CustomTestCase):
+    """pp_bubble_diag: each admission pass records why it stopped adding requests."""
+
+    def _diag(self):
+        from sglang.srt.managers.pp_bubble_diag import PPBubbleDiag
+
+        return PPBubbleDiag(pp_rank=0, chunk_budget=1000)
+
+    def test_each_pass_counts_its_stop_reason_by_queue_bin(self):
+        diag = self._diag()
+        for queue, reason, admitted in [
+            (40, "rows", 300),
+            (40, "budget", 1000),
+            (20, "rows", 600),
+            (0, "empty", 0),
+            (5, None, 900),  # a pass that never reached the admission loop
+        ]:
+            diag.begin_pass(queue)
+            if reason is not None:
+                diag.note_stop(reason, rows_free=3 if reason == "rows" else 0)
+            diag.end_pass(admitted)
+        stats = diag.snapshot(1.0)
+        # QUEUE_BINS (0, 1, 16, 32, 60): 40 -> bin 3, 20 -> bin 2, 5 -> bin 1, 0 -> bin 0
+        self.assertEqual(stats["stops"]["rows"], [0, 0, 1, 1, 0])
+        self.assertEqual(stats["stops"]["budget"], [0, 0, 0, 1, 0])
+        self.assertEqual(stats["stops"]["empty"], [1, 0, 0, 0, 0])
+        self.assertEqual(stats["stops"]["none"], [0, 1, 0, 0, 0])
+        # Unused budget only for passes that had a queue.
+        self.assertEqual(stats["stop_lost_tokens"], {"rows": 700 + 400, "budget": 0, "none": 100})
+        self.assertEqual(stats["stop_rows_free_sum"], 6)
+
+    def test_a_reason_does_not_leak_into_the_next_pass(self):
+        diag = self._diag()
+        diag.begin_pass(10)
+        diag.note_stop("kv")
+        diag.end_pass(10)
+        diag.begin_pass(10)
+        diag.end_pass(10)
+        self.assertEqual(diag.snapshot(1.0)["stops"], {"kv": [0, 1, 0, 0, 0], "none": [0, 1, 0, 0, 0]})
+
+    def test_the_scheduler_names_the_cap_and_the_verdict(self):
+        from unittest.mock import patch
+
+        from sglang.srt.managers import scheduler as scheduler_mod
+        from sglang.srt.managers.schedule_policy import AddReqResult
+        from sglang.srt.managers.scheduler import Scheduler
+
+        def sched(rows_free, chunked=None):
+            return SimpleNamespace(
+                req_to_token_pool=SimpleNamespace(available_size=lambda: rows_free),
+                beam_coordinator=SimpleNamespace(pending_member_rows=lambda b: 0),
+                chunked_req=chunked,
+            )
+
+        cap = 8
+        full = Scheduler._admit_full_reason
+        with patch.object(
+            scheduler_mod, "get_parallel", lambda: SimpleNamespace(pp_max_micro_batch_size=cap)
+        ):
+            # Fewer free rows than the micro-batch cap leaves: the rows stopped it.
+            self.assertEqual(full(sched(2), 0, None), "rows")
+            self.assertEqual(full(sched(cap), 0, None), "mbcap")
+            # A row the chunked request already holds counts as free for it.
+            self.assertEqual(full(sched(cap - 1), 0, None, num_held_rows=1), "mbcap")
+            # Requests already running take micro-batch slots first.
+            self.assertEqual(full(sched(3), 5, None), "mbcap")
+
+        verdict = Scheduler._admit_result_reason
+        adder = SimpleNamespace(rem_mamba_slots=None, new_chunked_req=None)
+        self.assertEqual(verdict(sched(9), AddReqResult.NO_TOKEN, False, adder), "kv")
+        self.assertEqual(verdict(sched(9), AddReqResult.NO_TOKEN, True, adder), "kv_after")
+        self.assertEqual(verdict(sched(9), AddReqResult.OTHER, True, adder), "budget")
+        self.assertEqual(verdict(sched(9), AddReqResult.OTHER, False, adder), "other")
+        self.assertEqual(
+            verdict(sched(9, chunked=object()), AddReqResult.OTHER, False, adder), "chunk_one"
+        )
+        mamba = SimpleNamespace(rem_mamba_slots=0, new_chunked_req=None)
+        self.assertEqual(verdict(sched(9), AddReqResult.NO_TOKEN, False, mamba), "kv_mamba")
+        second = SimpleNamespace(rem_mamba_slots=None, new_chunked_req=object())
+        self.assertEqual(verdict(sched(9), AddReqResult.OTHER, False, second), "chunk_second")
+
 if __name__ == "__main__":
     unittest.main()

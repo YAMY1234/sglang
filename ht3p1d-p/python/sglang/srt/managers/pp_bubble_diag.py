@@ -329,6 +329,8 @@ class PPBubbleDiag:
         self._pass_queue = 0
         self._pass_skips = 0
         self._pass_relay0 = (0, 0, 0)
+        self._pass_stop: Optional[str] = None
+        self._pass_rows_free = 0
         self.stack_sampler: Optional[_StackSampler] = None
         self.gc_timer: Optional[_GCTimer] = None
         # Extra per-interval counters from the loop (PP decouple liveness), or None.
@@ -373,6 +375,11 @@ class PPBubbleDiag:
         self.skip_passes = 0
         self.under_budget_queued = 0
         self.lost_tokens_skip_passes = 0
+        # Why each admission pass stopped adding requests (note_stop), per queue bin,
+        # and the budget tokens the queued passes of each reason left unused.
+        self.stops: dict[str, list] = {}
+        self.stop_lost: dict[str, int] = defaultdict(int)
+        self.stop_rows_free = 0
         self.admitted_tokens = 0
         self.fwd_n = 0
         self.fwd_ms = 0.0
@@ -577,11 +584,18 @@ class PPBubbleDiag:
     def begin_pass(self, queue_len: int) -> None:
         self._pass_queue = queue_len
         self._pass_skips = 0
+        self._pass_stop = None
+        self._pass_rows_free = 0
         self._pass_relay0 = self._relay_totals()
 
     def note_skip(self, reason: str) -> None:
         self.skips[reason] += 1
         self._pass_skips += 1
+
+    def note_stop(self, reason: str, rows_free: int = 0) -> None:
+        """The reason this pass stopped admitting (the scheduler's admission exit)."""
+        self._pass_stop = reason
+        self._pass_rows_free = rows_free
 
     def end_pass(self, admitted_tokens: int) -> None:
         q = self._pass_queue
@@ -593,8 +607,17 @@ class PPBubbleDiag:
         self.bin_vote_ms[b] += (vote_ns - v0) / 1e6
         self.bin_vote_calls[b] += vote_calls - c0
         self.bin_ticket_ms[b] += (ticket_ns - t0) / 1e6
+        reason = self._pass_stop or "none"
+        counts = self.stops.get(reason)
+        if counts is None:
+            counts = self.stops[reason] = [0] * len(QUEUE_BINS)
+        counts[b] += 1
         if q == 0:
             return
+        if self.chunk_budget:
+            self.stop_lost[reason] += max(0, self.chunk_budget - admitted_tokens)
+        if reason == "rows":
+            self.stop_rows_free += self._pass_rows_free
         self.queued_passes += 1
         self.queue_sum += q
         self.queue_max = max(self.queue_max, q)
@@ -722,6 +745,9 @@ class PPBubbleDiag:
             "skip_passes": self.skip_passes,
             "under_budget_queued": self.under_budget_queued,
             "lost_tokens_skip_passes": self.lost_tokens_skip_passes,
+            "stops": dict(self.stops),
+            "stop_lost_tokens": dict(self.stop_lost),
+            "stop_rows_free_sum": self.stop_rows_free,
             "admitted_tokens": self.admitted_tokens,
             "queue_bins": list(QUEUE_BINS),
             "bin_passes": self.bin_passes,
