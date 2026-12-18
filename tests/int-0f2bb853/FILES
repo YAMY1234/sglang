@@ -1,0 +1,11 @@
+test/registered/unit/disaggregation/test_dcp_pack.py
+test/registered/unit/disaggregation/test_disaggregation_wire.py
+test/registered/unit/disaggregation/test_mooncake_deferred_kv_release.py
+test/registered/unit/disaggregation/test_prefill_abort_result_cleanup.py
+test/registered/unit/disaggregation/test_prefill_complete_integration.py
+test/registered/unit/managers/test_request_class_override_points.py
+test/registered/unit/mem_cache/test_buffer_mode_sidecar.py
+test/registered/unit/mem_cache/test_hicache_staged_write_back_dispatch.py
+test/registered/unit/mem_cache/test_minimax_m31_cache_transfer.py
+test/registered/unit/server_args/test_qwen4_exp_rubin_env_defaults.py
+test/registered/unit/server_args/test_server_args.py
