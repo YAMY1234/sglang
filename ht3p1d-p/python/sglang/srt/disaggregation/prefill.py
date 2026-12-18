@@ -2472,7 +2472,7 @@ class SchedulerDisaggregationPrefillMixin:
         self._wd_voided: List[Req] = []
         # The quarantine horizon this stage last published.
         self._wd_published = -1
-        self._wd_stats = {"batches": 0, "voided": 0, "requeued": 0, "taken": 0}
+        self._wd_stats = {"batches": 0, "voided": 0, "requeued": 0, "taken": 0, "void_unloaded": 0}
         if not hasattr(self, "_pp_local_release_stats"):
             self._pp_local_release_stats = {
                 "released": 0, "waited": 0, "wait_s": 0.0, "wait_max_s": 0.0,
@@ -2492,19 +2492,20 @@ class SchedulerDisaggregationPrefillMixin:
         upstream, self._wd_upstream_taint = self._wd_upstream_taint, ()
         if not rids:
             return
-        reqs = [req for req in batch.reqs if req.rid in rids]
+        # Taint positions index batch.reqs, the one list every PP stage runs in the same order.
+        reqs = list(batch.reqs)
+        loaded = [j for j, req in enumerate(reqs) if req.rid in rids]
         taint = ()
         if failed or upstream:
-            # Positions in reqs (the same on every stage) whose KV is void here or upstream.
             bad = {req.rid for req in failed}
-            taint = tuple(sorted({j for j, req in enumerate(reqs) if req.rid in bad}.union(upstream)))
-        for req in reqs:
-            req.wd_pending = True
+            taint = tuple(sorted({j for j in loaded if reqs[j].rid in bad}.union(upstream)))
+        for j in loaded:
+            reqs[j].wd_pending = True
         for j in taint:
             reqs[j].wd_taint = reqs[j].wd_hold_sends = True
         seq = self._wd_seq
         self._wd_seq += 1
-        self._wd_batches.append((seq, reqs))
+        self._wd_batches.append((seq, reqs, loaded))
         self._wd_stats["batches"] += 1
         if self._wd_last:
             # The store holds ints: the positions first, so PP0 finds them when it reads the count.
@@ -2538,7 +2539,7 @@ class SchedulerDisaggregationPrefillMixin:
                     self._wd_published = horizon
             return None
         verdicts = []
-        for seq, _ in self._wd_batches:
+        for seq, *_ in self._wd_batches:
             value = self._wd_store.collect(f"wd:{seq}")[-1]
             if value is None:
                 break
@@ -2562,14 +2563,20 @@ class SchedulerDisaggregationPrefillMixin:
         """Every stage, before the release relay's polls are processed. A verdict is
         True (every load landed) or the positions of the batch's requests to void."""
         for i, verdict in enumerate(verdicts):
-            seq, reqs = self._wd_batches.popleft()
+            seq, reqs, loaded = self._wd_batches.popleft()
             assert seq == first + i, f"load verdict {first + i} arrived for batch {seq}"
             void = () if verdict is True else set(verdict)
             if self._wd_last:
                 self._wd_store.pop(f"wd:{seq}", None)
                 for k in range(len(void)):
                     self._wd_store.pop(f"wd:{seq}:{k}", None)
-            for j, req in enumerate(reqs):
+            if not void.issubset(loaded):
+                # Every stage loads the plans PP0 relays, so a void position is loaded everywhere.
+                logger.error("load verdict %d voids positions %s this stage did not load", seq,
+                             sorted(set(void).difference(loaded)))
+                self._wd_stats["void_unloaded"] += 1
+            for j in loaded:
+                req = reqs[j]
                 if j not in void:
                     req.wd_pending = False
                     if req.wd_checkpoint_due:
