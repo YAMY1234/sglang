@@ -1088,14 +1088,75 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
         scheduler.send_kv_chunk.assert_called_once_with(ready, last_chunk=True)
         self.assertFalse(ready.pending_bootstrap)
         self.assertTrue(waiting.pending_bootstrap)
+        # The send leaves the tree alone: the insert waits for the consensus.
+        scheduler.checkpoint_disagg_prefill.assert_not_called()
+        self.assertTrue(ready.disagg_publish_due)
         # Sent here, Bootstrapping at the consensus: it stays in flight, not an error.
-        scheduler.process_disagg_prefill_inflight_queue(
-            pp_consensus_polls=[KVPoll.Bootstrapping] * 3
-        )
+        scheduler.tree_cache = MagicMock()
+        with patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache") as ckpt:
+            scheduler.process_disagg_prefill_inflight_queue(
+                pp_consensus_polls=[KVPoll.Bootstrapping] * 3
+            )
+        ckpt.assert_not_called()
         self.assertEqual(
             scheduler.disagg_prefill_inflight_queue, [ready, waiting, sent]
         )
         scheduler.send_kv_chunk.assert_called_once_with(ready, last_chunk=True)
+
+    def test_every_stage_inserts_parked_request_at_the_consensus(self):
+        # Stage 0 got decode's destinations a beat early and sent; stage 1 did not.
+        # Both insert at the same consensus beat, with the dedup frees held.
+        def stage(arrived):
+            req = SimpleNamespace(
+                rid="parked",
+                pending_bootstrap=True,
+                disagg_kv_sender=Mock(),
+                wd_pending=False,
+            )
+            scheduler = SchedulerDisaggregationPrefillMixin()
+            scheduler.scheduler_stage_metrics = None
+            scheduler.attn_cp_cpu_group = scheduler.attn_tp_cpu_group = None
+            scheduler.disagg_prefill_inflight_queue = [req]
+            scheduler.output_streamer = Mock()
+            scheduler.checkpoint_disagg_prefill = Mock()
+            scheduler.send_kv_chunk = Mock()
+            scheduler.tree_cache = MagicMock()
+            scheduler._pp_pd_send_on_arrival = True
+
+            def finalize(r):
+                r.pending_bootstrap = False
+                return True
+
+            scheduler.disagg_prefill_bootstrap_queue = SimpleNamespace(
+                finalize_bootstrap=Mock(side_effect=finalize)
+            )
+            with patch(
+                "sglang.srt.disaggregation.prefill.poll_and_all_reduce_attn_cp_tp_group",
+                return_value=[
+                    KVPoll.WaitingForInput if arrived else KVPoll.Bootstrapping
+                ],
+            ):
+                scheduler.send_parked_on_arrival()
+            return scheduler, req
+
+        stages = [stage(arrived=True), stage(arrived=False)]
+        for scheduler, req in stages:
+            with patch(
+                "sglang.srt.disaggregation.prefill.checkpoint_kv_cache"
+            ) as ckpt:
+                scheduler.process_disagg_prefill_inflight_queue(
+                    pp_consensus_polls=[KVPoll.Bootstrapping]
+                )
+                ckpt.assert_not_called()
+                scheduler.process_disagg_prefill_inflight_queue(
+                    pp_consensus_polls=[KVPoll.WaitingForInput]
+                )
+                ckpt.assert_called_once_with(req, scheduler.tree_cache)
+            scheduler.tree_cache.defer_device_frees.assert_called_once()
+            scheduler.checkpoint_disagg_prefill.assert_not_called()
+            scheduler.send_kv_chunk.assert_called_once_with(req, last_chunk=True)
+            self.assertFalse(req.disagg_publish_due)
+            self.assertEqual(scheduler.disagg_prefill_inflight_queue, [req])
 
     def test_relayed_consensus_sends_parked_request_without_placeholder_aux(self):
         for placeholder in (True, False):
