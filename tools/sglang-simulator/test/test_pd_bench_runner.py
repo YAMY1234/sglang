@@ -770,10 +770,6 @@ def _network(name, **config):
     return {"network": name, "network_profiles": PROFILES, **config}
 
 
-def schedule_edge(requests, estimator, **kwargs):
-    return schedule_transfers({None: requests}, estimator, **kwargs)
-
-
 class _FixedEstimator:
     def __init__(self, service=1.0, excursion=0.0):
         self.service = service
@@ -831,24 +827,26 @@ def test_chunking_follows_serving_and_defaults_are_neutral():
 
 
 def test_schedule_validation():
-    with pytest.raises(ValueError, match="max_inflight_waves"):
-        schedule_edge([], _FixedEstimator(), max_inflight_waves=0)
+    with pytest.raises(ValueError, match="disaggregation_queue_size"):
+        schedule_transfers([], _FixedEstimator(), disaggregation_queue_size=0)
     for visible_scale in (-0.01, 1.01):
         with pytest.raises(ValueError, match="visible_scale"):
-            schedule_edge([], _FixedEstimator(), visible_scale=visible_scale)
+            schedule_transfers([], _FixedEstimator(), visible_scale=visible_scale)
 
 
 def test_width_boundary_and_fifo_order():
     requests = [_request(req_id) for req_id in ("a", "b", "c")]
-    scheduled = schedule_edge(requests, _FixedEstimator(), max_inflight_waves=2)
+    scheduled = schedule_transfers(
+        requests, _FixedEstimator(), disaggregation_queue_size=2
+    )
     assert [scheduled[r].first_start for r in "abc"] == [0.0, 0.0, 1.0]
 
 
 def test_same_request_waves_are_serial_without_reserving_another_slot():
-    scheduled = schedule_edge(
+    scheduled = schedule_transfers(
         [_request("a", emits=(0.0, 0.0)), _request("b")],
         _FixedEstimator(),
-        max_inflight_waves=2,
+        disaggregation_queue_size=2,
     )
     assert scheduled["a"].first_start == 0.0
     assert scheduled["a"].last_done == 2.0
@@ -858,8 +856,8 @@ def test_same_request_waves_are_serial_without_reserving_another_slot():
 
 def test_visible_scale_changes_only_visible_wait():
     estimator = _FixedEstimator(service=1.0, excursion=0.5)
-    full = schedule_edge([_request("a")], estimator)["a"]
-    scaled = schedule_edge([_request("a")], estimator, visible_scale=0.7)["a"]
+    full = schedule_transfers([_request("a")], estimator)["a"]
+    scaled = schedule_transfers([_request("a")], estimator, visible_scale=0.7)["a"]
     assert (full.service_s, full.excursion_s, full.send_s) == (1.0, 0.5, 1.5)
     assert (scaled.service_s, scaled.excursion_s, scaled.send_s) == (1.0, 0.5, 1.5)
     assert full.last_done == scaled.last_done == 1.5
@@ -887,17 +885,15 @@ def _flow(req_id, src, dst, emit=0.0):
 @pytest.mark.parametrize(
     ("a", "b", "done"),
     [
-        (("q0", "p0", "d0"), ("q1", "p0", "d1"), 2.5),
-        (("q0", "p0", "d0"), ("q1", "p1", "d0"), 2.5),
-        (("q0", "p0", "d0"), ("q1", "p1", "d1"), 1.5),
-        (("q0", "p0", "d0"), ("q0", "p0", "d0"), 1.5),
+        (("p0", "d0"), ("p0", "d1"), 2.5),
+        (("p0", "d0"), ("p1", "d0"), 2.5),
+        (("p0", "d0"), ("p1", "d1"), 1.5),
+        (("p0", "d0"), ("p0", "d0"), 2.5),
     ],
 )
-def test_queues_share_node_bandwidth_but_alpha_is_not_shared(a, b, done):
-    queues = {}
-    for req_id, (queue, src, dst) in zip("ab", (a, b)):
-        queues.setdefault(queue, []).append(_flow(req_id, src, dst))
-    scheduled = schedule_transfers(queues, _LinearEstimator(), max_inflight_waves=2)
+def test_transfers_share_node_bandwidth_but_alpha_is_not_shared(a, b, done):
+    requests = [_flow(req_id, *ends) for req_id, ends in zip("ab", (a, b))]
+    scheduled = schedule_transfers(requests, _LinearEstimator())
     for req_id in "ab":
         assert scheduled[req_id].first_start == 0.0
         assert scheduled[req_id].last_done == pytest.approx(done)
@@ -909,18 +905,18 @@ def test_an_excursion_stretches_with_the_shared_bytes():
         def est_excursion(self, nbytes, req_id, wave_index):
             return 0.5
 
-    alone = schedule_transfers({"q0": [_flow("a", "p0", "d0")]}, _Slow())
+    alone = schedule_transfers([_flow("a", "p0", "d0")], _Slow())
     shared = schedule_transfers(
-        {"q0": [_flow("a", "p0", "d0")], "q1": [_flow("b", "p0", "d1")]}, _Slow()
+        [_flow("a", "p0", "d0"), _flow("b", "p0", "d1")], _Slow()
     )
     assert alone["a"].last_done == 2.0
     assert shared["a"].last_done == pytest.approx(3.5)
     assert shared["a"].excursion_s == 0.5
 
 
-def test_shared_rate_follows_the_queues_moving_at_each_moment():
+def test_shared_rate_follows_the_transfers_moving_at_each_moment():
     scheduled = schedule_transfers(
-        {"q0": [_flow("a", "p0", "d0")], "q1": [_flow("b", "p0", "d1", emit=0.5)]},
+        [_flow("a", "p0", "d0"), _flow("b", "p0", "d1", emit=0.5)],
         _LinearEstimator(),
     )
     assert scheduled["a"].last_done == pytest.approx(2.0)
@@ -982,8 +978,8 @@ def test_disabled_chunking_degrades_to_one_wave():
 LAYOUT = {"page_size": 256, "bytes_per_token": 2.0, "chunked_prefill_size": 256}
 
 
-def _plan(rooms=(0,), decode=1, layouts=(LAYOUT,), **config):
-    routes = {f"r{index}": (0, index % decode) for index in range(len(rooms))}
+def _plan(count=1, decode=1, layouts=(LAYOUT,), transfer_scheduler=True, **config):
+    routes = {f"r{index}": (0, index % decode) for index in range(count)}
     stats = {
         req_id: {
             "created_time": 0.0,
@@ -998,7 +994,7 @@ def _plan(rooms=(0,), decode=1, layouts=(LAYOUT,), **config):
         {**routes, "unfinished": (0, 0)},
         list(layouts),
         {"bandwidth_gbps": 1e-6, **config},
-        rooms=dict(zip(routes, rooms)),
+        transfer_scheduler=transfer_scheduler,
     )
 
 
@@ -1007,31 +1003,52 @@ def test_plan_sizes_waves_from_the_prefill_kv_layout():
     assert plan.transfers["r0"].visible_s == pytest.approx(1.024)
     assert plan.transfers["r0"].wave_tokens == [512]
     assert set(plan.transfers) == {"r0"}
-    assert plan.num_queues == 1
+    assert plan.disaggregation_queue_size == 4
 
 
 def test_plan_without_a_kv_layout_is_an_error():
     with pytest.raises(RuntimeError, match="KV cache layout"):
         _plan(layouts=[None])
-    with pytest.raises(ValueError, match="transfer_queues"):
-        _plan(transfer_queues=0)
+    with pytest.raises(ValueError, match="disaggregation_queue_size"):
+        _plan(disaggregation_queue_size=0)
+    for removed in ("transfer_queues", "max_inflight_waves"):
+        with pytest.raises(ValueError, match=f"{removed} was removed"):
+            _plan(**{removed: 1})
 
 
-# With four queues, rooms 0 and 1 land on queues 3 and 1; rooms 1 and 3 share queue 1.
+# With TransferScheduler, requests to one decode wait only for its cap. Without it,
+# a decode's requests share one queue; decodes 0 and 1 hash to queues 1 and 3 of
+# four, and both to queue 1 of two.
 @pytest.mark.parametrize(
-    ("rooms", "decode", "transfer_queues", "num_queues", "waits"),
+    ("transfer_scheduler", "decode", "queue_size", "waits"),
     [
-        ((0, 1), 1, 4, 2, [2.048, 2.048]),
-        ((0, 1), 1, 1, 1, [1.024, 2.048]),
-        ((1, 3), 2, 4, 1, [1.024, 2.048]),
+        (True, 1, 4, [2.048, 2.048]),
+        (True, 1, 1, [1.024, 2.048]),
+        (True, 2, 4, [2.048, 2.048]),
+        (False, 1, 4, [1.024, 2.048]),
+        (False, 2, 4, [2.048, 2.048]),
+        (False, 2, 2, [1.024, 2.048]),
     ],
 )
-def test_requests_share_the_prefill_node_or_their_room_queue(
-    rooms, decode, transfer_queues, num_queues, waits
+def test_requests_share_the_prefill_node_or_wait_for_their_decode(
+    transfer_scheduler, decode, queue_size, waits
 ):
-    plan = _plan(rooms, decode, max_inflight_waves=1, transfer_queues=transfer_queues)
-    assert plan.num_queues == num_queues
+    plan = _plan(
+        2,
+        decode,
+        transfer_scheduler=transfer_scheduler,
+        disaggregation_queue_size=queue_size,
+    )
     assert [plan.transfers[f"r{i}"].visible_s for i in range(2)] == pytest.approx(waits)
+
+
+def test_decodes_take_turns_for_the_transfer_workers():
+    # Two workers; each of three decodes may hold one request.
+    requests = [_flow(f"r{i}", "p0", f"d{i % 3}") for i in range(6)]
+    scheduled = schedule_transfers(
+        requests, _FixedEstimator(), disaggregation_queue_size=1
+    )
+    assert [scheduled[f"r{i}"].first_start for i in range(6)] == [0, 0, 1, 1, 2, 2]
 
 
 def test_example_network_profiles_load_from_file(tmp_path):

@@ -156,6 +156,13 @@ def serving_benchmark_takes_hooks(server_traffic) -> bool:
     } <= set(inspect.signature(run_benchmark).parameters)
 
 
+def mooncake_has_transfer_scheduler() -> bool:
+    """Whether Mooncake sends through `TransferScheduler` (transfer workers shared
+    by all decodes); releases before it pin each decode to one transfer queue."""
+    utils = importlib.import_module("sglang.srt.disaggregation.common.utils")
+    return hasattr(utils, "TransferScheduler")
+
+
 def validate_benchmark_runtime() -> None:
     server_traffic = importlib.import_module(serving_benchmark_module_name())
 

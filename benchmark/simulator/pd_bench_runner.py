@@ -9,7 +9,10 @@ from typing import Optional, Sequence, Union
 from urllib.parse import urlsplit
 
 import numpy as np
-from sglang_simulator.compat import validate_pd_simulation_mode
+from sglang_simulator.compat import (
+    mooncake_has_transfer_scheduler,
+    validate_pd_simulation_mode,
+)
 from sglang_simulator.dataset import BaseDataset, GenericRequest, SimpleDataset
 from sglang_simulator.simulation.benchmark import BaseBenchmarkRunner, BenchmarkConfig
 from sglang_simulator.simulation.benchmark.routing_policy import (
@@ -354,15 +357,13 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
             logger.info("KV transfer model disabled: kv_transfer_config is empty")
             return None
         nominal_gb = ConfigManager.get_accelerator_info().inter_node_bandwidth_gb
+        transfer_scheduler = mooncake_has_transfer_scheduler()
         plan = plan_kv_transfers(
             self.prefill_stats,
             self.routes,
             kv_layouts,
             kv_cfg,
-            rooms={
-                req.extra_args["rid"]: req.extra_args["bootstrap_room"]
-                for req in dataset
-            },
+            transfer_scheduler=transfer_scheduler,
             accelerator_bandwidth=None if nominal_gb is None else nominal_gb * 1e9,
         )
         self.transfers = plan.transfers
@@ -371,10 +372,12 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
             if transfer is not None:
                 req.custom_params["kv_xfer_visible_s"] = transfer.visible_s
         logger.info(
-            "KV waves: annotated %d/%d requests on %d transfer queue(s); estimator=%s",
+            "KV waves: annotated %d/%d requests; disaggregation_queue_size=%d, "
+            "transfer_scheduler=%s; estimator=%s",
             len(self.transfers),
             len(dataset),
-            plan.num_queues,
+            plan.disaggregation_queue_size,
+            transfer_scheduler,
             plan.estimator.describe(),
         )
         return len(self.transfers)

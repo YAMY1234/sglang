@@ -135,6 +135,8 @@ class _RoomSends:
         self.busy = False
 
 
+# tools/sglang-simulator keeps a single-threaded copy in kv_waves.py; keep the
+# two in sync (test_mooncake_transfer_batching.py compares them).
 class TransferScheduler:
     """Hands queued chunks (items with a ``room``) to a pool of transfer workers.
 

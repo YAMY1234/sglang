@@ -1,9 +1,13 @@
 import concurrent.futures
 import ctypes
+import importlib.util
+import random
+import sys
 import time
 import unittest
 from collections import defaultdict
 from functools import partial
+from pathlib import Path
 from threading import Event, Lock, Thread
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -25,6 +29,7 @@ from sglang.srt.disaggregation.transport.base import Copy, Result, Status
 from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
     TransferIntent,
 )
+from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
 from sglang.test.test_utils import CustomTestCase
@@ -56,6 +61,25 @@ def _start_workers(manager, queue, count):
     for worker in workers:
         worker.start()
     return workers
+
+
+_SIMULATOR_PACKAGE = (
+    Path(__file__).resolve().parents[4] / "tools/sglang-simulator/src/sglang_simulator"
+)
+
+
+def _simulator_modules(*names):
+    """The simulator's modules from this checkout's source tree, which the unit
+    CI does not install; sys.modules is left as it was."""
+    spec = importlib.util.spec_from_file_location(
+        "sglang_simulator",
+        _SIMULATOR_PACKAGE / "__init__.py",
+        submodule_search_locations=[str(_SIMULATOR_PACKAGE)],
+    )
+    with patch.dict(sys.modules):
+        sys.modules["sglang_simulator"] = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sys.modules["sglang_simulator"])
+        return [importlib.import_module(f"sglang_simulator.{name}") for name in names]
 
 
 class TestMooncakeTransferScheduler(CustomTestCase):
@@ -135,6 +159,52 @@ class TestMooncakeTransferScheduler(CustomTestCase):
         queue.done(queue.get())
 
         self.assertEqual(queue.target_counts(), {})
+
+    def test_the_simulator_copy_starts_transfers_as_this_scheduler_does(self):
+        """tools/sglang-simulator schedules PD transfers with a single-threaded copy
+        of TransferScheduler; changing either one alone fails here."""
+        compat, kv_waves = _simulator_modules("compat", "simulation.sglang.kv_waves")
+        self.assertTrue(compat.mooncake_has_transfer_scheduler())
+        self.assertEqual(
+            kv_waves.DEFAULT_DISAGGREGATION_QUEUE_SIZE,
+            envs.SGLANG_DISAGGREGATION_QUEUE_SIZE.default,
+        )
+
+        def closed_scheduler(**kwargs):
+            queue = TransferScheduler(**kwargs)
+            # Closed, get() returns None instead of blocking when nothing is ready.
+            queue.close()
+            return queue
+
+        # Two prefills and three decodes; one to three waves per request.
+        rng = random.Random(0)
+        requests = []
+        for i in range(48):
+            emits = sorted(rng.uniform(0, 8) for _ in range(rng.randint(1, 3)))
+            waves = [
+                kv_waves.Wave(f"r{i}", index, emit, 1, rng.randint(1, 4))
+                for index, emit in enumerate(emits)
+            ]
+            src, dst = f"p{rng.randrange(2)}", f"d{rng.randrange(3)}"
+            requests.append(kv_waves.RequestWaves(f"r{i}", waves, emits[-1], src, dst))
+        estimator = SimpleNamespace(
+            est_service_dur=lambda nbytes: 0.5 + nbytes,
+            est_excursion=lambda nbytes, req_id, wave_index: 0.0,
+        )
+        copied = {
+            queue_size: kv_waves.schedule_transfers(
+                requests, estimator, disaggregation_queue_size=queue_size
+            )
+            for queue_size in (1, 2, 4)
+        }
+        with patch.object(kv_waves, "_TransferScheduler", closed_scheduler):
+            for queue_size, scheduled in copied.items():
+                self.assertEqual(
+                    kv_waves.schedule_transfers(
+                        requests, estimator, disaggregation_queue_size=queue_size
+                    ),
+                    scheduled,
+                )
 
     def test_a_hung_decode_holds_at_most_k_workers(self):
         """A decode whose sends never return ties up at most K of the 2K

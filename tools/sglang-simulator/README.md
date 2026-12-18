@@ -622,17 +622,26 @@ The run has two passes with a transfer step between them:
    A prefill prefix hit already on the device is sent on its own when its batch
    starts, ahead of the forward, as SGLang does by default. A send moves whole
    pages, so a partial last page is charged as a full one. Sends of one request
-   are serial. Each prefill instance shards its sends over `transfer_queues`
-   queues by bootstrap room, and each queue sends one wave at a time. SGLang's
-   Mooncake backend differs: a prefill rank's `2 * SGLANG_DISAGGREGATION_QUEUE_SIZE`
-   transfer threads are shared by all decodes, and one decode instance has at
-   most `SGLANG_DISAGGREGATION_QUEUE_SIZE` rooms in flight, so two requests to
-   different decodes never wait for each other's queue. Queues moving data out
-   of one prefill instance, or into one decode instance, share its bandwidth.
-   Queue admission compares only each request's next eligible wave, which
-   becomes eligible after its predecessor finishes. Cross-request order can
-   therefore differ from strict production enqueue FIFO; this is a
-   timing-model approximation, not a replay of the worker queue.
+   are serial, in emit order. The transfer workers follow the SGLang checkout's
+   Mooncake backend, detected by whether it has `TransferScheduler`:
+   - With `TransferScheduler`, each prefill instance has
+     `2 * disaggregation_queue_size` transfer workers shared by all decode
+     instances, and one decode instance has at most `disaggregation_queue_size`
+     requests in transfer. Decode instances with a send waiting take turns for a
+     free worker; within one, the request whose next wave was emitted first goes
+     first. The simulator uses a single-threaded copy of `TransferScheduler`,
+     which an SGLang unit test compares with the original.
+   - Without it (every release up to and including v0.5.19), each prefill
+     instance has `disaggregation_queue_size` queues, each sending one wave at a
+     time in emit order, and all requests to one decode instance share one
+     queue. SGLang picks the queue from the decode's session ports, which the
+     simulator does not know, so it uses a stable hash of the decode instance
+     instead: decode instances share a queue about as often, but not
+     necessarily the same ones. The opt-in room sharding of
+     `SGLANG_MOONCAKE_ENABLE_ROOM_QUEUE_SHARDING` is not modelled.
+
+   Every wave in flight is one flow: flows moving data out of one prefill
+   instance, or into one decode instance, share its bandwidth.
 3. The decode pass always starts each request at the end of its own prefill and holds
    it in the transfer queue until the part of the transfer that prefill did not
    hide has elapsed.
@@ -693,14 +702,15 @@ A send costs `alpha + bytes / bandwidth` plus a sampled excursion.
 | `bandwidth_gbps` | Effective bandwidth of one rank's share of a send. Default: the accelerator's nominal inter-node bandwidth. |
 | `bootstrap_alpha_s` | Time after arrival at which the decode bootstrap completes. Nothing is sent before it: earlier chunks are merged into the next send, and a prefill that finishes first waits for it. Default `0`, for a bootstrap that completes before a request's first batch. |
 | `excursion` | Delays above the alpha-beta line, in the profile format below. |
-| `max_inflight_waves` | Sends of different requests that may overlap in one transfer queue. Default `1`. |
-| `transfer_queues` | Transfer queues per prefill instance. A request uses the queue picked by a SplitMix64 hash of its bootstrap room modulo `transfer_queues`, so the requests of one decode instance spread over all queues. Default `4`, SGLang's default `SGLANG_DISAGGREGATION_QUEUE_SIZE`. |
+| `disaggregation_queue_size` | SGLang's `SGLANG_DISAGGREGATION_QUEUE_SIZE`. With `TransferScheduler`, the requests one decode instance may have in transfer from one prefill instance, which has twice as many transfer workers; without it, the number of transfer queues per prefill instance. Default `4`, SGLang's default. |
 | `visible_scale` | Scales only the wait decode observes; send times are unchanged. Default `1.0`. |
 | `chunked_prefill` | `false` sends each request in one wave. |
 | `seed` | Seed for excursion sampling, derived per request so runs are reproducible. |
 
 Without `kv_transfer_config`, decode starts as soon as prefill finishes. An
-unknown network or an invalid value raises an error.
+unknown network or an invalid value raises an error, as do `transfer_queues`
+and `max_inflight_waves`, which configured the room-hash transfer queues that
+SGLang no longer uses.
 
 No fitted profiles are bundled, because they describe the hardware, model
 and parallelism they were measured on. The values above are made up, not an
