@@ -406,6 +406,12 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
     # Tokens back from the committed length a fused draft reads in the swa
     # sub-pool (CacheInitParams.draft_swa_window); 0 when it reads none.
     draft_swa_window: int = 0
+    # KV tokens and Mamba state slots out of the tree with an external holder (req.kv_detached,
+    # req.kv_fork) until free_detached_kv / free_detached_state; the idle invariant counts them.
+    detached_tokens: int = 0
+    detached_mamba_slots: int = 0
+    # The holder's own one-line account of them (e.g. its oldest hold), for the idle log.
+    detached_report: Optional[Callable[[], str]] = None
 
     def init_metrics_collector(self):
         from sglang.srt.layers.dp_attention import is_dp_attention_enabled

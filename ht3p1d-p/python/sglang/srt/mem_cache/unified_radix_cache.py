@@ -2960,6 +2960,7 @@ class UnifiedRadixCache(BasePrefixCache):
         self._discard_restore_backups()
         self.tree_core.reset()
         self.session_refs.reset()
+        self.detached_tokens = self.detached_mamba_slots = 0  # (the allocators are cleared next)
         if getattr(self, "_k31_keepalive", None) is not None:
             if self._k31_keepalive.diag is not None:  # K31 F5 window log
                 self._k31_keepalive.diag.note("reset")
