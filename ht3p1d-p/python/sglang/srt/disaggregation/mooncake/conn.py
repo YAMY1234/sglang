@@ -42,11 +42,13 @@ from sglang.srt.disaggregation.common.utils import (
     FastQueue,
     TransferKVChunk,
     bind_thread_to_device,
-    build_dcp_chunk_src_rows,
+    build_dcp_chunk_rows,
     build_dcp_token_transfer_plan,
     contiguous_runs,
     group_concurrent_contiguous,
     pack_int_lists,
+    paged_pack_rows,
+    paged_transfer_blocks,
     row_transfer_blocks,
     run_on_device,
     transfer_blocks_from_runs,
@@ -143,7 +145,7 @@ def _k31_pf_count(key, clock=time.monotonic):
             os.write(2, _k31_pf_line("on").encode())
 
 
-def _k31_plan_only_bases(pack_buffer, segments):
+def _k31_plan_only_bases(pack_buffer, segments, paged=None):
     """pack_dcp_row_segments (common/dcp_pack.py fb66a5c5 l.103-165) without the device: the same plan loop, None cases, row
     concatenation and bases; no set_device, H2D row copy, gather launch or stream sync (modes planonly / hostonly)."""
     from sglang.srt.disaggregation.common.dcp_pack import (
@@ -167,9 +169,16 @@ def _k31_plan_only_bases(pack_buffer, segments):
             return None
         plan.append((rows, widths, offset, n))
         offset += n * sum(widths)
+    paged_offset = offset
+    if paged is not None:
+        if -(-int(paged.src_rows.size) * max(b for _, b in paged.pieces) // _GATHER_BLOCK_BYTES) > _MAX_GATHER_GRID_Y:
+            return None
+        offset += len(paged.src_ptrs) * paged.region_nbytes
     if not pack_buffer.fits(offset):
         return None
     all_rows = [np.asarray(rows, dtype=np.int64) for rows, _, _, n in plan if n]
+    if paged is not None:
+        all_rows += [paged.src_rows, paged.out_rows]
     if all_rows:
         np.concatenate(all_rows)  # the served host step before its H2D copy
     base_ptr = pack_buffer.get_ptr()
@@ -181,6 +190,8 @@ def _k31_plan_only_bases(pack_buffer, segments):
             seg_bases.append(base_ptr + entry_offset)
             entry_offset += n * width
         bases.append(seg_bases)
+    if paged is not None:
+        bases.append([base_ptr + paged_offset + j * paged.region_nbytes for j in range(len(paged.src_ptrs))])
     return bases
 
 def _k31_pfuse_runs(brk, n):
@@ -2202,7 +2213,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         with self._xt_lock:
             st = self._xt_stats
             if split is not None:
-                acc = self._xt_req.setdefault(kv_chunk.room, [0.0] * 5)
+                acc = self._xt_req.setdefault(kv_chunk.room, [0.0] * 6)
                 for i, x in enumerate(split):
                     acc[i] += x
             st["wait"].append(deq_t - kv_chunk.enqueued_at)
@@ -2239,7 +2250,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             return 1e3 * sum(v) / len(v) if v else float("nan")
 
         split = st["split"]
-        cols = [[r[i] for r in split] for i in range(5)]
+        cols = [[r[i] for r in split] for i in range(6)]
 
         logger.info(
             "PD transfer time over %.0f s: %d requests, first chunk enqueued -> last chunk sent ms "
@@ -2250,7 +2261,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             "mean %.1f, -> last chunk sent ms p50 %.1f p90 %.1f mean %.1f; "
             "%d requests sent by DCP chunk pack, per request: pack ms p50 %.1f mean %.1f, "
             "descriptor build ms p50 %.1f mean %.1f, first post -> last done ms p50 %.1f "
-            "mean %.1f, descriptors p50 %.0f mean %.0f, MB mean %.1f, GB/s while posted %.2f",
+            "mean %.1f, descriptors p50 %.0f mean %.0f (index-K p50 %.0f mean %.0f), MB mean %.1f, "
+            "GB/s while posted %.2f",
             elapsed,
             len(st["span"]),
             q(st["span"], 0.5),
@@ -2283,6 +2295,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             mean(cols[2]),
             q(cols[3], 0.5) / 1e3,
             mean(cols[3]) / 1e3,
+            q(cols[5], 0.5) / 1e3,
+            mean(cols[5]) / 1e3,
             mean(cols[4]) / 1e9,
             sum(cols[4]) / max(sum(cols[2]), 1e-9) / 1e9,
         )
@@ -2320,7 +2334,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         rather than one per token. Returns None, having sent nothing, when the
         layout needs the per-rank path (head-sliced draft, pack too small).
         """
-        from sglang.srt.disaggregation.common.dcp_pack import pack_dcp_row_segments
+        from sglang.srt.disaggregation.common.dcp_pack import (
+            PagedSegment,
+            pack_dcp_row_segments,
+        )
 
         split = getattr(self._xt_split, "v", None) if self._xt_interval > 0 else None
         t0 = time.perf_counter()
@@ -2343,22 +2360,18 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 return None
             (row_entries if draft_rows_collapsed else replicated_draft).append(entry)
 
-        # DSA index-K: a page holds its tokens' keys, then their scales; each
-        # piece is addressed in units of its own width.
+        # DSA index-K: a page holds its tokens' keys, then their scales. It is
+        # packed in decode's page layout, so a run of decode pages is one block.
         index_k_pieces = []
         if dsa_index_k is not None:
             index_k_src_ptrs, index_k_dst_ptrs, page_bytes = dsa_index_k
             value_bytes, scale_bytes = self.kv_args.dsa_index_k_token_bytes
-            if page_bytes % value_bytes or (page_size * value_bytes) % scale_bytes:
+            if page_bytes != page_size * (value_bytes + scale_bytes):
                 raise ValueError(
-                    f"DSA index-K page of {page_bytes} bytes does not split into "
-                    f"{value_bytes}-byte keys and {scale_bytes}-byte scales"
+                    f"DSA index-K page of {page_bytes} bytes does not hold "
+                    f"{page_size} {value_bytes}-byte keys and {scale_bytes}-byte scales"
                 )
-            for width, offset in (
-                (value_bytes, 0),
-                (scale_bytes, page_size * value_bytes),
-            ):
-                index_k_pieces.append((width, offset // width, page_bytes // width))
+            index_k_pieces = [(0, value_bytes), (page_size * value_bytes, scale_bytes)]
 
         ranks = (
             tuple(range(dst_dcp_size)) if pack_cache is not None else (dst_dcp_rank,)
@@ -2374,7 +2387,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         )
         chunk_pack = pack_cache.get(key) if pack_cache is not None else None
         if chunk_pack is None:
-            rows, spans = build_dcp_chunk_src_rows(
+            rows, dst_rows, spans = build_dcp_chunk_rows(
                 prefill_kv_indices,
                 dst_kv_indices,
                 physical_page_size=page_size,
@@ -2391,27 +2404,36 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     [dcp_token_item_lens[e] for e in row_entries],
                 )
             ]
-            for width, unit_offset, units_per_page in index_k_pieces:
-                units = rows // page_size * units_per_page + unit_offset
-                units += rows % page_size
-                segments.append(
-                    (index_k_src_ptrs, units, [width] * len(index_k_src_ptrs))
+            paged = None
+            first_pages = {}
+            if index_k_pieces:
+                out_rows, first_pages, num_pages = paged_pack_rows(
+                    dst_rows, spans, page_size
+                )
+                paged = PagedSegment(
+                    index_k_src_ptrs,
+                    rows,
+                    out_rows,
+                    num_pages * page_bytes,
+                    page_size,
+                    page_bytes,
+                    index_k_pieces,
                 )
             if pack_cache is not None:
                 pack_cache.clear()
             if k31_ref:  # K31_PFUSE v1.0 check: the served bases on the CPU, no H2D copy, gather or sync; segments kept
-                bases = _k31_plan_only_bases(pack_buffer, segments)
+                bases = _k31_plan_only_bases(pack_buffer, segments, paged)
                 pack_cache["k31_ref_segments"] = segments
             else:
-                bases = pack_dcp_row_segments(pack_buffer, segments)
+                bases = pack_dcp_row_segments(pack_buffer, segments, paged)
             if bases is None:
                 return None
-            chunk_pack = (spans, bases)
+            chunk_pack = (spans, bases, first_pages)
             if pack_cache is not None:
                 pack_cache[key] = chunk_pack
 
         t1 = time.perf_counter()
-        spans, bases = chunk_pack
+        spans, bases, first_pages = chunk_pack
         start, end = spans[dst_dcp_rank]
         dst_rows = plan.target_dst_token_indices
         if end - start != dst_rows.size:
@@ -2428,19 +2450,19 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 for base, e in zip(bases[0], row_entries)
             ],
         )
-        for (width, unit_offset, units_per_page), piece_bases in zip(
-            index_k_pieces, bases[1:]
-        ):
-            dst_units = dst_rows // page_size * units_per_page + unit_offset
-            dst_units += dst_rows % page_size
-            jobs += row_transfer_blocks(
-                packed_rows,
-                dst_units,
-                [
-                    (base, dst, width)
-                    for base, dst in zip(piece_bases, index_k_dst_ptrs)
-                ],
+        num_kv_jobs = len(jobs)
+        if index_k_pieces:
+            jobs += paged_transfer_blocks(
+                dst_rows,
+                first_pages[dst_dcp_rank],
+                list(zip(bases[1], index_k_dst_ptrs)),
+                page_rows=page_size,
+                page_nbytes=page_bytes,
+                pieces=index_k_pieces,
             )
+        num_index_k_blocks = (
+            sum(len(b) for b in jobs[num_kv_jobs:]) if split is not None else 0
+        )
         if replicated_draft:
             jobs += row_transfer_blocks(
                 plan.draft_src_token_indices,
@@ -2469,7 +2491,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 # No write may outlive this call: the next rank reuses the pack.
                 concurrent.futures.wait(futures)
                 if split is not None:
-                    self._xt_add_split(split, t0, t1, t2, jobs)
+                    self._xt_add_split(split, t0, t1, t2, jobs, num_index_k_blocks)
         t2 = time.perf_counter()
         try:
             return self._transfer_data(
@@ -2477,16 +2499,17 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             )
         finally:
             if split is not None:
-                self._xt_add_split(split, t0, t1, t2, jobs)
+                self._xt_add_split(split, t0, t1, t2, jobs, num_index_k_blocks)
 
     @staticmethod
-    def _xt_add_split(split, t0, t1, t2, jobs) -> None:
+    def _xt_add_split(split, t0, t1, t2, jobs, num_index_k_blocks) -> None:
         t3 = time.perf_counter()
         split[0] += t1 - t0
         split[1] += t2 - t1
         split[2] += t3 - t2
         split[3] += sum(len(blocks) for blocks in jobs)
         split[4] += sum(b[2] for blocks in jobs for b in blocks)
+        split[5] += num_index_k_blocks
 
     def send_kvcache_dcp(
         self,
@@ -3758,7 +3781,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 deq_t = 0.0
                 if kv_chunk.enqueued_at:
                     deq_t = time.perf_counter()
-                    self._xt_split.v = [0.0, 0.0, 0.0, 0, 0]
+                    self._xt_split.v = [0.0, 0.0, 0.0, 0, 0, 0]
                 if self.enable_trace:
                     kv_chunk.trace_ctx.rebuild_thread_context()
                     kv_chunk.trace_ctx.trace_slice_start(
