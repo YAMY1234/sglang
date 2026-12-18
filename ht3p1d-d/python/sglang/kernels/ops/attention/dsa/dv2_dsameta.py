@@ -26,6 +26,7 @@ import triton.language as tl
 
 STOCK_BLOCK_N = 512  # stock's column block; defines endw (the written prefix)
 _REF_BN = 512  # the reference check's own copy (independent of STOCK_BLOCK_N, so a plant on one is caught by the other)
+_REF_CHUNK_WORDS = 1 << 20  # reference gather chunk: ~10 MB transient (full req_to_token rows were 4 MiB each, 3 GiB at 768 rows)
 
 
 @triton.jit(do_not_specialize=["real_page_table_stride_0", "max_seqlen_k"])
@@ -215,11 +216,17 @@ def dv2_tv_meta_ref_mismatch(
     physical_page_size: int,
     next_n: int,
     paged_mqa_ctx_lens_2d: Optional[torch.Tensor] = None,
-) -> int:
-    """Count of output words that differ from an independent torch reference of the stock target-verify metadata
-    (the definition in the module doc). Synchronizes (one .item()). Never call it inside CUDA-graph capture."""
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Adds the count of output words that differ from an independent torch reference of the stock target-verify
+    metadata (the definition in the module doc) into `out` (int64 [1] on the device; new if None) and returns it.
+    No host sync and no data-dependent shapes: page columns run to the host bound cdiv(max_seqlen_k, P), gathered in
+    row chunks of at most _REF_CHUNK_WORDS words. Never call it inside CUDA-graph capture."""
+    if out is None:
+        out = torch.zeros(1, dtype=torch.int64, device=seq_lens.device)
     if bs == 0:
-        return int(cu_seqlens_k[0].item() != 0) + int(dsa_cu_seqlens_k[0].item() != 0)
+        out += (cu_seqlens_k[:1] != 0).sum() + (dsa_cu_seqlens_k[:1] != 0).sum()
+        return out
     dev = seq_lens.device
     P = physical_page_size
     s32 = seq_lens[:bs].to(torch.int32)
@@ -242,13 +249,18 @@ def dv2_tv_meta_ref_mismatch(
     lim = torch.clamp(cache[q], max=max_seqlen_k)
     endw = torch.clamp(((lim + _REF_BN - 1) // _REF_BN) * _REF_BN, max=max_seqlen_k)
     npg = (endw + P - 1) // P
-    maxnp = int(npg.max().item())
-    if maxnp > 0:
-        cols = torch.arange(maxnp, device=dev)
-        tok = torch.clamp(cols * P, max=req_to_token.shape[1] - 1)
-        rows = req_to_token[req_pool_indices[:bs].long()[q]]
-        want = (rows[:, tok].to(torch.int32) // P)
-        have = real_page_table[: bs * next_n, :maxnp]
-        live = cols.unsqueeze(0) < npg.unsqueeze(1)
-        bad = bad + ((have != want) & live).sum()
-    return int(bad.item())
+    nb = min((max_seqlen_k + P - 1) // P, real_page_table.shape[1])
+    bad = bad + (npg > nb).sum()  # a row needing pages past the table counts as a mismatch
+    if nb > 0:
+        cols = torch.arange(nb, device=dev)
+        tok = torch.clamp(cols * P, max=req_to_token.shape[1] - 1).unsqueeze(0)
+        req = req_pool_indices[:bs].long()[q].unsqueeze(1)
+        rows = bs * next_n
+        step = max(1, _REF_CHUNK_WORDS // nb)
+        for r0 in range(0, rows, step):
+            r1 = min(rows, r0 + step)
+            want = req_to_token[req[r0:r1], tok].to(torch.int32) // P  # [r1-r0, nb], never the full row width
+            live = cols.unsqueeze(0) < npg[r0:r1].unsqueeze(1)
+            bad = bad + ((real_page_table[r0:r1, :nb] != want) & live).sum()
+    out += bad
+    return out

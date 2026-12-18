@@ -9,6 +9,7 @@ import os as _dv2_dw_os
 _DV2_DW_SPLITS = int(_dv2_dw_os.environ.get("SGLANG_DV2_DROPWIDE_TV", "0") or "0")  # dv2 DROPWIDE_TV v0.1
 _DV2_DW_CHECK = int(_dv2_dw_os.environ.get("SGLANG_DV2_DROPWIDE_TV_CHECK", "0") or "0")
 _DV2_DW_N = [0, 0]  # calls, compares
+_DV2_DW_BAD = [None]  # CHECK: running mismatch total, int64 [1] on the device
 
 import os as _dv2_os
 
@@ -440,15 +441,16 @@ def fused_dsa_target_verify_metadata(
             )
         if _DV2_DW_CHECK > 0 and _DV2_DW_N[0] % _DV2_DW_CHECK == 0 and not torch.cuda.is_current_stream_capturing():
             _DV2_DW_N[1] += 1
-            _dw_bad = _dv2_dw.dv2_tv_meta_ref_mismatch(
+            # mismatches accumulate on the device; the host reads the running total only when it prints (mism = total)
+            _DV2_DW_BAD[0] = _dv2_dw.dv2_tv_meta_ref_mismatch(
                 seq_lens, req_pool_indices, req_to_token, cache_seqlens, cu_seqlens_k, seqlens_expanded,
                 dsa_cache_seqlens, dsa_cu_seqlens_k, real_page_table, bs, max_seqlen_k, dsa_index_topk,
-                physical_page_size, next_n, paged_mqa_ctx_lens_2d=_dw_ctx,
+                physical_page_size, next_n, paged_mqa_ctx_lens_2d=_dw_ctx, out=_DV2_DW_BAD[0],
             )
-            if _dw_bad or _DV2_DW_N[1] <= 3 or _DV2_DW_N[1] % 100 == 0:
+            if _DV2_DW_N[1] <= 3 or _DV2_DW_N[1] % 100 == 0:
                 print(
                     "DV2_DROPWIDE_TV CHECK n=%d rows=%d mism=%d pid=%d"
-                    % (_DV2_DW_N[1], bs * next_n, _dw_bad, _dv2_dw_os.getpid()),
+                    % (_DV2_DW_N[1], bs * next_n, int(_DV2_DW_BAD[0].item()), _dv2_dw_os.getpid()),
                     flush=True,
                 )
         return
