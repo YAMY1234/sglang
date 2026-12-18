@@ -29,7 +29,7 @@ from collections import deque
 from concurrent.futures import Future
 from dataclasses import dataclass
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 import torch
@@ -80,6 +80,7 @@ from sglang.srt.disaggregation.utils import (
     kv_layout_signature,
     poll_and_all_reduce,
     poll_and_all_reduce_pp,
+    poll_and_all_reduce_state_last,
     poll_and_all_reduce_with_staging,
     prepare_abort,
     setup_state_kv_args,
@@ -143,6 +144,7 @@ from sglang.srt.observability.scheduler_stage_metrics import (
 from sglang.srt.runtime_context import (
     get_device,
     get_disagg,
+    get_exec,
     get_memory,
     get_parallel,
 )
@@ -314,6 +316,7 @@ class HybridMambaDecodeReqToTokenPool(HybridReqToTokenPool):
         short_conv_state_shape: Optional[Tuple[int, int]] = None,
         ngram_context_len: int = 0,
         ngram_eos_token_id: int = 0,
+        mamba_state_last_extra: Optional[int] = None,
     ):
         DecodeReqToTokenPool.__init__(
             self,
@@ -337,7 +340,13 @@ class HybridMambaDecodeReqToTokenPool(HybridReqToTokenPool):
         # Each request needs 1 main mamba slot + ping-pong slots when extra_buffer is enabled.
         # Cap the pool at max concurrent requests * slots_per_req to avoid allocating failed.
         slots_per_req = 1 + self.mamba_initial_tracking_slots
-        max_slots_needed = (size + pre_alloc_size) * slots_per_req
+        # Mamba state last: a request takes its slot only at the trigger, so the
+        # pool covers running + mamba_state_last_extra, not every request in transfer.
+        self.mamba_state_last = mamba_state_last_extra is not None
+        mamba_reqs_extra = (
+            mamba_state_last_extra if self.mamba_state_last else pre_alloc_size
+        )
+        max_slots_needed = (size + mamba_reqs_extra) * slots_per_req
         if mamba_size is not None:
             effective_mamba_size = max(mamba_size, max_slots_needed)
             if mamba_size < max_slots_needed:
@@ -346,7 +355,7 @@ class HybridMambaDecodeReqToTokenPool(HybridReqToTokenPool):
                     "raising effective_mamba_size to %d",
                     mamba_size,
                     max_slots_needed,
-                    size + pre_alloc_size,
+                    size + mamba_reqs_extra,
                     slots_per_req,
                     effective_mamba_size,
                 )
@@ -371,10 +380,62 @@ class HybridMambaDecodeReqToTokenPool(HybridReqToTokenPool):
             ngram_context_len=ngram_context_len,
             ngram_eos_token_id=ngram_eos_token_id,
         )
+        if self.mamba_state_last and self.enable_mamba_extra_buffer:
+            raise ValueError(
+                "SGLANG_PD_MAMBA_STATE_LAST needs a decode tree without mamba "
+                "tracking slots (decode radix off or SGLANG_DECODE_STATE_FREE_RADIX)"
+            )
+        # Rows bound by alloc(defer_mamba=True) whose slot attach_mamba has not bound yet.
+        self._rows_without_mamba: Set[int] = set()
+
+    def alloc(
+        self, reqs: List[Req], defer_mamba: bool = False
+    ) -> Optional[List[int]]:
+        if not defer_mamba:
+            return super().alloc(reqs)
+        select_index = ReqToTokenPool.alloc(self, reqs)
+        if select_index is not None:
+            self._rows_without_mamba.update(select_index)
+        return select_index
+
+    def attach_mamba(self, req: Req) -> bool:
+        """Mamba state last: bind a slot to req's row (HybridReqToTokenPool.alloc's
+        per-slot and per-row resets). False when the pool is full."""
+        mid = self.mamba_allocator.alloc(1)
+        if mid is None:
+            return False
+        row = req.kv.req_pool_idx
+        self._rows_without_mamba.discard(row)
+        req.kv.mamba_pool_idx = mid[0]
+        req.kv.mamba_needs_clear = True
+        pool = self.mamba_pool
+        if pool.replayssm_write_pos is not None:
+            pool.replayssm_write_pos[mid[0]] = 0
+        rows = async_h2d([row], dtype=torch.int64, device=self.device)
+        if pool.replayssm_spec_write_pos is not None:
+            pool.replayssm_spec_write_pos.index_fill_(0, rows, 0)
+            pool.replayssm_cache_base.index_fill_(0, rows, 0)
+            pool.replayssm_is_flush.index_fill_(0, rows, 0)
+        if pool.kda_fold_pending is not None:
+            pool.reset_kda_pending(mid)
+        self.req_index_to_mamba_index_mapping[rows] = mid.to(dtype=torch.int32)
+        return True
+
+    def free_mamba_cache(
+        self, req: Req, mamba_ping_pong_track_buffer_to_keep: Optional[int] = None
+    ):
+        if req.kv.req_pool_idx in self._rows_without_mamba:
+            return  # Released before its trigger: it never had a slot.
+        super().free_mamba_cache(req, mamba_ping_pong_track_buffer_to_keep)
+
+    def free(self, req: Req):
+        self._rows_without_mamba.discard(req.kv.req_pool_idx)
+        super().free(req)
 
     def clear(self):
         self.free_slots = list(range(1, self._alloc_size))
         self.mamba_allocator.clear()
+        self._rows_without_mamba.clear()
 
 
 @dataclass
@@ -385,6 +446,8 @@ class DecodeRequest:
     metadata_buffer_index: int = -1
     is_rebootstrap: bool = False
     host_staged: bool = False
+    # SGLANG_PD_MAMBA_STATE_LAST: destinations sent without the mamba slot.
+    mamba_state_pending: bool = False
 
     # HiCache Status
     prefix_match: Optional[DecodePrefixMatch] = None
@@ -476,6 +539,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self.kv_manager = self._init_kv_manager()
         if self.enable_staging:
             self.transfer_queue._init_staging_handler(self.kv_manager)
+        self.mamba_state_last = envs.SGLANG_PD_MAMBA_STATE_LAST.get()
+        if self.mamba_state_last:
+            self._check_mamba_state_last()
 
         if (
             self.scheduler.tp_worker.is_hybrid_swa
@@ -517,6 +583,33 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             )
         else:
             self.scheduler.kv_checksum_computer = None
+
+    def _check_mamba_state_last(self) -> None:
+        refused = [
+            why
+            for why, bad in (
+                (
+                    "a hybrid mamba model",
+                    not isinstance(
+                        self.req_to_token_pool, HybridMambaDecodeReqToTokenPool
+                    ),
+                ),
+                ("the mooncake backend", self.transfer_backend != TransferBackend.MOONCAKE),
+                ("device receives", self.transfer_queue.enable_host_receive),
+                ("no HiSparse", self.scheduler.enable_hisparse),
+                ("no staging buffer", self.enable_staging),
+                (
+                    "a decode tree that holds no mamba state",
+                    get_disagg().disaggregation_decode_enable_radix_cache
+                    and not get_exec().mamba.decode_state_free_radix,
+                ),
+            )
+            if bad
+        ]
+        if refused:
+            raise ValueError(
+                "SGLANG_PD_MAMBA_STATE_LAST needs " + ", ".join(refused)
+            )
 
     def _uses_swa_tail_prealloc(self) -> bool:
         return (
@@ -1535,9 +1628,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             ):
                 break
 
+            # Mamba state last: the slot is taken at the trigger (_send_state_destinations).
+            defer_mamba = self.mamba_state_last and not _is_fake_transfer(
+                decode_req.req
+            )
             # Reserve enough Mamba capacity for radix COW and tracking buffers
             # before prefix matching can bind state or lock cached entries.
-            if not ensure_mamba_capacity(
+            if not defer_mamba and not ensure_mamba_capacity(
                 self.req_to_token_pool, [decode_req.req], self.tree_cache
             ):
                 break
@@ -1667,6 +1764,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 prefix_indices,
                 prefix_len,
                 total_prefix_len,
+                defer_mamba=defer_mamba,
             )
             decode_req.prefix_match = prefix_match
             hisparse_req_budget -= 1
@@ -1714,6 +1812,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             seq_len = origin_input_len
 
             def _mamba_payload():
+                if defer_mamba:
+                    return []
                 return [
                     self.req_to_token_pool.translate_mamba_indices(
                         self.req_to_token_pool.req_index_to_mamba_index_mapping[
@@ -1875,6 +1975,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             metadata_kwargs = {"decode_prefix_len": total_prefix_len}
             if device_page_indices is not None:
                 metadata_kwargs["device_kv_indices"] = device_page_indices
+            if defer_mamba:
+                metadata_kwargs["state_deferred"] = True
+                decode_req.mamba_state_pending = True
             self._send_kv_metadata(
                 decode_req,
                 kv_indices,
@@ -2303,6 +2406,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         prefix_indices: Optional[torch.Tensor] = None,
         prefix_len: Optional[int] = None,
         total_prefix_len: Optional[int] = None,
+        defer_mamba: bool = False,
     ) -> torch.Tensor:
         """Pre-allocate the memory for req_to_token and token_kv_pool.
 
@@ -2317,7 +2421,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         if total_prefix_len is None:
             total_prefix_len = prefix_len
 
-        req_pool_indices = self.req_to_token_pool.alloc([req])
+        if defer_mamba:
+            req_pool_indices = self.req_to_token_pool.alloc([req], defer_mamba=True)
+        else:
+            req_pool_indices = self.req_to_token_pool.alloc([req])
 
         assert req_pool_indices is not None, (
             "req_pool_indices is full! There is a bug in memory estimation."
@@ -2623,6 +2730,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             )
         self.tree_cache = tree_cache
         self.spec_algorithm = scheduler.spec_algorithm
+        self.mamba_state_last = envs.SGLANG_PD_MAMBA_STATE_LAST.get()
         # Prefill layouts whose digests cannot be compared, logged once each.
         self._skipped_checksum_signatures: set = set()
         self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
@@ -2847,12 +2955,40 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         decode_req.req.time_stats.set_wait_queue_entry_time()
         return
 
+    def _send_state_destinations(self, decode_req: DecodeRequest) -> None:
+        """Mamba state last: bind the request's mamba slot and send it to every prefill
+        stage. With the pool full, it waits here holding its landed KV and retries
+        next pass; nothing recomputes."""
+        pool = self.scheduler.req_to_token_pool
+        req = decode_req.req
+        if not pool.attach_mamba(req):
+            return
+        decode_req.mamba_state_pending = False
+        # The same payload pop_preallocated builds without the flag.
+        mamba = [
+            pool.translate_mamba_indices(
+                pool.req_index_to_mamba_index_mapping[req.kv.req_pool_idx]
+            )
+            .cpu()
+            .numpy()
+        ]
+        decode_req.kv_receiver.send_state_destinations(
+            [
+                mamba if st == StateType.MAMBA else []
+                for st in decode_req.kv_receiver.kv_mgr.kv_args.state_types
+            ]
+        )
+
     def _pollers(self) -> list:
         if self.scheduler.enable_decode_hicache:
             return [HiCacheRestoreGatedKVReceiver(dr) for dr in self.queue]
         return [dr.kv_receiver for dr in self.queue]
 
     def _poll_with_metadata_gate(self) -> List[int]:
+        if self.mamba_state_last:
+            return poll_and_all_reduce_state_last(
+                self._pollers(), self.gloo_group, self.queue, self.metadata_buffers
+            )
         return poll_and_all_reduce(
             self._pollers(),
             self.gloo_group,
@@ -2990,6 +3126,10 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 self._record_transfer_failure(failure_reason)
                 continue
             elif poll == KVPoll.Success:
+                if decode_req.mamba_state_pending:
+                    # Trigger: the KV of prefill stages 0..n-2 landed on every rank.
+                    self._send_state_destinations(decode_req)
+                    continue
                 if self._is_host_destination(decode_req):
                     if isinstance(decode_req.req.finished_reason, FINISH_ABORT):
                         self.scheduler.output_streamer.stream_output(

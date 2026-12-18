@@ -1063,6 +1063,10 @@ class Req(ReqDllmMixin):
     wd_posted = False
     # The relayed PP-wide verdict voided the round: requeue for recompute (_wd_requeue_voided).
     wd_void = False
+    # SGLANG_PD_MAMBA_STATE_LAST (prefill): a free before the release consensus keeps the
+    # main mamba slot here, as the stage may still send its final state from it.
+    disagg_hold_mamba = False
+    disagg_held_mamba: Optional[List[torch.Tensor]] = None
 
     def __init__(
         self,

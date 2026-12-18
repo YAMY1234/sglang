@@ -40,6 +40,8 @@ class TransferKVChunk:
     enqueued_at: float = 0.0
     # With those stats: whether both events had already completed at enqueue.
     ready_at_enqueue: bool = False
+    # SGLANG_PD_MAMBA_STATE_LAST: a state-only job for this decode session's STATE_DST.
+    state_session: Optional[str] = None
 
 
 def bind_thread_to_device(gpu_id: int) -> None:

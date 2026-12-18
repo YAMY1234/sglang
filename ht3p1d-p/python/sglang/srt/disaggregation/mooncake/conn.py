@@ -19,6 +19,7 @@ from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
 from sglang.srt.disaggregation.common.conn import (
     ABORT_ACK_TAG,
     ABORT_TAG,
+    STATE_DST_TAG,
     AbortNotification,
     CommonKVBootstrapServer,
     CommonKVManager,
@@ -630,6 +631,8 @@ class TransferInfo:
     is_dummy: bool
     decode_prefix_len: Optional[int] = None
     dst_device_kv_indices: Optional[npt.NDArray[np.int32]] = None
+    # SGLANG_PD_MAMBA_STATE_LAST: the MAMBA destination comes later, in STATE_DST.
+    state_deferred: bool = False
     # Note: always put the optional staging field at the final (it will be set through 'STAGING_RSP' pkg when needed)
     staging: Optional[StagingTransferInfo] = None
 
@@ -663,6 +666,7 @@ class TransferInfo:
                 if len(msg) > 9 and msg[9] != b""
                 else None
             ),
+            state_deferred=len(msg) > 10 and msg[10] == b"1",
         )
 
 
@@ -854,6 +858,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 FastQueue() for _ in range(transfer_queue_size)
             ]
             self._k31_init_dcp_pack_eager()
+            self._init_state_last()
             self.start_prefill_thread()
             # Determine the number of threads to use for kv sender
             cpu_count = os.cpu_count()
@@ -3754,6 +3759,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     if kv_chunk.room in self.transfer_infos
                     else []
                 )
+                if kv_chunk.state_session is not None:
+                    reqs_to_be_processed = [
+                        r
+                        for r in reqs_to_be_processed
+                        if r.mooncake_session_id == kv_chunk.state_session
+                    ]
+                # Destinations whose mamba state this chunk parked (SGLANG_PD_MAMBA_STATE_LAST).
+                parked = 0
                 polls = []
                 dst_ranks_infos = []
                 # One DCP relayout pack per chunk, shared by its decode ranks.
@@ -3946,10 +3959,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             break
 
                         if kv_chunk.is_last_chunk:
-                            if kv_chunk.state_indices and not skip_state:
+                            state_indices = kv_chunk.state_indices
+                            if req.state_deferred and not skip_state:
+                                state_indices, did_park = self._park_mamba_state(
+                                    kv_chunk, req, queue
+                                )
+                                parked += did_park
+                            if state_indices and not skip_state:
                                 state_rc = self.maybe_send_extra(
                                     req,
-                                    kv_chunk.state_indices,
+                                    state_indices,
                                     executor,
                                     target_rank_registration_info,
                                 )
@@ -4000,19 +4019,24 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             polls.append(True if ret == 0 else False)
                             dst_ranks_infos.append((req.endpoint, req.dst_port))
 
+                            if kv_chunk.state_session is not None:
+                                self._mamba_state_sent(req.room)
                             # Only sync status when all the dst ranks have received the kvcache
-                            if len(polls) == req.required_dst_info_num:
+                            elif len(polls) == req.required_dst_info_num:
                                 status = KVPoll.Success if all(polls) else KVPoll.Failed
-                                self.conclude_transfer(
-                                    bootstrap_room=req.room,
-                                    status=status,
-                                    targets=dst_ranks_infos,
-                                    failure_reason=(
-                                        None
-                                        if status == KVPoll.Success
-                                        else f"Failed to send aux data of {req.room}"
-                                    ),
-                                )
+                                if status == KVPoll.Success and parked:
+                                    self._kv_landed(req.room, parked, dst_ranks_infos)
+                                else:
+                                    self.conclude_transfer(
+                                        bootstrap_room=req.room,
+                                        status=status,
+                                        targets=dst_ranks_infos,
+                                        failure_reason=(
+                                            None
+                                            if status == KVPoll.Success
+                                            else f"Failed to send aux data of {req.room}"
+                                        ),
+                                    )
                     else:
                         # Dummy request means the decode instance is not used, so its status can be marked as success directly
                         # Dummy request does not need to sync status to decode endpoint
@@ -4177,6 +4201,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 if room == "STAGING_RSP":
                     handle_staging_rsp(waiting_req_bytes, self.transfer_infos)
                     continue
+                if self._handle_state_dst(waiting_req_bytes):
+                    continue
                 if self._handle_abort_notification(waiting_req_bytes):
                     continue
                 mooncake_session_id = waiting_req_bytes[3].decode("ascii")
@@ -4220,9 +4246,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     if room not in self.transfer_infos:
                         self.transfer_infos[room] = {}
 
-                    self.transfer_infos[room][mooncake_session_id] = (
-                        TransferInfo.from_zmq(waiting_req_bytes)
-                    )
+                    info = TransferInfo.from_zmq(waiting_req_bytes)
+                    self.transfer_infos[room][mooncake_session_id] = info
+                    if info.state_deferred and not self.mamba_state_last:
+                        self.conclude_failure(
+                            bootstrap_room=room,
+                            failure_reason="Decode defers the mamba state "
+                            "(SGLANG_PD_MAMBA_STATE_LAST); this prefill does not",
+                        )
                     # NOTE: after bootstrapping we can mark the req as waiting for input
                     if len(self.transfer_infos[room]) == required_dst_info_num:
                         self.resolve_kv_replica_factor(self.transfer_infos[room])
@@ -4280,6 +4311,95 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         self._worker_threads.append(t)
         t = self._start_heartbeat_checker_thread()
         self._worker_threads.append(t)
+
+    def _init_state_last(self) -> None:
+        """SGLANG_PD_MAMBA_STATE_LAST on prefill: a stage keeps a destination's final
+        mamba state in the request's own slot (no copy) until decode's STATE_DST."""
+        self._state_last_lock = threading.Lock()
+        # (room, session) -> (source MAMBA indices, the room's transfer queue).
+        self._parked_states: Dict[Tuple[int, str], Tuple[List, FastQueue]] = {}
+        state_types = self.kv_args.state_types
+        self._mamba_state_pos = (
+            state_types.index(StateType.MAMBA)
+            if StateType.MAMBA in state_types
+            else None
+        )
+
+    def _park_mamba_state(
+        self, kv_chunk: TransferKVChunk, info: TransferInfo, queue: FastQueue
+    ) -> Tuple[Optional[List], bool]:
+        """The last chunk's states to send to info now, and whether its MAMBA state
+        waits for STATE_DST (it already came if info is no longer deferred)."""
+        pos = self._mamba_state_pos
+        with self._state_last_lock:
+            if not info.state_deferred:
+                return kv_chunk.state_indices, False
+            src = kv_chunk.state_indices
+            self._parked_states[(kv_chunk.room, info.mooncake_session_id)] = (
+                src[pos],
+                queue,
+            )
+        return [None if i == pos else s for i, s in enumerate(src)], True
+
+    def _kv_landed(self, room: int, parked: int, targets: List) -> None:
+        """Every destination has this stage's KV; tell decode (Transferring) and wait
+        for the parked states. The room's status stays as it was until they are sent."""
+        self.state_waits[room] = [parked, targets]
+        self.send_kv_status_message(
+            targets=targets, bootstrap_room=room, status=KVPoll.Transferring
+        )
+
+    def _mamba_state_sent(self, room: int) -> None:
+        wait = self.state_waits.get(room)
+        if wait is None:
+            return  # The room failed and was cleared while its state was sent.
+        wait[0] -= 1
+        if wait[0] == 0:
+            self.conclude_transfer(
+                bootstrap_room=room, status=KVPoll.Success, targets=wait[1]
+            )
+            self.state_waits.pop(room, None)
+
+    def _handle_state_dst(self, msg: List[bytes]) -> bool:
+        """Decode bound the mamba slot of (room, session). Before this stage's last
+        chunk, that send carries the state; after it, the parked state goes out as its
+        own job on the room's queue. A closed room drops the message."""
+        if not msg or msg[0] != STATE_DST_TAG:
+            return False
+        if not self.mamba_state_last:
+            return True
+        room = int(msg[1].decode("ascii"))
+        session = msg[2].decode("ascii")
+        dst = unpack_int_lists(msg[3], "i")[self._mamba_state_pos]
+        with self._state_last_lock:
+            info = self.transfer_infos.get(room, {}).get(session)
+            if info is None or not info.state_deferred:
+                return True
+            info.dst_state_indices[self._mamba_state_pos] = dst
+            info.state_deferred = False
+            parked = self._parked_states.pop((room, session), None)
+        if parked is not None:
+            src, queue = parked
+            state_indices = [None] * len(self.kv_args.state_types)
+            state_indices[self._mamba_state_pos] = src
+            queue.put(
+                TransferKVChunk(
+                    room=room,
+                    prefill_kv_indices=np.empty(0, dtype=np.int32),
+                    index_slice=slice(0, 0),
+                    is_last_chunk=True,
+                    prefill_aux_index=None,
+                    state_indices=state_indices,
+                    state_session=session,
+                )
+            )
+        return True
+
+    def drop_state_last_room(self, room: int) -> None:
+        with self._state_last_lock:
+            for key in [k for k in self._parked_states if k[0] == room]:
+                del self._parked_states[key]
+        self.state_waits.pop(room, None)
 
     def add_transfer_request(
         self,
@@ -4549,6 +4669,17 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
 class MooncakeKVSender(CommonKVSender):
     supports_host_tensor_indices = True
+
+    def clear(self) -> None:
+        super().clear()
+        if self.kv_mgr.mamba_state_last:
+            self.kv_mgr.drop_state_last_room(self.bootstrap_room)
+
+    def abort(self):
+        super().abort()
+        # An abort before the inflight queue never reaches clear().
+        if self.kv_mgr.mamba_state_last and self._owns_bootstrap_room:
+            self.kv_mgr.drop_state_last_room(self.bootstrap_room)
 
     @mooncake_trace_func(MooncakeRequestStage.MOONCAKE_SEND)
     def send(

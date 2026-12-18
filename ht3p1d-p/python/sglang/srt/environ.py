@@ -838,6 +838,12 @@ class Envs:
     # Decode total_tokens LB: if > 0, pick the DP with the fewest requests (running + awaiting KV)
     # among those whose projected KV fraction stays within the mean + this margin (and <= 0.95).
     SGLANG_DISAGG_DECODE_LB_ROWS_EPS = EnvFloat(0.0)
+    # PD mamba state last (set on P and D): D takes a request's mamba slot once the KV of
+    # P stages 0..n-2 has landed and then sends STATE_DST; each P stage holds its final
+    # mamba state in its own slot until then. Rows, KV and metadata are taken as today.
+    SGLANG_PD_MAMBA_STATE_LAST = EnvBool(False)
+    # Decode mamba slots beyond the running cap under SGLANG_PD_MAMBA_STATE_LAST.
+    SGLANG_PD_MAMBA_STATE_LAST_EXTRA_SLOTS = EnvInt(10)
     # A wedged RDMA stack fails startup here instead of at the scheduler watchdog.
     SGLANG_DISAGGREGATION_ENGINE_INIT_TIMEOUT = EnvInt(60)
     SGLANG_DISAGGREGATION_NIXL_BACKEND = EnvStr("UCX")

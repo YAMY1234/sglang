@@ -1958,7 +1958,10 @@ class HybridReqToTokenPool(ReqToTokenPool):
     ):
         mamba_index = req.kv.mamba_pool_idx
         assert mamba_index is not None, "double free? mamba_index is None"
-        self.mamba_allocator.free(mamba_index.unsqueeze(0))
+        if req.disagg_hold_mamba:
+            req.disagg_held_mamba = (req.disagg_held_mamba or []) + [mamba_index]
+        else:
+            self.mamba_allocator.free(mamba_index.unsqueeze(0))
         req.kv.mamba_pool_idx = None
 
         if self.enable_mamba_extra_buffer:
