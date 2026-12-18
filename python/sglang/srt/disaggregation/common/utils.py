@@ -1,9 +1,11 @@
+import contextlib
 import ctypes
 import dataclasses
 import heapq
 import itertools
 import struct
 import threading
+import time
 from collections import deque
 from typing import (
     Any,
@@ -11,6 +13,8 @@ from typing import (
     Deque,
     Dict,
     Hashable,
+    Iterable,
+    Iterator,
     List,
     Optional,
     Tuple,
@@ -247,6 +251,97 @@ class TransferScheduler:
             if len(ready) == 1:
                 self._servable.append(room.target)
             self._cond.notify()
+
+
+class PeerSliceBudget:
+    """Caps the transfer-engine slices in flight to each peer.
+
+    The engine splits a block into slices of at most ``slice_size`` bytes, and
+    Mooncake's RDMA worker walks every slice queued for a peer each time it
+    posts, so a deep queue slows every write to that peer. A write waits until
+    its slices fit, behind the writes already waiting for its peer; one larger
+    than the cap goes once its peer has nothing in flight. Peers never wait for
+    each other.
+    """
+
+    def __init__(
+        self,
+        max_slices_per_peer: int,
+        slice_size: int,
+        *,
+        peer_failed: Callable[[Hashable], bool],
+    ):
+        self._max_slices = max_slices_per_peer
+        self._slice_size = slice_size
+        # A waiting write gives up once its peer failed, as its send would.
+        self._peer_failed = peer_failed
+        self._lock = threading.Lock()
+        self._inflight: Dict[Hashable, int] = {}
+        # Per peer, a condition for each waiting write, in arrival order.
+        self._waiting: Dict[Hashable, Deque[threading.Condition]] = {}
+        # Writes that waited, their waits in seconds, and the most slices in
+        # flight to one peer, since start.
+        self.waits = 0
+        self.wait_seconds = 0.0
+        self.peak_slices = 0
+
+    def slices(self, lengths: Iterable[npt.ArrayLike]) -> int:
+        size = self._slice_size
+        return sum(
+            int(((np.asarray(block_lens, dtype=np.uint64) + (size - 1)) // size).sum())
+            for block_lens in lengths
+        )
+
+    @contextlib.contextmanager
+    def hold(self, peer: Hashable, slices: int) -> Iterator[bool]:
+        """Count ``slices`` against ``peer`` inside the block. Yields False,
+        holding nothing, if the peer failed while the write waited."""
+        if not self._acquire(peer, slices):
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            with self._lock:
+                inflight = self._inflight.pop(peer) - slices
+                if inflight:
+                    self._inflight[peer] = inflight
+                if peer in self._waiting:
+                    self._waiting[peer][0].notify()
+
+    def _fits(self, peer: Hashable, slices: int) -> bool:
+        inflight = self._inflight.get(peer, 0)
+        return not inflight or inflight + slices <= self._max_slices
+
+    def _acquire(self, peer: Hashable, slices: int) -> bool:
+        with self._lock:
+            waiting = self._waiting.get(peer)
+            admitted = waiting is None and self._fits(peer, slices)
+            if not admitted:
+                if waiting is None:
+                    waiting = self._waiting[peer] = deque()
+                turn = threading.Condition(self._lock)
+                waiting.append(turn)
+                start = time.perf_counter()
+                while True:
+                    if waiting[0] is turn:
+                        if self._peer_failed(peer):
+                            break
+                        if self._fits(peer, slices):
+                            admitted = True
+                            break
+                    turn.wait()
+                waiting.popleft()
+                if waiting:
+                    waiting[0].notify()
+                else:
+                    del self._waiting[peer]
+                self.waits += 1
+                self.wait_seconds += time.perf_counter() - start
+            if admitted:
+                inflight = self._inflight[peer] = self._inflight.get(peer, 0) + slices
+                self.peak_slices = max(self.peak_slices, inflight)
+            return admitted
 
 
 class AuxDataCodec:

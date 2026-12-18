@@ -1,13 +1,25 @@
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import dataclasses
 import logging
 import os
 import threading
 import time
 from collections import defaultdict
-from typing import Dict, Hashable, List, Optional, Sequence, Set, Tuple, Union
+from typing import (
+    ContextManager,
+    Dict,
+    Hashable,
+    Iterable,
+    List,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+    Union,
+)
 
 import msgspec
 import numpy as np
@@ -60,6 +72,7 @@ from sglang.srt.disaggregation.common.staging_handler import (
 )
 from sglang.srt.disaggregation.common.utils import (
     AuxDataCodec,
+    PeerSliceBudget,
     TransferKVChunk,
     TransferScheduler,
     bind_thread_to_device,
@@ -103,7 +116,7 @@ from sglang.srt.disaggregation.mooncake.wire.legacy import (
     PrefillInbound,
 )
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
-from sglang.srt.disaggregation.transport.base import Copy, Status
+from sglang.srt.disaggregation.transport.base import Copy, Result, Status
 from sglang.srt.disaggregation.utils import (
     align_window_tails,
     build_dsa_tail_transfer_blocks,
@@ -262,6 +275,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     supported_versions = {0: (0, 0), 1: (1, 2)}
     wire_bodies = mooncake_v1.BODIES
 
+    # Prefill only, and None when SGLANG_MOONCAKE_MAX_SLICES_PER_PEER is 0.
+    _slice_budget: Optional[PeerSliceBudget] = None
+
     # Implements teardown() below, so runtime PD role switching is supported.
     supports_role_switch = True
     # Bootstrap thread defers the ABORT ack until the transfer worker drains.
@@ -373,6 +389,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 max_inflight_per_target=max_inflight_per_decode,
                 target_of=self._transfer_target,
             )
+            max_slices_per_peer = envs.SGLANG_MOONCAKE_MAX_SLICES_PER_PEER.get()
+            if max_slices_per_peer > 0:
+                # A send waits in a worker that holds its decode's slot, so a
+                # capped decode rank delays no other decode's rooms.
+                self._slice_budget = PeerSliceBudget(
+                    max_slices_per_peer,
+                    # Mooncake's own default and override.
+                    int(os.environ.get("MC_SLICE_SIZE") or 65536),
+                    peer_failed=self.failed_sessions.__contains__,
+                )
             # Twice the per-decode cap: a decode whose sends hang leaves half
             # of the workers to the other decodes.
             self.executors = [
@@ -877,13 +903,33 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             )
         return ret
 
+    def _hold_slices(
+        self, mooncake_session_id: str, lengths: Iterable[Sequence[int]]
+    ) -> ContextManager[bool]:
+        """Count a write of blocks of these lengths against its decode rank's
+        slice cap; False if the rank failed while the write waited."""
+        if self._slice_budget is None:
+            return contextlib.nullcontext(True)
+        return self._slice_budget.hold(
+            mooncake_session_id, self._slice_budget.slices(lengths)
+        )
+
     def _transfer_copies(self, mooncake_session_id: str, copies: List[Copy]) -> int:
         """Write `copies` to a decode peer through the transport; 0 on success."""
         if not any(len(c.ranges) for c in copies):
             return 0
-        result = self.transport.status_all(
-            self.transport.write_all(self._peers[mooncake_session_id].remote, copies)
-        )
+        with self._hold_slices(
+            mooncake_session_id, [c.ranges[:, 2] for c in copies]
+        ) as admitted:
+            result = (
+                self.transport.status_all(
+                    self.transport.write_all(
+                        self._peers[mooncake_session_id].remote, copies
+                    )
+                )
+                if admitted
+                else Result(Status.FAILED, reason="session failed while queued")
+            )
         if result.status is not Status.DONE:
             logger.error(
                 "Transfer to session %s did not complete (%s): %s",
@@ -900,14 +946,17 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         if not transfer_blocks:
             return 0
         src_addrs, dst_addrs, lengths = zip(*transfer_blocks)
-        # The decode side is blocked on this KV, so it rides the foreground lane.
-        return self.engine.batch_transfer_sync(
-            mooncake_session_id,
-            list(src_addrs),
-            list(dst_addrs),
-            list(lengths),
-            TransferIntent.FOREGROUND,
-        )
+        with self._hold_slices(mooncake_session_id, [lengths]) as admitted:
+            if not admitted:
+                return -1
+            # The decode side is blocked on this KV, so it rides the foreground lane.
+            return self.engine.batch_transfer_sync(
+                mooncake_session_id,
+                list(src_addrs),
+                list(dst_addrs),
+                list(lengths),
+                TransferIntent.FOREGROUND,
+            )
 
     def _gathers_state_to(self, dst_attn_tp_size: int) -> bool:
         return self.attn_tp_size < dst_attn_tp_size and self._gathers_tp_up_state
@@ -2376,9 +2425,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         def transfer(src, dst, lengths) -> int:
             if not src:
                 return 0
-            return self.engine.batch_transfer_sync(
-                mooncake_session_id, src, dst, lengths
-            )
+            with self._hold_slices(mooncake_session_id, [lengths]) as admitted:
+                if not admitted:
+                    return -1
+                return self.engine.batch_transfer_sync(
+                    mooncake_session_id, src, dst, lengths
+                )
 
         def transfer_segments(job, src_pages, dst_pages) -> int:
             return transfer(
@@ -4319,6 +4371,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             for target, counts in self._transfer_scheduler.target_counts().items()
             if isinstance(target, frozenset) and target
         }
+
+    def slice_cap_stats(self) -> Tuple[int, float, int]:
+        budget = self._slice_budget
+        if budget is None:
+            return 0, 0.0, 0
+        return budget.waits, budget.wait_seconds, budget.peak_slices
 
     def _num_transfer_workers(self) -> int:
         return len(self.executors)
