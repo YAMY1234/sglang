@@ -2296,6 +2296,12 @@ class PdRoleSwitchReqOutput(BaseReq, kw_only=True):
     safe_to_restore: bool = False
 
 
+class DecodeHeadroomReq(BaseReq, kw_only=True):
+    # PP prefill (SGLANG_PD_DECODE_HEADROOM): tokens decode can still take, from PP0's
+    # latest reports; every stage admits against it in the pass it arrives.
+    credit: int = 0
+
+
 class AbortReq(BaseReq, kw_only=True):
     # Whether to abort all requests
     abort_all: bool = False

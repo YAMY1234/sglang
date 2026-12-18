@@ -305,6 +305,10 @@ class CommonKVManager(BaseKVManager):
     deferred_bootstrap: Optional[DeferredBootstrap] = None
     # PP0 sends readiness at admission (SGLANG_PP_PD_READY_AT_ADMIT; the prefill loop confirms).
     ready_at_admit: bool = False
+    # Prefill: decode DP -> (sequence, tokens it can still allocate) (SGLANG_PD_DECODE_HEADROOM).
+    decode_headroom: Optional[Dict[bytes, Tuple[int, int]]] = None
+    _headroom_seq: int = 0
+    HEADROOM_HEADER = b"HEADROOM"
     _staging_ctx = None
     # Prefill -> decode, prefill_complete: this rank closed the room.
     ROOM_CLOSED_HEADER = b"ROOM_CLOSED"
@@ -464,6 +468,7 @@ class CommonKVManager(BaseKVManager):
             )
             if disaggregation_mode == DisaggregationMode.PREFILL:
                 self.deferred_bootstrap = DeferredBootstrap(room_timeout)
+                self.decode_headroom = {}
             else:
                 self.closing_rooms = ClosingRooms(room_timeout)
 
@@ -736,9 +741,47 @@ class CommonKVManager(BaseKVManager):
                 failure_reason="Prefill bootstrap failed" if failed else None,
             )
 
+    def publish_decode_headroom(self, tokens: int) -> bool:
+        """Decode, each DP's first rank: the tokens this DP can still allocate, split
+        evenly over the prefill instances it knows, to each one's first stage. Never
+        waits; returns False when a full socket dropped a report, so the caller resends."""
+        if self.attn_tp_rank != 0 or self.attn_cp_rank != 0:
+            return True
+        with self.connection_lock:
+            infos = {
+                (info["rank_ip"], info["rank_port"]): info
+                for infos in self.connection_pool.values()
+                for info in infos
+                if info.get("pp_rank") == 0 and not info.get("is_dummy")
+            }
+        if not infos:
+            return False
+        self._headroom_seq += 1
+        msg = [
+            self.HEADROOM_HEADER,
+            f"{self.local_ip}:{self.rank_port}".encode("ascii"),
+            str(max(0, tokens) // len(infos)).encode("ascii"),
+            str(self._headroom_seq).encode("ascii"),
+        ]
+        sent = True
+        for info in infos.values():
+            sock, lock = CommonKVReceiver._connect_to_bootstrap_server(info)
+            try:
+                with lock:
+                    sock.send_multipart(msg, flags=zmq.NOBLOCK)
+            except zmq.ZMQError:
+                sent = False
+        return sent
+
     def _handle_bootstrap_message(self, msg: List[bytes]) -> bool:
         if self.deferred_bootstrap is None or not msg:
             return False
+        if msg[0] == self.HEADROOM_HEADER:
+            try:
+                self.decode_headroom[msg[1]] = (int(msg[3]), int(msg[2]))
+            except (IndexError, ValueError):
+                logger.warning("Dropping malformed decode headroom message")
+            return True
         if msg[0] not in (b"BOOTSTRAP", b"ABORT"):
             return False
         try:
@@ -2830,6 +2873,8 @@ class CommonKVReceiver(BaseKVReceiver):
                             target_pp_rank,
                         )
                         if bootstrap_info is not None:
+                            # Decode's headroom goes to each prefill's first stage.
+                            bootstrap_info["pp_rank"] = target_pp_rank
                             if self.kv_mgr.is_mla_backend:
                                 # For MLA: target_tp_rank is the selected real rank, others are dummy ranks
                                 bootstrap_info["is_dummy"] = not bool(

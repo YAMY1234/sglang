@@ -1015,6 +1015,10 @@ class Envs:
     # request, not when the last stage finishes it, so decode's destinations reach each
     # stage before that stage's forward ends; each stage sends at its forward end.
     SGLANG_PP_PD_READY_AT_ADMIT = EnvBool(False)
+    # With SGLANG_PP_PD_READY_AT_ADMIT: each decode DP publishes the tokens it can still allocate
+    # to each prefill's first stage after its allocation pass; prefill admits only what fits.
+    # Set on both roles.
+    SGLANG_PD_DECODE_HEADROOM = EnvBool(False)
     # Under SGLANG_PP_PD_PREFILL_EARLY_SEND: also with an external cache linker, for the requests
     # PPEarlySendLinkerLevel names. A load's verdict is one stage's own; the set of loads is not.
     SGLANG_PP_PD_EARLY_SEND_EXTERNAL_LINKER = EnvInt(PPEarlySendLinkerLevel.OFF)

@@ -404,6 +404,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     Store the requests that are preallocating.
     """
 
+    # SGLANG_PD_DECODE_HEADROOM (set in __init__) and the last headroom prefill received.
+    publish_headroom: bool = False
+    _published_headroom: Optional[int] = None
+
     def __init__(
         self,
         req_to_token_pool: ReqToTokenPool,
@@ -466,6 +470,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         # prefill_complete: rebootstraps waiting until no prefill rank holds
         # their room (see ClosingRooms); usually under one release consensus.
         self.rebootstraps_waiting_close: List[Req] = []
+        self.publish_headroom = (
+            envs.SGLANG_PD_DECODE_HEADROOM.get()
+            and get_disagg().disaggregation_decode_allocation_policy
+            == "prefill_complete"
+        )
         self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
         if self.enable_staging and self.is_mla_backend:
             raise RuntimeError(
@@ -1925,8 +1934,26 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self.queue = [
             entry for i, entry in enumerate(self.queue) if i not in indices_to_remove
         ]
+        if self.publish_headroom:
+            self._publish_headroom(full_allocatable_tokens)
 
         return preallocated_reqs, failed_reqs
+
+    def _publish_headroom(self, allocatable_tokens: int) -> None:
+        """SGLANG_PD_DECODE_HEADROOM: what this pass leaves allocatable, less what
+        readied requests already wait for; zero when request rows or metadata
+        buffers cannot take them. Sent when it changes or the last send failed."""
+        ready = [r for r in self.queue if r.waiting_for_input]
+        rows = min(
+            self.req_to_token_pool.available_size(),
+            self.req_to_metadata_buffer_idx_allocator.available_size(),
+        )
+        tokens = allocatable_tokens - sum(self._pre_alloc_fill_len(r.req) for r in ready)
+        tokens = max(0, tokens) if rows > len(ready) else 0
+        if tokens != self._published_headroom and self.kv_manager.publish_decode_headroom(
+            tokens
+        ):
+            self._published_headroom = tokens
 
     def _send_kv_metadata(
         self, decode_req, kv_indices, page_size, state_indices=None, **metadata_kwargs

@@ -139,6 +139,7 @@ from sglang.srt.managers.io_struct import (
     CloseSessionReqInput,
     ConfigureLoggingReq,
     ContinueGenerationReqInput,
+    DecodeHeadroomReq,
     DestroyWeightsUpdateGroupReqInput,
     DetachHiCacheStorageReqInput,
     DetachHiCacheStorageReqOutput,
@@ -2155,6 +2156,7 @@ class Scheduler(
                 (AttachHiCacheStorageReqInput, self.attach_hicache_storage_wrapped),
                 (DetachHiCacheStorageReqInput, self.detach_hicache_storage_wrapped),
                 (AbortReq, self.abort_request),
+                (DecodeHeadroomReq, self.handle_decode_headroom),
                 (OpenSessionReqInput, self.open_session),
                 (CloseSessionReqInput, self.close_session),
                 (
@@ -2690,6 +2692,8 @@ class Scheduler(
             and get_parallel().attn_cp_rank == 0
         ):
             local_reqs = self._poll_timeout_aborts()
+            if self._pp_headroom_gate:
+                local_reqs += self._pp_pd_headroom_snapshot()
         recv_start_ns = time.monotonic_ns()
         self._deferred_input_requests.extend(
             self.request_receiver.recv_requests(local_reqs=local_reqs)
@@ -5424,12 +5428,24 @@ class Scheduler(
             and (self.enable_hicache_storage or self.enable_lmcache)
             else None
         )
+        decode_room_used = 0
         # Get requests from the waiting queue to a new prefill batch
         for req in self.waiting_queue:
             # A spent pass budget admits no one, even before the first
             # candidate: the resumed chunk or mixed decode rows can spend it.
             if chunk_parked or adder.budget_state() == AddReqResult.OTHER:
                 break
+            decode_room_need = 0
+            if (
+                self._decode_credit is not None
+                and req.pending_bootstrap
+                and not req.disagg_admit_noted
+            ):
+                # SGLANG_PD_DECODE_HEADROOM: decode has to allocate this request when it
+                # is admitted; one that does not fit waits here, holding nothing.
+                decode_room_need = len(req.origin_input_ids)
+                if decode_room_used + decode_room_need > self._decode_credit:
+                    break
             if self.enable_lora and not self.can_schedule_lora_req(req, running_loras):
                 continue
 
@@ -5528,6 +5544,7 @@ class Scheduler(
             if self.enable_lora:
                 running_loras.add(req.lora_id)
 
+            decode_room_used += decode_room_need
             if res != AddReqResult.CONTINUE:
                 if res == AddReqResult.NO_TOKEN:
                     # Set batch_is_full after making sure there are requests that can be served
