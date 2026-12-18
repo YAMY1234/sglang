@@ -203,10 +203,9 @@ def _ld_epoch(state: Int64, push: Int32, *, loc=None, ip=None) -> Int32:
                       "=r,l,r", loc, ip))
 
 
-@dsl_user_op
-def _emit(sm: Int32, lane: Int32, row: Int32, out: Int64, epoch: Int32, push: Int32, rev: Int32, rank: Int32,
-          nr: Int32, words: Int32, p0: Int64, p1: Int64, p2: Int64, p3: Int64, *, loc=None, ip=None) -> None:
-    """word `lane` of the row: out[row * KP + lane], or (push) the _s1_push words to every rank's slot epoch & 1"""
+def _emit_text(npeers):
+    """word `lane` of the row: out[row * KP + lane], or (push) the _s1_push words to every rank's slot epoch & 1
+    (peers $10 .. $10 + npeers - 1; peer r is stored when nr > r)"""
     s = ("{\n.reg .b64 k, tg, lo64, hi64, off, a;\n.reg .b32 lo, hi, m, e;\n.reg .pred p, q;\n"
          f"shl.b32 e, $1, 3;\nadd.u32 e, e, $0;\nld.shared.b64 k, [e+{_RS}];\nsetp.ne.s32 p, $5, 0;\n@p bra FS3_C_PUSH;\n"
          "shl.b32 m, $2, 5;\nadd.u32 m, m, $1;\nmul.wide.u32 a, m, 8;\nadd.s64 a, a, $3;\nst.global.b64 [a], k;\n"
@@ -217,11 +216,29 @@ def _emit(sm: Int32, lane: Int32, row: Int32, out: Int64, epoch: Int32, push: In
          "and.b32 e, $4, 1;\nmul.lo.u32 e, e, $8;\nadd.u32 e, e, $7;\nmul.lo.u32 e, e, $9;\nshl.b32 m, m, 1;\n"
          "add.u32 e, e, m;\nmul.wide.u32 off, e, 8;\n"
          "add.s64 a, off, $10;\nst.global.v2.b64 [a], {lo64, hi64};\n")
-    for r in (1, 2, 3):
+    for r in range(1, npeers):
         s += f"setp.gt.s32 q, $8, {r};\nadd.s64 a, off, ${10 + r};\n@q st.global.v2.b64 [a], {{lo64, hi64}};\n"
-    s += "FS3_C_END:\n}\n"
+    return s + "FS3_C_END:\n}\n"
+
+
+_EMIT4, _EMIT8 = _emit_text(4), _emit_text(8)
+
+
+@dsl_user_op
+def _emit(sm: Int32, lane: Int32, row: Int32, out: Int64, epoch: Int32, push: Int32, rev: Int32, rank: Int32,
+          nr: Int32, words: Int32, p0: Int64, p1: Int64, p2: Int64, p3: Int64, *, loc=None, ip=None) -> None:
+    """word `lane` of the row: out[row * KP + lane], or (push) the _s1_push words to every rank's slot epoch & 1"""
     ops = [sm, lane, row, out, epoch, push, rev, rank, nr, words, p0, p1, p2, p3]
-    _asm(None, [_a(o, loc, ip) for o in ops], s, "r,r,r,l,r,r,r,r,r,r,l,l,l,l", loc, ip)
+    _asm(None, [_a(o, loc, ip) for o in ops], _EMIT4, "r,r,r,l,r,r,r,r,r,r,l,l,l,l", loc, ip)
+
+
+@dsl_user_op
+def _emit8(sm: Int32, lane: Int32, row: Int32, out: Int64, epoch: Int32, push: Int32, rev: Int32, rank: Int32,
+           nr: Int32, words: Int32, p0: Int64, p1: Int64, p2: Int64, p3: Int64, p4: Int64, p5: Int64, p6: Int64,
+           p7: Int64, *, loc=None, ip=None) -> None:
+    """D1 (W8, 2 nodes): _emit with 8 peer slots (main ranks 0-3, helpers 4-7)"""
+    ops = [sm, lane, row, out, epoch, push, rev, rank, nr, words, p0, p1, p2, p3, p4, p5, p6, p7]
+    _asm(None, [_a(o, loc, ip) for o in ops], _EMIT8, "r,r,r,l,r,r,r,r,r,r,l,l,l,l,l,l,l,l", loc, ip)
 
 
 @cute.kernel
@@ -245,6 +262,27 @@ def _fs_launch(x: Int64, ld: Int32, S: Int32, start: Int32, bk: Int64, nbr: Int3
         grid=(rows, 1, 1), block=(32, 1, 1), stream=stream)
 
 
+@cute.kernel
+def _fs8_kernel(x: Int64, ld: Int32, S: Int32, start: Int32, bk: Int64, nbr: Int32, out: Int64, state: Int64,
+                p0: Int64, p1: Int64, p2: Int64, p3: Int64, p4: Int64, p5: Int64, p6: Int64, p7: Int64, push: Int32,
+                rev: Int32, rank: Int32, nr: Int32, words: Int32):
+    lane, _, _ = cute.arch.thread_idx()
+    row, _, _ = cute.arch.block_idx()
+    sm = cute.arch.alloc_smem(Int64, _END // 8, alignment=16).toint()
+    epoch = _ld_epoch(state, push)
+    _bucket_phase(bk + Int64(row) * Int64(NBP * 8), nbr, sm, lane)
+    _column_phase(x + Int64(row) * Int64(ld) * Int64(2), S, start, sm, lane)
+    _emit8(sm, lane, row, out, epoch, push, rev, rank, nr, words, p0, p1, p2, p3, p4, p5, p6, p7)
+
+
+@cute.jit
+def _fs8_launch(x: Int64, ld: Int32, S: Int32, start: Int32, bk: Int64, nbr: Int32, out: Int64, state: Int64,
+                p0: Int64, p1: Int64, p2: Int64, p3: Int64, p4: Int64, p5: Int64, p6: Int64, p7: Int64, push: Int32,
+                rev: Int32, rank: Int32, nr: Int32, words: Int32, rows: Int32, stream: cuda.CUstream):
+    _fs8_kernel(x, ld, S, start, bk, nbr, out, state, p0, p1, p2, p3, p4, p5, p6, p7, push, rev, rank, nr,
+                words).launch(grid=(rows, 1, 1), block=(32, 1, 1), stream=stream)
+
+
 _FN = {}
 
 
@@ -259,13 +297,23 @@ def compile_fs():
     return fn
 
 
+def compile_fs8():
+    """D1: the 8-peer launcher (compile_fs's form)."""
+    fn = _FN.get(8)
+    if fn is None:
+        z, zi = Int64(0), Int32(0)
+        fn = _FN[8] = cute.compile(_fs8_launch, z, zi, zi, zi, z, zi, z, z, z, z, z, z, z, z, z, z, zi, zi, zi, zi, zi,
+                                   zi, make_fake_stream())
+    return fn
+
+
 def takes(x, nranks=1):
-    """FS serves bf16 rows (unit column stride, 16-byte aligned rows) of a shard with S % 8 == 0, <= 4 ranks"""
+    """FS serves bf16 rows (unit column stride, 16-byte aligned rows) of a shard with S % 8 == 0, <= 8 ranks"""
     import torch
 
     rows, S = x.shape
     return (x.dtype is torch.bfloat16 and x.stride(1) == 1 and x.data_ptr() % 16 == 0 and x.stride(0) % 8 == 0
-            and S % 8 == 0 and 0 < rows and nranks <= 4)
+            and S % 8 == 0 and 0 < rows and nranks <= 8)
 
 
 def launch(x, start, bk, nbr, out, push=None, peers=None):
@@ -281,5 +329,8 @@ def launch(x, start, bk, nbr, out, push=None, peers=None):
         pa = tuple(int(p) for p in peers) + (0,) * (4 - len(peers))
         state = push.state.data_ptr()
         flags = (1, int(push.nranks > 1 and push.rank % 2 == 0), push.rank, push.nranks, push.words)
+    if push is not None and push.nranks > 4:
+        fn = compile_fs8()
+        pa = tuple(int(p) for p in peers) + (0,) * (8 - len(peers))
     a = [x.data_ptr(), x.stride(0), S, start, bk.data_ptr(), nbr, out.data_ptr(), state, *pa, *flags, rows]
     fn(*a, cuda.CUstream(torch.cuda.current_stream().cuda_stream))

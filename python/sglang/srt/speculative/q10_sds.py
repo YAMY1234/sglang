@@ -97,6 +97,13 @@ def _st_words(mc_addr, uc_addr, idx, val, mask, IO: tl.constexpr):
 
 
 @triton.jit
+def _st_words_uc(pv_ptr, idx, val, mask, WORLD: tl.constexpr):
+    # D1 IO 3: no multicast object over the group (2 nodes): the same relaxed.sys store to every peer's buffer
+    for p in tl.static_range(WORLD):
+        _sys_st_b64(tl.load(pv_ptr + p).to(tl.pointer_type(tl.uint64)) + idx, val, mask)
+
+
+@triton.jit
 def _ld_words(uc_addr, idx, mask, IO: tl.constexpr):
     if IO == 2:
         return tl.load(uc_addr.to(tl.pointer_type(tl.uint64)) + idx, mask=mask, other=0, volatile=True)
@@ -170,6 +177,7 @@ def _sds_ll_kernel(
     tokens_ptr,
     qx_ptr,
     logz_ptr,
+    pv_ptr,
     KEY_FLOOR: tl.constexpr,
     BLOCK: tl.constexpr,
     NAN_MODE: tl.constexpr,
@@ -188,6 +196,7 @@ def _sds_ll_kernel(
     POLLER_LAST: tl.constexpr,
     ACC: tl.constexpr = True,
     EMU: tl.constexpr = False,
+    D1: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     part = tl.program_id(1)
@@ -293,7 +302,10 @@ def _sds_ll_kernel(
         ),
     )
     widx = ((slot * WORLD + rk) * MAXN + row * parts + part) * 5 + lane
-    _st_words(mc_addr, uc_addr, widx, pay | (tag << 32), lane < nw, IO)
+    if IO == 3:
+        _st_words_uc(pv_ptr, widx, pay | (tag << 32), lane < nw, WORLD)
+    else:
+        _st_words(mc_addr, uc_addr, widx, pay | (tag << 32), lane < nw, IO)
     if POLLER_LAST:
         poller = (row == rows - 1) & (part == parts - 1)
     else:
@@ -301,13 +313,25 @@ def _sds_ll_kernel(
     if POLL:
         if poller:
             n = tl.arange(0, BLOCK_N)
-            nmask = n < rows * parts
-            rown = n // parts
+            if D1:
+                # D1 (W8 shard r = half r % 2 of TEP4 slice r // 2): the poll tile is TEP4's [WORLD / 2, BLOCK_N] with
+                # partial (s4, row * 2 parts + p4) read from rank 2 s4 + p4 // parts, partial row * parts + p4 % parts
+                # (the same 1940 columns), so every reduction below sees TEP4's operands in TEP4's places
+                nmask = n < rows * 2 * parts
+                rown = n // (2 * parts)
+                p4 = n % (2 * parts)
+                s = tl.arange(0, WORLD // 2)
+                m2 = nmask[None, :] & (s[:, None] < WORLD // 2)
+                src = 2 * s[:, None] + p4[None, :] // parts
+                words = ((slot * WORLD + src) * MAXN + rown[None, :] * parts + p4[None, :] % parts) * 5
+            else:
+                nmask = n < rows * parts
+                rown = n // parts
+                s = tl.arange(0, WORLD)
+                m2 = nmask[None, :] & (s[:, None] < WORLD)
+                words = ((slot * WORLD + s[:, None]) * MAXN + n[None, :]) * 5
             mdn = _row_mode(rs, tl.load(topk_ptr + rown, mask=nmask, other=1))
-            s = tl.arange(0, WORLD)
-            m2 = nmask[None, :] & (s[:, None] < WORLD)
             mq = m2 & (mdn[None, :] != 0)
-            words = ((slot * WORLD + s[:, None]) * MAXN + n[None, :]) * 5
             tl.debug_barrier()
             w0 = _ld_words(uc_addr, words, m2, IO)
             w1 = _ld_words(uc_addr, words + 1, m2, IO)
@@ -445,6 +469,8 @@ def launch(
     poller_last: bool = False,
     out: Optional[tuple] = None,
     emu: int = 0,
+    pv: Optional[torch.Tensor] = None,
+    d1: bool = False,
 ):
     """One SDS launch (also the rig's entry): returns (tokens [rows] int64, qx [rows] fp32, logz [rows] fp32).
     emu = world > 0 (1-GPU rig): all ranks in one launch, rank r's shard = logits columns [r * valid, (r + 1) *
@@ -499,6 +525,7 @@ def launch(
         tokens,
         qx,
         logz,
+        pv if pv is not None else i64_d,
         KEY_FLOOR=_KEY_FLOOR,
         BLOCK=max(256, triton.next_power_of_2(-(-shard.valid // splits))),
         NAN_MODE=nan_mode,
@@ -517,6 +544,7 @@ def launch(
         POLLER_LAST=poller_last,
         ACC=io != 2,
         EMU=emu > 0,
+        D1=d1,
         num_warps=_WARPS,
     )
     return tokens, qx, logz
@@ -650,7 +678,7 @@ def q38_preflight():
             for seeded in (False, True):
                 _sds_ll_kernel.warmup(
                     logits, logits.stride(0), 0, 62080, 248320, -(-62080 // splits), 1, i32, f32, 1, i64, i64, 0,
-                    12345, 67890, i64.data_ptr(), i64.data_ptr(), i32, i64, f32, f32,
+                    12345, 67890, i64.data_ptr(), i64.data_ptr(), i32, i64, f32, f32, i64,
                     KEY_FLOOR=_KEY_FLOOR, BLOCK=_KEY_BLOCK, NAN_MODE=nan_mode, RANK=0, WORLD=4, MAXN=_MAXN,
                     BLOCK_N=_MAXN, RMAX=_RMAX, LANES=_WARPS * 32, SPIN_LIMIT=_SPIN_LIMIT, SALT=_SALT, SEEDED=seeded,
                     HPOS_ADD=1 if nan_mode == 1 else 0, IO=0, POLL=True, POLLER_LAST=False, num_warps=_WARPS,

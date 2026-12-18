@@ -663,12 +663,26 @@ def _s1_k1_kernel(
 
 
 @triton.jit
+def _d1_pair_top(x, R: tl.constexpr, N: tl.constexpr, NK: tl.constexpr):
+    # D1 W8: x [R, N = 2 NK] = 8 sorted runs of 32 (ascending where bit 5 of the column is 0). One bitonic stage merges
+    # each rank pair into a 64-run (ascending where bit 6 is 0); its top 32 (upper half of an ascending run, lower half
+    # of a descending one) keep the run direction TEP4's tile has at that place. The pair top 32 holds every global
+    # top-20 key of the pair, so the [R, NK] result has the TEP4 tile's top 20 after _s1_merge.
+    N_DIMS: tl.constexpr = _ilog2(R) + _ilog2(N)
+    h = _bitonic_merge_hypercube(tl.reshape(x, [2] * N_DIMS), 6, 2)
+    m = tl.reshape(h, [R, N // 64, 2, 32])
+    pr = tl.arange(0, N // 64)[None, :, None, None]
+    hf = tl.arange(0, 2)[None, None, :, None]
+    return tl.reshape(tl.sum(tl.where(hf == 1 - (pr % 2), m, 0), axis=2), [R, NK])
+
+
+@triton.jit
 def _s1_k1_slim_kernel(
     gk_ptr, state_ptr, pv_ptr, rank, M, rows, temp_ptr, topk_ptr, topp_ptr, seed_ptr, target_ptr, predict,
     accept_index, num_correct_drafts, candidates, retrieve_index, retrieve_next_token, retrieve_next_sibling,
     NRANKS: tl.constexpr, WORDS: tl.constexpr, BLOCK_M: tl.constexpr, NK: tl.constexpr, K: tl.constexpr,
     W: tl.constexpr, WB: tl.constexpr, BR: tl.constexpr, FLOOR: tl.constexpr, NOGK: tl.constexpr,
-    ACCREG: tl.constexpr,
+    ACCREG: tl.constexpr, DBG: tl.constexpr = False,
 ):
     # K1 slim (SGLANG_TSEL4_K1SLIM): _s1_k1_kernel (MERGE, no AMAX) with _final_kernel's body inlined on a BR-row
     # tile (BR 4: no FLOOR padding rows). Every float op and the layout of every float reduce / scan stay the served
@@ -716,6 +730,9 @@ def _s1_k1_slim_kernel(
         # [rank, row * 32 + k] -> [row, rank * 32 + k]: the gathered layout without the gk round trip
         k3 = tl.permute(tl.reshape(keys, [NRANKS, BLOCK_M // 32, 32]), (1, 0, 2))
         kk = tl.reshape(k3, [BLOCK_M // 32, NRANKS * 32])
+        if NRANKS * 32 != NK:
+            # D1 (W8): each rank pair's top 32 in the TEP4 tile's run form; the rest is TEP4's math at NK 128
+            kk = _d1_pair_top(kk, BLOCK_M // 32, NRANKS * 32, NK)
         seed = tl.load(seed_ptr)
         pos = tl.arange(0, NK)
         r = tl.program_id(0) * BR + tl.arange(0, BR)
@@ -730,6 +747,8 @@ def _s1_k1_slim_kernel(
         rm = r < rows
         kk = tl.load(gk_ptr + r[:, None] * NK + pos[None, :], mask=rm[:, None], other=FLOOR)
     ks = _s1_merge(kk, BR, NK, 5)
+    if DBG:  # rig only: the merged tile (positions < 20 are the row's global top 20)
+        tl.store(gk_ptr + r[:, None] * NK + pos[None, :], ks, mask=rm[:, None] & (pos[None, :] < 20))
     v = _key_val(ks)
     tid = 4294967295 - (ks & 4294967295)
     t = tl.load(temp_ptr + r // W, mask=rm, other=1.0)
