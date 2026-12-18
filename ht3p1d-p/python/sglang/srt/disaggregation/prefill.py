@@ -2112,7 +2112,7 @@ class SchedulerDisaggregationPrefillMixin:
         for i, verdict in enumerate(verdicts):
             seq, reqs, loaded = self._wd_batches.popleft()
             assert seq == first + i, f"load verdict {first + i} arrived for batch {seq}"
-            void = () if verdict is True else set(verdict)
+            void = set() if verdict is True else set(verdict)
             if self._wd_last:
                 self._wd_store.pop(f"wd:{seq}", None)
                 for k in range(len(void)):
