@@ -1106,6 +1106,10 @@ class SchedulerDisaggregationPrefillMixin:
                     req.disagg_kv_sender.mark_prefill_complete()
                 if not req.pending_bootstrap:
                     self.send_kv_chunk(req, last_chunk=True)
+                else:
+                    # Sent from the inflight queue once decode allocates; this
+                    # stage's token may be a PD local-result placeholder.
+                    req.disagg_aux_placeholder = self._pp_pd_local_placeholder
                 req.time_stats.set_prefill_transfer_queue_entry_time()
 
             else:
@@ -1450,6 +1454,10 @@ class SchedulerDisaggregationPrefillMixin:
         Returns True if bootstrap is finished."""
         if not req.pending_bootstrap:
             return True
+        if get_parallel().pp_size > 1:
+            # A stage-local poll can diverge across stages; the relayed inflight
+            # consensus resolves the request after its last chunk.
+            return False
         polls = poll_and_all_reduce_attn_cp_tp_group(
             [req.disagg_kv_sender],
             self.attn_cp_cpu_group,
@@ -1828,7 +1836,10 @@ class SchedulerDisaggregationPrefillMixin:
             req,
             last_chunk=last_chunk,
             end_idx=end_idx,
-            send_aux=not self._pp_pd_local_placeholder,
+            send_aux=not (
+                self._pp_pd_local_placeholder
+                or getattr(req, "disagg_aux_placeholder", False)
+            ),
         )
 
     def _send_kv_chunk(
