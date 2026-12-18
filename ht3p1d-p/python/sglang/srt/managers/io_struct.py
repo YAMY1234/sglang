@@ -2297,13 +2297,15 @@ class PdRoleSwitchReqOutput(BaseReq, kw_only=True):
 
 
 class DecodeHeadroomReq(BaseReq, kw_only=True):
-    # PP prefill (SGLANG_PD_DECODE_HEADROOM): KV tokens and requests decode can still
-    # take, from PP0's latest reports; every stage admits against them in the pass they arrive.
-    credit: int = 0
-    slots: int = 0
+    # PP prefill (SGLANG_PD_DECODE_HEADROOM): per decode DP ("ip:port" of its first rank),
+    # KV tokens and requests it can still take, from PP0's latest reports; every stage
+    # admits against them in the pass they arrive.
+    credits: Dict[str, Tuple[int, int]] = msgspec.field(default_factory=dict)
     # Admitted requests whose allocation these reports count (decode reported after
     # their destinations).
     counted: List[str] = msgspec.field(default_factory=list)
+    # Queued requests whose decode DP PP0 learned since its last relay: rid -> DP.
+    dsts: Dict[str, str] = msgspec.field(default_factory=dict)
 
 
 class AbortReq(BaseReq, kw_only=True):

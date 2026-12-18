@@ -1073,8 +1073,11 @@ class Req(ReqDllmMixin):
     disagg_admit_noted = False
     disagg_admit_stash = None
     disagg_admit_resulted = False
-    # SGLANG_PD_DECODE_HEADROOM: a relayed decode report counts this request's allocation.
+    # SGLANG_PD_DECODE_HEADROOM: a relayed decode report counts this request's allocation;
+    # the decode DP that allocates it, relayed by PP0 from decode's registration (None: not
+    # known yet, so not admissible).
     disagg_headroom_counted = False
+    disagg_dst_dp = None
 
     def __init__(
         self,

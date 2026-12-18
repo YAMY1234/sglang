@@ -1617,6 +1617,7 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
             disagg_admit_stash=None,
             disagg_admit_resulted=False,
             disagg_headroom_counted=False,
+            disagg_dst_dp=None,
             bootstrap_room=sum(rid.encode()),
             to_finish=None,
             finished_reason=None,
@@ -1626,6 +1627,7 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
 
     def _admit_queue(self, headroom=None):
         return SimpleNamespace(
+            queue=[],
             admit_unbound=[],
             admit_inflight=[],
             park_waits=[0] * 6,
@@ -1633,8 +1635,36 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
             kv_manager=SimpleNamespace(
                 decode_headroom={} if headroom is None else headroom,
                 decode_headroom_stamps={},
+                deferred_bootstrap=DeferredBootstrap(8),
             ),
         )
+
+    def _admit_stage(self, kv_manager=None, waiting=()):
+        stage = SchedulerDisaggregationPrefillMixin()
+        stage._pp_headroom_gate = True
+        stage.disagg_prefill_bootstrap_queue = self._admit_queue()
+        if kv_manager is not None:
+            kv_manager.decode_headroom_stamps = {}
+            stage.disagg_prefill_bootstrap_queue.kv_manager = kv_manager
+        stage.waiting_queue = [self._admit_req(rid, **fields) for rid, fields in waiting]
+        return stage
+
+    def _admit_pass(self, stage):
+        """The decode gate of get_new_batch_prefill's admission loop, over the waiting
+        queue: the admitted rids and the credit each decode DP has left."""
+        left = stage._pp_pd_decode_left()
+        admitted = []
+        for req in stage.waiting_queue:
+            room = None
+            if req.pending_bootstrap and not req.disagg_admit_noted:
+                room = stage._pp_pd_decode_room(req, left)
+                if room is None:
+                    continue
+            admitted.append(req.rid)
+            if room is not None:
+                room[0] -= len(req.origin_input_ids)
+                room[1] -= 1
+        return admitted, left
 
     @unittest.skipUnless(
         hasattr(SchedulerDisaggregationPrefillMixin, "_pp_pd_note_admitted"),
@@ -1716,44 +1746,196 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
         from sglang.srt.managers.io_struct import DecodeHeadroomReq
 
         first = SchedulerDisaggregationPrefillMixin()
+        first.waiting_queue = []
         headroom = {}
         first.disagg_prefill_bootstrap_queue = self._admit_queue(headroom)
         # No report yet: nothing relayed, and admission stays ungated.
         self.assertEqual(first._pp_pd_headroom_snapshot(), [])
         headroom[b"decode:20"] = (1, 300, 2)
-        headroom[b"decode:21"] = (4, 0, 0)
+        headroom[b"decode:22"] = (4, 0, 0)
         [snapshot] = first._pp_pd_headroom_snapshot()
-        # The sum: a request that lands on the full DP parks until it frees.
-        self.assertEqual((snapshot.credit, snapshot.slots, snapshot.counted), (300, 2, []))
+        # One credit per decode DP: room on one DP cannot take a request bound for another.
+        self.assertEqual(
+            snapshot.credits, {"decode:20": (300, 2), "decode:22": (0, 0)}
+        )
+        self.assertEqual((snapshot.counted, snapshot.dsts), ([], {}))
         self.assertEqual(first._pp_pd_headroom_snapshot(), [])
         for _ in range(self.STAGES):
-            stage = SchedulerDisaggregationPrefillMixin()
-            stage._pp_headroom_gate = True
-            stage.disagg_prefill_bootstrap_queue = self._admit_queue()
-            self.assertIsNone(stage._decode_credit)
+            stage = self._admit_stage()
+            self.assertIsNone(stage._decode_credits)
             stage.handle_decode_headroom(snapshot)
-            a = self._admit_req("a", origin_input_ids=[0] * 100)
-            b = self._admit_req("b", origin_input_ids=[0] * 50)
+            a = self._admit_req("a", origin_input_ids=[0] * 100, disagg_dst_dp="decode:20")
+            b = self._admit_req("b", origin_input_ids=[0] * 50, disagg_dst_dp="decode:20")
             batch = SimpleNamespace(reqs=[a, b])
             stage._pp_pd_note_admitted(batch)
             # A later chunk of the same requests is not admitted again.
             stage._pp_pd_note_admitted(batch)
-            # Admission spends the report less what no report counts yet.
-            self.assertEqual((stage._decode_credit, stage._decode_slot_credit), (300, 2))
-            self.assertEqual(stage._pp_pd_decode_inflight(), (150, 2))
+            # Admission spends each DP's report less what no report counts yet.
+            self.assertEqual(
+                stage._pp_pd_decode_left(),
+                {"decode:20": [150, 0], "decode:22": [0, 0]},
+            )
             # Bound by the relayed poll (decode allocated a) but the last report predates
             # the allocation: a's room is still not in the credit.
             a.pending_bootstrap = False
             stage.handle_decode_headroom(snapshot)
-            self.assertEqual(stage._pp_pd_decode_inflight(), (150, 2))
+            self.assertEqual(stage._pp_pd_decode_left()["decode:20"], [150, 0])
             # A report that counts a; b aborted frees its room.
             stage.handle_decode_headroom(
-                DecodeHeadroomReq(credit=200, slots=1, counted=["a"])
+                DecodeHeadroomReq(
+                    credits={"decode:20": (200, 1), "decode:22": (0, 0)}, counted=["a"]
+                )
             )
-            self.assertEqual(stage._pp_pd_decode_inflight(), (50, 1))
+            self.assertEqual(stage._pp_pd_decode_left()["decode:20"], [150, 0])
             b.to_finish = FINISH_ABORT()
-            self.assertEqual(stage._pp_pd_decode_inflight(), (0, 0))
-            self.assertEqual(stage.disagg_prefill_bootstrap_queue.kv_manager.decode_headroom_stamps, {})
+            self.assertEqual(stage._pp_pd_decode_left()["decode:20"], [200, 1])
+            self.assertEqual(
+                stage.disagg_prefill_bootstrap_queue.kv_manager.decode_headroom_stamps, {}
+            )
+
+    @unittest.skipUnless(
+        hasattr(SchedulerDisaggregationPrefillMixin, "_pp_pd_decode_room"),
+        "this tree has no per-DP decode credit (P overlay)",
+    )
+    def test_full_decode_dp_closes_and_admission_goes_on_for_the_others(self):
+        from sglang.srt.managers.io_struct import DecodeHeadroomReq
+
+        a, b = "decode:20", "decode:22"
+        stage = self._admit_stage(
+            waiting=[
+                ("a1", dict(disagg_dst_dp=a, origin_input_ids=[0] * 60)),
+                ("b1", dict(disagg_dst_dp=b, origin_input_ids=[0] * 100)),
+                ("a2", dict(disagg_dst_dp=a, origin_input_ids=[0] * 70)),
+                ("a3", dict(disagg_dst_dp=a, origin_input_ids=[0] * 10)),
+                ("u", dict(origin_input_ids=[0] * 5)),
+                ("b2", dict(disagg_dst_dp=b, origin_input_ids=[0] * 300)),
+                ("n", dict(disagg_admit_noted=True, origin_input_ids=[0] * 9)),
+                ("b3", dict(disagg_dst_dp=b, origin_input_ids=[0] * 400)),
+                ("b4", dict(disagg_dst_dp=b, origin_input_ids=[0] * 50)),
+            ]
+        )
+        stage.handle_decode_headroom(
+            DecodeHeadroomReq(credits={a: (100, 4), b: (1000, 3)})
+        )
+        admitted, left = self._admit_pass(stage)
+        # DP a closes at a2: a3 would fit but waits behind it (order within the DP). DP b
+        # goes on until its request slots run out at b4. A request with no DP yet waits;
+        # one admitted before (n) passes ungated.
+        self.assertEqual(admitted, ["a1", "b1", "b2", "n", "b3"])
+        self.assertEqual(left, {})
+        self.assertEqual(dict(stage._decode_dp_holds), {a: 1, b: 1})
+        self.assertEqual((stage._decode_credit_holds, stage._decode_unkeyed_waits), (1, 1))
+        # The next pass reopens both DPs: a2 still waits for DP a, never for another DP.
+        stage.waiting_queue = [r for r in stage.waiting_queue if r.rid not in admitted]
+        stage.handle_decode_headroom(
+            DecodeHeadroomReq(credits={a: (80, 4), b: (1000, 3)})
+        )
+        self.assertEqual(self._admit_pass(stage)[0], ["a2", "a3", "b4"])
+
+    @unittest.skipUnless(
+        hasattr(SchedulerDisaggregationPrefillMixin, "_pp_pd_decode_room"),
+        "this tree has no per-DP decode credit (P overlay)",
+    )
+    def test_request_waits_until_pp0_relays_its_decode_dp_from_the_registration(self):
+        # Decode ranks 20-21 are DP A (first rank 20), 22-23 DP B (first rank 22).
+        for mgr in self.stages:
+            mgr.decode_headroom = {}
+        waiting = [("x", dict(bootstrap_room=1, origin_input_ids=[0] * 10))]
+        stages = [self._admit_stage(mgr, waiting) for mgr in self.stages]
+        for stage in stages:
+            # y is not yet in the waiting queue: PP0 keys it there too.
+            stage.disagg_prefill_bootstrap_queue.queue = [
+                self._admit_req("y", bootstrap_room=2, origin_input_ids=[0] * 10)
+            ]
+        first, pp0 = stages[0], self.stages[0]
+        for rank, room in ((1, 1), (0, 1), (3, 2)):
+            self.receiver(rank, room)
+        self.flush()
+        # No report yet: nothing relayed, and admission stays ungated.
+        self.assertEqual(first._pp_pd_headroom_snapshot(), [])
+        # The first report of each DP arrives after its first registration.
+        pp0._handle_bootstrap_message([b"HEADROOM", b"decode:20", b"500", b"1", b"3"])
+        pp0._handle_bootstrap_message([b"HEADROOM", b"decode:22", b"500", b"1", b"3"])
+        [snapshot] = first._pp_pd_headroom_snapshot()
+        # y's room has only DP B's second rank so far: y waits for its DP.
+        self.assertEqual(snapshot.dsts, {"x": "decode:20"})
+        for stage in stages:
+            stage.handle_decode_headroom(snapshot)
+            self.assertEqual(self._admit_pass(stage)[0], ["x"])
+        # Keyed once: the relayed key is PP0's too, so it is not sent again.
+        self.assertEqual(first._pp_pd_headroom_snapshot(), [])
+        # DP B's first rank registers y's room: keyed with no new report.
+        self.receiver(2, 2)
+        self.flush()
+        [snapshot] = first._pp_pd_headroom_snapshot()
+        self.assertEqual(snapshot.dsts, {"y": "decode:22"})
+        for stage in stages:
+            stage.handle_decode_headroom(snapshot)
+            [y] = stage.disagg_prefill_bootstrap_queue.queue
+            self.assertEqual(y.disagg_dst_dp, "decode:22")
+
+    @unittest.skipUnless(
+        hasattr(SchedulerDisaggregationPrefillMixin, "_pp_pd_decode_room"),
+        "this tree has no per-DP decode credit (P overlay)",
+    )
+    def test_counted_and_aborted_requests_leave_their_own_decode_dp_only(self):
+        mgr = MooncakeKVManager.__new__(MooncakeKVManager)
+        mgr.decode_headroom = {b"10.0.0.1:7000": (3, 400, 4), b"10.0.0.2:7000": (5, 400, 4)}
+        mgr.deferred_bootstrap = DeferredBootstrap(8)
+        first = self._admit_stage(mgr)
+        a, b = "10.0.0.1:7000", "10.0.0.2:7000"
+        [snapshot] = first._pp_pd_headroom_snapshot()
+        first.handle_decode_headroom(snapshot)
+        r1 = self._admit_req("r1", bootstrap_room=1, disagg_dst_dp=a, origin_input_ids=[0] * 100)
+        r2 = self._admit_req("r2", bootstrap_room=2, disagg_dst_dp=a, origin_input_ids=[0] * 50)
+        r3 = self._admit_req("r3", bootstrap_room=3, disagg_dst_dp=b, origin_input_ids=[0] * 30)
+        first._pp_pd_note_admitted(SimpleNamespace(reqs=[r1, r2, r3]))
+        self.assertEqual(first._pp_pd_decode_left(), {a: [250, 2], b: [370, 3]})
+        # Destinations from each DP, stamped with that DP's last report.
+        info = lambda ip: SimpleNamespace(endpoint=ip, dst_port=7000)
+        mgr._stamp_decode_headroom(1, info("10.0.0.1"))
+        mgr._stamp_decode_headroom(3, info("10.0.0.2"))
+        # DP a's next report counts r1; it says nothing of DP b's r3.
+        mgr.decode_headroom[b"10.0.0.1:7000"] = (4, 300, 3)
+        [snapshot] = first._pp_pd_headroom_snapshot()
+        self.assertEqual(snapshot.counted, ["r1"])
+        first.handle_decode_headroom(snapshot)
+        self.assertEqual(first._pp_pd_decode_left(), {a: [250, 2], b: [370, 3]})
+        # r2 aborted frees DP a's room only.
+        r2.to_finish = FINISH_ABORT()
+        self.assertEqual(first._pp_pd_decode_left(), {a: [300, 3], b: [370, 3]})
+        self.assertEqual(list(mgr.decode_headroom_stamps), [3])
+
+    @unittest.skipUnless(
+        hasattr(SchedulerDisaggregationPrefillMixin, "_pp_pd_decode_room"),
+        "this tree has no per-DP decode credit (P overlay)",
+    )
+    def test_decode_credit_is_identical_on_every_stage_from_relayed_fields_only(self):
+        # Stage-local reports differ from PP0's: no stage but PP0 hears them for real.
+        for mgr in self.stages:
+            mgr.decode_headroom = {b"decode:20": (7, 9000, 9), b"decode:22": (7, 9000, 9)}
+        pp0 = self.stages[0]
+        pp0.decode_headroom = {b"decode:20": (1, 120, 4), b"decode:22": (1, 1000, 4)}
+        for rank, room in ((0, 1), (2, 2), (2, 3), (0, 4)):
+            self.receiver(rank, room)
+        self.flush()
+        waiting = [
+            (rid, dict(bootstrap_room=room, origin_input_ids=[0] * n))
+            for rid, room, n in (("a", 1, 100), ("b", 2, 600), ("c", 3, 500), ("d", 4, 15))
+        ]
+        stages = [self._admit_stage(mgr, waiting) for mgr in self.stages]
+        [snapshot] = stages[0]._pp_pd_headroom_snapshot()
+        # A report PP0 receives after its snapshot changes nothing until it is relayed.
+        pp0.decode_headroom[b"decode:22"] = (2, 0, 0)
+        for mgr in self.stages[1:]:
+            mgr.deferred_bootstrap = DeferredBootstrap(8)
+        results = []
+        for stage in stages:
+            stage.handle_decode_headroom(snapshot)
+            results.append(self._admit_pass(stage))
+        # DP A takes a and d; DP B takes b, then closes at c (1000 - 600 < 500).
+        self.assertEqual(results[0], (["a", "b", "d"], {"decode:20": [5, 2]}))
+        self.assertEqual(results, [results[0]] * self.STAGES)
 
     @unittest.skipUnless(
         hasattr(SchedulerDisaggregationPrefillMixin, "_pp_pd_headroom_snapshot"),
@@ -1763,6 +1945,7 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
         mgr = MooncakeKVManager.__new__(MooncakeKVManager)
         mgr.decode_headroom = {b"10.0.0.1:7000": (3, 400, 4)}
         mgr.decode_headroom_stamps = {}
+        mgr.deferred_bootstrap = DeferredBootstrap(8)
         info = lambda port: SimpleNamespace(endpoint="10.0.0.1", dst_port=port)
         # Only admitted rooms are stamped, each decode rank with its last report.
         mgr._stamp_decode_headroom(9, info(7000))
@@ -1774,6 +1957,7 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
             mgr.decode_headroom_stamps, {9: {b"10.0.0.1:7000": 3, b"10.0.0.1:7001": 0}}
         )
         first = SchedulerDisaggregationPrefillMixin()
+        first.waiting_queue = []
         queue = self._admit_queue()
         queue.kv_manager = mgr
         first.disagg_prefill_bootstrap_queue = queue
