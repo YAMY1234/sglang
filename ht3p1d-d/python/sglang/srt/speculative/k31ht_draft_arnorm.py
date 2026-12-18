@@ -288,6 +288,43 @@ def _decline(reason: str) -> None:
         logger.info("K31HT_DRAFT_ARNORM declined (LEAN + epilogue chain runs): %s", reason)
 
 
+# ARNORM band check (cliffs 12-17, default off; RIG ONLY). K31HT_DRAFT_ARNORM_CHECK=1: an engaged site at rows >= CHECK_FROM
+# (default 601, the rows a wider BAND2 / CAP adds) made eagerly (graph warm-up) also runs the LEAN + epilogue chain on a copy of its
+# inputs and compares out and residual bit for bit; the verdict is a MAX over the TP group (gloo), so every rank refuses together.
+# A refused row count keeps the chain for good (eager and captured) and the site returns the chain's words. The first call made
+# under capture closes the row count; one that reaches capture unchecked is refused. Off: every call and line is the base's.
+_CHECK = os.environ.get("K31HT_DRAFT_ARNORM_CHECK", "0").strip() == "1"
+_CHECK_FROM = int(os.environ.get("K31HT_DRAFT_ARNORM_CHECK_FROM", "601"))
+_CHK: dict = {}
+
+
+def _chk_state(rows: int) -> dict:
+    return _CHK.setdefault(rows, {"checks": 0, "mismatched": 0, "closed": False, "refused": False})
+
+
+def _check_site(k31ht_site, linear, p0, res0, out, residual, kernel, conv, norm, q, rows):
+    group = k31ht_site.stock_group_for(linear)
+    res_c = res0.clone()
+    y = k31ht_site.lean_all_reduce(group, p0, k31ht_site.k31ht_draft_ar_lean_threads())
+    out_c = k31ht_site.draft_site_epilogue(y, kernel, conv.base_kernel[1], res_c, norm.weight, norm.variance_epsilon, q)
+    nd_o = int((out.view(torch.int16) != out_c.view(torch.int16)).sum().item())
+    nd_r = int((residual.view(torch.int16) != res_c.view(torch.int16)).sum().item())
+    flag = torch.tensor([1 if nd_o or nd_r else 0], dtype=torch.int32)
+    dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=group.cpu_group)
+    st = _chk_state(rows)
+    st["checks"] += 1
+    bad = int(flag.item())
+    if bad:
+        st["mismatched"] += 1
+        st["refused"] = True
+        out.copy_(out_c)
+        residual.copy_(res_c)
+    if bad or st["checks"] == 1:
+        logger.warning("K31HT_DRAFT_ARNORM CHECK rows=%d equal=%d out_diff=%d res_diff=%d group_equal=%d check=%d%s", rows,
+                       int(nd_o == 0 and nd_r == 0), nd_o, nd_r, int(not bad), st["checks"], " REFUSED" if bad else "")
+    return out
+
+
 def site(k31ht_site, linear, partial, conv, kernel, residual, norm):
     """The fused site, or None (caller runs the LEAN + epilogue chain). Engages only where lean_all_reduce would run the
     stock 2shot_push kernel (same route checks), so the outputs are those of the chain bit for bit. The plane is built on the
@@ -324,9 +361,22 @@ def site(k31ht_site, linear, partial, conv, kernel, residual, norm):
     if reason is None and rows > max_rows and not in_band:
         reason = (f"rows {rows} over the engage bound {max_rows} (K31HT_DRAFT_ARNORM_MAX_ROWS) and outside BAND2 "
                   f"{'off' if band is None else '%d..%d' % band}")
+    chk = _CHECK and reason is None and rows >= _CHECK_FROM
+    if chk:
+        st = _chk_state(rows)
+        if torch.cuda.is_current_stream_capturing() and not st["closed"]:
+            st["closed"] = True
+            st["refused"] = st["refused"] or st["checks"] == 0
+            logger.warning("K31HT_DRAFT_ARNORM CHECK rows=%d checks=%d mismatched=%d engaged=%d closed=capture", rows, st["checks"],
+                           st["mismatched"], int(not st["refused"]))
+        if st["refused"]:
+            reason = f"rows {rows} refused by K31HT_DRAFT_ARNORM_CHECK"
+        chk = not st["closed"] and not torch.cuda.is_current_stream_capturing()
     if reason is not None:
         _decline(reason)
         return None
+    if chk:
+        p0, res0 = partial.clone(), residual.clone()
     var = v3()
     grid_cap, lit = grid_plan(rows, _sm_count(partial.device), plane.world, gate, sleep)
     if lit:  # union ut2d (trtht draft v0.2): GRID2 takes rows above the SM count, V3 keeps rows <= SMs (each where measured)
@@ -340,6 +390,8 @@ def site(k31ht_site, linear, partial, conv, kernel, residual, norm):
     else:
         out = plane.run(partial, kernel, conv.base_kernel[1], residual, norm.weight, norm.variance_epsilon, q,
                         gate=gate, sleep=sleep, grid_cap=grid_cap, lit=lit)
+    if chk:
+        out = _check_site(k31ht_site, linear, p0, res0, out, residual, kernel, conv, norm, q, rows)
     if rows not in _ENGAGED:
         _ENGAGED.add(rows)
         logger.info("K31HT_DRAFT_ARNORM ENGAGED at %d rows (block %d, world %d, gate %d, sleep %d, grid %d, bound %d, band2 %s): one "
