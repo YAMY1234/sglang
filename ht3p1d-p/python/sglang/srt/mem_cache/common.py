@@ -569,7 +569,10 @@ def _release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool
         tree_cache.checkpoint(req, up_to=owned_kv_len)
     # The protected prefix is not this req's to free.
     if req.load_quarantine is None:
-        tree_cache.free_kv_row(req.kv, [(req.kv.cache_protected_len, owned_kv_len)])
+        ranges = [(req.kv.cache_protected_len, owned_kv_len)]
+        if req.kv_detach_from is not None and not checkpoint and not req.wd_pending:
+            ranges = _detach_kv(req, tree_cache, owned_kv_len)
+        tree_cache.free_kv_row(req.kv, ranges)
     else:
         tree_cache.free_kv_row_quarantining_load(req, owned_kv_len=owned_kv_len)
     tree_cache.unlock(req.lock)
@@ -583,6 +586,58 @@ def _release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool
     # c4/c128 state pages; other ReqToTokenPool subclasses are a no-op here.
     tree_cache.req_to_token_pool.free(req)
     req.kv.mark_kv_released()
+
+
+def _detach_kv(
+    req: Req, tree_cache: BasePrefixCache, owned_kv_len: int
+) -> list[tuple[int, int]]:
+    """Hand ``[kv_detach_from, end)`` of a finished request's uninserted row to
+    ``req.kv_detached`` and return the row ranges left to free. A tree with Mamba
+    state ends it at the tracked state the insert would have kept (no state: nothing)."""
+    page = tree_cache.token_to_kv_pool_allocator.page_size
+    lo = req.kv.cache_protected_len
+    start = max(req.kv_detach_from, lo)
+    end, state = owned_kv_len // page * page, None
+    if ComponentType.MAMBA in tree_cache.components:
+        end = 0
+        mamba = tree_cache.components[ComponentType.MAMBA]
+        if (
+            tree_cache.enable_mamba_extra_buffer
+            and mamba.int8_ckpt_pool is None
+            and req.kv.holds_mamba
+        ):
+            picked = mamba._select_finished_checkpoint(req, owned_kv_len)
+            if picked is not None and picked[0] % page == 0 and picked[0] > start:
+                end, idx = picked
+                state = req.kv.mamba_ping_pong_track_buffer[idx].unsqueeze(-1).clone()
+                # The release frees the request's other slots; this one is the holder's.
+                tree_cache.req_to_token_pool.set_mamba_ping_pong_slot(req, idx, -1)
+    if end <= start:
+        return [(lo, owned_kv_len)]
+    row = tree_cache.req_to_token_pool.req_to_token[req.kv.req_pool_idx]
+    req.kv_detached = (
+        start,
+        end,
+        row[start:end].clone(),
+        state,
+        req.kv.get_evicted_seqlen(ComponentType.SWA),
+        req.kv.swa_dead_lo(page),
+    )
+    return [(a, b) for a, b in ((lo, start), (end, owned_kv_len)) if a < b]
+
+
+def free_detached_kv(tree_cache: BasePrefixCache, detached: tuple) -> None:
+    """Give back a ``kv_detached`` record (or a piece of one cut the same way)."""
+    start, end, kv_indices, state, swa_evicted_seqlen, swa_dead_lo = detached
+    if end > start:
+        free_kv_row_segments(
+            tree_cache.token_to_kv_pool_allocator,
+            [(kv_indices, start)],
+            swa_evicted_seqlen=swa_evicted_seqlen,
+            swa_dead_lo=swa_dead_lo,
+        )
+    if state is not None:
+        tree_cache.req_to_token_pool.mamba_allocator.free(state)
 
 
 def _release_overallocated_kv_indices(
