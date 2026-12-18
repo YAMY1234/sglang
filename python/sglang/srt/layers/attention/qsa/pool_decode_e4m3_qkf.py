@@ -15,6 +15,7 @@ r's K/V into the pool. The merge reads the output gate straight from q_gate, aft
 from __future__ import annotations
 
 import functools
+import logging
 import math
 import os
 
@@ -271,11 +272,16 @@ def _addr(t, crd):
 class _SplitKFoldKernel(_SplitKKernel):
     """_SplitKKernel with the q/k norm-rope and the new-K/V store folded in (see the module notes)."""
 
-    def __init__(self, *, rows, heads, eps, mrope, diag=0, **kw):
+    def __init__(self, *, rows, heads, eps, mrope, diag=0, pwr=False, **kw):
         assert 1 <= rows <= MAX_ROWS
         self.rows, self.heads, self.eps, self.mrope = rows, heads, float(eps), bool(mrope)
         self.diag = int(diag)  # timing bisection only (wrong output): 1 no norm math, 2 no cos/sin, 4 no x/v, 8 no patch
         self.nr = kw["group"] + rows  # norm rows: the CTA's query heads, then every new token's k row
+        # MTP1 PWR (draft decode lookup only): the token table and tile 0's K/V loads before the PDL wait. Only GEMM
+        # b's q / k / v are the grid ahead's output; the selection, map, lengths, slots, positions and the pool rows
+        # read here are written before the pass's first (non-PDL) launch.
+        self.pwr = bool(pwr)
+        assert not self.pwr or (kw.get("pdl") and kw.get("tail", 0) > 0)
         super().__init__(**kw)
 
     def smem_bytes(self) -> int:
@@ -429,6 +435,39 @@ class _SplitKFoldKernel(_SplitKKernel):
         cute.arch.cp_async_commit_group()
 
     @cute.jit
+    def _ld_raw(self, mQG, mKR, mVR, xr, vr, warp_i, lane, row, kvh):
+        """GEMM b's output: this row's raw q heads and every new token's k / v rows (after the PDL wait)."""
+        group: cutlass.Constexpr = self.group
+        rows: cutlass.Constexpr = self.rows
+        nr: cutlass.Constexpr = self.nr
+        dim: cutlass.Constexpr = HEAD_DIM
+        nseg: cutlass.Constexpr = 4 * nr
+        spw: cutlass.Constexpr = -(-nseg // WARPS)
+        vseg: cutlass.Constexpr = 4 * rows
+        vpw: cutlass.Constexpr = -(-vseg // WARPS)
+        for si in cutlass.range_constexpr(spw):
+            s = warp_i + si * WARPS
+            n = s % nr
+            e = cutlass.min(s // nr, 3) * 64 + 2 * lane
+            qa = _addr(mQG, (row, (kvh * group + cutlass.min(n, group - 1)) * (2 * dim) + e))
+            ka = _addr(mKR, (cutlass.min(cutlass.max(n - group, 0), rows - 1), kvh * dim + e))
+            xa = cutlass.Int64(cutlass.select_(n < group, qa, ka))
+            x2 = cutlass.Int32(0)
+            if const_expr(not (self.diag & 4)):
+                if s < nseg:
+                    x2 = _ldg_b32(xa)
+            xr[si] = x2
+        for si in cutlass.range_constexpr(vpw):
+            s = warp_i + si * WARPS
+            t = cutlass.min(s // 4, rows - 1)
+            e = (s % 4) * 64 + 2 * lane
+            v2 = cutlass.Int32(0)
+            if const_expr(not (self.diag & 4)):
+                if s < vseg:
+                    v2 = _ldg_b32(_addr(mVR, (t, kvh * dim + e)))
+            vr[si] = v2
+
+    @cute.jit
     def _load_cs(self, mCS, posv, cs, warp_i, lane):
         """cos / sin of the rotary lanes (pair j at column j, its sine at j + 32) at their positions."""
         spw: cutlass.Constexpr = -(-4 * self.nr // WARPS)
@@ -551,10 +590,12 @@ class _SplitKFoldKernel(_SplitKKernel):
             sQ[group + ze // dim, ze % dim] = cutlass.BFloat16(0.0)
         if const_expr(self.pdl):
             cute.arch.griddepcontrol_launch_dependents()
-            cute.arch.griddepcontrol_wait()
+            if const_expr(not self.pwr):
+                cute.arch.griddepcontrol_wait()
 
         # 1. After the wait, every independent load first: the rotary lanes' positions, the raw q heads of this
-        # row and k / v rows of every new token (GEMM b's output), the new tokens' write slots.
+        # row and k / v rows of every new token (GEMM b's output; PWR: after the wait, below), the new tokens'
+        # write slots (PWR: steps 1-3 up to tile 0's issue run before the wait).
         posv = cute.make_rmem_tensor(cute.make_layout((2 * spw,), stride=(1,)), cutlass.Int32)
         posv.fill(0)
         for si in cutlass.range_constexpr(spw):
@@ -567,28 +608,9 @@ class _SplitKFoldKernel(_SplitKKernel):
                         posv[2 * si + h] = cutlass.Int32(_ldg_b64(_addr(mPos, (axv[2 * si + h], tok))))
         xv = cute.make_rmem_tensor(cute.make_layout((2 * spw,), stride=(1,)), cutlass.Float32)
         xr = cute.make_rmem_tensor(cute.make_layout((spw,), stride=(1,)), cutlass.Int32)
-        for si in cutlass.range_constexpr(spw):
-            s = warp_i + si * WARPS
-            n = s % nr
-            e = cutlass.min(s // nr, 3) * 64 + 2 * lane
-            qa = _addr(mQG, (row, (kvh * group + cutlass.min(n, group - 1)) * (2 * dim) + e))
-            ka = _addr(mKR, (cutlass.min(cutlass.max(n - group, 0), rows - 1), kvh * dim + e))
-            xa = cutlass.Int64(cutlass.select_(n < group, qa, ka))
-            x2 = cutlass.Int32(0)
-            if const_expr(not (self.diag & 4)):
-                if s < nseg:
-                    x2 = _ldg_b32(xa)
-            xr[si] = x2
         vr = cute.make_rmem_tensor(cute.make_layout((vpw,), stride=(1,)), cutlass.Int32)
-        for si in cutlass.range_constexpr(vpw):
-            s = warp_i + si * WARPS
-            t = cutlass.min(s // 4, rows - 1)
-            e = (s % 4) * 64 + 2 * lane
-            v2 = cutlass.Int32(0)
-            if const_expr(not (self.diag & 4)):
-                if s < vseg:
-                    v2 = _ldg_b32(_addr(mVR, (t, kvh * dim + e)))
-            vr[si] = v2
+        if const_expr(not self.pwr):
+            self._ld_raw(mQG, mKR, mVR, xr, vr, warp_i, lane, row, kvh)
         locs = cute.make_rmem_tensor(cute.make_layout((rows,), stride=(1,)), cutlass.Int64)
         for r in cutlass.range_constexpr(rows):
             locs[r] = cutlass.Int64(mLoc[r])
@@ -611,6 +633,9 @@ class _SplitKFoldKernel(_SplitKKernel):
         k_base = pK.toint()
         v_base = pV.toint()
         self._issue_f(0, warp_i, lane, kvh, sTok, raw, k_base, v_base, nk_addr, nv_addr, True)
+        if const_expr(self.pwr):
+            cute.arch.griddepcontrol_wait()
+            self._ld_raw(mQG, mKR, mVR, xr, vr, warp_i, lane, row, kvh)
         for si in cutlass.range_constexpr(spw):
             s = warp_i + si * WARPS
             xf = _bf16x2_f32(xr[si])
@@ -919,8 +944,8 @@ def _compile_args(qf, rows):
 
 @functools.lru_cache(maxsize=None)
 def _compiled_splitk_f(rows, heads, group, width, n_splits, tps, scale, ib, ratio, map_shape, num_slots, k_strides,
-                       v_strides, pdl, lookup, tok_in, map_pf, eps, mrope, cargs, diag=0):
-    kern = _SplitKFoldKernel(rows=rows, heads=heads, eps=eps, mrope=mrope, diag=diag, group=group, width=width,
+                       v_strides, pdl, lookup, tok_in, map_pf, eps, mrope, cargs, diag=0, pwr=False):
+    kern = _SplitKFoldKernel(rows=rows, heads=heads, eps=eps, mrope=mrope, diag=diag, pwr=pwr, group=group, width=width,
                              splits=n_splits, tps=tps, scale=scale, ib=ib, ratio=ratio, map_width=map_shape[1],
                              num_slots=num_slots, k_strides=k_strides, v_strides=v_strides, pdl=pdl,
                              tail=0 if lookup is None else lookup[0], tok_in=tok_in, q_post=True, map_pf=map_pf)
@@ -1037,6 +1062,15 @@ def _diag() -> int:
     return int(os.environ.get("SGLANG_QSA12_QKF_DIAG", "0"))
 
 
+_PWR_LOGGED: set = set()
+
+
+def _pwr() -> bool:
+    """SGLANG_MTP1_PWR=1 (read per call, q38_ab key): draft decode split-K loads its token table and tile 0 before
+    the PDL wait (_SplitKFoldKernel.pwr)."""
+    return os.environ.get("SGLANG_MTP1_PWR", "0") == "1"
+
+
 def _fold_inputs(qf: QkfArgs):
     pos = _pos2(qf.positions)
     mrope = qf.positions.dim() == 2
@@ -1093,10 +1127,14 @@ def sparse_decode_e4m3_lookup_qkf(qf: QkfArgs, k_cache, v_cache, req_to_token, r
     lse = torch.empty((n_splits, rows, heads), dtype=torch.float32, device=dev)
     lookup = (look.tail_width, tuple(idx.shape), row_requests.dtype, look.requests.dtype, look.captured_len.shape[0],
               look.positions.dtype)
+    pwr = bool(pdl) and _pwr()
     fn = _compiled_splitk_f(rows, heads, heads // kv_heads, width, n_splits, tps, float(scale), width, 1,
                             tuple(req_to_token.shape), k_cache.shape[0], tuple(k_cache.stride()[:2]),
                             tuple(v_cache.stride()[:2]), bool(pdl), lookup, False, bool(map_pf), float(qf.eps),
-                            mrope, _compile_args(qf, rows), _diag())
+                            mrope, _compile_args(qf, rows), _diag(), pwr)
+    if pwr and (rows, n_splits, tps) not in _PWR_LOGGED:
+        _PWR_LOGGED.add((rows, n_splits, tps))
+        logging.getLogger(__name__).info("MTP1_PWR_ENGAGED rows=%d splits=%d tps=%d", rows, n_splits, tps)
     stream = cuda_drv.CUstream(torch.cuda.current_stream(dev).cuda_stream)
     fn(_dl(qf.q_gate, 4), _dl(qf.k, 4), _dl(qf.v, 4), _dl(qf.q_weight, 4), _dl(qf.k_weight, 4),
        _dl(qf.cos_sin_cache, 4), _dl(pos, 8), _dl(ax), _ptr(k_cache, cutlass.Uint8), _ptr(v_cache, cutlass.Uint8),
