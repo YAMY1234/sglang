@@ -1719,7 +1719,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             self._xr_stats = self._new_receive_time_stats()
             self._xr = {r: v for r, v in self._xr.items() if now - v[0] < 600}
 
-        def q(v: List[float], p: float) -> str:
+        def q(v: List[float]) -> str:
             v = sorted(v)
             return "p50 %.1f p90 %.1f mean %.1f" % (
                 1e3 * v[len(v) // 2],
