@@ -75,6 +75,8 @@ logger = logging.getLogger(__name__)
 
 ABORT_TAG = b"ABORT"
 ABORT_ACK_TAG = b"ABORT_ACK"
+# Decode -> prefill, SGLANG_PD_MAMBA_STATE_LAST: [tag, room, session, state indices].
+STATE_DST_TAG = b"STATE_DST"
 
 
 # Reuse a keep-alive session per bootstrap_addr for decode-side bootstrap queries
@@ -115,6 +117,27 @@ class KVTransferError(Exception):
 
     def __str__(self):
         return f"KVTransferError(bootstrap_room={self.bootstrap_room}): {self.failure_reason}"
+
+
+@dataclasses.dataclass
+class StateLastRoom:
+    """Decode, SGLANG_PD_MAMBA_STATE_LAST: the prefill ranks of the trigger stages
+    (PP 0..n-2, or the only stage) whose KV of one room has landed."""
+
+    pp_size: int
+    cp_size: int
+    trigger_pp_ranks: Set[int]
+    need: int
+    landed: Set[int] = dataclasses.field(default_factory=set)
+
+    def note(self, prefill_rank: int) -> None:
+        # Inverse of CommonKVManager._prefill_unique_rank.
+        if prefill_rank // self.cp_size % self.pp_size in self.trigger_pp_ranks:
+            self.landed.add(prefill_rank)
+
+    @property
+    def triggered(self) -> bool:
+        return len(self.landed) >= self.need
 
 
 @dataclasses.dataclass
@@ -302,6 +325,7 @@ PREFILL_COMPLETE_STATE_TYPES = frozenset(
 class CommonKVManager(BaseKVManager):
     defer_decode_allocation: bool = False
     transfer_timeout_any_state: bool = False
+    mamba_state_last: bool = False
     deferred_bootstrap: Optional[DeferredBootstrap] = None
     _staging_ctx = None
     # Prefill -> decode, prefill_complete: this rank closed the room.
@@ -436,6 +460,12 @@ class CommonKVManager(BaseKVManager):
         )
         self.room_rids: Dict[int, str] = {}
         self._timed_out_rooms: Set[int] = set()
+        self.mamba_state_last = envs.SGLANG_PD_MAMBA_STATE_LAST.get()
+        # Decode: room -> StateLastRoom while its mamba slot waits for the trigger.
+        self.state_last_rooms: Dict[int, StateLastRoom] = {}
+        # Prefill: room -> [mamba states still to send, decode targets] once its KV
+        # landed with states parked for STATE_DST.
+        self.state_waits: Dict[int, list] = {}
         self._staging_outstanding: Dict[int, int] = defaultdict(int)
         self._deferred_ack_targets: Dict[int, Dict[Tuple[str, int], AckTarget]] = {}
         # A poisoned room has a permanently outstanding transfer whose backend
@@ -759,6 +789,16 @@ class CommonKVManager(BaseKVManager):
             self.update_status(room, KVPoll.Failed)
         return False
 
+    def kv_send_ended(self, bootstrap_room: int) -> bool:
+        """Prefill: nothing of this rank's transfer of the room is queued or in flight,
+        and it concluded, or (SGLANG_PD_MAMBA_STATE_LAST) its KV landed with the mamba
+        state parked in the request's own slot."""
+        return (
+            self.request_status.get(bootstrap_room)
+            in (None, KVPoll.Success, KVPoll.Failed)
+            or (self.mamba_state_last and bootstrap_room in self.state_waits)
+        ) and self._staging_outstanding.get(bootstrap_room, 0) <= 0
+
     def record_failure(self, bootstrap_room: int, failure_reason: str):
         with self.failure_lock:
             self.failure_records[bootstrap_room] = failure_reason
@@ -1002,6 +1042,13 @@ class CommonKVManager(BaseKVManager):
             # would pick up as its own root cause.
             logger.debug("Dropping late status for cleared room %s", bootstrap_room)
             return
+        if self.mamba_state_last and status in (KVPoll.Transferring, KVPoll.Success):
+            state_last = self.state_last_rooms.get(bootstrap_room)
+            if state_last is not None:
+                state_last.note(prefill_rank)
+                if status == KVPoll.Transferring:
+                    # The stage's KV landed; its mamba state waits for STATE_DST.
+                    return
         if status == KVPoll.WaitingForInput and self.defer_decode_allocation:
             # The policy currently requires one authoritative prefill rank.
             # Do not mix this notification into the transfer-success counter.
@@ -3009,7 +3056,9 @@ class CommonKVReceiver(BaseKVReceiver):
         *,
         bootstrap_info: dict,
         message: List[bytes],
-        operation: Literal["_register_kv_args", "send_metadata"],
+        operation: Literal[
+            "_register_kv_args", "send_metadata", "send_state_destinations"
+        ],
     ) -> bool:
         try:
             sock, lock = self._connect_to_bootstrap_server(bootstrap_info)
@@ -3033,6 +3082,7 @@ class CommonKVReceiver(BaseKVReceiver):
         decode_prefix_len: Optional[int] = None,
         destination: KVTransferDestination = KVTransferDestination.DEVICE,
         device_kv_indices: Optional[npt.NDArray[np.int32]] = None,
+        state_deferred: bool = False,
     ):
         if self.bootstrap_infos is None:
             self.kv_mgr.record_failure(
@@ -3052,6 +3102,18 @@ class CommonKVReceiver(BaseKVReceiver):
             self.kv_mgr.register_staging_room_bootstrap(
                 self.bootstrap_room, self.bootstrap_infos, self
             )
+        metadata_kwargs = {}
+        if state_deferred:
+            # Registered before any stage can answer: the trigger is stages 0..n-2.
+            pp_ranks = self.target_pp_ranks
+            trigger = set(pp_ranks[:-1] or pp_ranks)
+            self.kv_mgr.state_last_rooms[self.bootstrap_room] = StateLastRoom(
+                pp_size=self.prefill_info.pp_size,
+                cp_size=self.prefill_info.attn_cp_size,
+                trigger_pp_ranks=trigger,
+                need=self.required_prefill_response_num // len(pp_ranks) * len(trigger),
+            )
+            metadata_kwargs["state_deferred"] = True
 
         for bootstrap_info in self.bootstrap_infos:
             message = self.kv_mgr.build_receiver_metadata_message(
@@ -3063,6 +3125,7 @@ class CommonKVReceiver(BaseKVReceiver):
                 decode_prefix_len=decode_prefix_len,
                 is_dummy=bootstrap_info["is_dummy"],
                 device_kv_indices=device_kv_indices,
+                **metadata_kwargs,
             )
             if not self._send_bootstrap_message(
                 bootstrap_info=bootstrap_info,
@@ -3130,6 +3193,8 @@ class CommonKVReceiver(BaseKVReceiver):
         self.kv_mgr.request_status.pop(self.bootstrap_room, None)
         self.kv_mgr.required_prefill_response_num_table.pop(self.bootstrap_room, None)
         self.kv_mgr.prefill_response_tracker.pop(self.bootstrap_room, None)
+        if self.kv_mgr.mamba_state_last:
+            self.kv_mgr.state_last_rooms.pop(self.bootstrap_room, None)
         self.kv_mgr.addr_to_rooms_tracker[self.bootstrap_addr].discard(
             self.bootstrap_room
         )

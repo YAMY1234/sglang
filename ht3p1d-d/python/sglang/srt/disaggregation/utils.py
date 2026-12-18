@@ -365,6 +365,27 @@ def poll_and_all_reduce(
     return _all_reduce_polls(polls, gloo_group)
 
 
+def poll_and_all_reduce_state_last(
+    pollers,
+    gloo_group: dist.ProcessGroup,
+    decode_reqs,
+    metadata_buffers: MetadataBuffers,
+):
+    """poll_and_all_reduce for SGLANG_PD_MAMBA_STATE_LAST. A request still waiting for
+    its mamba slot cannot reach Success (prefill concludes only after STATE_DST), so
+    Success marks "its trigger stages' KV landed here"; the MIN makes it rank-identical."""
+    polls = _poll_with_failure_injection(pollers)
+    _apply_metadata_gate(polls, decode_reqs, metadata_buffers)
+    for i, decode_req in enumerate(decode_reqs):
+        if (
+            decode_req.mamba_state_pending
+            and polls[i] != int(KVPoll.Failed)
+            and decode_req.kv_receiver.kv_landed()
+        ):
+            polls[i] = int(KVPoll.Success)
+    return _all_reduce_polls(polls, gloo_group)
+
+
 def poll_and_all_reduce_attn_cp_tp_group(
     pollers,
     attn_cp_cpu_group: dist.ProcessGroup,

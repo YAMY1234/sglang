@@ -1781,6 +1781,7 @@ class KVCacheConfigurator:
                     or self.hybrid_kda_config is not None
                 )
             ),
+            mamba_state_last_extra=decode_mamba_state_last_extra(),
         )
         return req_to_token_pool
 
@@ -3435,6 +3436,7 @@ class KVCacheConfigurator:
             assert get_spec().speculative_num_draft_tokens is not None
             assert get_schedule().max_running_requests is not None
 
+        sized_by_running = False
         if get_schedule().max_mamba_cache_size is not None:
             # Use explicitly set max_mamba_cache_size
             get_context().override(
@@ -3462,6 +3464,7 @@ class KVCacheConfigurator:
             # a state-free decode tree caches no Mamba state either
             or get_exec().mamba.decode_state_free_radix
         ) and get_schedule().max_running_requests is not None:
+            sized_by_running = True
             # Use explicitly set max_running_requests when no tree holds states
             get_context().override(
                 "mamba_pool.from_max_running_requests",
@@ -3542,7 +3545,23 @@ class KVCacheConfigurator:
             (get_schedule().max_mamba_cache_size + 1) * (stage_per_req + extra_per_slot)
             + replayssm_fixed_bytes
         ) / (1 << 30)
+        state_last_extra = decode_mamba_state_last_extra()
+        if state_last_extra is not None and sized_by_running:
+            # Rows = running cap here, so the decode pool drops (extra slots -
+            # state_last_extra) slots; their bytes go to KV, total HBM as flag off.
+            dropped = get_disagg().disaggregation_decode_extra_slots - state_last_extra
+            mamba_state_memory -= dropped * (stage_per_req + extra_per_slot) / (1 << 30)
         return total_rest_memory - mamba_state_memory
+
+
+def decode_mamba_state_last_extra() -> Optional[int]:
+    """Decode mamba slots beyond the running cap under SGLANG_PD_MAMBA_STATE_LAST, else None."""
+    if (
+        get_disagg().disaggregation_mode != "decode"
+        or not envs.SGLANG_PD_MAMBA_STATE_LAST.get()
+    ):
+        return None
+    return envs.SGLANG_PD_MAMBA_STATE_LAST_EXTRA_SLOTS.get()
 
 
 def calculate_mla_kv_cache_dim(

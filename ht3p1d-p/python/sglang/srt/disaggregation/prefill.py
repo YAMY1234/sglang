@@ -104,6 +104,8 @@ from sglang.srt.observability.scheduler_stage_metrics import (
 from sglang.srt.runtime_context import (
     get_device,
     get_disagg,
+    get_exec,
+    get_memory,
     get_parallel,
     get_schedule,
 )
@@ -754,6 +756,7 @@ class SchedulerDisaggregationPrefillMixin:
         maybe_release_metadata_buffer(req, self.req_to_metadata_buffer_idx_allocator)
         if req.kv.holds_kv or req.kv.holds_mamba:
             release_kv_cache(req, self.tree_cache, checkpoint=False)
+        self._free_held_mamba(req)
         req.pending_bootstrap = False
 
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_QUEUE)
@@ -1408,6 +1411,7 @@ class SchedulerDisaggregationPrefillMixin:
                 if not getattr(req, "disagg_locally_released", False):
                     self._apply_deferred_frees(req)
                     release_kv_cache(req, self.tree_cache, checkpoint=True)
+                self._free_held_mamba(req)
                 self.tree_cache.finish(
                     req.cache_request_handle, CacheRequestOutcome.SUCCESS
                 )
@@ -1489,6 +1493,7 @@ class SchedulerDisaggregationPrefillMixin:
             release_kv_cache(req, self.tree_cache, checkpoint=True)
         else:
             self._pp_local_release_stats["consensus_failed"] += 1
+        self._free_held_mamba(req)
         self._release_aborted_request(req)
         if not isinstance(req.finished_reason, FINISH_ABORT):
             prepare_abort(
@@ -1535,6 +1540,7 @@ class SchedulerDisaggregationPrefillMixin:
         self.tree_cache.finish(req.cache_request_handle, CacheRequestOutcome.ABORT)
         if req.kv.holds_kv or req.kv.holds_mamba:
             release_kv_cache(req, self.tree_cache, checkpoint=False)
+        self._free_held_mamba(req)
         return True
 
     def handle_bootstrap_failure(self: Scheduler, req: Req) -> None:
@@ -1559,6 +1565,7 @@ class SchedulerDisaggregationPrefillMixin:
         self._apply_deferred_frees(req)
         if req.kv.holds_kv or req.kv.holds_mamba:
             release_kv_cache(req, self.tree_cache, checkpoint=False)
+        self._free_held_mamba(req)
         maybe_release_metadata_buffer(req, self.req_to_metadata_buffer_idx_allocator)
         req.pending_bootstrap = False
         prepare_abort(req, error_message, status_code=HTTPStatus.INTERNAL_SERVER_ERROR)
@@ -2023,6 +2030,18 @@ class SchedulerDisaggregationPrefillMixin:
                 transfer_timeout,
             )
             return
+        if (
+            envs.SGLANG_PD_MAMBA_STATE_LAST.get()
+            and self.tree_cache.supports_mamba()
+            and not get_memory().disable_radix_cache
+            and not get_exec().mamba.enable_mamba_extra_buffer
+        ):
+            # no_buffer gives the main slot to the tree, which may evict it while
+            # the stage still waits to send its final state.
+            raise ValueError(
+                "SGLANG_PD_MAMBA_STATE_LAST with SGLANG_PP_PD_PREFILL_LOCAL_RELEASE_ROUNDS "
+                "needs --mamba-radix-cache-strategy extra_buffer"
+            )
         self._pp_local_release_rounds = rounds
         self._pp_local_release_stats = {
             "released": 0, "waited": 0, "wait_s": 0.0, "wait_max_s": 0.0,
@@ -2223,7 +2242,11 @@ class SchedulerDisaggregationPrefillMixin:
         req.disagg_sent_on_arrival = False
         req.disagg_local_release_age = None
         self.tree_cache.finish(req.cache_request_handle, CacheRequestOutcome.ABORT)
+        # SGLANG_PD_MAMBA_STATE_LAST: a posted stage's parked state still reads this slot;
+        # every stage holds it so the pools stay alike until the release consensus.
+        req.disagg_hold_mamba = req.disagg_kv_sender.kv_mgr.mamba_state_last
         release_kv_cache(req, self.tree_cache, checkpoint=False)
+        req.disagg_hold_mamba = False
         req.reset_for_retract()
         if req.grammar is not None and req.output_ids:
             req.grammar.rollback(len(req.output_ids))
@@ -2292,7 +2315,10 @@ class SchedulerDisaggregationPrefillMixin:
                 # The mamba checkpoint takes a finished request; consensus sets the final reason.
                 req.finished_reason = FINISH_LENGTH(length=0)
             self._apply_deferred_frees(req)
+            # SGLANG_PD_MAMBA_STATE_LAST: its final state may still wait for STATE_DST.
+            req.disagg_hold_mamba = req.disagg_kv_sender.kv_mgr.mamba_state_last
             release_kv_cache(req, self.tree_cache, checkpoint=True)
+            req.disagg_hold_mamba = False
             req.disagg_locally_released = True
             self._count_local_release()
 
@@ -2312,10 +2338,7 @@ class SchedulerDisaggregationPrefillMixin:
         if start is None:
             start = t0
         waited = False
-        while (
-            kv_mgr.request_status.get(room) not in (None, KVPoll.Success, KVPoll.Failed)
-            or kv_mgr._staging_outstanding.get(room, 0) > 0
-        ):
+        while not kv_mgr.kv_send_ended(room):
             elapsed = time.perf_counter() - start
             if timeout > 0 and elapsed >= timeout:
                 stats = self._pp_local_release_stats
@@ -2339,6 +2362,14 @@ class SchedulerDisaggregationPrefillMixin:
             stats["waited"] += 1
             stats["wait_s"] += wait_s
             stats["wait_max_s"] = max(stats["wait_max_s"], wait_s)
+
+    def _free_held_mamba(self: Scheduler, req: Req) -> None:
+        """When req leaves prefill (the relayed consensus, or an abort), alike on every
+        stage: free the mamba slots held for a state send (SGLANG_PD_MAMBA_STATE_LAST)."""
+        if req.disagg_held_mamba is not None:
+            for mamba_index in req.disagg_held_mamba:
+                self.req_to_token_pool.mamba_allocator.free(mamba_index.unsqueeze(0))
+            req.disagg_held_mamba = None
 
     def _count_local_release(self: Scheduler) -> None:
         stats = self._pp_local_release_stats
@@ -2378,11 +2409,7 @@ class SchedulerDisaggregationPrefillMixin:
         waited = False
         t0 = time.perf_counter()
         t_status = None
-        while (
-            kv_mgr.request_status.get(room)
-            not in (None, KVPoll.Success, KVPoll.Failed)
-            or kv_mgr._staging_outstanding.get(room, 0) > 0
-        ):
+        while not kv_mgr.kv_send_ended(room):
             if t_status is None and kv_mgr.request_status.get(room) in (
                 None, KVPoll.Success, KVPoll.Failed
             ):

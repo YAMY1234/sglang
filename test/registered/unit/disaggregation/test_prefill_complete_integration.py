@@ -4,32 +4,45 @@ import threading
 import unittest
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from queue import Queue
 from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
+
+import numpy as np
+import torch
 
 from sglang.srt.arg_groups.overrides import resolving_view
 from sglang.srt.arg_groups.pd_disaggregation_hook import handle_pd_disaggregation
 from sglang.srt.arg_groups.serving_hook import handle_other_validations
 from sglang.srt.disaggregation.base import KVPoll
+from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.common.bootstrap import ClosingRooms, DeferredBootstrap
 from sglang.srt.disaggregation.common.conn import CommonKVReceiver, PrefillServerInfo
-from sglang.srt.disaggregation.common.utils import TransferKVChunk
-from sglang.srt.disaggregation.decode import DecodePreallocQueue, DecodeRequest
+from sglang.srt.disaggregation.common.utils import TransferKVChunk, unpack_int_lists
+from sglang.srt.disaggregation.decode import (
+    DecodePreallocQueue,
+    DecodeRequest,
+    DecodeTransferQueue,
+    HybridMambaDecodeReqToTokenPool,
+)
 from sglang.srt.disaggregation.fake.conn import FakeKVSender
 from sglang.srt.disaggregation.mooncake.conn import (
     MooncakeKVManager,
     MooncakeKVReceiver,
     MooncakeKVSender,
+    TransferInfo,
 )
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
+from sglang.srt.disaggregation.utils import poll_and_all_reduce_state_last
 from sglang.srt.environ import envs
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
     CacheRequestOutcome,
 )
-from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+from sglang.srt.mem_cache.kv_cache_configurator import decode_mamba_state_last_extra
+from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool, ReqToTokenPool
 from sglang.srt.runtime_context import get_context, publish, reset_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs
@@ -1418,6 +1431,455 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
                 )
                 self.assertEqual(scheduler.disagg_prefill_inflight_queue, [req])
 
+
+    # SGLANG_PD_MAMBA_STATE_LAST: decode binds the mamba slot once stages 0..n-2 landed.
+
+    def state_last(self, mgrs):
+        for mgr in mgrs:
+            mgr.mamba_state_last = True
+            mgr.state_last_rooms, mgr.state_waits = {}, {}
+
+    def deferred_destinations(self, room=1):
+        """Every decode rank sends its destinations without the mamba slot."""
+        senders = self.senders(room)
+        receivers = [self.receiver(rank, room) for rank in range(self.RANKS)]
+        self.flush()
+        senders[-1].mark_prefill_complete()
+        self.flush()
+        metadata = []
+        for receiver in receivers:
+            for info in receiver.bootstrap_infos:
+                info["is_dummy"] = False
+            receiver.send_metadata(
+                np.arange(2, dtype=np.int32),
+                aux_index=0,
+                state_indices=[[3], []],
+                state_deferred=True,
+            )
+            metadata += list(self.wire)
+            self.wire.clear()
+        return senders, receivers, metadata
+
+    def test_state_last_flag_off_keeps_destinations_and_statuses(self):
+        mgr = self.ranks[0]
+        kwargs = dict(
+            bootstrap_room=1,
+            required_dst_info_num=1,
+            kv_indices=np.arange(2, dtype=np.int32),
+            aux_index=0,
+            state_indices=[[3], [5]],
+            decode_prefix_len=0,
+        )
+        plain = mgr.build_receiver_metadata_message(is_dummy=False, **kwargs)
+        self.assertEqual(len(plain), 10)
+        dummy = mgr.build_receiver_metadata_message(
+            is_dummy=True, state_deferred=True, **kwargs
+        )
+        self.assertEqual(len(dummy), 10)
+        # Flag off, a Transferring status is ignored as before.
+        senders = self.senders()
+        receivers = [self.receiver(rank) for rank in range(self.RANKS)]
+        self.flush()
+        senders[-1].mark_prefill_complete()
+        self.flush()
+        self.stages[0].send_kv_status_message(
+            targets=self.targets(), bootstrap_room=1, status=KVPoll.Transferring
+        )
+        self.flush()
+        self.assertEqual({r.poll() for r in receivers}, {KVPoll.WaitingForInput})
+        # kv_send_ended is the old predicate while the flag is off.
+        stage = self.stages[1]
+        stage.state_waits = {1: [1, []]}
+        for status in (None, *KVPoll):
+            for outstanding in (0, 1):
+                if status is None:
+                    stage.request_status.pop(1, None)
+                else:
+                    stage.request_status[1] = status
+                stage._staging_outstanding[1] = outstanding
+                self.assertEqual(
+                    stage.kv_send_ended(1),
+                    status in (None, KVPoll.Success, KVPoll.Failed)
+                    and outstanding == 0,
+                )
+
+    def test_state_last_trigger_is_every_stage_before_the_last(self):
+        self.state_last(self.ranks)
+        senders, receivers, metadata = self.deferred_destinations()
+        self.assertEqual(len(metadata), self.RANKS * self.STAGES)
+        for _, msg in metadata:
+            self.assertEqual(msg[10], b"1")
+            self.assertEqual(unpack_int_lists(msg[6], "i"), [[3], []])
+        self.assertFalse(any(r.kv_landed() for r in receivers))
+        # The last stage is not a trigger stage.
+        self.stages[2].conclude_transfer(
+            bootstrap_room=1, status=KVPoll.Success, targets=self.targets()
+        )
+        self.flush()
+        self.assertFalse(any(r.kv_landed() for r in receivers))
+        for stage in (0, 1):
+            self.stages[stage].send_kv_status_message(
+                targets=self.targets(), bootstrap_room=1, status=KVPoll.Transferring
+            )
+            self.assertEqual(
+                self.flush(), [(r, KVPoll.Transferring) for r in range(self.RANKS)]
+            )
+            self.assertEqual({r.kv_landed() for r in receivers}, {stage == 1})
+
+        # The decode poll turns the trigger into a rank-agreed Success; a failure wins.
+        def reqs(pending):
+            return [
+                SimpleNamespace(mamba_state_pending=pending, kv_receiver=r)
+                for r in receivers
+            ]
+
+        with patch(
+            "sglang.srt.disaggregation.utils.all_reduce_flags",
+            side_effect=lambda flags, group, op: flags,
+        ):
+            polls = poll_and_all_reduce_state_last(receivers, None, reqs(True), None)
+            self.assertEqual(set(polls), {int(KVPoll.Success)})
+            # Not Success until every stage concluded (with its state).
+            polls = poll_and_all_reduce_state_last(receivers, None, reqs(False), None)
+            self.assertNotIn(int(KVPoll.Success), polls)
+            failed = Mock(poll=Mock(return_value=KVPoll.Failed))
+            polls = poll_and_all_reduce_state_last(
+                [failed], None, reqs(True)[:1], None
+            )
+            self.assertEqual(polls, [int(KVPoll.Failed)])
+        for stage in (0, 1):
+            self.stages[stage].conclude_transfer(
+                bootstrap_room=1, status=KVPoll.Success, targets=self.targets()
+            )
+        self.flush()
+        self.assertEqual({r.poll() for r in receivers}, {KVPoll.Success})
+        for receiver in receivers:
+            receiver.clear()
+        for mgr in self.ranks:
+            self.assertNotIn(1, mgr.state_last_rooms)
+
+    def parked_stage(self, stage_index=0):
+        """A prefill stage with decode rank 0's deferred destinations."""
+        self.state_last(self.stages + self.ranks)
+        stage = self.stages[stage_index]
+        stage.kv_args = SimpleNamespace(state_types=[StateType.DSA, StateType.MAMBA])
+        stage._init_state_last()
+        senders, receivers, metadata = self.deferred_destinations()
+        port = f"tcp://prefill:{10 + stage_index}"
+        info = TransferInfo.from_zmq(next(m for e, m in metadata if e == port))
+        stage.transfer_infos[1] = {info.mooncake_session_id: info}
+        chunk = TransferKVChunk(
+            room=1,
+            prefill_kv_indices=np.arange(2, dtype=np.int32),
+            index_slice=slice(0, 2),
+            is_last_chunk=True,
+            prefill_aux_index=0,
+            state_indices=[[7], [9]],
+        )
+        receivers[0].send_state_destinations([[], [42]])
+        state_dst = next(m for e, m in self.wire if e == port)
+        self.wire.clear()
+        return stage, senders[stage_index], info, chunk, state_dst
+
+    @unittest.skipUnless(
+        hasattr(MooncakeKVManager, "_handle_state_dst"),
+        "this tree has no prefill side of SGLANG_PD_MAMBA_STATE_LAST",
+    )
+    def test_state_last_stage_sends_parked_state_at_state_dst(self):
+        stage, sender, info, chunk, state_dst = self.parked_stage()
+        self.assertTrue(info.state_deferred)
+        self.assertEqual(info.dst_state_indices, [[3], []])
+        jobs = Queue()
+        # The last chunk sends the KV and the other states; the mamba state waits.
+        self.assertEqual(stage._park_mamba_state(chunk, info, jobs), ([[7], None], True))
+        stage._kv_landed(1, 1, self.targets())
+        self.assertEqual(
+            self.flush(), [(r, KVPoll.Transferring) for r in range(self.RANKS)]
+        )
+        # The KV's pages may go; the room stays open for the state.
+        self.assertTrue(stage.kv_send_ended(1))
+        self.assertNotIn(stage.request_status[1], (KVPoll.Success, KVPoll.Failed))
+        self.assertTrue(stage._handle_state_dst(state_dst))
+        self.assertEqual(info.dst_state_indices, [[3], [42]])
+        self.assertFalse(info.state_deferred)
+        job = jobs.get_nowait()
+        self.assertEqual(
+            (job.room, job.state_session, job.is_last_chunk, job.prefill_aux_index),
+            (1, info.mooncake_session_id, True, None),
+        )
+        self.assertEqual((len(job.prefill_kv_indices), job.state_indices), (0, [None, [9]]))
+        # A repeated STATE_DST sends nothing more.
+        self.assertTrue(stage._handle_state_dst(state_dst))
+        self.assertTrue(jobs.empty())
+        # The state job's send concludes the stage.
+        stage._mamba_state_sent(1)
+        self.assertEqual(self.flush(), [(r, KVPoll.Success) for r in range(self.RANKS)])
+        self.assertNotIn(1, stage.state_waits)
+        # STATE_DST for a closed room is dropped.
+        sender.clear()
+        self.flush()
+        self.assertTrue(stage._handle_state_dst(state_dst))
+        self.assertTrue(jobs.empty())
+
+    @unittest.skipUnless(
+        hasattr(MooncakeKVManager, "_handle_state_dst"),
+        "this tree has no prefill side of SGLANG_PD_MAMBA_STATE_LAST",
+    )
+    def test_state_last_state_dst_before_last_chunk_rides_with_it(self):
+        stage, _, info, chunk, state_dst = self.parked_stage(self.STAGES - 1)
+        jobs = Queue()
+        self.assertTrue(stage._handle_state_dst(state_dst))
+        self.assertTrue(jobs.empty())
+        self.assertEqual(stage._park_mamba_state(chunk, info, jobs), ([[7], [9]], False))
+        self.assertEqual(stage._parked_states, {})
+
+    @unittest.skipUnless(
+        hasattr(MooncakeKVManager, "_handle_state_dst"),
+        "this tree has no prefill side of SGLANG_PD_MAMBA_STATE_LAST",
+    )
+    def test_state_last_abort_while_stage_holds_state(self):
+        stage, sender, info, chunk, state_dst = self.parked_stage()
+        jobs = Queue()
+        stage._park_mamba_state(chunk, info, jobs)
+        stage._kv_landed(1, 1, self.targets())
+        self.flush()
+        sender.abort()
+        self.assertEqual({status for _, status in self.flush()}, {KVPoll.Failed})
+        self.assertEqual((stage._parked_states, stage.state_waits), ({}, {}))
+        self.assertTrue(stage.kv_send_ended(1))
+        # A state send already in flight concludes nothing; a late STATE_DST sends nothing.
+        stage._mamba_state_sent(1)
+        self.assertEqual(self.flush(), [])
+        self.assertTrue(stage._handle_state_dst(state_dst))
+        self.assertTrue(jobs.empty())
+
+    @unittest.skipUnless(
+        hasattr(SchedulerDisaggregationPrefillMixin, "_free_held_mamba"),
+        "this tree has no prefill side of SGLANG_PD_MAMBA_STATE_LAST",
+    )
+    def test_state_last_stage_frees_mamba_slot_at_release_consensus(self):
+        # Local release frees the row and KV; the mamba slot waits for the relayed
+        # consensus. The choice reads only the flag, so every stage does the same.
+        for flag in (False, True):
+            for stage in range(self.STAGES):
+                with self.subTest(flag=flag, stage=stage):
+                    self._check_split_release(flag)
+
+    def _check_split_release(self, flag):
+        pool = SimpleNamespace(mamba_allocator=Mock(), enable_mamba_extra_buffer=False)
+        req = SimpleNamespace(
+            rid="r",
+            kv=SimpleNamespace(mamba_pool_idx=torch.tensor(5)),
+            pending_bootstrap=False,
+            wd_pending=False,
+            wd_posted=True,
+            finished_reason=None,
+            return_routed_experts=False,
+            return_logprob=False,
+            bootstrap_host="decode",
+            cache_request_handle=None,
+            disagg_local_release_age=1,
+            disagg_held_mamba=None,
+            disagg_kv_sender=Mock(kv_mgr=SimpleNamespace(mamba_state_last=flag)),
+            time_stats=MagicMock(),
+        )
+        scheduler = SchedulerDisaggregationPrefillMixin()
+        scheduler.scheduler_stage_metrics = None
+        scheduler.req_to_token_pool = pool
+        scheduler.tree_cache = MagicMock()
+        scheduler.output_streamer = Mock()
+        scheduler.disagg_prefill_inflight_queue = [req]
+        scheduler._pp_local_release_rounds = 2
+        scheduler._wait_local_send_ended = Mock()
+        scheduler._apply_deferred_frees = Mock()
+        scheduler._count_local_release = Mock()
+
+        def release(r, cache, checkpoint):
+            HybridReqToTokenPool.free_mamba_cache(pool, r)
+
+        with patch(
+            "sglang.srt.disaggregation.prefill.release_kv_cache", side_effect=release
+        ):
+            scheduler._pp_pd_local_release_due()
+        self.assertIsNone(req.kv.mamba_pool_idx)
+        if not flag:
+            pool.mamba_allocator.free.assert_called_once()
+            return
+        pool.mamba_allocator.free.assert_not_called()
+        self.assertEqual([int(i) for i in req.disagg_held_mamba], [5])
+        with patch("sglang.srt.disaggregation.prefill.maybe_release_metadata_buffer"):
+            scheduler.process_disagg_prefill_inflight_queue(
+                pp_consensus_polls=[KVPoll.Success]
+            )
+        self.assertEqual(
+            [int(c.args[0]) for c in pool.mamba_allocator.free.call_args_list], [5]
+        )
+        self.assertIsNone(req.disagg_held_mamba)
+        self.assertEqual(scheduler.disagg_prefill_inflight_queue, [])
+
+    @unittest.skipUnless(
+        hasattr(SchedulerDisaggregationPrefillMixin, "_free_held_mamba"),
+        "this tree has no prefill side of SGLANG_PD_MAMBA_STATE_LAST",
+    )
+    def test_state_last_void_round_keeps_the_parked_state_slot(self):
+        # A void external load requeues the request on every stage. A stage that
+        # posted its KV still sends its parked state from the first round's slot.
+        pool = SimpleNamespace(mamba_allocator=Mock(), enable_mamba_extra_buffer=False)
+        req = SimpleNamespace(
+            rid="r",
+            kv=SimpleNamespace(mamba_pool_idx=torch.tensor(5)),
+            wd_posted=True,
+            grammar=None,
+            output_ids=[],
+            return_logprob=False,
+            disagg_held_mamba=None,
+            disagg_kv_sender=Mock(kv_mgr=SimpleNamespace(mamba_state_last=True)),
+            time_stats=MagicMock(),
+            reset_for_retract=Mock(),
+            advance_cache_request_handle=Mock(),
+            cache_request_handle=None,
+        )
+        scheduler = SchedulerDisaggregationPrefillMixin()
+        scheduler.req_to_token_pool = pool
+        scheduler.tree_cache = MagicMock()
+        scheduler.waiting_queue = []
+        scheduler.processed_tokens_counter = 0
+        scheduler.disagg_prefill_early_sent_rids = set()
+        scheduler.disagg_prefill_pending_chunk_rids = set()
+        scheduler._wd_stats = {"requeued": 0}
+        scheduler._wait_local_send_ended = Mock()
+        scheduler._apply_deferred_frees = Mock()
+
+        def release(r, cache, checkpoint):
+            HybridReqToTokenPool.free_mamba_cache(pool, r)
+
+        with patch(
+            "sglang.srt.disaggregation.prefill.release_kv_cache", side_effect=release
+        ):
+            scheduler._wd_requeue(req)
+            # The new round's slot is held at its own release too.
+            req.kv.mamba_pool_idx = torch.tensor(8)
+            req.disagg_hold_mamba = True
+            HybridReqToTokenPool.free_mamba_cache(pool, req)
+            req.disagg_hold_mamba = False
+        pool.mamba_allocator.free.assert_not_called()
+        self.assertEqual(scheduler.waiting_queue, [req])
+        scheduler._free_held_mamba(req)
+        self.assertEqual(
+            [int(c.args[0]) for c in pool.mamba_allocator.free.call_args_list], [5, 8]
+        )
+
+
+class TestMambaStateLastDecodePool(CustomTestCase):
+    """SGLANG_PD_MAMBA_STATE_LAST on the decode pool: rows as today, mamba slots later."""
+
+    def setUp(self):
+        super().setUp()
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(ServerArgs(model_path="dummy"), role="tokenizer")
+
+    def pool(self, mamba_state_last_extra, extra_buffer=False):
+        with patch.object(HybridMambaDecodeReqToTokenPool, "_init_mamba_pool") as init:
+            pool = HybridMambaDecodeReqToTokenPool(
+                size=24,
+                max_context_len=8,
+                device="cpu",
+                enable_memory_saver=False,
+                cache_params=None,
+                mamba_layer_ids=[0],
+                speculative_num_draft_tokens=4,
+                enable_mamba_extra_buffer=extra_buffer,
+                pre_alloc_size=16,
+                enable_overlap_schedule=True,
+                mamba_size=24,
+                mamba_state_last_extra=mamba_state_last_extra,
+            )
+        return pool, init.call_args.kwargs
+
+    def test_pool_sizes_with_flag_off_and_on(self):
+        # Rows: running cap + decode extra slots either way; mamba slots: + the
+        # flag's extra instead of + decode extra slots.
+        for extra, mamba_size in ((None, 24 + 16), (10, 24 + 10), (0, 24)):
+            with self.subTest(extra=extra):
+                pool, kwargs = self.pool(extra)
+                self.assertEqual(pool.available_size(), 24 + 16)
+                self.assertEqual(kwargs["mamba_size"], mamba_size)
+                self.assertEqual(kwargs["mamba_spec_state_size"], 24 + 16)
+        with self.assertRaises(ValueError):
+            self.pool(10, extra_buffer=True)
+
+    def test_flag_sets_decode_extra_slots(self):
+        for mode, flag, expected in (
+            ("decode", False, None),
+            ("prefill", True, None),
+            ("decode", True, 10),
+        ):
+            with self.subTest(mode=mode, flag=flag):
+                with get_context().override_server_args(
+                    disaggregation_mode=mode
+                ), envs.SGLANG_PD_MAMBA_STATE_LAST.override(flag):
+                    self.assertEqual(decode_mamba_state_last_extra(), expected)
+
+    def bound_pool(self):
+        pool = HybridMambaDecodeReqToTokenPool.__new__(HybridMambaDecodeReqToTokenPool)
+        ReqToTokenPool.__init__(
+            pool, size=4, max_context_len=8, device="cpu", enable_memory_saver=False
+        )
+        pool._rows_without_mamba = set()
+        pool.enable_mamba_extra_buffer = False
+        pool.mamba_allocator = Mock()
+        pool.mamba_pool = SimpleNamespace(
+            replayssm_write_pos=None,
+            replayssm_spec_write_pos=None,
+            kda_fold_pending=None,
+        )
+        pool.req_index_to_mamba_index_mapping = torch.zeros(5, dtype=torch.int32)
+        req = SimpleNamespace(kv=ReqKvInfo())
+        self.assertEqual(pool.alloc([req], defer_mamba=True), [4])
+        return pool, req
+
+    def test_attach_binds_mamba_to_the_existing_row(self):
+        pool, req = self.bound_pool()
+        pool.mamba_allocator.alloc.assert_not_called()
+        self.assertFalse(req.kv.holds_mamba)
+        # Released before its trigger: no slot to free.
+        pool.free_mamba_cache(req)
+        pool.mamba_allocator.free.assert_not_called()
+        # A full pool leaves the row waiting.
+        pool.mamba_allocator.alloc.return_value = None
+        self.assertFalse(pool.attach_mamba(req))
+        self.assertEqual(pool._rows_without_mamba, {4})
+        pool.mamba_allocator.alloc.return_value = torch.tensor([6])
+        self.assertTrue(pool.attach_mamba(req))
+        self.assertEqual(
+            (int(req.kv.mamba_pool_idx), req.kv.mamba_needs_clear), (6, True)
+        )
+        self.assertEqual(int(pool.req_index_to_mamba_index_mapping[4]), 6)
+        self.assertEqual(pool._rows_without_mamba, set())
+        pool.free_mamba_cache(req)
+        self.assertEqual(int(pool.mamba_allocator.free.call_args.args[0]), 6)
+        pool.free(req)
+        self.assertEqual(pool.available_size(), 4)
+
+    def test_trigger_sends_the_bound_slot_or_waits_for_one(self):
+        pool, req = self.bound_pool()
+        queue = SimpleNamespace(scheduler=SimpleNamespace(req_to_token_pool=pool))
+        receiver = Mock()
+        receiver.kv_mgr.kv_args.state_types = [StateType.DSA, StateType.MAMBA]
+        decode_req = SimpleNamespace(
+            req=req, kv_receiver=receiver, mamba_state_pending=True
+        )
+        pool.mamba_allocator.alloc.return_value = None
+        DecodeTransferQueue._send_state_destinations(queue, decode_req)
+        receiver.send_state_destinations.assert_not_called()
+        self.assertTrue(decode_req.mamba_state_pending)
+        pool.mamba_allocator.alloc.return_value = torch.tensor([6])
+        DecodeTransferQueue._send_state_destinations(queue, decode_req)
+        self.assertFalse(decode_req.mamba_state_pending)
+        (sent,), _ = receiver.send_state_destinations.call_args
+        self.assertEqual(sent[0], [])
+        self.assertEqual([int(i) for i in sent[1]], [6])
 
 if __name__ == "__main__":
     unittest.main()
