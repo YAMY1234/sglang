@@ -28,7 +28,7 @@ from array import array
 from collections import deque
 from types import MappingProxyType
 from http import HTTPStatus
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, List, Optional, Union
 
 import numpy as np
 import torch
@@ -2011,7 +2011,7 @@ class SchedulerDisaggregationPrefillMixin:
         self._wd_store = kv_mgr.request_status
         self._wd_last = self.pp_group.is_last_rank
         self._wd_first = self.pp_group.is_first_rank
-        self._wd_upstream_taint = 0
+        self._wd_upstream_taint = ()
         # Load batches waiting for the PP-wide verdict, in launch order: (seq, reqs).
         self._wd_batches: deque = deque()
         self._wd_seq = 0
@@ -2036,23 +2036,30 @@ class SchedulerDisaggregationPrefillMixin:
     ) -> None:
         """run_batch, after this stage's verdict on the loads of the batch it launched."""
         rids = self.tree_cache.linker.last_load_rids
-        upstream, self._wd_upstream_taint = self._wd_upstream_taint, 0
+        upstream, self._wd_upstream_taint = self._wd_upstream_taint, ()
         if not rids:
             return
-        taint = bool(failed or upstream)
         reqs = [req for req in batch.reqs if req.rid in rids]
+        taint = ()
+        if failed or upstream:
+            # Positions in reqs (the same on every stage) whose KV is void here or upstream.
+            bad = {req.rid for req in failed}
+            taint = tuple(sorted({j for j, req in enumerate(reqs) if req.rid in bad}.union(upstream)))
         for req in reqs:
             req.wd_pending = True
-            if taint:
-                req.wd_taint = req.wd_hold_sends = True
+        for j in taint:
+            reqs[j].wd_taint = reqs[j].wd_hold_sends = True
         seq = self._wd_seq
         self._wd_seq += 1
         self._wd_batches.append((seq, reqs))
         self._wd_stats["batches"] += 1
         if self._wd_last:
-            self._wd_store[f"wd:{seq}"] = -1 if taint else 1
+            # The store holds ints: the positions first, so PP0 finds them when it reads the count.
+            for i, j in enumerate(taint):
+                self._wd_store[f"wd:{seq}:{i}"] = j
+            self._wd_store[f"wd:{seq}"] = -len(taint) if taint else 1
         else:
-            result.pp_hidden_states_proxy_tensors.tensors[self._WD_TAINT_KEY] = int(taint)
+            result.pp_hidden_states_proxy_tensors.tensors[self._WD_TAINT_KEY] = taint
 
     def _wd_horizon(self: Scheduler) -> int:
         """Quarantine entries this stage can give back, counted from the first ever
@@ -2082,7 +2089,10 @@ class SchedulerDisaggregationPrefillMixin:
             value = self._wd_store.collect(f"wd:{seq}")[-1]
             if value is None:
                 break
-            verdicts.append(value > 0)
+            verdicts.append(
+                True if value > 0
+                else [self._wd_store.collect(f"wd:{seq}:{i}")[-1] for i in range(-value)]
+            )
         take = 0
         if held:
             horizons = [self._wd_horizon()] + self._wd_store.collect("wd:q")[1:]
@@ -2093,15 +2103,21 @@ class SchedulerDisaggregationPrefillMixin:
         first = self._wd_batches[0][0] if verdicts else -1
         return first, verdicts, take
 
-    def _wd_apply(self: Scheduler, first: int, verdicts: List[bool], take: int) -> None:
-        """Every stage, before the release relay's polls are processed."""
-        for i, ok in enumerate(verdicts):
+    def _wd_apply(
+        self: Scheduler, first: int, verdicts: List[Union[bool, List[int]]], take: int
+    ) -> None:
+        """Every stage, before the release relay's polls are processed. A verdict is
+        True (every load landed) or the positions of the batch's requests to void."""
+        for i, verdict in enumerate(verdicts):
             seq, reqs = self._wd_batches.popleft()
             assert seq == first + i, f"load verdict {first + i} arrived for batch {seq}"
+            void = () if verdict is True else set(verdict)
             if self._wd_last:
                 self._wd_store.pop(f"wd:{seq}", None)
-            for req in reqs:
-                if ok:
+                for k in range(len(void)):
+                    self._wd_store.pop(f"wd:{seq}:{k}", None)
+            for j, req in enumerate(reqs):
+                if j not in void:
                     req.wd_pending = False
                     if req.wd_checkpoint_due:
                         req.wd_checkpoint_due = False
