@@ -126,6 +126,8 @@ class AllocTrace:
             n0 = torch.cuda.memory_stats(self.dev).get("num_device_alloc", 0)
             if n0 != last["n"]:
                 self.grow.append(f"between batches +{n0 - last['n']}")
+                if self.level >= 2:
+                    self._log_segments()
             out = orig(batch, *a, **k)
             n1 = torch.cuda.memory_stats(self.dev).get("num_device_alloc", 0)
             last["n"] = n1
