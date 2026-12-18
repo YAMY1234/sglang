@@ -1056,6 +1056,10 @@ class Req(ReqDllmMixin):
     # (start, end, kv indices, state slot or None, swa evicted seqlen, swa dead lo), freed by free_detached_kv.
     kv_detach_from: Optional[int] = None
     kv_detached: Optional[Tuple[Any, ...]] = None
+    # Atrium ATRIUM_SGL_P_FORK_STATE: page-aligned row position whose Mamba state the forward whose extend covers it
+    # also writes to a slot of its own; kv_fork is then (position, slot), and the store frees the slot.
+    kv_fork_at: Optional[int] = None
+    kv_fork: Optional[Tuple[int, Any]] = None
     # PP PD prefill void recompute: a load of this round has no PP-wide verdict yet (no tree insert);
     # this stage's KV of the round is void (a load here or upstream failed); this stage sends nothing
     # of the round; the result checkpoint waits for the verdict; this round may not load.
@@ -2675,6 +2679,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # Lazy + spec: this iteration's per-req scatter positions
     # (see mamba_lazy_spec_prepare).
     mamba_lazy_spec_track_positions_cpu: Optional[List[int]] = None  # shape: [b]
+    # Rows whose req.kv_fork position this extend covers: (rows, offsets from the row's prefix, state slots).
+    mamba_fork: Optional[Tuple[List[int], List[int], torch.Tensor]] = None
     # Deferred mamba init ops: COW pairs and clear indices (performed on forward stream)
     mamba_cow_src_indices: torch.Tensor = None
     mamba_cow_dst_indices: torch.Tensor = None
@@ -3030,6 +3036,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         mamba_track_mask_cpu = []
         mamba_track_positions_cpu = []
         mamba_track_seqlens_cpu = []
+        fork_rows, fork_offsets, fork_slots = [], [], []
 
         for i, (req, seq_len, pre_len) in enumerate(zip(reqs, seq_lens, prefix_lens)):
             req.extend_batch_idx += 1
@@ -3103,6 +3110,14 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 mamba_track_mask_cpu.append(track_entry.track_mask)
                 mamba_track_positions_cpu.append(track_entry.track_position)
                 mamba_track_seqlens_cpu.append(track_entry.track_seqlen)
+
+            if req.kv_fork_at is not None and req.kv_fork is None and pre_len < req.kv_fork_at <= seq_len:
+                slot = self.req_to_token_pool.mamba_allocator.alloc(1)
+                if slot is not None:
+                    req.kv_fork = (req.kv_fork_at, slot)
+                    fork_rows.append(i)
+                    fork_offsets.append(req.kv_fork_at - pre_len)
+                    fork_slots.append(slot)
 
             if self.return_logprob:
                 # Find input logprob token ids.
@@ -3204,6 +3219,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
         self.extend_logprob_start_lens = extend_logprob_start_lens
         self.extend_input_logprob_token_ids = extend_input_logprob_token_ids
+        self.mamba_fork = (
+            (fork_rows, fork_offsets, torch.cat(fork_slots)) if fork_rows else None
+        )
 
         if get_exec().mamba.enable_mamba_extra_buffer:
             self.mamba_prefill_track_mask_cpu = mamba_track_mask_cpu
@@ -3454,7 +3472,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 self.mamba_track_seqlens_cpu,
             )
 
+        fork = self.mamba_fork
         self.merge_batch(running_batch)
+        self.mamba_fork = fork
         self.out_cache_loc = out_cache_loc
         if prefill_track is not None:
             indices, mask, seqlens, mask_cpu, seqlens_cpu = prefill_track
@@ -3858,6 +3878,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.forward_mode = ForwardMode.DECODE
         self.mamba_track_seqlens_cpu = None
         self.mamba_prefill_track_mask_cpu = None
+        self.mamba_fork = None
         # Decode embeds the last output token via embed_tokens; clear the stale
         # prefill-time tensors so they don't leak into ForwardBatch.
         self.input_embeds = None
@@ -4018,6 +4039,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.mamba_track_mask_next_cpu = None
         self.mamba_decode_batch_idx_cpu = None
         self.mamba_lazy_spec_track_positions_cpu = None
+        self.mamba_fork = None
         self.mamba_cow_src_indices = None
         self.mamba_cow_dst_indices = None
         self.mamba_clear_indices = None
@@ -4086,6 +4108,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.mamba_track_mask_next_cpu = None
         self.mamba_decode_batch_idx_cpu = None
         self.mamba_lazy_spec_track_positions_cpu = None
+        self.mamba_fork = None
         if self.return_logprob and other.return_logprob:
             self.top_logprobs_nums = self.top_logprobs_nums + other.top_logprobs_nums
             self.token_ids_logprobs = self.token_ids_logprobs + other.token_ids_logprobs
@@ -4155,6 +4178,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             mamba_track_mask_next_cpu=self.mamba_track_mask_next_cpu,
             mamba_decode_batch_idx_cpu=self.mamba_decode_batch_idx_cpu,
             mamba_lazy_spec_track_positions_cpu=self.mamba_lazy_spec_track_positions_cpu,
+            mamba_fork=self.mamba_fork,
             dp_cooperation_info=self.dp_cooperation_info,
             dp_balance_stats=self.dp_balance_stats,
             prefill_stats=self.prefill_stats,
