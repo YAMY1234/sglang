@@ -49,7 +49,9 @@ _SHD = os.environ.get("SGLANG_Q38_FCE_SHD", "0") == "1"
 _PG = os.environ.get("SGLANG_Q38_FCE_PG", "0") == "1"
 # MOEC14 4-rank reads (q38_ab keys, bitwise; p4b2): tkb = 200 ns backoff between TKE staging polls; sbxn = FC1 SFB cp
 # issued once after x staging on CTAs without a shared pair; k128 = K128 UMMAs in the FC1 / FC2 stage blocks
-_XO = tuple(o for o, k in (("tkb", "TKB"), ("sbxn", "SBXN"), ("k128", "K128"))
+# D3B1 tqa (SGLANG_Q38_FCE_TQA=1, q38_ab key, bitwise; tk only): warp 0 acquires the quant flag with ld.acquire.gpu
+# instead of relaxed poll + fence.acq_rel.gpu (q38fce_front opt tqa)
+_XO = tuple(o for o, k in (("tkb", "TKB"), ("sbxn", "SBXN"), ("k128", "K128"), ("tqa", "TQA"))
             if os.environ.get(f"SGLANG_Q38_FCE_{k}", "0") == "1")
 _arm = None  # (wgu, wd, norm) for the next decode_front.run
 _out = None  # the engine's shared partial for the call that armed it
@@ -101,12 +103,12 @@ def disarm():
 
 def _opts(ll, pub=False, tk=False, vp=False):
     return (ENGINE_OPTS + (("ll",) if ll else ()) + (("pub",) if pub else ()) + (TK_OPTS if tk else ())
-            + (("vp", "vs") if pub and vp else ()) + (("shd",) if _SHD else ()) + (("pg",) if _PG else ()) + tuple(o for o in _XO if tk or o != "tkb"))
+            + (("vp", "vs") if pub and vp else ()) + (("shd",) if _SHD else ()) + (("pg",) if _PG else ()) + tuple(o for o in _XO if tk or o not in ("tkb", "tqa")))
 
 
 def _key(idx, rows, maxt, ll, pub, tk=False):
     return ((idx, rows, maxt, ll, pub) + (("tk",) if tk else ()) + (("vp",) if pub and _VP else ())
-            + (("shd",) if _SHD else ()) + (("pg",) if _PG else ()) + tuple(o for o in _XO if tk or o != "tkb"))
+            + (("shd",) if _SHD else ()) + (("pg",) if _PG else ()) + tuple(o for o in _XO if tk or o not in ("tkb", "tqa")))
 
 
 def _runner(dev, rows, maxt, ll, pub=False, tk=False):

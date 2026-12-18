@@ -165,6 +165,41 @@ def _tk_poll16(addr, backoff=0, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _tk_poll16p(addr, gap, *, loc=None, ip=None):
+    """D3B1 tkp: _tk_poll16 with two polls in flight, the second set issued `gap` SM clocks after the first, so a landed
+    row is seen about half a poll round trip sooner on average (each word still validates on its tag; bitwise).
+    Branches stay warp-uniform (vote + bra.uni) as in _tk_poll16."""
+    def ld(r):
+        return "".join(f"ld.volatile.global.v4.b32 {{{r}{o}, {r}{o + 1}, {r}{o + 2}, {r}{o + 3}}}, [$16+{o * 4}];\n"
+                       for o in (0, 4, 8, 12))
+
+    def chk(r, done):
+        return (f"and.b32 m, {r}0, {r}1;\n" + "".join(f"and.b32 m, m, {r}{i};\n" for i in range(2, 16)) +
+                "and.b32 m, m, 65536;\nsetp.ne.u32 p, m, 0;\nvote.sync.all.pred p, p, 0xffffffff;\n"
+                f"@p bra.uni {done}_${{:uid}};\n")
+    text = ("{ .reg .pred p, q; .reg .b32 m, t0, t1, c0, c1; .reg .b32 a<16>, b<16>;\n"
+            "mov.u32 t0, %globaltimer_lo;\n" + ld("a") +
+            "mov.u32 c0, %clock;\n"
+            "TPG_${:uid}:\n"
+            "mov.u32 c1, %clock;\nsub.u32 c1, c1, c0;\n"
+            f"setp.lt.u32 p, c1, {int(gap)};\nvote.sync.any.pred p, p, 0xffffffff;\n"
+            "@p bra.uni TPG_${:uid};\n"
+            "TPL_${:uid}:\n" + ld("b") + chk("a", "TPA") + ld("a") + chk("b", "TPB") +
+            "mov.u32 t1, %globaltimer_lo;\nsub.u32 t1, t1, t0;\n"
+            f"setp.gt.u32 q, t1, {SPIN_NS};\n"
+            "@q trap;\n"
+            "bra.uni TPL_${:uid};\n"
+            "TPA_${:uid}:\n" + "".join(f"mov.b32 ${i}, a{i};\n" for i in range(16)) +
+            "bra.uni TPE_${:uid};\n"
+            "TPB_${:uid}:\n" + "".join(f"mov.b32 ${i}, b{i};\n" for i in range(16)) +
+            "TPE_${:uid}:\n"
+            "}")
+    res = _asm(llvm.StructType.get_literal([T.i32()] * 16), [Int64(addr).ir_value(loc=loc, ip=ip)], text,
+               ",".join(["=r"] * 16) + ",l,~{memory}", loc, ip)
+    return [Int32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(16)]
+
+
+@dsl_user_op
 def _tk_poll_v(addr, need, *, loc=None, ip=None):
     """MOEC10 TKE: this lane's word at addr (ld.relaxed.gpu) until every lane that needs one (need != 0) holds a
     valid word (bit 31). One asm loop, exit on vote.all with bra.uni. Bounded: trap after SPIN_NS."""
@@ -372,7 +407,7 @@ TILE = 8                      # the front's tile (trtllm-gen t128x8: one tile pe
 OPTS = ("tmpf", "w2mid", "xu")
 XOPTS = ("pl", "np", "ph", "pq", "ll", "llw", "wu",
          "pub", "tk", "tkb", "tkc", "tq", "tr", "g1", "vp", "vs", "shd", "shw", "sbo", "tkw", "ub", "relp", "pdl",
-         "hs", "sx", "tko", "tqa")   # ll: MOEC7 2a-LL hand-off (poll the front's LL words, PDL wait
+         "hs", "sx", "tko", "tqa", "tkp", "tkp2")   # ll: MOEC7 2a-LL hand-off (poll the front's LL words, PDL wait
                               # at exit; implies wu); rig probes: llw = ll + the entry PDL wait kept, wu = warp-uniform
                               # role index without ll; pl: pairs after this CTA's FC1 epilogues; np: no shared expert (timing probe);
                               # ph: pairs on the last NPC CTAs; pq: one pair per CTA (0..159), K split over its 4
@@ -508,6 +543,10 @@ class FceFront(fe.FceTep):
         # post-row top-k costs ~0 (bounds any top-k speedup); tqa = warp 0 acquires the quant flag with ld.acquire.gpu
         # instead of relaxed poll + fence.acq_rel.gpu (the fence waits on warp 0's in-flight weight loads)
         self.tko, self.tqa = "tko" in self.opts, "tqa" in self.opts
+        # D3B1 tkp / tkp2 (rig, bitwise): the token warps' row poll keeps two polls in flight, offset 360 / 180 SM clocks
+        # (r1: the 4 rows of a CTA are seen 0.23 us apart though one producer store writes them all: poll phase)
+        self.tkp = 360 if "tkp" in self.opts else (180 if "tkp2" in self.opts else 0)
+        assert not self.tkp or (self.tk and not self.tkb), "tkp: tk, no tkb"
         assert not self.tko or (self.tk and M <= 4 and not (self.ts or self.ub or "hs" in self.opts)), "tko: tk, no ts"
         assert not self.tqa or (self.tq and not ("pdl" in self.opts or "relp" in self.opts)), "tqa needs tq (flag)"
         self.hs = "hs" in self.opts
@@ -887,7 +926,10 @@ class FceFront(fe.FceTep):
             pk = _ld_nc(tsb + Int64(tok * 10 + cutlass.min(lane, Int32(9))) * 4)
         if cutlass.const_expr(self.tkw):
             bar_sync(_QX_BAR, 160)
-        wd = _tk_poll16(stage + Int64(row * 512 + lane * 16) * 4, self.tkb)
+        if cutlass.const_expr(self.tkp > 0):
+            wd = _tk_poll16p(stage + Int64(row * 512 + lane * 16) * 4, self.tkp)
+        else:
+            wd = _tk_poll16(stage + Int64(row * 512 + lane * 16) * 4, self.tkb)
         if cutlass.const_expr(self.ts):
             if lane == 0:
                 tkt[1 + tok] = _gtimer()
