@@ -11,7 +11,7 @@ server without PD arm it; the PD decode stays off with a warning, so one env set
 whole recipe does not stop a decode server that has no write_back host tier).
 
 Off, nothing here touches the tree core: CacheResidency.subagents stays None, the radix
-cache's hooks skip on it, and the tokenizer does not forward parent_session_id.
+cache's hooks skip on it (the PD prefill's tokenizer forwards parent_session_id for Atrium).
 """
 
 from __future__ import annotations

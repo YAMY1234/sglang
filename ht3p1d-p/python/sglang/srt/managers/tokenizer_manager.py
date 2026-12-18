@@ -1641,12 +1641,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 input_embeds=input_embeds,
                 positional_embed_overrides=obj.positional_embed_overrides,
                 session_id=obj.session_id,
-                # U2: forwarded only under SGLANG_OPT_HICACHE_SUBAGENT_HOST_EVICT_FIRST.
-                parent_session_id=(
-                    obj.parent_session_id
-                    if envs.SGLANG_OPT_HICACHE_SUBAGENT_HOST_EVICT_FIRST.get()
-                    else None
-                ),
+                # Request metadata, forwarded as session_id is: the Atrium arrival hook reads both (va2
+                # session classes); the U2 tracker and the mamba fate counter gate on their own flags.
+                parent_session_id=obj.parent_session_id,
                 session_params=session_params,
                 custom_logit_processor=obj.custom_logit_processor,
                 require_reasoning=obj.require_reasoning,
