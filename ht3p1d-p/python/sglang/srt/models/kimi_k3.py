@@ -735,19 +735,21 @@ def _add3(
     c: Optional[torch.Tensor],
     *,
     prefetch_bc: bool = False,
+    out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """bf16(a + b) [+ c]. A pending c (the attn-res delayed +prefix_sum)
     collapses the two elementwise adds into the 3-way JIT kernel — one
     launch and one memory pass; its double rounding matches the unfused
     pair bit-for-bit. prefetch_bc loads b/c before the PDL wait: only pass
-    True when their producers are at least two kernels back."""
+    True when their producers are at least two kernels back. ``out``: write
+    the sum there (same adds, same values)."""
     if c is None:
-        return a + b
+        return a + b if out is None else torch.add(a, b, out=out)
     from sglang.kernels.ops.elementwise import add3
 
     if not add3.covered(a, b, c):
-        return (a + b) + c
-    return add3.add3(a, b, c, prefetch_bc=prefetch_bc)
+        return (a + b) + c if out is None else torch.add(a, b, out=out).add_(c)
+    return add3.add3(a, b, c, out=out, prefetch_bc=prefetch_bc)
 
 # K31PF>>> A3FOLD339 v0.1 (prefill-k PFKG336.12, 12-05 PST; default off; see attn_residual.py K31PF>>> A3FOLD339): the latent MoE
 # tail's add3, deferred into the next attention-residual read when K31PF_A3FOLD=1 (attn_residual._k31pf_a3_defer returns p unwritten;
@@ -761,12 +763,15 @@ def _k31pf_a3_tail(
     c: Optional[torch.Tensor],
     *,
     prefetch_bc: bool = False,
+    out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    if c is not None and _k31pf_a3_ar._k31pf_a3_state["on"]:
+    if out is not None and out.shape != a.shape:  # a slot is the stage's input rows; other output rows keep their own
+        out = None
+    if out is None and c is not None and _k31pf_a3_ar._k31pf_a3_state["on"]:
         p = _k31pf_a3_ar._k31pf_a3_defer(a, b, c)
         if p is not None:
             return p
-    return _add3(a, b, c, prefetch_bc=prefetch_bc)
+    return _add3(a, b, c, prefetch_bc=prefetch_bc, out=out)
 
 
 # K31PF<<< A3FOLD339
@@ -793,6 +798,8 @@ K31HT_KDA_MXO_CALLS = [0, 0]
 # (twice, A/A) and a planted fused input through the same consumer and log byte-mismatch counts of the consumer outputs.
 # K31 P zeroalloc (SGLANG_K31_P_GATE_INPLACE, default on): the MLA output gate writes over its input (see _gated_o_proj_forward).
 _K31_P_GATE_INPLACE = os.environ.get("SGLANG_K31_P_GATE_INPLACE", "1") == "1"
+# K31 P zeroalloc (SGLANG_K31_P_TAIL_TO_SEND_SLOT, default on): a sending stage's last tail add writes its send-pool head.
+_K31_P_TAIL_TO_SEND_SLOT = os.environ.get("SGLANG_K31_P_TAIL_TO_SEND_SLOT", "1") == "1"
 _K31PF_PQF_RAW = os.environ.get("K31PF_PQF", "").strip()
 _K31PF_PQF = frozenset(t for t in _K31PF_PQF_RAW.replace(" ", "").split(",") if t)
 if not _K31PF_PQF <= {"mgq", "situq", "mlq", "lnq"}:
@@ -1162,6 +1169,9 @@ class KimiK3MoE(nn.Module):
             _K31MoEStart.prepare_at_init()
 
         self.use_latent_moe = _uses_latent_moe(config)
+        # K31 P zeroalloc: set by the model on a sending stage's last layer, the PP send-pool head slot the tail add
+        # writes the next stream into, instead of a new tensor that the pending send would keep alive past the forward.
+        self._k31_tail_out: Optional[torch.Tensor] = None
         # Merged front weight ([H, gate_up + E + latent]), built after weight
         # loading by _merge_front_weights().
         self._front_w: Optional[torch.Tensor] = None
@@ -2563,7 +2573,7 @@ class KimiK3MoE(nn.Module):
                 and not self._shared_experts_tp_comm
             ):
                 shared_output = self._reduce_shared(shared_output)
-            out = _k31pf_a3_tail(out, shared_output, prefix_sum)  # K31PF A3FOLD339
+            out = _k31pf_a3_tail(out, shared_output, prefix_sum, out=self._k31_tail_out)  # K31PF A3FOLD339
             return out
         out = out if prefix_sum is None else out + prefix_sum
         return out
@@ -2860,7 +2870,7 @@ class KimiK3MoE(nn.Module):
 
         # prefetch_bc: b and c complete before the norm / up_proj chain
         # starts; only `a`'s producer can still be in flight at PDL entry.
-        return _k31pf_a3_tail(out, shared_output, prefix_sum, prefetch_bc=True)  # K31PF A3FOLD339
+        return _k31pf_a3_tail(out, shared_output, prefix_sum, prefetch_bc=True, out=self._k31_tail_out)  # K31PF A3FOLD339
 
     def _forward_cp_shard_rows(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """This rank's CP rows of the complete output, for rows gathered
@@ -5497,6 +5507,12 @@ class KimiK3LinearModel(nn.Module):
                     or is_in_breakable_cuda_graph()
                 ),
             )
+            # K31 P zeroalloc: the stage's last FFN writes the stream it sends; with a pool slot it writes the slot's
+            # head (what fold sends), so no forward-pool tensor stays alive in the pending send past this forward.
+            last = self.layers[self.end_layer - 1]
+            if last._ffn_writes_stream:
+                head = None if self.attn_bank.views is None else self.attn_bank.views.head
+                last.mlp._k31_tail_out = head if _K31_P_TAIL_TO_SEND_SLOT else None
 
         packs_aux = self.packs_aux_hidden_states
         aux_hidden_states: AuxHiddenStateAccumulator = (
