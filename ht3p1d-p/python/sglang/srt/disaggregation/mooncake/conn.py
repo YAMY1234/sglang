@@ -2184,7 +2184,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         with self._xt_lock:
             st = self._xt_stats
             if split is not None:
-                acc = self._xt_req.setdefault(kv_chunk.room, [0.0] * 6)
+                acc = self._xt_req.setdefault(kv_chunk.room, [0.0] * 7)
                 for i, x in enumerate(split):
                     acc[i] += x
             st["wait"].append(deq_t - kv_chunk.enqueued_at)
@@ -2221,7 +2221,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             return 1e3 * sum(v) / len(v) if v else float("nan")
 
         split = st["split"]
-        cols = [[r[i] for r in split] for i in range(6)]
+        cols = [[r[i] for r in split] for i in range(7)]
 
         logger.info(
             "PD transfer time over %.0f s: %d requests, first chunk enqueued -> last chunk sent ms "
@@ -2230,7 +2230,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             "ready at enqueue, worker busy %% %s; first chunk enqueued -> last chunk sent ms mean %.1f; "
             "%d requests, decode destinations landed -> first chunk enqueued ms p50 %.1f p90 %.1f "
             "mean %.1f, -> last chunk sent ms p50 %.1f p90 %.1f mean %.1f; "
-            "%d requests sent by DCP chunk pack, per request: pack ms p50 %.1f mean %.1f, "
+            "%d requests sent by DCP chunk pack, per request: pack ms p50 %.1f mean %.1f "
+            "(host rows p50 %.1f mean %.1f), "
             "descriptor build ms p50 %.1f mean %.1f, first post -> last done ms p50 %.1f "
             "mean %.1f, descriptors p50 %.0f mean %.0f (index-K p50 %.0f mean %.0f), MB mean %.1f, "
             "GB/s while posted %.2f",
@@ -2260,6 +2261,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             len(split),
             q(cols[0], 0.5),
             mean(cols[0]),
+            q(cols[6], 0.5),
+            mean(cols[6]),
             q(cols[1], 0.5),
             mean(cols[1]),
             q(cols[2], 0.5),
@@ -2392,6 +2395,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 )
             if pack_cache is not None:
                 pack_cache.clear()
+            if split is not None:
+                split[6] += time.perf_counter() - t0
             if k31_ref:  # K31_PFUSE v1.0 check: the served bases on the CPU, no H2D copy, gather or sync; segments kept
                 bases = _k31_plan_only_bases(pack_buffer, segments, paged)
                 pack_cache["k31_ref_segments"] = segments
@@ -3752,7 +3757,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 deq_t = 0.0
                 if kv_chunk.enqueued_at:
                     deq_t = time.perf_counter()
-                    self._xt_split.v = [0.0, 0.0, 0.0, 0, 0, 0]
+                    self._xt_split.v = [0.0, 0.0, 0.0, 0, 0, 0, 0.0]
                 if self.enable_trace:
                     kv_chunk.trace_ctx.rebuild_thread_context()
                     kv_chunk.trace_ctx.trace_slice_start(
