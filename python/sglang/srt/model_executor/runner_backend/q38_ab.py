@@ -280,6 +280,8 @@ KEYS = {
     "SGLANG_Q38_FCE_TK": [("sglang.srt.layers.moe.moe_runner.q38_fce", "_TK", lambda v: v == "1")],
     # TEP8H vectorized pub (with FIN_F): q38_fce reads _VP per call (prepare); its runner key carries it
     "SGLANG_Q38_FCE_VPUB": [("sglang.srt.layers.moe.moe_runner.q38_fce", "_VP", lambda v: v == "1")],
+    # RB: q38_fce reads _RB per call (prepare); the 512-expert copies exist only when booted at 1
+    "SGLANG_Q38_MOE_RB": [("sglang.srt.layers.moe.moe_runner.q38_fce", "_RB", lambda v: v == "1")],
     # DRAFTX1: the draft-extend prune cut before o_proj (1) / HCPF in the extend with no prune (2); read per call
     "SGLANG_DRAFTX1_PRUNE": [],
     # MOEC8 finalize F form: the LL engine publishes into the finalize rings, the folded finalize is reduce-only
@@ -313,7 +315,8 @@ _BOOT_ON = {_EPI: "xsave rows and the backend's support check are made at boot",
             "SGLANG_Q38_HC_PFOLD": "q38_hcpf is imported at boot only when on",
             "SGLANG_Q38_FP8DD": "the FP8 copies are attached at load only when on",
             "SGLANG_Q38_SPEC_GLUE": "spec_glue and its constants import only when on at boot",
-            "SGLANG_Q38_SPEC_SCALAR_CACHE": "forward_batch_info imports scalar_cache only when on at boot"}
+            "SGLANG_Q38_SPEC_SCALAR_CACHE": "forward_batch_info imports scalar_cache only when on at boot",
+            "SGLANG_Q38_MOE_RB": "q38_rb gathers every expert onto every rank at load only when on"}
 
 _cur = 0
 _round = 0
