@@ -598,6 +598,9 @@ class SchedulerDisaggregationPrefillMixin:
     disagg_prefill_early_sent_rids: frozenset = frozenset()
     # SGLANG_PP_PD_EARLY_SEND_WHEN_READY (set by event_loop_pp_disagg_prefill).
     _pp_early_send_when_ready: bool = False
+    # prefill_complete under PP with the release relay (set by event_loop_pp_disagg_prefill):
+    # each stage sends a parked request's KV when decode's destinations reach it.
+    _pp_pd_send_on_arrival: bool = False
 
     def maybe_prefetch_staging_for_batch(self: Scheduler, batch: ScheduleBatch) -> None:
         """Pre-send STAGING_REQ so decode allocates staging during GPU forward."""
@@ -1264,7 +1267,11 @@ class SchedulerDisaggregationPrefillMixin:
                     undone_reqs.append(req)
                 continue
 
-            if poll in [KVPoll.WaitingForInput, KVPoll.Transferring]:
+            if poll in [KVPoll.WaitingForInput, KVPoll.Transferring] or (
+                # Sent here on its own destinations; another stage's are on the way.
+                poll == KVPoll.Bootstrapping
+                and self._pp_pd_send_on_arrival
+            ):
                 # todo: set Transferring correctly in backend
                 undone_reqs.append(req)
             elif poll == KVPoll.Success:  # transfer done
@@ -1448,6 +1455,24 @@ class SchedulerDisaggregationPrefillMixin:
             raise RuntimeError(
                 f"Unexpected poll state {poll} for req {req.rid} in handle_pending_bootstrap"
             )
+
+    def send_parked_on_arrival(self: Scheduler) -> None:
+        """prefill_complete under PP: this stage sends a parked request's KV as soon
+        as decode's destinations reach it, not when the relayed consensus does.
+        Failure and release still follow the consensus."""
+        parked = [
+            req for req in self.disagg_prefill_inflight_queue if req.pending_bootstrap
+        ]
+        polls = poll_and_all_reduce_attn_cp_tp_group(
+            [req.disagg_kv_sender for req in parked],
+            self.attn_cp_cpu_group,
+            self.attn_tp_cpu_group,
+        )
+        for req, poll in zip(parked, polls):
+            if poll == KVPoll.WaitingForInput and self.handle_pending_bootstrap(
+                req, poll
+            ):
+                self.send_kv_chunk(req, last_chunk=True)
 
     def check_bootstrap(self: Scheduler, req: Req) -> bool:
         """Check bootstrap status for an optimistic prefilled request.
