@@ -44,6 +44,8 @@ _PG = True
 # RB (q38_rb, read per call): rows-4 tk + pub calls run this rank's count-cut of the routed union on the 512-expert
 # copies placed at boot (SGLANG_Q38_MOE_RB=1). Every rank takes the same decision per call.
 _RB = os.environ.get("SGLANG_Q38_MOE_RB", "0") == "1"
+# MOEC23 pe (lab, read per call; q38_ab key): TKE engines issue warp 7's first FC1 job at the tables barrier
+_PE = os.environ.get("SGLANG_Q38_FCE_PE", "0") == "1"
 _arm = None  # (wgu, wd, norm) for the next decode_front.run
 _out = None  # the engine's shared partial for the call that armed it
 _R: dict = {}
@@ -94,12 +96,13 @@ def disarm():
 
 def _opts(ll, pub=False, tk=False, vp=False, rb=False):
     return (ENGINE_OPTS + (("ll",) if ll else ()) + (("pub",) if pub else ()) + (TK_OPTS if tk else ())
-            + (("vp", "vs") if pub and vp else ()) + (("pg",) if _PG else ()) + (("rb",) if rb else ()))
+            + (("vp", "vs") if pub and vp else ()) + (("pg",) if _PG else ()) + (("rb",) if rb else ())
+            + (("pe",) if tk and _PE else ()))
 
 
 def _key(idx, rows, maxt, ll, pub, tk=False, rb=False):
     return ((idx, rows, maxt, ll, pub) + (("tk",) if tk else ()) + (("vp",) if pub and _VP else ())
-            + (("pg",) if _PG else ()) + (("rb",) if rb else ()))
+            + (("pg",) if _PG else ()) + (("rb",) if rb else ()) + (("pe",) if tk and _PE else ()))
 
 
 def _runner(dev, rows, maxt, ll, pub=False, tk=False, rb=False):

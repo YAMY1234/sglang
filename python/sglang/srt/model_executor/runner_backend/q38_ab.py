@@ -278,6 +278,8 @@ KEYS = {
     # MOEC7 2a-LL: front -> FC engine hand-off through LL words (decode_front.run reads _LL per call via prepare)
     "SGLANG_Q38_FCE_LL": [("sglang.srt.layers.moe.moe_runner.q38_fce", "_LL", lambda v: v == "1")],
     "SGLANG_Q38_FCE_TK": [("sglang.srt.layers.moe.moe_runner.q38_fce", "_TK", lambda v: v == "1")],
+    # MOEC23 pe: q38_fce reads _PE per call (_opts / _key), so each arm captures its own engine
+    "SGLANG_Q38_FCE_PE": [("sglang.srt.layers.moe.moe_runner.q38_fce", "_PE", lambda v: v == "1")],
     # TEP8H vectorized pub (with FIN_F): q38_fce reads _VP per call (prepare); its runner key carries it
     "SGLANG_Q38_FCE_VPUB": [("sglang.srt.layers.moe.moe_runner.q38_fce", "_VP", lambda v: v == "1")],
     # DRAFTX1: the draft-extend prune cut before o_proj (1) / HCPF in the extend with no prune (2); read per call

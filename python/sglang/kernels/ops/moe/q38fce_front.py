@@ -226,7 +226,7 @@ NPC = NPT // EPI_WARPS        # CTAs holding the shared gate_up pairs (40)
 TILE = 8                      # the front's tile (trtllm-gen t128x8: one tile per present local expert at M <= 8)
 OPTS = ("tmpf", "w2mid", "xu")
 XOPTS = ("pl", "np", "ph", "pq", "ll", "llw", "wu",
-         "pub", "tk", "tkb", "tkc", "tq", "tr", "g1", "vp", "vs", "shd", "shw", "rb")                # ll: MOEC7 2a-LL hand-off (poll the front's LL words, PDL wait
+         "pub", "tk", "tkb", "tkc", "tq", "tr", "g1", "vp", "vs", "shd", "shw", "rb", "pe")                # ll: MOEC7 2a-LL hand-off (poll the front's LL words, PDL wait
                               # at exit; implies wu); rig probes: llw = ll + the entry PDL wait kept, wu = warp-uniform
                               # role index without ll; pl: pairs after this CTA's FC1 epilogues; np: no shared expert (timing probe);
                               # ph: pairs on the last NPC CTAs; pq: one pair per CTA (0..159), K split over its 4
@@ -275,6 +275,9 @@ class FceFront(fe.FceTep):
         # RB: tiles carry global expert ids (9 bits), so the pub words' k nibbles move up by 2
         self.rb = "rb" in self.opts
         self.esh = 9 if self.rb else 7  # LL word: token m's (k + 1) nibble at bit esh + 4 m
+        # pe: warp 7 issues its first FC1 job inline at the tables barrier, not at _e_produce entry (two far jumps
+        # into code the SM has not run this layer: ~0.3 + 0.6 us of instruction fetch on the first FC1 TMA)
+        self.pe = "pe" in self.opts
         self.pub = "pub" in self.opts
         if self.pub:  # smem: the LL tile words (k of each row) and the pub table
             assert self.ll and not self.np and M <= RING_MAXR
@@ -304,6 +307,7 @@ class FceFront(fe.FceTep):
                 self.L.smem = d3._round_up(self.L.tkb + 16 * 4, 16)
             assert self.L.smem <= 232448, self.L.smem
         assert not self.rb or (self.tk and self.pub), "rb needs tk and pub"
+        assert not self.pe or self.tk, "pe sits after the TKE tables"
         # MOEC14 shd (bitwise vs pq): the 160 gate_up pairs only on CTAs 0 .. SHD - 1 (pairs bidx NPT / SHD ..), with pq's
         # per-pair arithmetic (4-warp K split, _wsum, warp-order sum); their gate / up rows bulk-copied at entry into the
         # routed operand region (a1 .. b2, unused there), x from the pair x copy; routed jobs on CTAs SHD .. G - 1
@@ -470,6 +474,14 @@ class FceFront(fe.FceTep):
         else:
             if cutlass.const_expr(self.tk):
                 self._front_tables_tk(p2t, cte, ctl, ctrl, x, xrow, base, xbar, xbar_a, tsb)
+                if cutlass.const_expr(self.pe):
+                    if warp == PROD_WARP:
+                        bq = self._rb()
+                        if bq < misc[d3._M_NV] * J1E:
+                            self._issue_fc1(bq, tmap13, w13_sf, base, Int32(0))
+                            if cutlass.const_expr(self.ts):
+                                if lane == 0:
+                                    self._ts(tsb, 4)
             elif cutlass.const_expr(self.ll):
                 self._front_tables_ll(p2t, ctrl, x, xrow, base, xbar, xbar_a)
             else:
@@ -725,6 +737,56 @@ class FceFront(fe.FceTep):
             bar_sync(_QX_BAR, 160)   # warp 0's quant acquire / tag (and warp 5's tables) before any warp 4-7 reads them
         else:
             cute.arch.barrier(barrier_id=_RT_BAR, number_of_threads=128)
+
+    @cute.jit
+    def _e_produce(self, tmap13, w13_sf, tmap2, w2_sf, ctrl, base, nv, tag, tsb):
+        """FceTep._e_produce, except that under pe the first FC1 job was already issued at the tables barrier."""
+        bidx = self._rb()   # MOEC14 shd: routed index
+        j1n = nv * J1E
+        j2n = nv * J2E
+        f2 = self._f2(bidx)
+        if cutlass.const_expr(not self.pe):
+            if bidx < j1n:
+                self._issue_fc1(bidx, tmap13, w13_sf, base, Int32(0))
+                if cutlass.const_expr(self.ts):
+                    if cute.arch.lane_idx() == 0:
+                        self._ts(tsb, 4)
+        if cutlass.const_expr(self.w2l < 0):
+            if f2 < j2n:
+                self._issue_fc2(f2, tmap2, w2_sf, base, Int32(0))
+        j = bidx + self.Gr
+        while j < j1n:
+            self._issue_fc1(j, tmap13, w13_sf, base, Int32(1))
+            j += self.Gr
+        j = f2 + self.Gr
+        while j < j2n:
+            self._issue_fc2(j, tmap2, w2_sf, base, Int32(1))
+            j += self.Gr
+        if cutlass.const_expr(self.ts):
+            if cute.arch.lane_idx() == 0:
+                self._ts(tsb, 11)
+        if cutlass.const_expr(not self.tk):
+            cute.arch.griddepcontrol_launch_dependents()
+        self._exit(ctrl, tag)
+        if cutlass.const_expr(self.w2l >= 0):
+            if f2 < j2n:
+                if bidx < j1n:
+                    self._wait(self._fb(base, fe.BF1 + self.w2l), 0)
+                self._issue_fc2(f2, tmap2, w2_sf, base, Int32(0))
+        i = Int32(1)
+        j = bidx + self.Gr
+        while j < j1n:
+            self._wait(self._fb(base, BAC1 + i - 1), 0)
+            self._issue_fc1(j, tmap13, w13_sf, base, Int32(0))
+            i += 1
+            j += self.Gr
+        i = Int32(1)
+        j = f2 + self.Gr
+        while j < j2n:
+            self._wait(self._fb(base, BAC2 + i - 1), 0)
+            self._issue_fc2(j, tmap2, w2_sf, base, Int32(0))
+            i += 1
+            j += self.Gr
 
     @cute.jit
     def _tables_rb(self, tkm, base, rk):
