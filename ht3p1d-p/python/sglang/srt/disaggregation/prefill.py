@@ -323,6 +323,10 @@ class PrefillBootstrapQueue:
         )
         self.transfer_backend = transfer_backend
         self.pp_poll_sync_work_list: List = []
+        # SGLANG_PP_PD_READY_AT_ADMIT: admitted requests decode has not bound yet, polled with
+        # the queue (PP0's poll, relayed), and those bound by this pass's poll.
+        self.admit_unbound: List[Req] = []
+        self.just_bound: List[Req] = []
         if envs.SGLANG_DISAGG_STAGING_BUFFER.get():
             if self.is_mla_backend:
                 raise RuntimeError(
@@ -623,12 +627,20 @@ class PrefillBootstrapQueue:
         bootstrapped_reqs = []
         indices_to_remove = set()
 
-        if len(self.queue) == 0:
+        # Requests whose last chunk's result came, or that ended, left to the parked path.
+        self.admit_unbound = [
+            req
+            for req in self.admit_unbound
+            if req.pending_bootstrap
+            and not req.disagg_admit_resulted
+            and not is_aborted(req)
+        ]
+        if len(self.queue) == 0 and not self.admit_unbound:
             return []
 
         if self.pp_size > 1:
             polls = poll_and_all_reduce_prefill_pp(
-                [req.disagg_kv_sender for req in self.queue],
+                [req.disagg_kv_sender for req in self.queue + self.admit_unbound],
                 self.scheduler.attn_cp_cpu_group,
                 self.scheduler.attn_tp_cpu_group,
                 self.scheduler.pp_group,
@@ -637,6 +649,9 @@ class PrefillBootstrapQueue:
                 self.pp_poll_sync_work_list,
                 window=pp_sync_window(),
             )
+            if self.admit_unbound:
+                self._bind_admitted(polls[len(self.queue) :])
+                polls = polls[: len(self.queue)]
         else:
             polls = poll_and_all_reduce_attn_cp_tp_group(
                 [req.disagg_kv_sender for req in self.queue],
@@ -681,6 +696,18 @@ class PrefillBootstrapQueue:
 
         return bootstrapped_reqs
 
+    def _bind_admitted(self, polls: List[int]) -> None:
+        """Bind the admitted requests whose destinations PP0's relayed poll saw, on every
+        stage in the same pass, as `early` binds its bootstrap queue: from here each is an
+        `early` request (send at forward end, local release)."""
+        unbound = []
+        for req, poll in zip(self.admit_unbound, polls):
+            if poll == KVPoll.WaitingForInput and self.finalize_bootstrap(req):
+                self.just_bound.append(req)
+            else:
+                unbound.append(req)
+        self.admit_unbound = unbound
+
     def release_memory_occupation(self):
         self.queue.clear()
         if hasattr(self.kv_manager, "deregister_buffer_to_engine"):
@@ -707,6 +734,9 @@ class SchedulerDisaggregationPrefillMixin:
     # prefill_complete under PP with the release relay (set by event_loop_pp_disagg_prefill):
     # each stage sends a parked request's KV when decode's destinations reach it.
     _pp_pd_send_on_arrival: bool = False
+    # SGLANG_PP_PD_READY_AT_ADMIT (set by event_loop_pp_disagg_prefill): decode allocates at
+    # admission; a request bound before its result sends and frees as under early.
+    _pp_ready_at_admit: bool = False
     # SGLANG_PP_PD_EARLY_SEND_EXTERNAL_LINKER below LANDED, with an external linker
     # (set by event_loop_pp_disagg_prefill).
     _pp_early_send_hold_loaded: bool = False
@@ -1239,6 +1269,8 @@ class SchedulerDisaggregationPrefillMixin:
                     # Sent from the inflight queue once decode allocates; this
                     # stage's token may be a PD local-result placeholder.
                     req.disagg_aux_placeholder = self._pp_pd_local_placeholder
+                    req.disagg_admit_stash = None
+                    req.disagg_admit_resulted = True
                 req.time_stats.set_prefill_transfer_queue_entry_time()
 
             else:
@@ -1788,8 +1820,12 @@ class SchedulerDisaggregationPrefillMixin:
             envs.SGLANG_PP_PD_PREFILL_EARLY_SEND.get()
             and get_parallel().pp_size > 1
             and get_disagg().disaggregation_transfer_backend == "mooncake"
-            and get_disagg().disaggregation_decode_allocation_policy
-            != "prefill_complete"
+            and (
+                get_disagg().disaggregation_decode_allocation_policy
+                != "prefill_complete"
+                # Bound at admission's relayed poll, a request sends as under early.
+                or envs.SGLANG_PP_PD_READY_AT_ADMIT.get()
+            )
             and self.kv_checksum_computer is None
             and not self.enable_staging
             and (
@@ -1801,14 +1837,15 @@ class SchedulerDisaggregationPrefillMixin:
             and not _is_npu
         )
 
-    def _pp_pd_early_send_eligible(self: Scheduler, req: Req) -> bool:
+    def _pp_pd_early_send_eligible(self: Scheduler, req: Req, bound: bool = True) -> bool:
         """Whether req's chunk in the just-launched micro-batch is its last one and
-        its last KV chunk can leave before the result: bootstrapped, not aborted,
-        and its aux carries only the first token besides what scheduling set."""
+        its last KV chunk can leave before the result: bootstrapped (unless bound is
+        False), not aborted, and its aux carries only the first token besides what
+        scheduling set."""
         return (
             req is not self.chunked_req
             and req.extend_end >= len(req.origin_input_ids)
-            and not req.pending_bootstrap
+            and (not req.pending_bootstrap or not bound)
             and req.metadata_buffer_index >= 0
             and req.discard_output_reason is None
             and not is_aborted(req)
@@ -1849,6 +1886,17 @@ class SchedulerDisaggregationPrefillMixin:
             for i, req in enumerate(batch.reqs)
             if req.rid not in loaded and self._pp_pd_early_send_eligible(req)
         ]
+        # READY_AT_ADMIT: last chunks decode has not bound yet wait for the relayed binding.
+        stash = [
+            (i, req)
+            for i, req in enumerate(batch.reqs)
+            if req.disagg_admit_noted
+            and req.pending_bootstrap
+            and req.rid not in loaded
+            and self._pp_pd_early_send_eligible(req, bound=False)
+        ]
+        if stash:
+            self._pp_pd_stash_admitted(batch, result, launch_event, stash)
         if not reqs:
             return
         if not self.pp_group.is_last_rank:
@@ -1869,6 +1917,59 @@ class SchedulerDisaggregationPrefillMixin:
         self.disagg_prefill_early_send_pending.append(
             (batch.forward_iter, ready, first_tokens, reqs)
         )
+
+    def _pp_pd_note_admitted(self: Scheduler, batch: Optional[ScheduleBatch]) -> None:
+        """SGLANG_PP_PD_READY_AT_ADMIT: every stage notes the requests this pass admits
+        for the first time (the same batch on every stage) for the relayed binding poll;
+        PP0's sender tells decode to allocate now, so its destinations reach each stage
+        before that stage's forward of the request ends."""
+        if batch is None:
+            return
+        queue = self.disagg_prefill_bootstrap_queue
+        for req in batch.reqs:
+            if req.disagg_admit_noted or not req.pending_bootstrap:
+                continue
+            req.disagg_admit_noted = True
+            queue.admit_unbound.append(req)
+            req.disagg_kv_sender.mark_admitted()
+
+    def _pp_pd_stash_admitted(
+        self: Scheduler,
+        batch: ScheduleBatch,
+        result: GenerationBatchResult,
+        launch_event,
+        stash,
+    ) -> None:
+        """Keep the forward's event (and, on the last stage, the first token's D2H) of
+        each unbound last chunk, for the early send its binding starts."""
+        if self.pp_group.is_last_rank:
+            with self.forward_stream_ctx:
+                first_tokens = async_d2h(result.next_token_ids)
+                ready = self.device_module.Event()
+                ready.record(self.device_module.current_stream())
+        else:
+            first_tokens, ready = None, launch_event
+        for i, req in stash:
+            req.disagg_admit_stash = (batch.forward_iter, ready, first_tokens, i)
+
+    def _pp_pd_send_bound(self: Scheduler) -> None:
+        """The requests this pass's relayed poll bound, on every stage alike: a last
+        chunk already launched sends once its forward ends, as an early send, and joins
+        the early-sent set here, before any result can read it."""
+        queue = self.disagg_prefill_bootstrap_queue
+        bound, queue.just_bound = queue.just_bound, []
+        for req in bound:
+            stash, req.disagg_admit_stash = req.disagg_admit_stash, None
+            if stash is None:
+                continue
+            forward_iter, ready, first_tokens, i = stash
+            # In forward order, so the flush before a result reaches it (it stops at
+            # the first entry past its bound that is not ready).
+            pending = self.disagg_prefill_early_send_pending
+            pos = len(pending)
+            while pos > 0 and pending[pos - 1][0] > forward_iter:
+                pos -= 1
+            pending.insert(pos, (forward_iter, ready, first_tokens, [(i, req)]))
 
     def _pp_pd_flush_early_sends(
         self: Scheduler, block_upto_forward_iter: Optional[int] = None
@@ -1993,6 +2094,41 @@ class SchedulerDisaggregationPrefillMixin:
         if frees:
             self.tree_cache.apply_deferred_frees(frees)
         req.disagg_deferred_frees = None
+
+    def _pp_pd_init_ready_at_admit(self: Scheduler, *, release_relay: bool) -> bool:
+        """SGLANG_PP_PD_READY_AT_ADMIT at event_loop_pp_disagg_prefill entry; returns
+        whether early send is on. Under prefill_complete it is on only with this mode,
+        whose relayed binding makes the early-sent set the same on every stage."""
+        early_send = self._pp_pd_early_send_enabled()
+        if (
+            get_disagg().disaggregation_decode_allocation_policy
+            != "prefill_complete"
+        ):
+            return early_send
+        self._pp_ready_at_admit = (
+            early_send
+            and release_relay
+            # The parked fallback (send on arrival) needs the consensus insert's held frees.
+            and hasattr(self.tree_cache, "defer_device_frees")
+        )
+        kv_mgr = self.disagg_prefill_bootstrap_queue.kv_manager
+        if isinstance(kv_mgr, CommonKVManager):
+            kv_mgr.ready_at_admit = self._pp_ready_at_admit
+        if envs.SGLANG_PP_PD_READY_AT_ADMIT.get() and not self._pp_ready_at_admit:
+            logger.warning(
+                "SGLANG_PP_PD_READY_AT_ADMIT ignored: it needs "
+                "SGLANG_PP_PD_PREFILL_EARLY_SEND (usable here: %s) and "
+                "SGLANG_PP_PD_PREFILL_RELEASE_RELAY (on here: %s).",
+                early_send,
+                release_relay,
+            )
+        elif self._pp_ready_at_admit:
+            logger.info(
+                "PP PD prefill: PP0 tells decode to allocate at admission; a request "
+                "bound at PP0's relayed poll sends at forward end and frees as under "
+                "early (SGLANG_PP_PD_READY_AT_ADMIT)."
+            )
+        return self._pp_ready_at_admit
 
     def _pp_pd_init_local_release(
         self: Scheduler, *, early_send: bool, release_relay: bool
@@ -2249,6 +2385,7 @@ class SchedulerDisaggregationPrefillMixin:
         # start_send_idx stays: it is where this stage's sender stands.
         req.tmp_end_idx = -1
         req.early_send_prefix_end = None
+        req.disagg_admit_stash = None
         req.hidden_states_tensor = None
         req.output_dsa_topk_indices = None
         req.output_topk_p = req.output_topk_index = None

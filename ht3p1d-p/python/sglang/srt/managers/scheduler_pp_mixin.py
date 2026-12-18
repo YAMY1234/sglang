@@ -316,7 +316,7 @@ class SchedulerPPMixin:
                 release_relay,
                 pp_sync_window(),
             )
-        early_send = self._pp_pd_early_send_enabled()
+        early_send = self._pp_pd_init_ready_at_admit(release_relay=release_relay)
         if early_send:
             self.disagg_prefill_early_sent_rids = set()
             self.disagg_prefill_early_send_pending = deque()
@@ -440,6 +440,8 @@ class SchedulerPPMixin:
                     else:
                         prefill_plan = self.get_new_batch_prefill(self.running_batch)
                     batch = prefill_plan.batch_to_run
+                    if self._pp_ready_at_admit:
+                        self._pp_pd_note_admitted(batch)
                     if diag is not None:
                         diag.end_pass((batch.extend_num_tokens or 0) if batch else 0)
                         diag.phase("build")
@@ -1245,6 +1247,8 @@ class SchedulerPPMixin:
     def process_bootstrapped_queue(self: Scheduler):
         reqs = self.disagg_prefill_bootstrap_queue.pop_bootstrapped()
         self.waiting_queue.extend(reqs)
+        if self._pp_ready_at_admit:
+            self._pp_pd_send_bound()
 
     @scheduler_stage_method(SCHEDULER_STAGE_PD_CONSENSUS)
     def _pp_pd_get_prefill_transferred_ids(self: Scheduler):

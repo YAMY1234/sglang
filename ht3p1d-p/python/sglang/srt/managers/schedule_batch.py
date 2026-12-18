@@ -1063,6 +1063,12 @@ class Req(ReqDllmMixin):
     wd_posted = False
     # The relayed PP-wide verdict voided the round: requeue for recompute (_wd_requeue_voided).
     wd_void = False
+    # SGLANG_PP_PD_READY_AT_ADMIT (prefill.py _pp_pd_note_admitted): decode was told to allocate;
+    # this stage's last-chunk forward (event, first-token D2H, row) awaiting the relayed binding;
+    # the last chunk's result came before the binding (the parked path owns the request).
+    disagg_admit_noted = False
+    disagg_admit_stash = None
+    disagg_admit_resulted = False
 
     def __init__(
         self,
