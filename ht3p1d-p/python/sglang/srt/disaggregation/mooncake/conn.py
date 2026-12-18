@@ -811,6 +811,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         self._xt_interval = envs.SGLANG_DISAGG_TRANSFER_TIME_STATS_INTERVAL.get()
         self._xt_lock = threading.Lock()
         self._xt_first: Dict[int, float] = {}
+        # When decode's destinations of a room landed (bootstrap thread).
+        self._xt_dst: Dict[int, float] = {}
         self._xt_stats = self._new_transfer_time_stats()
         # Checked in every role, so a bad value fails startup rather than a
         # later decode -> prefill role switch.
@@ -2184,6 +2186,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         return dict(
             span=[], wait=[], send=[], event=[], workers=defaultdict(int),
             busy=defaultdict(float), ready_at_enqueue=0, since=time.perf_counter(),
+            dst_enq=[], dst_sent=[],
         )
 
     def _record_transfer_time(
@@ -2203,21 +2206,31 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 first = self._xt_first.pop(kv_chunk.room, None)
                 if first is not None:
                     st["span"].append(now - first)
+                dst = self._xt_dst.pop(kv_chunk.room, None)
+                if dst is not None and first is not None:
+                    st["dst_enq"].append(first - dst)
+                    st["dst_sent"].append(now - dst)
             elapsed = now - st["since"]
             if elapsed < self._xt_interval:
                 return
             self._xt_stats = self._new_transfer_time_stats()
             # rooms whose last chunk never came (failed / aborted) age out
             self._xt_first = {r: t for r, t in self._xt_first.items() if now - t < 600}
+            self._xt_dst = {r: t for r, t in self._xt_dst.items() if now - t < 600}
 
         def q(v: List[float], p: float) -> float:
             return 1e3 * sorted(v)[min(len(v) - 1, int(p * len(v)))] if v else float("nan")
+
+        def mean(v: List[float]) -> float:
+            return 1e3 * sum(v) / len(v) if v else float("nan")
 
         logger.info(
             "PD transfer time over %.0f s: %d requests, first chunk enqueued -> last chunk sent ms "
             "p50 %.1f p90 %.1f max %.1f; %d chunks, queue wait ms p50 %.1f p90 %.1f, dequeue -> sent ms "
             "p50 %.1f p90 %.1f; chunks per worker %s; event wait ms p50 %.1f p90 %.1f, %d chunks "
-            "ready at enqueue, worker busy %% %s",
+            "ready at enqueue, worker busy %% %s; first chunk enqueued -> last chunk sent ms mean %.1f; "
+            "%d requests, decode destinations landed -> first chunk enqueued ms p50 %.1f p90 %.1f "
+            "mean %.1f, -> last chunk sent ms p50 %.1f p90 %.1f mean %.1f",
             elapsed,
             len(st["span"]),
             q(st["span"], 0.5),
@@ -2233,6 +2246,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             q(st["event"], 0.9),
             st["ready_at_enqueue"],
             {w: round(100 * b / elapsed) for w, b in sorted(st["busy"].items())},
+            mean(st["span"]),
+            len(st["dst_sent"]),
+            q(st["dst_enq"], 0.5),
+            q(st["dst_enq"], 0.9),
+            mean(st["dst_enq"]),
+            q(st["dst_sent"], 0.5),
+            q(st["dst_sent"], 0.9),
+            mean(st["dst_sent"]),
         )
 
     def _send_kvcache_dcp_chunk_packed(
@@ -4265,6 +4286,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             ),
                             0,
                         )
+                        if self._xt_interval > 0:
+                            with self._xt_lock:
+                                self._xt_dst[room] = time.perf_counter()
                         self.update_status(room, KVPoll.WaitingForInput)
 
         t = threading.Thread(target=bootstrap_thread, daemon=True)
