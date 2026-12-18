@@ -609,6 +609,8 @@ def _detach_kv(
         req.kv.get_evicted_seqlen(ComponentType.SWA),
         req.kv.swa_dead_lo(page),
     )
+    tree_cache.detached_tokens += end - start
+    tree_cache.detached_mamba_slots += state is not None
     return [(a, b) for a, b in ((lo, start), (end, owned_kv_len)) if a < b]
 
 
@@ -622,8 +624,15 @@ def free_detached_kv(tree_cache: BasePrefixCache, detached: tuple) -> None:
             swa_evicted_seqlen=swa_evicted_seqlen,
             swa_dead_lo=swa_dead_lo,
         )
+        tree_cache.detached_tokens -= end - start
     if state is not None:
-        tree_cache.req_to_token_pool.mamba_allocator.free(state)
+        free_detached_state(tree_cache, state)
+
+
+def free_detached_state(tree_cache: BasePrefixCache, slot: torch.Tensor) -> None:
+    """Give back one Mamba state slot held out of the tree (a kv_detached state, a kv_fork slot)."""
+    tree_cache.req_to_token_pool.mamba_allocator.free(slot)
+    tree_cache.detached_mamba_slots -= 1
 
 
 def _release_overallocated_kv_indices(
