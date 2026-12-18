@@ -99,7 +99,7 @@ KEYS = {
     "SGLANG_QSA11_FG": [(_QI, "_QSA11_FG", _b())],  # QSA11: FS on a fixed grid (fold_score_fg.py)
     "SGLANG_QSA11_FG_CTAS": [(_QI, "_QSA11_FG_CTAS", lambda v: int(("48" if v is None else v) or 48))],
     "SGLANG_QSA11_FG_PV": [(_QI, "_QSA11_FG_PV", lambda v: int(("3" if v is None else v) or 3))],
-    "SGLANG_QSA18_MKS": [(_QI, "_QSA18_MKS", _b())],  # QSA18: FG publishes its cut, MKS selector replaces SBI
+    "SGLANG_QSA18_MKS": [(_QI, "_QSA18_MKS", lambda v: int(v or "0"))],  # QSA18: FG publishes its cut, MKS selector replaces SBI
     # QSA4: K14 MTP draft decode at TEP, and its fused cast + gate form
     "SGLANG_K14_MTP_POOL_DECODE": [("sglang.srt.layers.attention.qwen_sparse_attn_backend", "_K14_MTP_POOL_DECODE", _b())],
     "SGLANG_QSA4_K14_TEP": [("sglang.srt.layers.attention.qwen_sparse_attn_backend", "_QSA4_K14_TEP", _b())],

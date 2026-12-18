@@ -264,9 +264,11 @@ _Q38C_MK_QSA = os.environ.get("SGLANG_Q38C_MK_QSA", "0") == "1"
 _QSA11_FG_CTAS = 48
 _QSA11_FG_PV = 3  # fold_score_fg PV bits (7 = keys in TMEM)
 # QSA18 MKS: FG publishes each CTA's cut of the 4 verify rows and qsa_mks.select replaces SBI (same ids; qsa_mks.py)
-_QSA18_MKS = _qsa_env_flag("SGLANG_QSA18_MKS", "0")
+# QSA19 lab: 0 off, 1 v4, 2 late trigger, 3 poll backoff, 4 both
+_QSA18_MKS = int(os.environ.get("SGLANG_QSA18_MKS", "0") or "0")
 # QSA19 lab (stamp trace, never served): SGLANG_QSA19_ST="layer,layer:records:outdir" stamps FG (ts) and MksSel (dbg)
 _QSA19_ST = os.environ.get("SGLANG_QSA19_ST", "")
+_QSA19_NS = int(os.environ.get("SGLANG_QSA19_NS", "128"))
 _ST_LAYERS: list = []
 
 
@@ -1182,7 +1184,7 @@ class QSAIndexer(MultiPlatformOp):
 
         if FG.fits(_QSA11_FG_CTAS, pt.shape[1]):
             mks = self._mks_engage(logits) if _QSA18_MKS else None
-            FG.fold_score(*fs_call, ctas=_QSA11_FG_CTAS, pv=_QSA11_FG_PV, mks=mks,
+            FG.fold_score(*fs_call, ctas=_QSA11_FG_CTAS, pv=_QSA11_FG_PV, mks=mks, mks_late=_QSA18_MKS in (2, 4),
                           ts=self._st_ts if self in _ST_LAYERS else None)
             self._mks_live = mks  # select_decode_tokens runs qsa_mks.select on it (one select per publish)
             return logits
@@ -1310,11 +1312,13 @@ class QSAIndexer(MultiPlatformOp):
 
             block_indices = None
             mks, self._mks_live = self._mks_live, None
+            mks_var = _QSA18_MKS
             if mks is not None:  # QSA18 MKS: FG published its cut; same block set as block_topk
                 from sglang.srt.layers.attention.qsa import qsa_mks as MK
 
                 block_indices = MK.select(logits, compressed_lengths, self.block_topk, mks,
-                                          dbg=self._st_dbg if self in _ST_LAYERS else None)
+                                          dbg=self._st_dbg if self in _ST_LAYERS else None,
+                                          ns=_QSA19_NS if mks_var in (3, 4) else 0)
             elif is_sm103_tep() and not use_mk:
                 # Ahead of the split / sampled-verify top-k: the same top-512 block set.
                 from sglang.srt.layers.attention.qsa.cluster_topk import block_topk

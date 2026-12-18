@@ -159,7 +159,7 @@ def _fg_kernel(
         if tidx == 0:
             st64(tsa, gtime(), tidx >= 0)
             st64(tsa + 48, I64(smid()), tidx >= 0)
-    if cutlass.const_expr(PDL):
+    if cutlass.const_expr(PDL and MKS < 256):
         cute.arch.griddepcontrol_launch_dependents()
     warp = cute.arch.make_warp_uniform(tidx // 32)
     lane = tidx % 32
@@ -342,6 +342,8 @@ def _fg_kernel(
                 st64(tsa + 8, gtime(), tidx >= 0)
         if cutlass.const_expr(PDL):
             cute.arch.griddepcontrol_wait()
+            if cutlass.const_expr(MKS >= 256):  # MKS late trigger: the selector launches once FG's predecessor is done
+                cute.arch.griddepcontrol_launch_dependents()
         if cutlass.const_expr(TS):
             if tidx == 0:
                 st64(tsa + 16, gtime(), tidx >= 0)
@@ -490,7 +492,9 @@ def _fg_kernel(
         if sel(score_on | side, I32(1), I32(0)) == 0:
             if cutlass.const_expr(PDL):
                 cute.arch.griddepcontrol_wait()
-        MK.cut_publish(bX, kvt, tidx, warp, lane, mob, cta, base, tagw & 0xFFFF, cnt, NKU, NG, MKS, C)
+                if cutlass.const_expr(MKS >= 256):
+                    cute.arch.griddepcontrol_launch_dependents()
+        MK.cut_publish(bX, kvt, tidx, warp, lane, mob, cta, base, tagw & 0xFFFF, cnt, NKU, NG, MKS & 255, C)
         MK.st_rel32(mst + I64(cta) * 4, tagw + 1, tidx == 0)  # after cut_publish's barriers: every thread has read it
         if cutlass.const_expr(TS):
             if tidx == 0:
@@ -546,7 +550,7 @@ def warm(device_index: int, ctas: int = C_DEFAULT, nt: int = NT_DEFAULT, hq: boo
 def fold_score(qk, positions, cos_sin_cache, axis_map, q_weight, cache_loc, key_state_buffer,
                rope_position_buffer, q_eps, group_locs, k_weight, write_locs, compressed_k_buffer, k_eps,
                k_cache, page_table, context_lens, logits, scale, min_scored_len, pdl=True, ctas=C_DEFAULT,
-               dbg_q=None, dbg_k=None, ts=None, nt=NT_DEFAULT, hq=True, pv=PV_DEFAULT, mks=None):
+               dbg_q=None, dbg_k=None, ts=None, nt=NT_DEFAULT, hq=True, pv=PV_DEFAULT, mks=None, mks_late=False):
     """fold_score.fold_score's contract (same arguments, logits and stores bit for bit), C = ctas CTAs per group.
     ts: optional int64 [requests * ctas * 16] per-CTA %globaltimer marks (entry, before the wait, after the wait,
     before the MMA, after the epilogue, MMA done (slot 5), %smid (slot 6), before the pre-wait barrier (slot 7),
@@ -560,7 +564,7 @@ def fold_score(qk, positions, cos_sin_cache, axis_map, q_weight, cache_loc, key_
     assert not (pv & 4) or ((pv & 1) and nt == 512), pv  # TSA: post-wait patch check, 4 warpgroups
     assert mks is None or (n == 4 and int(ctas) == MK.CS), (n, ctas)
     fn = _compiled(qk.device.index, int(ctas), bool(pdl), int(positions.shape[0]), dbg, int(nt), bool(hq),
-                   ts is not None, int(pv), mks.slots if mks is not None else 0)
+                   ts is not None, int(pv), (mks.slots | (256 if mks_late else 0)) if mks is not None else 0)
     fn(qk.data_ptr(), cos_sin_cache.data_ptr(), axis_map.data_ptr(), positions.data_ptr(), cache_loc.data_ptr(),
        key_state_buffer.data_ptr(), rope_position_buffer.data_ptr(), q_weight.data_ptr(), k_weight.data_ptr(),
        group_locs.data_ptr(), write_locs.data_ptr(), compressed_k_buffer.data_ptr(), k_cache.data_ptr(),

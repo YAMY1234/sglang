@@ -78,7 +78,7 @@ def st_rel32(a, v, p):
        [I64(a), I32(v), b2i(p)])
 
 
-def poll2(a0, a1, p0, p1, tag):
+def poll2(a0, a1, p0, p1, tag, ns=0):
     """Spin until both 64-bit words (those whose predicate is set) carry `tag` in their top 16 bits (bounded: trap).
     Returns (lo0, hi0, lo1, hi1); an unpolled word reads as 0."""
     return _x("{ .reg .pred q0, q1, P, Q; .reg .b32 n, h0, h1, l0, l1, t0, t1; .reg .b64 w0, w1; "
@@ -86,7 +86,8 @@ def poll2(a0, a1, p0, p1, tag):
               "LAB_P: @q0 ld.relaxed.gpu.global.b64 w0, [$4]; @q1 ld.relaxed.gpu.global.b64 w1, [$5]; "
               "mov.b64 {l0, h0}, w0; mov.b64 {l1, h1}, w1; shr.u32 t0, h0, 16; shr.u32 t1, h1, 16; "
               "setp.eq.or.u32 P, t0, $8, !q0; setp.eq.or.u32 Q, t1, $8, !q1; and.pred P, P, Q; @P bra LAB_D; "
-              "add.s32 n, n, 1; setp.lt.s32 P, n, 4000000; @P bra LAB_P; trap; "
+              "add.s32 n, n, 1; " + (f"nanosleep.u32 {int(ns)}; " if ns else "") +
+              "setp.lt.s32 P, n, 4000000; @P bra LAB_P; trap; "
               "LAB_D: mov.b32 $0, l0; mov.b32 $1, h0; mov.b32 $2, l1; mov.b32 $3, h1; }",
               "=r,=r,=r,=r,l,l,r,r,r", [I64(a0), I64(a1), b2i(p0), b2i(p1), I32(tag)], ("i32",) * 4, True)
 
@@ -201,9 +202,10 @@ def cut_publish(b0: cutlass.Int32, kv: cute.Tensor, tidx: cutlass.Int32, warp: c
 
 # ---------------------------------------------------------------- selector (SBI's selection on the gathered U)
 class MksSel(TK._SbiKernel):
-    def __init__(self, *, width, key_stride, k, slots):
+    def __init__(self, *, width, key_stride, k, slots, ns=0):
         super().__init__(width=width, key_stride=key_stride, k=k, cluster=8, pdl=True, stop=0, opt=0)
         self.slots = int(slots)
+        self.ns = int(ns)  # poll backoff (nanosleep ns between polls; 0 = spin)
         self.nwr = CS * self.slots
         self.E = -(-self.nwr // self.threads)
         assert self.E <= 2 and k <= 4096 and width <= 65536, (self.nwr, k, width)
@@ -299,7 +301,7 @@ class MksSel(TK._SbiKernel):
         obr = ob + I64(row) * (NWR * 8)
         w1 = tidx + nt
         lim1: cutlass.Constexpr = NWR if E > 1 else 0
-        q = poll2(obr + I64(tidx) * 8, obr + I64(w1) * 8, tidx < NWR, w1 < lim1, tag)
+        q = poll2(obr + I64(tidx) * 8, obr + I64(w1) * 8, tidx < NWR, w1 < lim1, tag, self.ns)
         st64(dbg + 832 + I64(bidx) * 8, gtime(), (dbg != 0) & (tidx == 0))  # rigs only: thread 0's words seen
         cute.arch.cluster_wait()  # the start arrive's pair (the fallback's peers add into merged0-2)
         v = cute.make_rmem_tensor(cute.make_layout((2,), stride=(1,)), cutlass.Int32)
@@ -515,7 +517,7 @@ class State:
 _SEL: dict = {}
 
 
-def select(logits, lens, k: int, state: State, out=None, dbg=None):
+def select(logits, lens, k: int, state: State, out=None, dbg=None, ns=0):
     """[4, k] int32 block ids from FG's published candidates (the served SBI's ids for any input).
     dbg (rigs): int32 [16 + 4 * 32 * 8]: [row] = complete | |U| << 4 | max cut bin << 16; int64 at byte 64 + 16 CTA
     (+ 8): %globaltimer at gather done (ids written)."""
@@ -525,10 +527,10 @@ def select(logits, lens, k: int, state: State, out=None, dbg=None):
     if out is None:
         out = torch.empty(rows, k, dtype=torch.int32, device=logits.device)
     keys = logits.view(torch.int32)
-    key = (width, logits.stride(0), k, state.slots)
+    key = (width, logits.stride(0), k, state.slots, ns)
     fn = _SEL.get(key)
     if fn is None:
-        kern = MksSel(width=width, key_stride=logits.stride(0), k=k, slots=state.slots)
+        kern = MksSel(width=width, key_stride=logits.stride(0), k=k, slots=state.slots, ns=ns)
         gm = cute.AddressSpace.gmem
         fn = _SEL[key] = cute.compile(
             kern, from_dlpack(keys, assumed_align=16).mark_layout_dynamic(leading_dim=1),
