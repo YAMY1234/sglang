@@ -27,8 +27,12 @@ from sglang.srt.layers.attention.qsa.fold_score import I32, I64, _x, b2i, ballot
 CS = 48  # FG CTAs a verify group (fold_score_fg.C_DEFAULT)
 SLOTS = 40  # words a source: header + 39 candidates (mksrig2 M40: fallback 1 % / 3 % of cap3 calls)
 WB = 128  # 12-bit bins of a source's window under its max bin
-SX_WORDS = 4 * WB + 16  # FG shared memory for the cut: [4][WB] counts, max bin, cut bin, count, slot cursor
+SX_WORDS = 4 * WB + 16 + 64  # FG smem for the cut: [4][WB] counts, max bin, cut bin, count, -, [16 warps][4] counts
 ROWS = 4
+
+
+def redux_add(v):
+    return _x("redux.sync.add.s32 $0, $1, -1;", "=r,r", [I32(v)], ("i32",), True)
 
 
 def redux_max(v):
@@ -117,7 +121,7 @@ def cut_publish(b0: cutlass.Int32, kv: cute.Tensor, tidx: cutlass.Int32, warp: c
     aM = b0 + 4 * WB * 4
     aB = aM + 16
     aN = aB + 16
-    aU = aN + 16
+    aW = aN + 32  # [warp][row] candidate counts
     bar()
     for r in cutlass.range_constexpr(4):
         m = I32(-1)
@@ -165,19 +169,29 @@ def cut_publish(b0: cutlass.Int32, kv: cute.Tensor, tidx: cutlass.Int32, warp: c
     bar()
     hi_t = tag << 16
     bcs = [lds32(aB + r * 4) for r in range(4)]
-    for u in cutlass.range_constexpr(nk):
-        if live[u]:
-            for r in cutlass.range_constexpr(4):
+    # slots without atomics: per-warp counts, then each warp's offset = the counts of the warps before it
+    for r in cutlass.range_constexpr(4):
+        cw = I32(0)
+        for u in cutlass.range_constexpr(nk):
+            if live[u]:
+                cw = cw + TK._tk1_popc(ballot((kv[u * 4 + r] >= 0) & ((kv[u * 4 + r] >> 19) >= bcs[r])))
+        if lane == 0:
+            sts32(aW + (warp * 4 + r) * 4, cw)
+    bar()
+    lt = lanelt()
+    for r in cutlass.range_constexpr(4):
+        pre = I32(0)
+        if lane < warp:
+            pre = lds32(aW + (lane * 4 + r) * 4)
+        slot = redux_add(pre)
+        for u in cutlass.range_constexpr(nk):
+            if live[u]:
                 v = kv[u * 4 + r]
                 cand = (v >= 0) & ((v >> 19) >= bcs[r])
                 bl = ballot(cand)
-                if bl != 0:
-                    bs = I32(0)
-                    if lane == 0:
-                        bs = TK._tk1_atom_add(aU + r * 4, TK._tk1_popc(bl))
-                    slot = TK._tk1_shfl_idx(bs, 0) + TK._tk1_popc(bl & lanelt())
-                    a = ob + ((I64(base + r) * cs + I64(cta)) * slots + I64(1) + I64(slot)) * 8
-                    st_rel64(a, pack64(v, hi_t | (cols[u] & 0xFFFF)), cand)
+                a = ob + ((I64(base + r) * cs + I64(cta)) * slots + I64(1) + I64(slot + TK._tk1_popc(bl & lt))) * 8
+                st_rel64(a, pack64(v, hi_t | (cols[u] & 0xFFFF)), cand)
+                slot = slot + TK._tk1_popc(bl)
     if tidx < 4 * slots:
         r2 = tidx // slots
         j2 = tidx - r2 * slots
