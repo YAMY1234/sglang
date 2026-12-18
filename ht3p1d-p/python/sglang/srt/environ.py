@@ -1014,6 +1014,10 @@ class Envs:
     # Under SGLANG_PP_PD_PREFILL_EARLY_SEND: also with an external cache linker, for the requests
     # PPEarlySendLinkerLevel names. A load's verdict is one stage's own; the set of loads is not.
     SGLANG_PP_PD_EARLY_SEND_EXTERNAL_LINKER = EnvInt(PPEarlySendLinkerLevel.OFF)
+    # A failed external-linker load's KV slots (and the state slot it wrote) go to the linker's quarantine at
+    # release, back to the allocator once the linker says no read can write them. Under PP PD prefill with the
+    # release relay, the request is computed again on every stage instead of aborted (prefill.py _wd_*).
+    SGLANG_ENABLE_EXTERNAL_LOAD_QUARANTINE = EnvBool(False)
     # Under SGLANG_PP_PD_PREFILL_EARLY_SEND and SGLANG_PP_PD_PREFILL_RELEASE_RELAY: each stage frees an early-sent
     # request's row, KV lock and Mamba slot in the Nth release round after it enters the inflight queue (1 = that
     # round), once its own send of it has ended; streaming, the sender and the metadata buffer still wait for

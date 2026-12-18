@@ -2506,6 +2506,16 @@ class _OngoingPrefetch(NamedTuple):
 
 
 class UnifiedRadixCache(BasePrefixCache):
+    # SGLANG_ENABLE_EXTERNAL_LOAD_QUARANTINE with an external linker attached.
+    external_load_quarantine = False
+    # Failed loads from their keep decision until their slots are taken back.
+    _held_failed_loads = 0
+    # Quarantine entries put, and given back (taken or cleared), since start.
+    _held_puts = 0
+    _held_given_back = 0
+    # Set by the PP PD prefill loop (prefill.py _wd_init): a failed load is voided on
+    # every stage and computed again, not aborted here.
+    load_void_recompute = False
     # SGLANG_HICACHE_WB_EVICT_BATCH in scope (init_hicache); the walk below
     # takes the per-victim path unless it is set.
     _wb_evict_batch = False
@@ -2915,9 +2925,30 @@ class UnifiedRadixCache(BasePrefixCache):
     def init_cache_linker(self, cache_linker: UnifiedCacheLinker) -> None:
         """Attach an external KV store directly to the device pools."""
         self.linker = UnifiedCacheLinkerWrapper(self, cache_linker)
+        if envs.SGLANG_ENABLE_EXTERNAL_LOAD_QUARANTINE.get():
+            self._init_external_load_quarantine()
+
+    def _init_external_load_quarantine(self) -> None:
+        # A withheld range is cut at tree pages and freed later as plain allocator ids.
+        if page_interleave_shard_size(self.token_to_kv_pool_allocator) > 1:
+            raise ValueError(
+                "SGLANG_ENABLE_EXTERNAL_LOAD_QUARANTINE needs an allocator page that "
+                "is the tree page (no page-interleave sharding)"
+            )
+        self.external_load_quarantine = True
+        self.check_hicache_events = self._check_linker_events_with_quarantine
+        logger.info(
+            "External load quarantine on: a failed load's slots wait for the linker "
+            "before the allocator gets them back (SGLANG_ENABLE_EXTERNAL_LOAD_QUARANTINE)"
+        )
 
     def reset(self) -> None:
         if self.linker is not None:
+            if self.external_load_quarantine:
+                # The allocator clear after every reset returns the held slots.
+                self.linker.cache_linker.quarantine_clear()
+                self._held_failed_loads = 0
+                self._held_given_back = self._held_puts
             self.linker.reset()
         self._reset_full()
 
@@ -3397,6 +3428,7 @@ class UnifiedRadixCache(BasePrefixCache):
             self.linker is not None
             and params.req is not None
             and get_disagg().disaggregation_mode != "decode"
+            and not params.req.wd_no_load  # (a void round computed again)
         ):
             result = self.linker.match(params.key, params.req, result)
         return result
@@ -9868,12 +9900,99 @@ class UnifiedRadixCache(BasePrefixCache):
         if failed:
             from sglang.srt.managers.schedule_batch import FINISH_ABORT
 
+            if self.load_void_recompute:
+                # Voided on every stage at one relayed verdict and computed again
+                # (prefill.py _wd_*); acting on this stage's verdict alone splits them.
+                return failed
+            if self.external_load_quarantine:
+                for req in failed:
+                    self.hold_load_slots(req)
             for req in failed:
                 req.skip_radix_cache_insert = True
                 req.discard_output_reason = FINISH_ABORT(
                     "External KV cache load failed", HTTPStatus.SERVICE_UNAVAILABLE
                 )
         return failed
+
+    def use_void_recompute(self) -> None:
+        """The PP PD prefill loop settles failed loads across stages (prefill.py
+        _wd_init): every stage holds the same slots and gives them back at one relayed
+        take, not at its own per-step reap."""
+        self.load_void_recompute = True
+        self.__dict__.pop("check_hicache_events", None)
+
+    def hold_load_slots(self, req: Req) -> None:
+        """Withhold from req's release what its external load may still write. Called
+        at the same point on every rank of the group that frees together."""
+        if req.load_quarantine is None:
+            req.load_quarantine = self.linker.cache_linker.load_keeps_slots(req.rid)
+            self._held_failed_loads += req.load_quarantine is not None
+
+    def free_kv_row_quarantining_load(self, req: Req, *, owned_kv_len: int) -> None:
+        """``free_kv_row`` of ``[cache_protected_len, owned_kv_len)`` for a request
+        whose failed load may still write ``req.load_quarantine``: those rows go to
+        the linker's quarantine instead, and so does the state slot the load wrote."""
+        (start, end), req.load_quarantine = req.load_quarantine, None
+        lo, hi = req.kv.cache_protected_len, owned_kv_len
+        kept_start, kept_end = max(start, lo), min(end, hi)
+        if (kept_start, kept_end) != (start, end):
+            logger.error(
+                "Load quarantine of %s: rows [%d, %d) are outside the row's own [%d, %d)",
+                req.rid, start, end, lo, hi,
+            )
+        if kept_start >= kept_end:
+            self._held_failed_loads -= 1
+            self.free_kv_row(req.kv, [(lo, hi)])
+            return
+        row = self.req_to_token_pool.req_to_token[req.kv.req_pool_idx]
+        slots = {PoolName.KV: row[kept_start:kept_end].clone()}
+        self.free_kv_row(
+            req.kv, [(a, b) for a, b in ((lo, kept_start), (kept_end, hi)) if a < b]
+        )
+        if ComponentType.MAMBA in self.components and req.kv.holds_mamba:
+            slots[PoolName.MAMBA] = self._swap_out_loaded_state(req)
+        self.linker.cache_linker.quarantine(req.rid, slots)
+        self._held_puts += 1
+
+    def _swap_out_loaded_state(self, req: Req) -> torch.Tensor:
+        # The load wrote req's own state slot (MambaComponent PREPARE); the release
+        # that follows frees a fresh slot in its place.
+        fresh = self.components[ComponentType.MAMBA]._alloc_mamba_slot()
+        held = req.kv.mamba_pool_idx.unsqueeze(0).clone()
+        req.kv.mamba_pool_idx = fresh[0]
+        return held
+
+    def _check_linker_events_with_quarantine(self) -> None:
+        """``check_hicache_events`` with a linker and the load quarantine: the same
+        reduce also agrees on how many quarantined loads every rank frees."""
+        linker = self.linker
+        counts = torch.tensor(
+            [linker.num_completed_offloads(), linker.cache_linker.quarantine_ready()],
+            dtype=torch.int,
+            device="cpu",
+        )
+        self._all_reduce_attn_groups(counts, torch.distributed.ReduceOp.MIN)
+        offload_count, quarantine_count = counts.tolist()
+        local_successes = linker.take_completed_offloads(offload_count)
+        if local_successes:
+            successes = torch.tensor(local_successes, dtype=torch.int, device="cpu")
+            self._all_reduce_attn_groups(successes, torch.distributed.ReduceOp.MIN)
+            linker.commit_completed_offloads(
+                [bool(success) for success in successes.tolist()]
+            )
+        if quarantine_count:
+            self.give_back_held_loads(quarantine_count)
+
+    def give_back_held_loads(self, n: int) -> None:
+        """Free the first ``n`` quarantine entries (every rank of the group takes the same n)."""
+        taken = self.linker.cache_linker.quarantine_take(n)
+        self._held_failed_loads -= len(taken)
+        self._held_given_back += len(taken)
+        for slots in taken:
+            # A held range starts on a page (the load's first page).
+            self.token_to_kv_pool_allocator.free_segment(slots[PoolName.KV], start_pos=0)
+            if PoolName.MAMBA in slots:
+                self.req_to_token_pool.mamba_allocator.free(slots[PoolName.MAMBA])
 
     def check_hicache_events(self) -> None:
         """Called per scheduler step to poll async HiCache events."""

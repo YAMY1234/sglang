@@ -364,7 +364,9 @@ def checkpoint_kv_cache(req: Req, tree_cache: BasePrefixCache) -> None:
     # The tree reads req.finished() to tell a checkpoint from the final
     # insert; a finished request belongs in release_kv_cache.
     assert not req.finished(), f"checkpointing finished request {req.rid}"
-    if not req.skip_radix_cache_insert:
+    # A load with no PP-wide verdict yet stays the row's: no insert, no dedup free
+    # (prefill.py _wd_*; every stage holds the same pending set).
+    if not req.skip_radix_cache_insert and not req.wd_pending:
         tree_cache.checkpoint(req, up_to=req.extend_end)
     # The next extend resumes after this one, published or not.
     req.prefix_len = req.extend_end
@@ -536,6 +538,11 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool)
         return
 
     owned_kv_len = req.owned_kv_len()
+    if req.wd_pending:
+        # A load with no PP-wide verdict yet, or a voided one (prefill.py _wd_*): not
+        # the tree's, and what it may still write is held on every stage.
+        checkpoint = False
+        tree_cache.hold_load_slots(req)
     checkpoint = checkpoint and not req.skip_radix_cache_insert
     if checkpoint:
         # A tree that takes over component state (mamba) must see the request
@@ -547,7 +554,10 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool)
         req.refresh_fill_ids()
         tree_cache.checkpoint(req, up_to=owned_kv_len)
     # The protected prefix is not this req's to free.
-    tree_cache.free_kv_row(req.kv, [(req.kv.cache_protected_len, owned_kv_len)])
+    if req.load_quarantine is None:
+        tree_cache.free_kv_row(req.kv, [(req.kv.cache_protected_len, owned_kv_len)])
+    else:
+        tree_cache.free_kv_row_quarantining_load(req, owned_kv_len=owned_kv_len)
     tree_cache.unlock(req.lock)
     req.lock = None
     _release_overallocated_kv_indices(
