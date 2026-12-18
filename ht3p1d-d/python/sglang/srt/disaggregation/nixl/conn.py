@@ -1025,6 +1025,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     if self.enable_staging:
                         self._handle_staging_req(msg)
                     continue
+                if self.handle_room_closed(msg):
+                    continue
                 if self.handle_abort_ack_message(msg):
                     continue
                 parsed = self.parse_kv_status_message(msg)
