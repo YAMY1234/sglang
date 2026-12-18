@@ -385,6 +385,10 @@ class SplitKDenseGemmKernel:
     ) -> None:
         self.acc_dtype = cutlass.Float32
         self.early_trigger = early_trigger
+        if early_trigger == 2:  # one line per compiled kernel
+            import logging
+
+            logging.getLogger(__name__).info("TRIG1_DENSE_TAW_ENGAGED tactic=%s", tactic)
         self.cta_m = tactic.mma_m
         self.cta_n = tactic.mma_n
         self.cta_k = _CTA_K
@@ -1012,6 +1016,14 @@ def splitk_early_trigger() -> bool:
     return os.environ.get("SGLANG_Q38_SPLITK_EARLY_TRIGGER", "0") == "1"
 
 
+def splitk_trigger_mode() -> int:
+    # TRIG1 SGLANG_TRIG1_DENSE_TAW=1 (read per call, in the compile key): mode 2 (PDLR1 TAW), the dependents are
+    # released after this grid's own wait instead of after its weight loop; else SKEW1's mode.
+    if os.environ.get("SGLANG_TRIG1_DENSE_TAW", "0") == "1":
+        return 2
+    return int(splitk_early_trigger())
+
+
 @functools.cache
 def _get_compiled_splitk_kernel(
     device_index: int,
@@ -1091,7 +1103,7 @@ def run_splitk_dense(
     """Run ``A[M,K] @ B[K,N]`` with the ``mm_bf16`` layouts."""
     validate_tactic(tactic, *_validate_runtime_tensors(a, b, bias, out))
     has_bias = bias is not None
-    early_trigger = splitk_early_trigger()
+    early_trigger = splitk_trigger_mode()
     with _torch.cuda.device(a.device):
         tensors = _to_cute_swap(a, b, out, bias)
         compiled = _get_compiled_splitk_kernel(

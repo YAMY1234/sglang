@@ -38,6 +38,7 @@ HCK3 ARD v2 (ver=2, the default; SplitKArd2Kernel): every warp of the CTA produc
 from __future__ import annotations
 
 import dataclasses
+import os
 
 import cuda.bindings.driver as _cuda
 import cutlass
@@ -432,6 +433,9 @@ STAMP_UP_OFF = STAMP_CTAS * STAMP_PTS * 16
 #: thread 127 / 64 end, 15 CTA start.
 HK_RING = 0
 HK_CTR = 0
+# TRIG1 SGLANG_TRIG1_ARD_LATE (read per call, in the compile key): ARD v2 releases its PDL dependents (the HC split-K)
+# after its own griddepcontrol.wait instead of once warp 0 has issued the weight TMAs (same bits: they still wait).
+_TRIG1_ARD_LATE = os.environ.get("SGLANG_TRIG1_ARD_LATE", "0") == "1"
 HK_N = 4096
 HK_PTS = 16
 HK_CTAS = 80
@@ -2807,8 +2811,9 @@ class SplitKArd2Kernel(SplitKArdKernel):
     are sized for (fold_rows stays the 1/2/4/8 bucket: the gate warp's butterfly, leaves and epilogue use it)."""
 
     def __init__(self, *, warps: int, prod_rows: int, leaf: int = 0, tsw: int = 0, acc_k: int = 1, pw: int = 0,
-                 **kw):
+                 late: bool = False, **kw):
         super().__init__(**kw)
+        self.late = late  # TRIG1: dependents released after the PDL wait (all warps pass it in ard2_produce)
         self.pw = pw  # HCK6 PW: one thread reads every tensor param before the PDL wait (constant-cache warm)
         if acc_k not in (1, 2, 4, 8):
             raise ValueError("ARD v2 ACC: 1, 2, 4 or 8 accumulators")
@@ -3098,7 +3103,8 @@ class SplitKArd2Kernel(SplitKArdKernel):
                 tma_operation_type=self.tma_op,
                 update_expect_tx=False,
             )
-        cute.arch.griddepcontrol_launch_dependents()
+        if cutlass.const_expr(not self.late):
+            cute.arch.griddepcontrol_launch_dependents()
 
     @cute.experimental.jit
     def ard2_mma(self, bar_full, bar_empty, bar_mma_epilog, bar_tmem_alloc, tiled_mma: cute.TiledMma, sA: cute.Tensor,
@@ -3189,6 +3195,8 @@ class SplitKArd2Kernel(SplitKArdKernel):
             cols.append(col)
             w1s.append(_ard_w1(w0, branch, col))
         cute.arch.griddepcontrol_wait()
+        if cutlass.const_expr(self.late):
+            cute.arch.griddepcontrol_launch_dependents()
         if cutlass.const_expr(self.hk != 0):
             hk_wt = _hk_now()
         owns, rvs, gs = [], [], []
@@ -3384,17 +3392,22 @@ def run_splitk_dense_silu_ard(x, slot_buf, res, pprev, normw, b, out, tactic: Sp
         nw = 0 if warps is None else int(warps)
         nw, pr = nw or ard2_warps(rows), rows
         v2x = (0, 0, 2, 1, 0)
+    late = bool(_TRIG1_ARD_LATE and ver != 1)
     key = (ver, nw, pr, rs, sgf, int(rank), npin, fr, x.dtype, tactic, float(scale), float(eps), cute_tensors[4],
-           HK_RING if ver != 1 else 0, v2x)
+           HK_RING if ver != 1 else 0, v2x, late)
     compiled = _ARD_COMPILE_CACHE.get(key)
     if compiled is None:
         kw = dict(rank=int(rank), npin=npin, tactic=tactic, use_pdl=True, has_bias=False, epilogue_mode="silu",
                   epilogue_scale=scale, fold_npp=10, fold_eps=eps, fold_slots=slots, fold_rows=fr, rs=rs, sgf=sgf)
+        if late:  # one line per compiled key
+            import logging
+
+            logging.getLogger(__name__).info("TRIG1_ARD_LATE_ENGAGED rows=%d warps=%d", rows, nw)
         if ver == 1:
             kernel = SplitKArdKernel(**kw)
         else:
             kernel = SplitKArd2Kernel(warps=nw, prod_rows=pr, leaf=v2x[0], tsw=v2x[1], ge=v2x[2], acc_k=v2x[3],
-                                      pw=v2x[4], **kw)
+                                      pw=v2x[4], late=late, **kw)
         f32, bf = _torch.float32, _torch.bfloat16
         nn, kk = 8, _CTA_K * 80
 

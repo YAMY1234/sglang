@@ -327,7 +327,7 @@ def _cluster_out(
     fi_splitk, stream_ctor = _fi
     mma_m, mma_n, split_k, stages, cta_k = tactic
     tensors = fi_splitk._to_cute_swap(x_2d, weight.T, out, None)
-    early = fi_splitk.splitk_early_trigger()
+    early = fi_splitk.splitk_trigger_mode()
     key = (x_2d.get_device(), x_2d.dtype, tactic, tensors[4], early)
     compiled = _compiled.get(key)
     if compiled is None:

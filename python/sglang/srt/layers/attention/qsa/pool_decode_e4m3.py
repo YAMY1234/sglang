@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import functools
 import math
+import os
 
 import cuda.bindings.driver as cuda_drv
 import cutlass
@@ -37,6 +38,9 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 
 #: Rows served: one to eight requests of an MTP-3 verify step (four rows each).
 MAX_ROWS = 32
+# TRIG1 SGLANG_TRIG1_ATTN_LATE (read per call, in the compile keys): bit 1 = the split-K, bit 2 = the merge launches
+# its PDL dependents after its own griddepcontrol.wait instead of before it (same bits: dependents still wait).
+_TRIG1_ATTN_LATE = int(os.environ.get("SGLANG_TRIG1_ATTN_LATE", "0") or 0)
 #: Merge: output elements a CTA covers; most splits it reads.
 CHUNK = 128
 MAX_SPLITS = 64
@@ -240,6 +244,7 @@ class _SplitKKernel:
         tok_in=False,
         q_post=False,
         map_pf=False,
+        late=False,
     ):
         assert group <= MAX_GROUP and CAP == 2 * 32 and CAP % WARPS == 0
         assert (CAP // WARPS) % 2 == 0
@@ -268,6 +273,7 @@ class _SplitKKernel:
         # is prefetched to L2 (row ids and lengths are batch metadata, not the grid ahead's output; a stale value
         # only wastes the hint), so the token -> slot lookups after the wait hit L2.
         self.map_pf = map_pf
+        self.late = late
         assert self.smem_bytes() <= _SMEM_TWO_PER_SM, "two CTAs an SM"
 
     def smem_bytes(self) -> int:
@@ -496,8 +502,11 @@ class _SplitKKernel:
         if const_expr(self.map_pf):
             self._prefetch_map(mMap, mReq, mLen, tidx, row, split)
         if const_expr(self.pdl and self.q_post):
-            cute.arch.griddepcontrol_launch_dependents()
+            if const_expr(not self.late):
+                cute.arch.griddepcontrol_launch_dependents()
             cute.arch.griddepcontrol_wait()
+            if const_expr(self.late):
+                cute.arch.griddepcontrol_launch_dependents()
         # 1. Before the wait: the KV head's query heads (complete before the grid ahead of
         # this one released it) into shared memory, then the release.
         cpr: cutlass.Constexpr = dim // 8  # 16-byte pieces a row: one a lane
@@ -519,8 +528,11 @@ class _SplitKKernel:
         if const_expr(self.pdl and not self.q_post):
             # The merge waits before reading the partials and reads nothing before its wait
             # that the grid ahead of this one writes.
-            cute.arch.griddepcontrol_launch_dependents()
+            if const_expr(not self.late):
+                cute.arch.griddepcontrol_launch_dependents()
             cute.arch.griddepcontrol_wait()
+            if const_expr(self.late):
+                cute.arch.griddepcontrol_launch_dependents()
 
         # 2. The split's tokens, resolved once from the row's block indices (block -> `ratio`
         # positions, then the uncompressed tail up to the row's query position) through
@@ -700,9 +712,10 @@ class _SplitKKernel:
 
 
 class _MergeKernel:
-    def __init__(self, *, heads, dim, splits, gated, pdl):
+    def __init__(self, *, heads, dim, splits, gated, pdl, late=False):
         assert dim % CHUNK == 0 and 1 < splits <= MAX_SPLITS
         self.heads, self.dim, self.splits, self.gated, self.pdl = heads, dim, splits, gated, pdl
+        self.late = late
         self.chunks = dim // CHUNK
         self.warps = min(8, splits)
         self.spw = -(-splits // self.warps)  # splits a warp, rounded up
@@ -742,8 +755,11 @@ class _MergeKernel:
                 g = mGate[row, head * self.dim + c0 + tidx].to(cutlass.Float32)
         if const_expr(self.pdl):
             # The output projection after this reads only its weight before its own wait.
-            cute.arch.griddepcontrol_launch_dependents()
+            if const_expr(not self.late):
+                cute.arch.griddepcontrol_launch_dependents()
             cute.arch.griddepcontrol_wait()
+            if const_expr(self.late):
+                cute.arch.griddepcontrol_launch_dependents()
 
         # 1. The split weights, in every warp: exp2(lse - max), and their sum.
         neg_inf = cutlass.Float32(-math.inf)
@@ -830,7 +846,7 @@ def plan(rows: int, kv_heads: int, width: int) -> tuple[int, int]:
 @functools.lru_cache(maxsize=None)
 def _compiled_splitk(rows, q_shape, q_stride, group, width, n_splits, tps, scale, ib, ratio,
                      map_shape, num_slots, k_strides, v_strides, pdl, lookup=None, tok_in=False, q_post=False,
-                     map_pf=False):
+                     map_pf=False, late=False):
     """lookup: None (block indices), or (tail, idx_shape, req_dtype, lreq_dtype, cap_len, lq_dtype) for an MTP
     draft decode lookup."""
     if map_pf:  # one line per compiled key
@@ -838,10 +854,15 @@ def _compiled_splitk(rows, q_shape, q_stride, group, width, n_splits, tps, scale
 
         logging.getLogger(__name__).info("QSA split-K req_to_token prefetch (map_pf) in use: rows=%d splits=%d lookup=%s",
                                          rows, n_splits, lookup is not None)
+    if late:  # one line per compiled key
+        import logging
+
+        logging.getLogger(__name__).info("TRIG1_ATTN_LATE_ENGAGED splitk rows=%d splits=%d", rows, n_splits)
     kern = _SplitKKernel(group=group, width=width, splits=n_splits, tps=tps, scale=scale, ib=ib,
                          ratio=ratio, map_width=map_shape[1], num_slots=num_slots,
                          k_strides=k_strides, v_strides=v_strides, pdl=pdl,
-                         tail=0 if lookup is None else lookup[0], tok_in=tok_in, q_post=q_post, map_pf=map_pf)
+                         tail=0 if lookup is None else lookup[0], tok_in=tok_in, q_post=q_post, map_pf=map_pf,
+                         late=late)
     dev = "cuda"
     heads = q_shape[1]
     q = torch.empty_strided(q_shape, q_stride, dtype=torch.bfloat16, device=dev)
@@ -868,8 +889,12 @@ def _compiled_splitk(rows, q_shape, q_stride, group, width, n_splits, tps, scale
 
 
 @functools.lru_cache(maxsize=None)
-def _compiled_merge(rows, heads, dim, n_splits, gate_stride, dtype, pdl):
-    kern = _MergeKernel(heads=heads, dim=dim, splits=n_splits, gated=gate_stride is not None, pdl=pdl)
+def _compiled_merge(rows, heads, dim, n_splits, gate_stride, dtype, pdl, late=False):
+    if late:  # one line per compiled key
+        import logging
+
+        logging.getLogger(__name__).info("TRIG1_ATTN_LATE_ENGAGED merge rows=%d splits=%d", rows, n_splits)
+    kern = _MergeKernel(heads=heads, dim=dim, splits=n_splits, gated=gate_stride is not None, pdl=pdl, late=late)
     dev = "cuda"
     part = torch.empty(n_splits, rows, heads, dim, dtype=torch.float32, device=dev)
     lse = torch.empty(n_splits, rows, heads, dtype=torch.float32, device=dev)
@@ -922,7 +947,7 @@ def sparse_decode_e4m3(q, k_cache, v_cache, req_to_token, row_requests, block_in
     fn = _compiled_splitk(rows, tuple(q3.shape), tuple(q3.stride()), heads // kv_heads, width, n_splits,
                           tps, float(scale), ib, ratio, tuple(req_to_token.shape), k_cache.shape[0],
                           tuple(k_cache.stride()[:2]), tuple(v_cache.stride()[:2]), bool(pdl), None, tok_in,
-                          bool(q_post), bool(map_pf))
+                          bool(q_post), bool(map_pf), bool(_TRIG1_ATTN_LATE & 1))
     stream = cuda_drv.CUstream(torch.cuda.current_stream(dev).cuda_stream)
     fn(_dl(q3, 16), _ptr(k_cache, cutlass.Uint8), _ptr(v_cache, cutlass.Uint8), _dl(req_to_token),
        _dl(block_indices), _dl(row_requests), _dl(sequence_lens), _dl(query_positions), _dl(loc, 8),
@@ -930,7 +955,7 @@ def sparse_decode_e4m3(q, k_cache, v_cache, req_to_token, row_requests, block_in
        _ptr(part, cutlass.Float32), _dl(lse), stream)
     gate2d = None if gate is None else gate.reshape(rows, heads * HEAD_DIM)
     mfn = _compiled_merge(rows, heads, HEAD_DIM, n_splits, None if gate2d is None else gate2d.stride(0),
-                          q.dtype, bool(pdl))
+                          q.dtype, bool(pdl), bool(_TRIG1_ATTN_LATE & 2))
     mfn(_dl(part, 16), _dl(lse), _dl(out.view(rows, heads * HEAD_DIM) if gate2d is None else gate2d, 2),
         _dl(out, 2), stream)
     return out.view(rows, heads * HEAD_DIM)
@@ -984,7 +1009,7 @@ def sparse_decode_e4m3_lookup(q, k_cache, v_cache, req_to_token, row_requests, l
     fn = _compiled_splitk(rows, tuple(q3.shape), tuple(q3.stride()), heads // kv_heads, width, n_splits, tps,
                           float(scale), width, 1, tuple(req_to_token.shape), k_cache.shape[0],
                           tuple(k_cache.stride()[:2]), tuple(v_cache.stride()[:2]), bool(pdl), lookup, False,
-                          bool(q_post), bool(map_pf))
+                          bool(q_post), bool(map_pf), bool(_TRIG1_ATTN_LATE & 1))
     stream = cuda_drv.CUstream(torch.cuda.current_stream(dev).cuda_stream)
     fn(_dl(q3, 16), _ptr(k_cache, cutlass.Uint8), _ptr(v_cache, cutlass.Uint8), _dl(req_to_token),
        _dl(idx), _dl(row_requests), _dl(sequence_lens), _dl(sequence_lens), _dl(loc, 8),
@@ -992,7 +1017,7 @@ def sparse_decode_e4m3_lookup(q, k_cache, v_cache, req_to_token, row_requests, l
        _ptr(part, cutlass.Float32), _dl(lse), stream)
     gate2d = None if gate is None else gate.reshape(rows, heads * HEAD_DIM)
     mfn = _compiled_merge(rows, heads, HEAD_DIM, n_splits, None if gate2d is None else gate2d.stride(0),
-                          q.dtype, bool(pdl))
+                          q.dtype, bool(pdl), bool(_TRIG1_ATTN_LATE & 2))
     mfn(_dl(part, 16), _dl(lse), _dl(out.view(rows, heads * HEAD_DIM) if gate2d is None else gate2d, 2),
         _dl(out, 2), stream)
     return out.view(rows, heads * HEAD_DIM)

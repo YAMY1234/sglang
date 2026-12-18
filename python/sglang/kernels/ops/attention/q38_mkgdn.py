@@ -13,6 +13,9 @@ import os
 SOURCE = Path(__file__).parents[2] / "jit/csrc/attention/q38_mkgdn_core.cu"
 
 _BS1_VARIANT = os.environ.get("SGLANG_Q38C_GDN_FLAT_STORES", "0") == "1"
+# TRIG1 SGLANG_TRIG1_CORE_LATE (read per call, in the compile key): release out_proj right after the PDL wait
+# (TRIGGER 1) instead of at entry (TRIGGER 2), so its CTAs are not resident through the pre-wait state loads.
+_TRIG1_CORE_LATE = os.environ.get("SGLANG_TRIG1_CORE_LATE", "0") == "1"
 
 
 def _rubin_tep() -> bool:
@@ -71,13 +74,16 @@ def _check(result, what):
     return result[1] if len(result) == 2 else result[1:]
 
 @cache
-def _kernel(device, hk, hv, dt_bf16, fused_norm, norm_f32, vrows, variant=0, early_hist=0, store_o=1):
+def _kernel(device, hk, hv, dt_bf16, fused_norm, norm_f32, vrows, variant=0, early_hist=0, store_o=1, trigger=2):
     from cuda.bindings import driver as cu, nvrtc
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("prewarm MK_GDN before graph capture")
     defs = dict(TT=4, HK=hk, HV=hv, DT_BF16=int(dt_bf16),
                 FUSED_NORM=int(fused_norm), NORM_F32=int(norm_f32),
-                VROWS=vrows, STORE_O=store_o, TRIGGER=2, PROF=0, NW=4, MINB=1, EARLY_HIST=early_hist)
+                VROWS=vrows, STORE_O=store_o, TRIGGER=trigger, PROF=0, NW=4, MINB=1, EARLY_HIST=early_hist)
+    if trigger == 1:  # one line per compiled kernel
+        import logging
+        logging.getLogger(__name__).info("TRIG1_CORE_LATE_ENGAGED hk=%d hv=%d fused=%s", hk, hv, fused_norm)
     if variant:
         defs["FLAT_STORES"] = 1
         import logging
@@ -161,7 +167,8 @@ def core(qkv, a, b, A_log, dt_bias, checkpoint, ring_d, ring_k, ring_g,
     store_o = int(not (fused and rubin))
     _, fn = _kernel(qkv.device.index, hk, hv, dt_bias.dtype==torch.bfloat16,
                     fused, norm_weight is not None and norm_weight.dtype==torch.float32, vrows,
-                    int(_BS1_VARIANT and rows == 4 and hk == 4 and hv == 12 and fused), early_hist, store_o)
+                    int(_BS1_VARIANT and rows == 4 and hk == 4 and hv == 12 and fused), early_hist, store_o,
+                    1 if _TRIG1_CORE_LATE else 2)
     cfg = cu.CUlaunchConfig()
     cfg.gridDimX, cfg.gridDimY, cfg.gridDimZ = rows//4*hv*(128//vrows), 1, 1
     cfg.blockDimX, cfg.blockDimY, cfg.blockDimZ = 128, 1, 1
