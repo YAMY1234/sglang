@@ -265,6 +265,30 @@ _QSA11_FG_CTAS = 48
 _QSA11_FG_PV = 3  # fold_score_fg PV bits (7 = keys in TMEM)
 # QSA18 MKS: FG publishes each CTA's cut of the 4 verify rows and qsa_mks.select replaces SBI (same ids; qsa_mks.py)
 _QSA18_MKS = _qsa_env_flag("SGLANG_QSA18_MKS", "0")
+# QSA19 lab (stamp trace, never served): SGLANG_QSA19_ST="layer,layer:records:outdir" stamps FG (ts) and MksSel (dbg)
+_QSA19_ST = os.environ.get("SGLANG_QSA19_ST", "")
+_ST_LAYERS: list = []
+
+
+def qsa19_st_record(arm: int) -> None:
+    """Before a verify replay: copy the previous round's stamps (arm `arm`) into each stamped layer's device ring."""
+    for ix in _ST_LAYERS:
+        i = len(ix._st_arms)
+        n = ix._st_ring.shape[0]
+        if i >= n:
+            continue
+        ix._st_ring[i, :768].copy_(ix._st_ts)
+        ix._st_ring[i, 768:].copy_(ix._st_dbg)
+        ix._st_arms.append(arm)
+        if i + 1 == n:
+            torch.cuda.synchronize()
+            rk = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+            out = _QSA19_ST.split(":")[2]
+            os.makedirs(out, exist_ok=True)
+            ix._st_ring.cpu().numpy().tofile(os.path.join(out, f"st-L{ix.layer_id}-r{rk}.bin"))
+            with open(os.path.join(out, f"st-L{ix.layer_id}-r{rk}.arms"), "w") as f:
+                f.write(",".join(str(a) for a in ix._st_arms))
+            logger.info("QSA19_ST saved layer=%s rank=%s records=%d", ix.layer_id, rk, n)
 # qsa/prefill_select.py: the same prefill selection with fewer, fuller launches.
 _QSA_PREFILL_FAST_SELECT = _qsa_env_flag("SGLANG_ENABLE_QSA_PREFILL_FAST_SELECT", "0")
 
@@ -335,6 +359,13 @@ class QSAIndexer(MultiPlatformOp):
 
             # Outside any graph: the epoch is initialized once and only the kernels move it.
             self._mks_state = MK.State(torch.device("cuda", torch.cuda.current_device()))
+            if _QSA19_ST and self.layer_id in [int(x) for x in _QSA19_ST.split(":")[0].split(",")]:
+                dev = torch.device("cuda", torch.cuda.current_device())
+                self._st_ts = torch.zeros(768, dtype=torch.int64, device=dev)
+                self._st_dbg = torch.zeros(192, dtype=torch.int64, device=dev)
+                self._st_ring = torch.zeros(int(_QSA19_ST.split(":")[1]), 960, dtype=torch.int64, device=dev)
+                self._st_arms = []
+                _ST_LAYERS.append(self)
             # Compile before any graph capture.
             from sglang.srt.layers.attention.qsa import fold_score as FS
 
@@ -1151,7 +1182,8 @@ class QSAIndexer(MultiPlatformOp):
 
         if FG.fits(_QSA11_FG_CTAS, pt.shape[1]):
             mks = self._mks_engage(logits) if _QSA18_MKS else None
-            FG.fold_score(*fs_call, ctas=_QSA11_FG_CTAS, pv=_QSA11_FG_PV, mks=mks)
+            FG.fold_score(*fs_call, ctas=_QSA11_FG_CTAS, pv=_QSA11_FG_PV, mks=mks,
+                          ts=self._st_ts if self in _ST_LAYERS else None)
             self._mks_live = mks  # select_decode_tokens runs qsa_mks.select on it (one select per publish)
             return logits
         FS.fold_score(*fs_call)
@@ -1281,7 +1313,8 @@ class QSAIndexer(MultiPlatformOp):
             if mks is not None:  # QSA18 MKS: FG published its cut; same block set as block_topk
                 from sglang.srt.layers.attention.qsa import qsa_mks as MK
 
-                block_indices = MK.select(logits, compressed_lengths, self.block_topk, mks)
+                block_indices = MK.select(logits, compressed_lengths, self.block_topk, mks,
+                                          dbg=self._st_dbg if self in _ST_LAYERS else None)
             elif is_sm103_tep() and not use_mk:
                 # Ahead of the split / sampled-verify top-k: the same top-512 block set.
                 from sglang.srt.layers.attention.qsa.cluster_topk import block_topk

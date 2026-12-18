@@ -1685,6 +1685,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 bs=bs, num_tokens=padded_num_tokens
             )
             if q38_ab.ACTIVE and self.capture_forward_mode.is_target_verify():
+                from sglang.srt.layers.attention.qsa import qsa_indexer as _qi
+
+                if _qi._ST_LAYERS:
+                    _qi.qsa19_st_record(q38_ab._cur)  # QSA19 lab: the previous round's stamps
                 q38_ab.tick(bs)  # MIDX3: the M15 call site, lost in the release refactor (lab cfa91033 never switched)
 
         attention_variant = self._resolve_attention_variant(forward_batch, bs)

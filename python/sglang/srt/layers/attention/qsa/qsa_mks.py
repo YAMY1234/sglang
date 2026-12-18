@@ -259,6 +259,7 @@ class MksSel(TK._SbiKernel):
         sx = buf(16)  # [0] |U|, [1] max cut bin
 
         row = bidx // C
+        st64(dbg + 576 + I64(bidx) * 8, gtime(), (dbg != 0) & (tidx == 0))  # rigs only: CTA entry
         for b in cutlass.range_constexpr(-(-TK._HIST // nt)):
             if tidx + b * nt < TK._HIST:
                 hist[tidx + b * nt] = cutlass.Int32(0)
@@ -299,6 +300,7 @@ class MksSel(TK._SbiKernel):
         w1 = tidx + nt
         lim1: cutlass.Constexpr = NWR if E > 1 else 0
         q = poll2(obr + I64(tidx) * 8, obr + I64(w1) * 8, tidx < NWR, w1 < lim1, tag)
+        st64(dbg + 832 + I64(bidx) * 8, gtime(), (dbg != 0) & (tidx == 0))  # rigs only: thread 0's words seen
         cute.arch.cluster_wait()  # the start arrive's pair (the fallback's peers add into merged0-2)
         v = cute.make_rmem_tensor(cute.make_layout((2,), stride=(1,)), cutlass.Int32)
         vid = cute.make_rmem_tensor(cute.make_layout((2,), stride=(1,)), cutlass.Int32)
