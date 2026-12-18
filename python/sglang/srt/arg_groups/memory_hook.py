@@ -43,12 +43,12 @@ def handle_offload_compatibility(server_args: Any) -> None:
             "--ple-offload-backend file requires --ple-offload-embedding: "
             "the file-backed table is the offloaded table."
         )
-    if cfg.ple_offload_backend == "shared" and cfg.ple_offload_embedding is False:
+    if cfg.ple_offload_backend in ("shared", "cumem") and cfg.ple_offload_embedding is False:
         raise ValueError(
-            "--ple-offload-backend shared requires --ple-offload-embedding: "
+            f"--ple-offload-backend {cfg.ple_offload_backend} requires --ple-offload-embedding: "
             "the shared table is the offloaded table."
         )
-    if cfg.ple_offload_backend != "shared":
+    if cfg.ple_offload_backend not in ("shared", "cumem"):
         return
     role = cfg.ple_offload_shared_role
     compress = os.environ.get("SGLANG_PLE_COMPRESS", "0").strip().lower()

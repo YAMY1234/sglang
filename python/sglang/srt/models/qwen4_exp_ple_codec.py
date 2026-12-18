@@ -446,6 +446,7 @@ class SharedCodecPlan:
     path: str
     rows: int
     table: Optional[object] = None  # PleSharedTable, once allocated (creator) or attached
+    memory: str = "tmpfs"  # PleSharedTable memory: "cumem" for --ple-offload-backend cumem
 
     def alloc(self, npairs: int, slot_words: int, n_spill: int):
         """compress_table's allocator: slots and spill pool as views of one shared table."""
@@ -454,7 +455,7 @@ class SharedCodecPlan:
         slots_bytes = npairs * slot_words * 4
         spill_pairs = max(n_spill, 1)
         nbytes = slots_bytes + spill_pairs * 2 * ROW_BYTES
-        self.table = PleSharedTable(self.path, (nbytes,), torch.uint8, role="creator")
+        self.table = PleSharedTable(self.path, (nbytes,), torch.uint8, role="creator", memory=self.memory)
         raw = self.table.bytes
         slots = raw[:slots_bytes].view(torch.int32).view(npairs, slot_words)
         spill = raw[slots_bytes:nbytes].view(spill_pairs, 2, ROW_BYTES)
@@ -478,7 +479,7 @@ class SharedCodecPlan:
     def attach(self, device: torch.device) -> PleCompressedTable:
         from sglang.srt.models.qwen4_exp_ple_table import PleSharedTable
 
-        self.table = PleSharedTable(self.path, None, torch.uint8, role="attacher")
+        self.table = PleSharedTable(self.path, None, torch.uint8, role="attacher", memory=self.memory)
         self.table.finish_load()  # waits for the creator's publication; checks identity and a byte sample
         meta = self.table.meta
         c = meta["codec"]
@@ -513,12 +514,12 @@ class SharedCodecPlan:
 
 def shared_plan(backend, shape, dtype, tag, table_dir, shared_name, role="auto") -> Optional[SharedCodecPlan]:
     """The shared compressed table's plan for one offloaded PLE embedding; None unless SGLANG_PLE_COMPRESS=1
-    with --ple-offload-backend shared. Needs an explicit --ple-offload-shared-role (creator or attacher):
+    with --ple-offload-backend shared or cumem. Needs an explicit --ple-offload-shared-role (creator or attacher):
     the role decides at construction whether the server loads the table at all."""
-    if not ENABLED or backend != "shared":
-        return None
     from sglang.srt.models import qwen4_exp_ple_table as ple_table
 
+    if not ENABLED or backend not in ple_table.PLE_SHARED_BACKENDS:
+        return None
     if role not in ("creator", "attacher"):
         raise ValueError(
             "SGLANG_PLE_COMPRESS with --ple-offload-backend shared needs --ple-offload-shared-role "
@@ -532,6 +533,7 @@ def shared_plan(backend, shape, dtype, tag, table_dir, shared_name, role="auto")
         creator=role == "creator",
         path=os.path.join(table_dir or ple_table.PLE_SHARED_DIR, name),
         rows=int(shape[0]),
+        memory="cumem" if backend == "cumem" else "tmpfs",
     )
 
 

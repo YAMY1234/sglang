@@ -115,6 +115,7 @@ from sglang.srt.models.qwen3_5 import (
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
 from sglang.srt.models import qwen4_exp_ple_fused as _ple_fused
 from sglang.srt.models.qwen4_exp_ple_table import (
+    PLE_SHARED_BACKENDS,
     allocate_ple_host_table,
     make_ple_file_prefetcher,
     make_ple_file_rss_trimmer,
@@ -1340,7 +1341,7 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         # table so the generic loader does not stage it back to GPU unnecessarily.
         self.quant_method = None
 
-        if _PLE_SHARED_DP_ROLE and backend == "shared" and self.use_attn_tp_group and is_dp_attention_enabled():
+        if _PLE_SHARED_DP_ROLE and backend in PLE_SHARED_BACKENDS and self.use_attn_tp_group and is_dp_attention_enabled():
             # One DEP server holds the node's table: TP rank 0 creates it, the other ranks attach.
             shared_role = "creator" if get_parallel().tp_rank == 0 else "attacher"
         source_weight = embedding.weight

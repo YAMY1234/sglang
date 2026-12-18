@@ -1143,8 +1143,10 @@ class ExecOffload(msgspec.Struct):
             "one page-locked table per node for every single-GPU server started "
             "with the same --ple-offload-shared-name (lock and publication files "
             "under --ple-offload-dir, default /dev/shm): the creator fills it and "
-            "is charged for it, the others attach.",
-            choices=["pinned", "file", "shared"],
+            "is charged for it, the others attach. 'cumem' is 'shared' with the "
+            "table in host memory allocated by the CUDA driver (cuMemCreate), "
+            "which the kernel cannot migrate.",
+            choices=["pinned", "file", "shared", "cumem"],
         ),
     ] = "pinned"
     ple_offload_dir: A[

@@ -11,6 +11,10 @@ is zero or the mapping is pinned.
 GPU part (skipped unless the device reads pageable host memory through the host
 page tables, i.e. unified-memory parts such as GB10): the production Triton
 gather kernel reading from the file-backed table matches a torch gather.
+
+GPU part (any CUDA device): a ``cumem`` table created by one server and attached by
+another through the driver's file descriptor is one set of pages, which the
+production gather reads and the kernel cannot migrate.
 """
 
 import os
@@ -326,6 +330,69 @@ class TestPleFileTableGatherOnDevice(CustomTestCase):
             torch.cuda.synchronize()
             expected = table[ids.cpu()].to("cuda")
             self.assertTrue(torch.equal(out, expected))
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "needs a CUDA device")
+class TestPleCuMemSharedTable(CustomTestCase):
+    def test_attacher_maps_the_creators_pages_and_they_do_not_move(self):
+        import ctypes
+
+        import triton
+
+        from sglang.srt.models.qwen4_exp import (
+            _gather_ple_embedding_from_pinned_kernel,
+        )
+        from sglang.srt.models.qwen4_exp_ple_table import PleSharedTable
+
+        rows, dim = 4096, 160
+        with tempfile.TemporaryDirectory() as d:
+            table = allocate_ple_host_table(
+                (rows, dim), torch.bfloat16, "cumem", d, tag="t",
+                shared_name=f"ut{os.getpid()}", shared_role="creator",
+            )
+            creator = table._sglang_ple_shared
+            self.assertTrue(torch.equal(table.view(torch.int16), torch.zeros_like(table.view(torch.int16))))
+            table.copy_(torch.randn(rows, dim).to(torch.bfloat16))
+            creator.finish_load()
+            attacher = PleSharedTable(
+                creator.path, (rows, dim), torch.bfloat16, "t", role="attacher", memory="cumem"
+            )
+            attacher.finish_load()  # same inode, matching sample digest
+            self.assertNotEqual(attacher.table.data_ptr(), table.data_ptr())
+            table[7, 3] = 1.5  # one set of pages: a write through one mapping shows in the other
+            self.assertEqual(float(attacher.table[7, 3]), 1.5)
+
+            ids = torch.randint(0, rows, (2048,), device="cuda")
+            out = torch.empty(2048, dim, dtype=torch.bfloat16, device="cuda")
+            _gather_ple_embedding_from_pinned_kernel[(ids.numel(),)](
+                attacher.table.data_ptr(), ids, out, embedding_dim=dim, tp_vocab_start=0,
+                tp_vocab_end=rows, is_fp8=False, BLOCK_D=triton.next_power_of_2(dim),
+            )
+            torch.cuda.synchronize()
+            self.assertTrue(torch.equal(out, table[ids.cpu()].to("cuda")))
+
+            # move_pages(2) cannot migrate a page behind either mapping: driver pages are not on an LRU.
+            with open("/sys/devices/system/node/has_cpu") as f:
+                nodes = [int(x) for x in f.read().replace("-", ",").strip().split(",")]
+            if len(set(nodes)) < 2:
+                return
+            libc = ctypes.CDLL(None, use_errno=True)
+            libc.syscall.restype = ctypes.c_long
+            sys_move_pages = 239 if os.uname().machine == "aarch64" else 279
+            n = 16
+
+            def move_pages(ptr, target):
+                pages = (ctypes.c_void_p * n)(*[ptr + i * os.sysconf("SC_PAGE_SIZE") for i in range(n)])
+                status = (ctypes.c_int * n)()
+                dest = None if target is None else (ctypes.c_int * n)(*([target] * n))
+                libc.syscall(sys_move_pages, 0, ctypes.c_ulong(n), pages, dest, status, 2 if dest else 0)
+                return list(status)
+
+            for t in (table, attacher.table):
+                where = move_pages(t.data_ptr(), None)
+                other = max(nodes) if where[0] != max(nodes) else min(nodes)
+                self.assertTrue(all(s < 0 for s in move_pages(t.data_ptr(), other)))
+                self.assertEqual(move_pages(t.data_ptr(), None), where)
 
 
 if __name__ == "__main__":

@@ -29,6 +29,14 @@ rows straight from a host pointer. Two backends provide that pointer:
     created it is charged for it. The memory is a file on a private huge-page
     tmpfs, handed between servers as a file descriptor (see ``PleSharedTable``).
 
+``cumem``
+    ``shared`` with the table in host memory that the CUDA driver allocates
+    (``cuMemCreate`` on the GPU's host NUMA node), handed between servers as the
+    driver's POSIX file descriptor. The kernel cannot migrate driver-owned pages,
+    and the GPU maps them through its own page tables, so compaction on a
+    fragmented node neither moves the table nor stalls the gather (on VR200 every
+    other backend's pages, page-locked or not, are movable; see ``CuMemHostTable``).
+
 This module has no Triton or CUDA-kernel imports so that its allocator and
 prefetcher can be unit-tested on CPU.
 """
@@ -62,7 +70,9 @@ _LIBC: Optional[ctypes.CDLL] = None
 _SMAPS_HEADER = re.compile(r"^([0-9a-f]+)-([0-9a-f]+) ")
 _SMAPS_RSS = re.compile(r"^Rss:\s+(\d+) kB")
 
-PLE_OFFLOAD_BACKENDS = ("pinned", "file", "shared")
+PLE_OFFLOAD_BACKENDS = ("pinned", "file", "shared", "cumem")
+# One table per node, created by one server and attached by the others.
+PLE_SHARED_BACKENDS = ("shared", "cumem")
 PLE_SHARED_DIR = "/dev/shm"
 PLE_SHARED_ROLES = ("auto", "creator", "attacher")
 # How long an attacher waits for the creator to allocate and then fill the node's table.
@@ -302,6 +312,9 @@ class PleSharedTable:
 
     ``shape=None`` (attachers only) takes the size from the creator's descriptor: a flat uint8
     table whose layout the creator publishes in ``extra`` (the compressed PLE table).
+
+    ``memory="cumem"`` (``--ple-offload-backend cumem``) takes the memory from the CUDA driver
+    instead (``CuMemHostTable``): nothing to bind, lock, register or keep mapped.
     """
 
     def __init__(
@@ -313,8 +326,10 @@ class PleSharedTable:
         register: Optional[Callable[[int, int], None]] = None,
         wait_s: Optional[float] = None,
         role: Optional[str] = None,
+        memory: str = "tmpfs",
     ) -> None:
         self.path = path
+        self.memory = memory
         self._set_shape(shape, dtype, tag)
         # Creator: published with the table; attacher: the creator's publication (finish_load).
         self.extra: dict = {}
@@ -346,20 +361,25 @@ class PleSharedTable:
         if self.creator:
             if os.path.exists(path + ".json"):
                 os.unlink(path + ".json")
-            before = _shmem_folio_counts()
-            self._fd, self.backing = _ple_shared_memory_fd(self.nbytes)
-            self._map()
-            self.resident_at_map = _resident_pages(self.bytes.data_ptr(), self.nbytes)
-            # Before the first touch, so no attacher's access can place a page elsewhere.
-            self.node = _bind_to_preferred_node(self.bytes.data_ptr(), self.nbytes)
-            _mlock(self.bytes.data_ptr(), self.nbytes)
-            self._register(self.bytes.data_ptr(), self.nbytes)
-            after = _shmem_folio_counts()
-            self.folios = {
-                k: after[k] - before.get(k, 0)
-                for k in after
-                if after[k] != before.get(k, 0)
-            }
+            if memory == "cumem":
+                self._cumem = CuMemHostTable(self.nbytes)
+                self._fd, self.node, self.bytes = self._cumem.fd, self._cumem.node, self._cumem.bytes
+                self.backing, self.folios = "cuMemCreate host NUMA", None
+            else:
+                before = _shmem_folio_counts()
+                self._fd, self.backing = _ple_shared_memory_fd(self.nbytes)
+                self._map()
+                self.resident_at_map = _resident_pages(self.bytes.data_ptr(), self.nbytes)
+                # Before the first touch, so no attacher's access can place a page elsewhere.
+                self.node = _bind_to_preferred_node(self.bytes.data_ptr(), self.nbytes)
+                _mlock(self.bytes.data_ptr(), self.nbytes)
+                self._register(self.bytes.data_ptr(), self.nbytes)
+                after = _shmem_folio_counts()
+                self.folios = {
+                    k: after[k] - before.get(k, 0)
+                    for k in after
+                    if after[k] != before.get(k, 0)
+                }
             self._listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             self._listener.bind(self._address)
             self._listener.listen()
@@ -367,8 +387,9 @@ class PleSharedTable:
                 target=self._hand_out_fd, name="ple-shared-fd", daemon=True
             ).start()
         else:
-            self._fd = self._receive_fd(time.monotonic() + self._wait_s)
-            size = os.fstat(self._fd).st_size
+            self._fd, note = self._receive_fd(time.monotonic() + self._wait_s)
+            # A driver descriptor has no file size: the creator sends size and NUMA node with it.
+            size = int(note.split()[1]) if memory == "cumem" else os.fstat(self._fd).st_size
             if shape is None:
                 self._set_shape((size,), dtype, tag)
             if size != self.nbytes:
@@ -376,10 +397,14 @@ class PleSharedTable:
                     f"PLE table: {path} holds {size} bytes, this server's table is "
                     f"{self.nbytes} ({self.ident})"
                 )
-            self._map()
-            self.resident_at_map = _resident_pages(self.bytes.data_ptr(), self.nbytes)
-            _mlock(self.bytes.data_ptr(), self.nbytes)
-            self._register(self.bytes.data_ptr(), self.nbytes)
+            if memory == "cumem":
+                self._cumem = CuMemHostTable(self.nbytes, node=int(note.split()[2]), fd=self._fd)
+                self.bytes = self._cumem.bytes
+            else:
+                self._map()
+                self.resident_at_map = _resident_pages(self.bytes.data_ptr(), self.nbytes)
+                _mlock(self.bytes.data_ptr(), self.nbytes)
+                self._register(self.bytes.data_ptr(), self.nbytes)
             self.node = self.backing = self.folios = None
         st = os.fstat(self._fd)
         self.inode = [st.st_dev, st.st_ino]
@@ -438,9 +463,9 @@ class PleSharedTable:
         while True:
             conn, _ = self._listener.accept()
             with conn:
-                socket.send_fds(conn, [b"ple"], [self._fd])
+                socket.send_fds(conn, [f"ple {self.nbytes} {self.node}".encode()], [self._fd])
 
-    def _receive_fd(self, deadline: float) -> int:
+    def _receive_fd(self, deadline: float) -> tuple[int, str]:
         while True:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
                 try:
@@ -457,7 +482,8 @@ class PleSharedTable:
                         ) from None
                     time.sleep(0.2)
                     continue
-                return socket.recv_fds(conn, 16, 1)[1][0]
+                note, fds, _, _ = socket.recv_fds(conn, 64, 1)
+                return fds[0], note.decode()
 
     def _wait_for_creator(self, deadline: float, what: str) -> None:
         """One poll while the creator works; raises once it has exited or time is up."""
@@ -478,6 +504,8 @@ class PleSharedTable:
     def finish_load(self) -> None:
         """Publish (creator) or check (attacher) the table, then keep all of it mapped."""
         self._publish_or_check()
+        if self.memory == "cumem":
+            return  # driver-owned pages behind the GPU's own page tables: nothing to remap
         t0 = time.monotonic()
         missing = self.remap()
         logger.info(
@@ -752,6 +780,125 @@ def _shmem_folio_counts() -> dict:
     return out
 
 
+class _CuMemLocation(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_int), ("id", ctypes.c_int)]
+
+
+class _CuMemAllocationProp(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("requestedHandleTypes", ctypes.c_int),
+        ("location", _CuMemLocation),
+        ("win32HandleMetaData", ctypes.c_void_p),
+        ("allocFlags", ctypes.c_uint64),
+    ]
+
+
+class _CuMemAccessDesc(ctypes.Structure):
+    _fields_ = [("location", _CuMemLocation), ("flags", ctypes.c_int)]
+
+
+# cuda.h enum values.
+_CU_MEM_ALLOCATION_TYPE_PINNED = 1
+_CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR = 1
+_CU_MEM_LOCATION_TYPE_DEVICE = 1
+_CU_MEM_LOCATION_TYPE_HOST_NUMA = 3
+_CU_MEM_ACCESS_FLAGS_PROT_READWRITE = 3
+
+
+class CuMemHostTable:
+    """Host memory allocated by the CUDA driver (``cuMemCreate``, location HOST_NUMA), mapped at one
+    address for this process's GPU and its CPU; exported (creator) or imported (``fd``) as a POSIX
+    file descriptor so every server of the node maps the same pages.
+
+    The pages are the driver's own, not on the LRU, so neither compaction nor ``move_pages`` can
+    migrate them; the GPU reaches them through its own page tables, not the CPU's. The memory is
+    freed when the last process that holds the handle or a mapping exits.
+    """
+
+    def __init__(self, nbytes: int, node: Optional[int] = None, fd: Optional[int] = None) -> None:
+        torch.zeros(1, device="cuda")  # the driver calls below run in torch's current context
+        cu = ctypes.CDLL("libcuda.so.1")
+
+        def call(name, *args):
+            rc = getattr(cu, name)(*args)
+            if rc:
+                raise RuntimeError(f"PLE table: {name} failed (CUresult {rc})")
+
+        dev = ctypes.c_int()
+        call("cuCtxGetDevice", ctypes.byref(dev))
+        self.node = _host_numa_node() if node is None else node
+        prop = _CuMemAllocationProp(
+            type=_CU_MEM_ALLOCATION_TYPE_PINNED,
+            requestedHandleTypes=_CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR,
+            location=_CuMemLocation(_CU_MEM_LOCATION_TYPE_HOST_NUMA, self.node),
+        )
+        gran = ctypes.c_size_t()
+        call("cuMemGetAllocationGranularity", ctypes.byref(gran), ctypes.byref(prop), 0)
+        size = -(-nbytes // gran.value) * gran.value
+        handle = ctypes.c_uint64()
+        fd_in = fd
+        if fd is None:
+            call("cuMemCreate", ctypes.byref(handle), ctypes.c_size_t(size), ctypes.byref(prop), ctypes.c_uint64(0))
+            out = ctypes.c_int(-1)
+            call(
+                "cuMemExportToShareableHandle",
+                ctypes.byref(out),
+                handle,
+                _CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR,
+                ctypes.c_uint64(0),
+            )
+            fd = out.value
+        else:
+            call(
+                "cuMemImportFromShareableHandle",
+                ctypes.byref(handle),
+                ctypes.c_void_p(fd),
+                _CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR,
+            )
+        ptr = ctypes.c_uint64()
+        call(
+            "cuMemAddressReserve",
+            ctypes.byref(ptr),
+            ctypes.c_size_t(size),
+            ctypes.c_size_t(0),
+            ctypes.c_uint64(0),
+            ctypes.c_uint64(0),
+        )
+        call("cuMemMap", ptr, ctypes.c_size_t(size), ctypes.c_size_t(0), handle, ctypes.c_uint64(0))
+        access = (_CuMemAccessDesc * 2)(
+            _CuMemAccessDesc(
+                _CuMemLocation(_CU_MEM_LOCATION_TYPE_DEVICE, dev.value), _CU_MEM_ACCESS_FLAGS_PROT_READWRITE
+            ),
+            _CuMemAccessDesc(
+                _CuMemLocation(_CU_MEM_LOCATION_TYPE_HOST_NUMA, self.node), _CU_MEM_ACCESS_FLAGS_PROT_READWRITE
+            ),
+        )
+        call("cuMemSetAccess", ptr, ctypes.c_size_t(size), access, 2)
+        if fd_in is None:  # zero-filled like the tmpfs table
+            call("cuMemsetD8_v2", ptr, ctypes.c_ubyte(0), ctypes.c_size_t(size))
+            call("cuCtxSynchronize")
+        self.fd, self.handle, self.ptr, self.size = fd, handle, ptr.value, size
+        self.bytes = torch.frombuffer((ctypes.c_char * nbytes).from_address(ptr.value), dtype=torch.uint8)
+
+
+def _host_numa_node() -> int:
+    """The current GPU's host NUMA node (sysfs) if it has CPUs, else the node of the CPU we run on."""
+    node = _gpu_numa_node()
+    try:
+        with open("/sys/devices/system/node/has_cpu") as f:
+            spans = [tuple(int(x) for x in s.split("-")) for s in f.read().strip().split(",")]
+        if node is not None and any(s[0] <= node <= s[-1] for s in spans):
+            return node
+    except (OSError, ValueError):
+        pass
+    cpu = _libc().sched_getcpu()
+    for name in os.listdir(f"/sys/devices/system/cpu/cpu{cpu}"):
+        if name.startswith("node") and name[4:].isdigit():
+            return int(name[4:])
+    return 0
+
+
 def _cuda_host_register(ptr: int, nbytes: int) -> None:
     rc = int(torch.cuda.cudart().cudaHostRegister(ptr, nbytes, 0))
     if rc != 0:
@@ -796,12 +943,17 @@ def allocate_ple_host_table(
             if table is not None:
                 return table
         return torch.empty(tuple(shape), dtype=dtype, device="cpu", pin_memory=True)
-    if backend == "shared":
+    if backend in PLE_SHARED_BACKENDS:
         name = ple_table_file_name(shape, dtype, tag)
         if shared_name:
             name = f"{shared_name}-{name}"
         shared = PleSharedTable(
-            os.path.join(table_dir or PLE_SHARED_DIR, name), shape, dtype, tag, role=shared_role
+            os.path.join(table_dir or PLE_SHARED_DIR, name),
+            shape,
+            dtype,
+            tag,
+            role=shared_role,
+            memory="cumem" if backend == "cumem" else "tmpfs",
         )
         shared.table._sglang_ple_shared = shared
         return shared.table
