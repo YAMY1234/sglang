@@ -1688,7 +1688,7 @@ class SchedulerPPMixin:
                 all_gather_group=(self.attn_tp_group),
             )
             if self._wd_on:
-                self._wd_upstream_taint = tensor_dict.pop(self._WD_TAINT_KEY, 0)
+                self._wd_upstream_taint = tensor_dict.pop(self._WD_TAINT_KEY, ())
             pp_proxy_tensors = PPProxyTensors(tensor_dict)
         return pp_proxy_tensors
 
