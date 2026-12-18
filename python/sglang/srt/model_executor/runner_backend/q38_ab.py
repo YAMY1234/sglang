@@ -193,6 +193,7 @@ KEYS = {
     "SGLANG_MTPENG1_MOE": [],
     # AR2: hcpf_ard ARD v2 p1 poll form (one (vector, peer) poll a thread; read per call; bitwise)
     "SGLANG_AR2_P1": [],
+    "SGLANG_AR2_FC": [],
     # LLK2 TP1 small-M route pack (fork a179ecd41a6): route_for reads TP1_SERVE per call, _mtp_fc reads _MTP_FC_ROUTE
     "SGLANG_Q38_TP1_LOWM_ROUTES": [("sglang.srt.layers.quantization.sm107_bf16_smallm", "TP1_SERVE", _b())],
     "SGLANG_Q38_MTP_FC_ROUTE": [("sglang.srt.models.qwen4_exp_mtp", "_MTP_FC_ROUTE", _b())],

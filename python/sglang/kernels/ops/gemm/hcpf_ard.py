@@ -2387,18 +2387,26 @@ def _ard_slot_sum(addr, npp):
 
 
 @dsl_user_op
-def _poll_lanes_v(addrs, *, tag: str = "", loc=None, ip=None):
+def _poll_lanes_v(addrs, *, tag: str = "", fast: bool = False, loc=None, ip=None):
     """TA._poll3_lanes over any number of 16-byte vectors at once: every load of a spin round issues before any check,
     so a thread with several vectors pays one round trip after the last lane lands, not one per vector. tag: label
-    suffix (one per call site of a kernel)."""
+    suffix (one per call site of a kernel). fast (AR2 FC): the same predicate (some 16-bit lane == 0x8000) as 4 ops a
+    word: x = w ^ 0x80008000 has a zero lane iff (x - 0x00010001) & ~x & 0x80008000 != 0 (a borrow out of a zero low
+    lane only touches the high lane's bit when the low lane already flags)."""
     n = len(addrs)
     loads = "".join(f"ld.volatile.global.v4.b32 {{${4 * i}, ${4 * i + 1}, ${4 * i + 2}, ${4 * i + 3}}}, [${4 * n + i}];\n"
                     for i in range(n))
-    checks = "".join(
-        f"and.b32 t, ${w}, 0xFFFF0000;\nsetp.eq.u32 p, t, 0x80000000;\nselp.b32 t, 1, 0, p;\nor.b32 d, d, t;\n"
-        f"and.b32 t, ${w}, 0xFFFF;\nsetp.eq.u32 p, t, 0x8000;\nselp.b32 t, 1, 0, p;\nor.b32 d, d, t;\n"
-        for w in range(4 * n))
-    text = (f"{{\n.reg .pred p;\n.reg .b32 t, d;\nHCK2ARD_POLL{tag}:\nmov.b32 d, 0;\n" + loads + checks
+    if fast:
+        checks = "".join(f"xor.b32 t, ${w}, 0x80008000;\nsub.u32 u, t, 0x00010001;\nnot.b32 t, t;\n"
+                         f"and.b32 u, u, t;\nor.b32 d, d, u;\n" for w in range(4 * n)) + "and.b32 d, d, 0x80008000;\n"
+        tag = tag + "F"
+    else:
+        checks = "".join(
+            f"and.b32 t, ${w}, 0xFFFF0000;\nsetp.eq.u32 p, t, 0x80000000;\nselp.b32 t, 1, 0, p;\nor.b32 d, d, t;\n"
+            f"and.b32 t, ${w}, 0xFFFF;\nsetp.eq.u32 p, t, 0x8000;\nselp.b32 t, 1, 0, p;\nor.b32 d, d, t;\n"
+            for w in range(4 * n))
+    regs = ".reg .b32 t, d, u;" if fast else ".reg .b32 t, d;"
+    text = (f"{{\n.reg .pred p;\n{regs}\nHCK2ARD_POLL{tag}:\nmov.b32 d, 0;\n" + loads + checks
             + f"setp.ne.u32 p, d, 0;\n@p bra HCK2ARD_POLL{tag};\n}}\n")
     res = _fasm(llvm.StructType.get_literal([T.i32()] * (4 * n)), [a.ir_value(loc=loc, ip=ip) for a in addrs], text,
                 ",".join(["=r"] * (4 * n) + ["l"] * n), loc, ip)
@@ -2848,8 +2856,9 @@ class SplitKArd2Kernel(SplitKArdKernel):
     are sized for (fold_rows stays the 1/2/4/8 bucket: the gate warp's butterfly, leaves and epilogue use it)."""
 
     def __init__(self, *, warps: int, prod_rows: int, leaf: int = 0, tsw: int = 0, acc_k: int = 1, pw: int = 0,
-                 p1: int = 0, **kw):
+                 p1: int = 0, fc: int = 0, **kw):
         super().__init__(**kw)
+        self.fc = fc  # AR2 FC: 4-op sentinel check in every ARD2 poll (_poll_lanes_v fast)
         self.pw = pw  # HCK6 PW: one thread reads every tensor param before the PDL wait (constant-cache warm)
         if acc_k not in (1, 2, 4, 8):
             raise ValueError("ARD v2 ACC: 1, 2, 4 or 8 accumulators")
@@ -3272,7 +3281,7 @@ class SplitKArd2Kernel(SplitKArdKernel):
         else:
             for i in cutlass.range_constexpr(nv):
                 addrs.append(_ard_addrs(self.peers, s0, rws[i], cols[i], oks[i], ready))
-            got = _poll_lanes_v([a for ad in addrs for a in ad])  # all of this thread's vectors in one spin
+            got = _poll_lanes_v([a for ad in addrs for a in ad], fast=self.fc != 0)  # all vectors in one spin
         if cutlass.const_expr(self.hk != 0):
             _hk_warp_stamp(self._hkw + (tid // Int32(32)) * Int32(16))
         for i in cutlass.range_constexpr(nv):
@@ -3324,7 +3333,7 @@ class SplitKArd2Kernel(SplitKArdKernel):
         (tid < 80 * rows) has its vector from the 3 peers in rank order, as _poll_lanes_v returns them."""
         nvec = cutlass.const_expr(80 * self.prod_rows)
         nmw = cutlass.const_expr((3 * nvec + 31) // 32)
-        g = _poll_lanes_v([pa], tag="P1")
+        g = _poll_lanes_v([pa], tag="P1", fast=self.fc != 0)
         if pk >= Int32(1):
             if tid < Int32(3 * nvec):
                 _st_shared_v4(Int32(self._pm) + ((pk - Int32(1)) * Int32(nvec) + pv) * Int32(16), g[0], g[1], g[2], g[3])
@@ -3344,7 +3353,7 @@ class SplitKArd2Kernel(SplitKArdKernel):
             ready = dCnt.iterator.toint() + Int64(16)
             pa, pk, pv = _p1_pair(self.peers, dSlot.iterator.toint(), (split_rank % _FOLD_HC) * 640, tid, nvec, ready)
             cute.arch.griddepcontrol_wait()
-            g = _poll_lanes_v([pa], tag="X1")
+            g = _poll_lanes_v([pa], tag="X1", fast=self.fc != 0)
             if tid < Int32(3 * nvec):
                 _st_shared_v4(Int32(self._pm) + ((pk - Int32(1)) * Int32(nvec) + pv) * Int32(16), g[0], g[1], g[2], g[3])
             _bar_arrive_n(_ARD2_BAR_M, 32 * nmw)
@@ -3460,7 +3469,8 @@ def run_splitk_dense_silu_ard(x, slot_buf, res, pprev, normw, b, out, tactic: Sp
     ver (default 2): 1 = HCK2 v1 (4 producer warps, rows buckets 1/2/4/8), 2 = HCK3 v2 (every
     warp produces, sized by the exact rows); warps (v2; default 0 = ard2_warps(rows)).
     SGLANG_AR2_P1=1|2 (read per call; v2, rows <= 4, default warps): the AR2 p1 poll form (2 = no register split),
-    bitwise. When the key is set at all, a compile-only call builds the forms of SGLANG_AR2_P1_FORMS (default 0,1) too,
+    bitwise. SGLANG_AR2_FC=1 (read per call; v2): the 4-op sentinel check in every poll, bitwise. A compile-only call
+    also builds the forms of SGLANG_AR2_P1_FORMS ('0,1,2f': p1 form, f = FC; default 0,1 when SGLANG_AR2_P1 is set),
     so q38_ab arms capture any of them."""
     rows = x.shape[0]
     m, n, k = _validate_runtime_tensors(yw, b, None, out)
@@ -3484,27 +3494,39 @@ def run_splitk_dense_silu_ard(x, slot_buf, res, pprev, normw, b, out, tactic: Sp
         nw = 0 if warps is None else int(warps)
         nw, pr = nw or ard2_warps(rows), rows
         v2x = (0, 0, 2, 1, 0)
-    p1e = _os.environ.get("SGLANG_AR2_P1")
+    p1e, fce = _os.environ.get("SGLANG_AR2_P1"), _os.environ.get("SGLANG_AR2_FC")
     p1 = int(p1e) if p1e in ("1", "2") and ver == 2 and rows <= 4 and not warps else 0
-    if compile_only and p1e is not None and ver == 2 and rows <= 4 and not warps and not _AR2_BOTH:
-        _AR2_BOTH.add(0)  # once: the other forms of SGLANG_AR2_P1_FORMS (default 0,1) too
+    fc = int(fce == "1" and ver == 2)
+    forms = _os.environ.get("SGLANG_AR2_P1_FORMS") or ("0,1" if p1e is not None else "")
+    if compile_only and forms and ver == 2 and not _AR2_BOTH:
+        _AR2_BOTH.add(0)  # once: the other forms ('<p1>[f]', f = FC on) the q38_ab arms may capture
         try:
-            for f in _os.environ.get("SGLANG_AR2_P1_FORMS", "0,1").split(","):
-                if int(f) != p1:
-                    _os.environ["SGLANG_AR2_P1"] = f
+            done = {(p1, fc)}
+            for f in forms.split(","):
+                fp, ff = f.rstrip("f"), "1" if f.endswith("f") else "0"
+                if (int(fp) if fp in ("1", "2") and rows <= 4 and not warps else 0, int(ff)) not in done:
+                    done.add((int(fp) if fp in ("1", "2") and rows <= 4 and not warps else 0, int(ff)))
+                    _os.environ["SGLANG_AR2_P1"], _os.environ["SGLANG_AR2_FC"] = fp, ff
                     run_splitk_dense_silu_ard(x, slot_buf, res, pprev, normw, b, out, tactic, scale, rstd, inject,
                                               part, yw, comb, y, cnt, rank=rank, eps=eps, slots=slots,
                                               compile_only=True, ver=ver)
         finally:
-            _os.environ["SGLANG_AR2_P1"] = p1e
+            for k, v in (("SGLANG_AR2_P1", p1e), ("SGLANG_AR2_FC", fce)):
+                if v is None:
+                    _os.environ.pop(k, None)
+                else:
+                    _os.environ[k] = v
             _AR2_BOTH.discard(0)
+    if fc:
+        from sglang.kernels.ops import q38_engaged
+        q38_engaged.log_captured("AR2_FC", (rows, npin), "rows=%d npin=%d", rows, npin)
     if p1:
         from sglang.kernels.ops import q38_engaged
         tw, pw_, rsp = ar2_p1_layout(rows, nw, p1 != 2)
         q38_engaged.log_captured("AR2_P1", (rows, npin), "rows=%d npin=%d threads=%d prod=%d split=%s", rows, npin,
                                  32 * tw, 32 * pw_, rsp)
     key = (ver, nw, pr, rs, sgf, int(rank), npin, fr, x.dtype, tactic, float(scale), float(eps), cute_tensors[4],
-           HK_RING if ver != 1 else 0, v2x, p1)
+           HK_RING if ver != 1 else 0, v2x, p1, fc)
     compiled = _ARD_COMPILE_CACHE.get(key)
     if compiled is None:
         kw = dict(rank=int(rank), npin=npin, tactic=tactic, use_pdl=True, has_bias=False, epilogue_mode="silu",
@@ -3513,7 +3535,7 @@ def run_splitk_dense_silu_ard(x, slot_buf, res, pprev, normw, b, out, tactic: Sp
             kernel = SplitKArdKernel(**kw)
         else:
             kernel = SplitKArd2Kernel(warps=nw, prod_rows=pr, leaf=v2x[0], tsw=v2x[1], ge=v2x[2], acc_k=v2x[3],
-                                      pw=v2x[4], p1=p1, **kw)
+                                      pw=v2x[4], p1=p1, fc=fc, **kw)
         f32, bf = _torch.float32, _torch.bfloat16
         nn, kk = 8, _CTA_K * 80
 
