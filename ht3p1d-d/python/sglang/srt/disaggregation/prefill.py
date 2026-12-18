@@ -1267,6 +1267,12 @@ class SchedulerDisaggregationPrefillMixin:
                     undone_reqs.append(req)
                 continue
 
+            if getattr(req, "disagg_publish_due", False) and poll in (
+                KVPoll.WaitingForInput,
+                KVPoll.Transferring,
+                KVPoll.Success,
+            ):
+                self.publish_parked(req)
             if poll in [KVPoll.WaitingForInput, KVPoll.Transferring] or (
                 # Sent here on its own destinations; another stage's are on the way.
                 poll == KVPoll.Bootstrapping
@@ -1449,7 +1455,10 @@ class SchedulerDisaggregationPrefillMixin:
             # Metadata buffer was allocated in pop_bootstrapped before
             # the request entered the waiting queue, so finalize should not fail.
             assert self.disagg_prefill_bootstrap_queue.finalize_bootstrap(req)
-            self.checkpoint_disagg_prefill(req)
+            if self._pp_pd_send_on_arrival:
+                self.publish_parked(req)
+            else:
+                self.checkpoint_disagg_prefill(req)
             return True
         else:
             raise RuntimeError(
@@ -1459,7 +1468,7 @@ class SchedulerDisaggregationPrefillMixin:
     def send_parked_on_arrival(self: Scheduler) -> None:
         """prefill_complete under PP: this stage sends a parked request's KV as soon
         as decode's destinations reach it, not when the relayed consensus does.
-        Failure and release still follow the consensus."""
+        The tree insert, failure and release still follow the consensus."""
         parked = [
             req for req in self.disagg_prefill_inflight_queue if req.pending_bootstrap
         ]
@@ -1469,10 +1478,23 @@ class SchedulerDisaggregationPrefillMixin:
             self.attn_tp_cpu_group,
         )
         for req, poll in zip(parked, polls):
-            if poll == KVPoll.WaitingForInput and self.handle_pending_bootstrap(
-                req, poll
-            ):
-                self.send_kv_chunk(req, last_chunk=True)
+            if poll != KVPoll.WaitingForInput or should_force_retry(req):
+                continue
+            assert self.disagg_prefill_bootstrap_queue.finalize_bootstrap(req)
+            req.disagg_publish_due = True
+            self.send_kv_chunk(req, last_chunk=True)
+
+    def publish_parked(self: Scheduler, req: Req) -> None:
+        """Insert a parked request into the tree at the relayed consensus, on every
+        stage alike: a stage-local insert changes that stage's later prefix matches,
+        evictions and pool sizes alone, and the stages build different batches. A
+        stage may still be sending the pages the insert dedups: frees wait for the
+        release."""
+        req.disagg_publish_due = False
+        sink = getattr(req, "disagg_deferred_frees", None) or []
+        with self.tree_cache.defer_device_frees(sink):
+            checkpoint_kv_cache(req, self.tree_cache)
+        req.disagg_deferred_frees = sink
 
     def check_bootstrap(self: Scheduler, req: Req) -> bool:
         """Check bootstrap status for an optimistic prefilled request.

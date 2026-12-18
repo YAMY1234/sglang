@@ -1017,6 +1017,9 @@ class SchedulerPPMixin:
             # Free-page order and tree values: these differ across stages on the
             # lockstep loop too once load is heavy, so they are informational.
             "device": pp_decouple.pp_state_digest(sizes=sizes, tensors=tensors),
+            # Pool and tree sizes in the clear: a stage-local tree change shows here
+            # beats before a request's prefix match differs and the batches split.
+            "sizes": ",".join(map(str, sizes)),
         }
         record = pp_decouple.PPStateDigest(
             pp_rank=get_parallel().pp_rank,
