@@ -3172,6 +3172,11 @@ class KVCacheConfigurator:
         rest_memory = available_gpu_memory - slack_gb - mm_reservation_gb
         if self.mambaish_config is not None:
             rest_memory = self._handle_max_mamba_cache(rest_memory)
+        # The decode req pool's rows are fixed by the launch (not by the KV size) and
+        # are allocated after this budget, so charge them here, not to the slack.
+        decode_requests = self._decode_pool_requests()
+        if decode_requests is not None and not get_memory().enable_unified_memory:
+            rest_memory -= self.decode_req_to_token_bytes(decode_requests) / (1 << 30)
 
         # Loaded weights (target + draft) can exceed the static budget
         if rest_memory <= 0:
@@ -3362,22 +3367,34 @@ class KVCacheConfigurator:
             )
         return config
 
-    def _decode_mamba_slots_needed(self) -> Optional[int]:
-        """Mamba slots the PD decode req pool allocates (without its padding slot):
-        (requests per DP worker + pre-allocated requests) * slots per request."""
+    def decode_req_to_token_bytes(self, requests: int) -> int:
+        """Bytes of DecodeReqToTokenPool.req_to_token: (requests + 1 padding row) x
+        (context_len + extra) int32."""
+        row_len = self.model_config.context_len + get_req_to_token_extra_context_len()
+        return (requests + 1) * row_len * torch.int32.itemsize
+
+    def _decode_pool_requests(self) -> Optional[int]:
+        """Requests the PD decode req pool holds (without its padding row):
+        requests per DP worker + pre-allocated requests."""
         disagg = get_disagg()
         if disagg.disaggregation_mode != "decode" and not disagg.enable_pd_role_switch:
             return None
         if get_schedule().max_running_requests is None:
             return None
         reqs = max(1, get_schedule().max_running_requests // self.attn_dp_size)
-        pre_alloc = disagg.disaggregation_decode_extra_slots or 0
+        return reqs + (disagg.disaggregation_decode_extra_slots or 0)
+
+    def _decode_mamba_slots_needed(self) -> Optional[int]:
+        """Mamba slots the PD decode req pool allocates (without its padding slot)."""
+        requests = self._decode_pool_requests()
+        if requests is None:
+            return None
         tracking = get_mamba_tracking_slots(
             extra_buffer=get_exec().mamba.enable_mamba_extra_buffer,
             overlap=not get_schedule().disable_overlap_schedule,
             lazy=False,
         )
-        return (reqs + pre_alloc) * (1 + tracking)
+        return requests * (1 + tracking)
 
     def _handle_max_mamba_cache(self, total_rest_memory):
         config = self.mambaish_config

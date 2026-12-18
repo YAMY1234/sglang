@@ -1,11 +1,12 @@
-"""CPU-only: the PD decode KV budget charges exactly the mamba state the decode
-req pool allocates.
+"""CPU-only: the PD decode KV budget charges exactly the mamba state and the
+req_to_token rows the decode req pool allocates.
 
 HybridMambaDecodeReqToTokenPool raises its mamba pool to one slot per running
 plus pre-allocated (transfer) request, and with SGLANG_K31_KDA_KFLOW the pool
 skips the KDA ring while KDAAttnBackend._kflow_alloc allocates KdaFlow records
 per slot. The budget (_handle_max_mamba_cache) must charge those same slots and
-bytes, so the KV pool is sized from what is really left.
+bytes, so the KV pool is sized from what is really left. The req_to_token rows
+(running + pre-allocated + padding) are charged by decode_req_to_token_bytes.
 """
 
 import unittest
@@ -31,6 +32,7 @@ DP = 4
 Q = 6
 GB = 1 << 30
 REST_GB = 1000.0
+CTX = 1000
 
 
 def _params():
@@ -55,41 +57,46 @@ def _charged_bytes(params) -> int:
         fused_entry_bytes=lambda name: None,
         _calculate_mamba_ratio=lambda: 1,
     )
-    fake._decode_mamba_slots_needed = (
-        lambda: KVCacheConfigurator._decode_mamba_slots_needed(fake)
-    )
+    for name in ("_decode_mamba_slots_needed", "_decode_pool_requests"):
+        setattr(fake, name, getattr(KVCacheConfigurator, name).__get__(fake))
     left = KVCacheConfigurator._handle_max_mamba_cache(fake, REST_GB)
     return round((REST_GB - left) * GB)
 
 
-def _allocated(params, cap: int, extra: int):
-    from sglang.srt.disaggregation.decode import HybridMambaDecodeReqToTokenPool
+def _configurator(params):
+    fake = SimpleNamespace(
+        mambaish_config=SimpleNamespace(mamba2_cache_params=params),
+        model_config=SimpleNamespace(context_len=CTX),
+        device="cpu",
+        layer_info=SimpleNamespace(start_layer=0),
+        attn_dp_size=DP,
+        hybrid_gdn_config=None,
+        hybrid_kda_config=object(),
+        _get_mamba_layer_ids_for_req_pool=lambda: params.layers,
+        _get_ple_req_pool_kwargs=lambda: {},
+    )
+    for name in ("_build_hybrid_mamba_decode_req_pool", "_decode_pool_requests"):
+        setattr(fake, name, getattr(KVCacheConfigurator, name).__get__(fake))
+    return fake
+
+
+def _allocated(params, cap: int):
     from sglang.srt.layers.attention.linear import kda_backend
 
+    fake = _configurator(params)
     with mock.patch.object(MambaPool, "_warmup_fused_copy_slot_kernel", lambda self: None):
-        pool = HybridMambaDecodeReqToTokenPool(
-            size=cap,
-            max_context_len=8,
-            device="cpu",
-            enable_memory_saver=False,
-            cache_params=params,
-            mamba_layer_ids=params.layers,
-            speculative_num_draft_tokens=Q,
-            enable_mamba_extra_buffer=False,
-            pre_alloc_size=extra,
-            enable_overlap_schedule=True,
-            mamba_size=rc.get_schedule().max_mamba_cache_size,
-            start_layer=0,
-            linear_replayssm_cache_len=8,
-            enable_linear_replayssm_spec=True,
-        )
+        pool = KVCacheConfigurator._build_req_to_token_pool(fake, max_num_reqs=cap)
+    charged_rows = KVCacheConfigurator.decode_req_to_token_bytes(
+        fake, fake._decode_pool_requests()
+    )
+    rows = (pool.req_to_token.shape[0], charged_rows, pool.req_to_token.nbytes)
     mp = pool.mamba_pool
     backend = SimpleNamespace()
     with mock.patch.object(kda_backend, "rank0_log", lambda *a, **k: None):
         kda_backend.KDAAttnBackend._kflow_alloc(backend, mp, Q)
     kflow = (*backend.kflow_records, backend.kflow_accepted, backend.kflow_staged)
     kflow_bytes = sum(t.numel() * t.element_size() for t in kflow)
-    return mp.mamba_cache.temporal.shape[1], round(mp.mem_usage * GB) + kflow_bytes
+    return mp.mamba_cache.temporal.shape[1], round(mp.mem_usage * GB) + kflow_bytes, rows
 
 
 class TestDecodeMambaBudget(unittest.TestCase):
@@ -105,6 +112,7 @@ class TestDecodeMambaBudget(unittest.TestCase):
             linear_replayssm_cache_len=8,
             speculative_algorithm="DFLASH",
             speculative_num_draft_tokens=Q,
+            page_size=64,
         )
         # The served KDA layout: dim-first conv window, standard conv wire, KdaFlow.
         with envs.SGLANG_K31_KDA_KFLOW.override(True), envs.SGLANG_K31_KDA_CONV_DS_WINDOW.override(
@@ -115,11 +123,14 @@ class TestDecodeMambaBudget(unittest.TestCase):
             params = _params()
             charged = _charged_bytes(params)
             charged_slots = rc.get_schedule().max_mamba_cache_size + 1
-            slots, allocated = _allocated(params, cap, extra)
-        # One slot per running and pre-allocated request, plus the padding slot.
+            slots, allocated, (rows, charged_rows, row_bytes) = _allocated(params, cap)
+        # One slot (and one req_to_token row) per running and pre-allocated request,
+        # plus the padding slot.
         self.assertEqual(slots, cap + extra + 1)
         self.assertEqual(charged_slots, slots)
         self.assertEqual(charged, allocated)
+        self.assertEqual(rows, cap + extra + 1)
+        self.assertEqual(charged_rows, row_bytes)
 
     def test_cap120_extra56(self):
         self._check(120, 56)
