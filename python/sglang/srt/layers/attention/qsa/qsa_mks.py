@@ -22,7 +22,7 @@ from cutlass.cute.runtime import from_dlpack
 
 from sglang.kernels.ops.trtllm_cute import qsa_topk_fast as TK
 from sglang.kernels.ops.trtllm_cute.utils import make_ptr
-from sglang.srt.layers.attention.qsa.fold_score import I32, I64, _x, b2i, ballot, bar, lds32, sel, sts32
+from sglang.srt.layers.attention.qsa.fold_score import I32, I64, _x, b2i, ballot, bar, gtime, lds32, sel, st64, sts32
 
 CS = 48  # FG CTAs a verify group (fold_score_fg.C_DEFAULT)
 SLOTS = 40  # words a source: header + 39 candidates (mksrig2 M40: fallback 1 % / 3 % of cap3 calls)
@@ -306,6 +306,7 @@ class MksSel(TK._SbiKernel):
                     if lo >= 0:
                         cute.arch.atomic_add(uh1.iterator + (lo >> 19), cutlass.Int32(1), scope="cta")
         cute.arch.sync_threads()
+        st64(dbg + 64 + I64(bidx) * 16, gtime(), (dbg != 0) & (tidx == 0))  # rigs only: gather done
         if tidx == 0:  # gather done in this CTA: the last of the grid's CTAs moves the layer's epoch on
             old = atom_add_rel(st + 4, 1)
             if old == nct - 1:
@@ -328,6 +329,7 @@ class MksSel(TK._SbiKernel):
                     mTopk[row, pslot] = cutlass.Int32(-1)
         st_rel32(dbg + I64(row) * 4, complete | (cutlass.min(usz, 0xFFF) << 4) | (maxb << 16),
                  (dbg != 0) & (tidx == 0) & (rank == 0))  # rigs only: complete, |U|, max cut bin
+        st64(dbg + 72 + I64(bidx) * 16, gtime(), (dbg != 0) & (tidx == 0))  # rigs only: this CTA's ids written
         cute.arch.griddepcontrol_wait()  # completion order: this grid ends after the FG grid
 
     @cute.jit
@@ -437,7 +439,9 @@ _SEL: dict = {}
 
 
 def select(logits, lens, k: int, state: State, out=None, dbg=None):
-    """[4, k] int32 block ids from FG's published candidates (the served SBI's ids for any input)."""
+    """[4, k] int32 block ids from FG's published candidates (the served SBI's ids for any input).
+    dbg (rigs): int32 [16 + 4 * 32 * 8]: [row] = complete | |U| << 4 | max cut bin << 16; int64 at byte 64 + 16 CTA
+    (+ 8): %globaltimer at gather done (ids written)."""
     rows, width = logits.shape
     assert rows == ROWS, rows
     n = lens if lens.dtype == torch.int32 else lens.to(torch.int32)

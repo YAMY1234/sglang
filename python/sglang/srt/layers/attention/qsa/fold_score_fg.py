@@ -474,6 +474,9 @@ def _fg_kernel(
                 cute.arch.griddepcontrol_wait()  # the epoch read is ordered after the previous call's selector
             tagw = MK.ld_rel32(mst)
         MK.cut_publish(bX, kvt, tidx, warp, lane, mob, cta, base, tagw & 0xFFFF, NKU, NG, MKS, C)
+        if cutlass.const_expr(TS):
+            if tidx == 0:
+                st64(tsa + 80, gtime(), tidx >= 0)  # slot 10: this CTA's MKS words published
 
 
 @cute.jit
