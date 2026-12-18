@@ -152,8 +152,10 @@ class TestQwen4ExpRubinEnvDefaults(CustomTestCase):
         env = _rubin_defaults(cfg, server_args)
         self.assertEqual(env.get("SGLANG_Q38C_MK_GDN"), "1")
         self.assertEqual(env.get("SGLANG_Q38_LMHEAD_DIE_LOCAL"), "1")
-        self.assertEqual(env.get("SGLANG_QSA_QPF_KV_PRESTORE"), "1")
         self.assertNotIn("SGLANG_QSA_FP8_POOL_VERIFY", env)  # aggregated _TP1 only
+        # Neither engages with an FP8 KV pool and FP8 indexer.
+        self.assertNotIn("SGLANG_Q38C_MK_QSA", env)
+        self.assertNotIn("SGLANG_QSA_QPF_KV_PRESTORE", env)
         # Q10, and the low-M route classes that failed the forward-logprob probe.
         for name in (
             "SGLANG_GREEDY_DRAFT_FASTPATH",
@@ -172,15 +174,13 @@ class TestQwen4ExpRubinEnvDefaults(CustomTestCase):
             [("apply_qwen4_exp_gb300_env_defaults", {"disaggregation_decode_extra_slots": 16})],
         )
 
-    def test_rubin_tp1_decode_cap1_set_needs_cap1_and_keeps_explicit_slots(self):
+    def test_rubin_tp1_decode_extra_slots_need_cap1_and_keep_an_explicit_value(self):
         server_args = SimpleNamespace()
         env = _rubin_defaults(_server(1, 2, "decode"), server_args)
         self.assertEqual(env.get("SGLANG_Q38C_MK_GDN"), "1")
-        self.assertNotIn("SGLANG_QSA_QPF_KV_PRESTORE", env)
         self.assertFalse(hasattr(server_args, "_resolved_overrides"))
         server_args = SimpleNamespace()
-        env = _rubin_defaults(_server(1, 1, "decode", extra_slots=4), server_args)
-        self.assertEqual(env.get("SGLANG_QSA_QPF_KV_PRESTORE"), "1")
+        _rubin_defaults(_server(1, 1, "decode", extra_slots=4), server_args)
         self.assertFalse(hasattr(server_args, "_resolved_overrides"))
 
 
