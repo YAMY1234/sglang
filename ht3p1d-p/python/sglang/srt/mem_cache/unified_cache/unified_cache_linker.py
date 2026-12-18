@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from concurrent.futures import Future
 from typing import TYPE_CHECKING, NamedTuple, Optional
 
@@ -196,6 +196,12 @@ class UnifiedCacheLinker(ABC):
     def finish_layer_wise_loading(self, counter_index: int) -> bool:
         """Wait until the batch started as ``counter_index`` stops writing to
         device memory; True when every layer landed."""
+
+    def failed_load_rids(self, counter_index: int) -> Optional[Collection[str]]:
+        """After ``finish_layer_wise_loading(counter_index)`` returned False: the
+        rids whose KV did not land (the others' did and may be used), or None when
+        every load of the batch counts as failed."""
+        return None
 
     @abstractmethod
     def cancel_queued_load(self, rid: str) -> bool:
@@ -615,10 +621,8 @@ class UnifiedCacheLinkerWrapper:
         if not rids:
             return []
         index, self.inflight_load_index = self.inflight_load_index, -1
-        landed = torch.tensor(
-            [int(self.cache_linker.finish_layer_wise_loading(index))],
-            dtype=torch.int,
-        )
+        local = self.cache_linker.finish_layer_wise_loading(index)
+        landed = torch.tensor([int(local)], dtype=torch.int)
         self.cache._all_reduce_attn_groups(landed, torch.distributed.ReduceOp.MIN)
         for rid in rids:
             self.private_load_indices.pop(rid, None)
@@ -629,10 +633,21 @@ class UnifiedCacheLinkerWrapper:
                 rids,
             )
             return []
-        logger.error(
-            "External linker load failed; aborting %d request(s): %s", len(rids), rids
+        # Only the requests whose KV did not land on some rank fail; the others' did.
+        failed = () if local else self.cache_linker.failed_load_rids(index)
+        kept = torch.tensor(
+            [int(failed is not None and rid not in failed) for rid in rids],
+            dtype=torch.int,
         )
-        return rids
+        self.cache._all_reduce_attn_groups(kept, torch.distributed.ReduceOp.MIN)
+        failed = [rid for rid, k in zip(rids, kept.tolist()) if not k]
+        logger.error(
+            "External linker load failed; aborting %d of %d request(s): %s",
+            len(failed),
+            len(rids),
+            failed,
+        )
+        return failed
 
     # ---- lifecycle ----
 
