@@ -95,6 +95,7 @@ from sglang.srt.disaggregation.prefill import (
     request_inflight_diag,
 )
 from sglang.srt.disaggregation.utils import (
+    FAKE_BOOTSTRAP_HOST,
     DisaggregationMode,
     MetadataBuffers,
     ReqToMetadataIdxAllocator,
@@ -596,6 +597,8 @@ class Scheduler(
 
     # Logical-to-physical KV capacity ratio; defaults to 1 before pool init.
     kv_shard_widening: int = 1
+    # K3.1 P: True from the Triton preload until the first real request.
+    _k31_p_armed: bool = False
 
     # Class-level default so on_idle's stall gate works even if a fork
     # overrides init_load_publisher (which would otherwise not set it).
@@ -2291,22 +2294,25 @@ class Scheduler(
 
         rank_consensus_checker.shutdown()
 
-    def _k31_p_preload_triton(self) -> None:
-        """Prefill only: launch every Triton kernel variant a prefill batch can
-        first hit, so no module load (cuModuleLoadData) runs after READY. A load
+    def _k31_p_preload_triton(self) -> bool:
+        """Prefill only: load every Triton kernel variant serving can launch before
+        READY, so no module load (cuModuleLoadData) runs while serving. A load
         while serving can wait on the GPU while a spinning kernel waits on this
-        thread (R37 18553 PP3 hang, 12-17). SGLANG_K31_P_TRITON_PRELOAD=0 skips it."""
+        thread (R37 18553 PP3 hang, 12-17). Keys come from the serving code: each
+        call site below goes through the serving wrapper or object over the batch
+        classes Triton keys on; _k31_p_triton_keys() then replays every key an
+        earlier P process first loaded after READY. SGLANG_K31_P_TRITON_PRELOAD=0
+        skips both."""
         if (
             self.disaggregation_mode != DisaggregationMode.PREFILL
             or not is_cuda()
             or os.environ.get("SGLANG_K31_P_TRITON_PRELOAD", "1") == "0"
         ):
-            return
+            return False
         import sglang.kernels.ops.memory.small_copy as small_copy
         from sglang.kernels.ops.attention.kv_indices import (
             create_flashinfer_kv_indices_triton,
         )
-        from sglang.kernels.ops.kvcache.pd_dcp_gather import copy_mla_rows_into_pack
         from sglang.kernels.ops.memory.allocator import alloc_extend_kernel
         from sglang.srt.layers.moe.moe_runner import cutedsl_a4w4_prefill as a4
 
@@ -2319,7 +2325,15 @@ class Scheduler(
         def z(*shape, dtype=i64):
             return torch.zeros(shape, dtype=dtype, device=dev)
 
-        counts = dict.fromkeys(("idxk", "alloc", "p2c", "kvidx", "mla", "pack"), 0)
+        counts = dict.fromkeys(("idxk", "alloc", "p2c", "kvidx", "mla", "pack", "cvfe", "qb8"), 0)
+        import triton.knobs
+
+        loads = [0]
+
+        def _count_load(*_):
+            loads[0] += 1
+
+        triton.knobs.runtime.kernel_load_start_hook.add(_count_load)
         # Batch-size constexprs are next_power_of_2(bs) with bs <= the request cap.
         cap = max(self.max_running_requests, self.req_to_token_pool.size)
         pows = [1 << i for i in range((cap - 1).bit_length() + 1)]
@@ -2391,30 +2405,273 @@ class Scheduler(
                 pool.get_mla_kv_buffer(attn, z(n, dtype=i32), self.model_config.dtype)
                 counts["mla"] += 1
 
-        # PD DCP pack gather (transfer thread): row_indices / pack alignment x
-        # num_rows class (1, % 16 == 0, other). Reads and writes scratch only.
-        src, rows, buf = z(64, dtype=torch.int8), z(64), z(1024, dtype=torch.int8)
+        # PD DCP pack gather (transfer thread), through dcp_pack's own wrapper into a
+        # real StagingBuffer: the pointer dtype is part of the key, and an int8
+        # scratch loaded 12 variants serving never used while the uint8 ones it
+        # does use loaded after READY (R37 18605 / 18622). pack_dcp_row_segments
+        # sets a segment's row / pack 16 B alignment from the rows and bytes before
+        # it, so a lead segment of (rows, row bytes) picks each class; num_rows is
+        # 1, % 16 == 0 or other. Reads and writes the scratch only.
+        import numpy as np
+
+        from sglang.srt.disaggregation.common.dcp_pack import pack_dcp_row_segments
+        from sglang.srt.disaggregation.common.staging_buffer import StagingBuffer
+
+        sb = StagingBuffer(4096, str(dev), dev.index)
+        src = z(1024, dtype=torch.uint8).data_ptr()
         for n in (1, 16, 17):
-            for ro in (0, 1):
-                for po in (0, 1):
-                    copy_mla_rows_into_pack(
-                        [src.data_ptr()], rows.narrow(0, ro, n), buf.narrow(0, po, n * 8), [8]
-                    )
-                    counts["pack"] += 1
+            for lead in ((2, 8), (1, 16), (2, 1), (1, 1)):  # (D, D) (N, D) (D, N) (N, N)
+                segs = [([src], np.arange(lead[0]), [lead[1]]), ([src], np.arange(n), [8])]
+                if pack_dcp_row_segments(sb, segs) is None:
+                    raise RuntimeError("K31 P Triton preload: pack_dcp_row_segments declined")
+                counts["pack"] += 1
+
+        # Paths the P warmup batch never takes. KDA conv front-end track rows
+        # (>= K31PF_CONVFE_MIN_ROWS with a track mask): one key (k31_convfe v0.4
+        # keeps every region 16 B aligned and n / base unspecialized); the module
+        # comes from kda_backend's own loader, the JITFunction serving launches.
+        from sglang.srt.layers.attention.linear import kda_backend
+
+        cv = kda_backend._k31pf_convfe_mod() if kda_backend._K31PF_CONVFE else None
+        if cv is not None:
+            cv._cvfe_track_kernel[(1,)](z(16), z(16, dtype=i32), z(16, dtype=i32), 0, 0, BLOCK=256)
+            counts["cvfe"] += 1
+        # QB8 born-FP8 q (absorbed MLA on an extend with a prefix): its serving
+        # entry with the real w_kc builds the descriptors and applies the gates
+        # (toggle, graph, sm 10.7, TMA alignment); M = 1 of zeros into scratch.
+        from sglang.srt.layers.attention import k31_pf_qb8 as q8
+
+        w_kc = next((m.w_kc for m in mods if getattr(m, "w_kc", None) is not None), None)
+        if q8._ON and w_kc is not None:
+            q = z(1, w_kc.shape[0], q8.NOPE + q8.ROPE, dtype=torch.bfloat16)  # the q_b output
+            if q8.fused_pair(q[..., : q8.NOPE], q[..., q8.NOPE :], w_kc, None, "k31-preload") is not None:
+                counts["qb8"] += 1
 
         # _small_copy_kernel keys on every tuple value (Triton 3.9 ignores
         # do_not_specialize on tuples), so it cannot be preloaded: P fills graph
         # inputs with the grouped torch._foreach_copy_ fallback instead.
         small_copy.try_small_copy = lambda dsts, srcs: False
 
+        eager = self._k31_p_eager_init(mods, src)
+        replay = self._k31_p_triton_keys()
+        triton.knobs.runtime.kernel_load_start_hook.remove(_count_load)
         torch.cuda.synchronize(dev)
         logger.info(
-            "K31 P Triton preload: %s in %.1f s, free %.2f -> %.2f GiB",
+            "K31 P Triton preload: %s, eager %s, replay %s, %d module loads in %.1f s, free %.2f -> %.2f GiB",
             counts,
+            eager,
+            replay,
+            loads[0],
             time.perf_counter() - t0,
             free0 / 2**30,
             torch.cuda.mem_get_info(dev)[0] / 2**30,
         )
+        return True
+
+    def _k31_p_eager_init(self, mods, src) -> dict:
+        """Before READY, build what serving otherwise builds on first use, each a
+        driver call on the serving path (cuMemMap / cudaMalloc, cudaHostAlloc, a
+        CuTe module load): the KDA conv front-end's buffers, per-layer state and
+        GEMM, at the config's worst case so serving never grows them; one block
+        per pack gather stream (the pack buffers come from MooncakeKVManager)."""
+        import numpy as np
+
+        from sglang.srt.disaggregation.common.dcp_pack import pack_dcp_row_segments
+        from sglang.srt.layers.attention.linear import kda_backend
+        from sglang.srt.runtime_context import get_schedule, max_prefill_buffer_tokens
+
+        dev = self.req_to_token_pool.req_to_token.device
+        out = {}
+
+        def cost(name, fn):
+            torch.cuda.synchronize(dev)
+            f0, t0 = torch.cuda.mem_get_info(dev)[0], time.perf_counter()
+            h0 = torch.cuda.host_memory_stats().get("allocated_bytes.current", 0)
+            note = fn()
+            torch.cuda.synchronize(dev)
+            out[name] = "%.2f s, HBM %.1f MiB, pinned %.2f MiB%s" % (
+                time.perf_counter() - t0,
+                (f0 - torch.cuda.mem_get_info(dev)[0]) / 2**20,
+                (torch.cuda.host_memory_stats().get("allocated_bytes.current", 0) - h0) / 2**20,
+                note,
+            )
+
+        cv = kda_backend._k31pf_convfe_mod() if kda_backend._K31PF_CONVFE else None
+        if cv is not None and cv.ON:
+
+            def convfe():
+                # _plan_pass at T tokens and S requests saves <= 6 rows a tile
+                # boundary, 6 a request, plus 3 track rows a request; pieces <=
+                # fix tokens (3 a boundary, 3 a request).
+                T = max_prefill_buffer_tokens() or get_schedule().max_prefill_tokens
+                S = min(self.max_running_requests, T)
+                tiles = -(-T // cv.TILE)
+                cv._ensure(dev, tiles * cv.TILE, 3 * cv._a4(3 * tiles + 3 * S) + 2 * cv._a4(S),
+                           6 * tiles + 9 * S)
+                sts = [cv._layer_state(m) for m in mods if hasattr(m, "fused_qkvg_proj")]
+                ok = [st for st in sts if st.ok]
+                if ok and cv._gemm(dev, ok[0]) is not None:
+                    for st in ok:
+                        cv._pb_refresh(st)
+                return " (T %d S %d: side %d rows, pk %d, %d/%d layers, gemm %s)" % (
+                    T, S, cv._G.side_rows, cv._G.pk_cap, len(ok), len(sts), "ok" if cv._G.gemm else cv._G.gemm_err)
+
+            cost("convfe", convfe)
+
+        kvm = getattr(self.disagg_prefill_bootstrap_queue, "kv_manager", None)
+        bufs = getattr(kvm, "_dcp_pack_buffers", None) or []
+        if bufs:
+
+            def pack():
+                # The row-index block of a full pack, on each buffer's gather stream.
+                n = min(kvm._dcp_pack_max_tokens, bufs[0].get_size() // 8)
+                for buf in bufs:
+                    if pack_dcp_row_segments(buf, [([src], np.zeros(n, dtype=np.int64), [8])]) is None:
+                        raise RuntimeError("K31 P eager init: pack of %d rows declined" % n)
+                return " (%d buffers x %.0f MiB, %d rows)" % (len(bufs), bufs[0].get_size() / 2**20, n)
+
+            cost("pack", pack)
+        return out
+
+    def _k31_p_mark_ready(self) -> None:
+        """READY is the first request with a real bootstrap host: dynamo serves P's
+        generate endpoint only after the fake-bootstrap warmup returns (ai-dynamo
+        1.6.0 init_llm.init_prefill), so earlier loads are warmup, not serving.
+        From here on, log the driver-level work serving does; each count should
+        stay 0."""
+        import threading
+
+        import triton.knobs
+
+        self._k31_p_armed = False
+        triton_load_watch.mark_serving_started()
+        dev = self.req_to_token_pool.req_to_token.device
+        n = {"streams": 0, "loads": 0}
+        stream_new = torch.cuda.Stream.__new__
+
+        def _stream_new(cls, *args, **kwargs):
+            if "stream_id" not in kwargs:  # not a wrapper of an existing stream
+                n["streams"] += 1
+            return stream_new(cls, *args, **kwargs)
+
+        def _load(*_):
+            n["loads"] += 1
+
+        def stats():
+            d, h = torch.cuda.memory_stats(dev), torch.cuda.host_memory_stats()
+            return d.get("num_device_alloc", 0), d.get("num_device_free", 0), h.get("num_host_alloc", 0)
+
+        torch.cuda.Stream.__new__ = staticmethod(_stream_new)
+        triton.knobs.runtime.kernel_load_start_hook.add(_load)
+        base, t0 = stats(), time.monotonic()
+
+        def report():
+            i = 0
+            while True:
+                i += 1
+                time.sleep(60 if i <= 10 else 600)
+                cur = stats()
+                logger.info(
+                    "K31 P after READY %d s: device allocs %d, device frees %d, pinned host allocs %d, "
+                    "new torch.cuda.Stream %d, Triton module loads %d (each should be 0)",
+                    time.monotonic() - t0, cur[0] - base[0], cur[1] - base[1], cur[2] - base[2],
+                    n["streams"], n["loads"],
+                )
+
+        threading.Thread(target=report, name="k31-p-after-ready", daemon=True).start()
+
+    def _k31_p_triton_keys(self) -> dict:
+        """Safety net under _k31_p_preload_triton. Replays, before READY, every key
+        an earlier P process recorded in the keys dir (Triton's own serialized
+        specialization, JITFunction.preload + module load), then records each
+        variant this process first loads after READY there for the next boot,
+        with a warning naming the key. Only this PP stage's records are replayed
+        (stages hold different layers); keys from another GPU arch or an older
+        kernel signature are skipped. Dir: SGLANG_K31_P_TRITON_KEYS_DIR, default
+        <TRITON_CACHE_DIR>/k31-p-keys."""
+        import glob
+        import importlib
+        import json
+        import socket
+        import threading
+
+        import triton.knobs
+        from triton.runtime.driver import driver
+        from triton.runtime.jit import JITFunction
+
+        kdir = os.environ.get("SGLANG_K31_P_TRITON_KEYS_DIR") or os.path.join(
+            triton.knobs.cache.dir, "k31-p-keys"
+        )
+        os.makedirs(kdir, exist_ok=True)
+        device = driver.active.get_current_device()
+        target = driver.active.get_current_target().__dict__
+        pp = get_parallel().pp_rank
+        n = dict.fromkeys(("replayed", "present", "other_stage", "other_arch", "stale", "unresolved", "torn"), 0)
+        seen = set()
+        for path in sorted(glob.glob(os.path.join(kdir, "*.jsonl"))):
+            with open(path) as f:
+                lines = [line for line in f if line.strip()]
+            for line in lines:
+                try:  # a process killed mid-append leaves a torn last line
+                    rec = json.loads(line)
+                    spec = json.loads(rec["spec"])
+                except ValueError:
+                    n["torn"] += 1
+                    continue
+                if rec.get("pp", pp) != pp:
+                    n["other_stage"] += 1
+                    continue
+                if (rec["fn"], spec["key"]) in seen:
+                    continue
+                seen.add((rec["fn"], spec["key"]))
+                if spec["target"] != target:
+                    n["other_arch"] += 1
+                    continue
+                modname, qualname = rec["fn"].split(":", 1)
+                try:  # never from a file path: a second module copy is a second JITFunction
+                    obj = sys.modules.get(modname) or importlib.import_module(modname)
+                    for part in qualname.split("."):
+                        obj = getattr(obj, part)
+                except (ImportError, AttributeError):
+                    n["unresolved"] += 1
+                    logger.warning("K31 P Triton keys: cannot resolve %s (from %s)", rec["fn"], path)
+                    continue
+                while not isinstance(obj, JITFunction) and hasattr(obj, "fn"):
+                    obj = obj.fn  # autotuner / heuristics wrappers
+                if not isinstance(obj, JITFunction) or list(spec["signature"]) != obj.arg_names:
+                    n["stale"] += 1
+                    continue
+                if spec["key"] in obj.device_caches[device][0]:
+                    n["present"] += 1
+                    continue
+                try:
+                    obj.preload(rec["spec"])._init_handles()
+                except Exception as e:
+                    raise RuntimeError("K31 P Triton keys: replay of %s from %s failed" % (rec["fn"], path)) from e
+                n["replayed"] += 1
+
+        prev = triton.knobs.runtime.jit_post_compile_hook
+        out = os.path.join(kdir, "%s-%d.jsonl" % (socket.gethostname(), os.getpid()))
+
+        def _record(*, key, repr, fn, compile, is_manual_warmup, already_compiled):
+            if prev is not None:
+                prev(key=key, repr=repr, fn=fn, compile=compile,
+                     is_manual_warmup=is_manual_warmup, already_compiled=already_compiled)
+            if not triton_load_watch._serving_started:
+                return
+            thread = threading.current_thread().name
+            line = json.dumps({"fn": "%s:%s" % (fn.module, fn.name), "pp": pp, "thread": thread,
+                               "spec": compile["specialization_data"]})
+            fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+            try:
+                os.write(fd, (line + "\n").encode())
+            finally:
+                os.close(fd)
+            logger.warning("K31 P Triton variant first loaded after READY, recorded in %s: %s %s thread=%s",
+                           out, fn.name, key, thread)
+
+        triton.knobs.runtime.jit_post_compile_hook = _record
+        return n
 
     def run_event_loop(self) -> None:
         """Run the scheduler's event loop.
@@ -2424,8 +2681,10 @@ class Scheduler(
         # Engine init (graph capture, warmups) is done; from here on any
         # Triton kernel device-load is a lazy first-use at serving time.
         triton_load_watch.install()
-        self._k31_p_preload_triton()
-        triton_load_watch.mark_serving_started()
+        # On P, READY waits for the first real request (_k31_p_mark_ready).
+        self._k31_p_armed = self._k31_p_preload_triton()
+        if not self._k31_p_armed:
+            triton_load_watch.mark_serving_started()
 
         if use_mlx():
             # MLX overlap uses mx.async_eval for CPU/GPU overlap,
@@ -3510,6 +3769,8 @@ class Scheduler(
         *,
         mm_input_error: Optional[str] = None,
     ):
+        if self._k31_p_armed and recv_req.bootstrap_host != FAKE_BOOTSTRAP_HOST:
+            self._k31_p_mark_ready()
         # Route: normal request / session request / session-not-found
         session_id = (
             recv_req.session_params.id if recv_req.session_params is not None else None

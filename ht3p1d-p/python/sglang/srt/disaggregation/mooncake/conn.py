@@ -846,6 +846,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             # Peers already cleared at registration; skip the per-transfer check.
             self.state_strides_validated: Set[str] = set()
             self.session_lock = threading.Lock()
+            # The queues and the DCP pack buffers exist before the bootstrap thread
+            # can see a decode registration, so its lazy pack init (allocation and
+            # memory registration on that thread while P serves) finds them built.
+            transfer_queue_size = envs.SGLANG_DISAGGREGATION_QUEUE_SIZE.get()
+            self.transfer_queues: List[FastQueue] = [
+                FastQueue() for _ in range(transfer_queue_size)
+            ]
+            self._k31_init_dcp_pack_eager()
             self.start_prefill_thread()
             # Determine the number of threads to use for kv sender
             cpu_count = os.cpu_count()
@@ -854,10 +862,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             )
             if transfer_thread_pool_size is None:
                 transfer_thread_pool_size = min(max(4, int(0.5 * cpu_count) // 8), 12)
-            transfer_queue_size = envs.SGLANG_DISAGGREGATION_QUEUE_SIZE.get()
-            self.transfer_queues: List[FastQueue] = [
-                FastQueue() for _ in range(transfer_queue_size)
-            ]
             assert transfer_thread_pool_size >= transfer_queue_size, (
                 f"The environment variable SGLANG_DISAGGREGATION_THREAD_POOL_SIZE={transfer_thread_pool_size} must be "
                 f"greater than or equal to SGLANG_DISAGGREGATION_QUEUE_SIZE={transfer_queue_size}."
@@ -954,6 +958,26 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         ):
             add(ptrs, lens)
         return regions
+
+    def _k31_init_dcp_pack_eager(self) -> None:
+        """A DCP-1 MLA prefill relayouts for every decode with DCP > 1, and a
+        configured SGLANG_DISAGG_DCP_PACK_MAX_TOKENS says such decodes come: build
+        the pack buffers and their gather streams here, before READY. dcp_size 1
+        gives the bytes the lazy init gives for any decode DCP dividing the page."""
+        if not (
+            self.dcp_size == 1
+            and (self.is_mla_backend or self.is_hybrid_mla_backend)
+            and envs.SGLANG_DISAGG_DCP_PACK_MAX_TOKENS.get() > 0
+        ):
+            return
+        t0 = time.perf_counter()
+        self._init_dcp_pack_buffers_once(1, include_draft=True)
+        for buf in self._dcp_pack_buffers or []:
+            buf.get_gather_stream()
+        logger.info(
+            "K31 P DCP pack buffers built before the bootstrap thread in %.2f s",
+            time.perf_counter() - t0,
+        )
 
     def register_buffer_to_engine(self):
         regions = self._registerable_regions()
