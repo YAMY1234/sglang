@@ -57,6 +57,11 @@ _TILED_COMMIT_BV = 32
 _TILED_COMMIT_HEADS_PER_PROGRAM = 4
 _TILED_COMMIT_STAGES = 2
 _TILED_COMMIT_WARPS = 1
+# ISL1 (measurement only, never in a release recipe): commit footprint probe (warps, value heads per program).
+_ISL1_COMMIT_KEYS = ("SGLANG_ISL1_COMMIT_WARPS", "SGLANG_ISL1_COMMIT_HPP")
+_TILED_COMMIT_WARPS = int(os.environ.get(_ISL1_COMMIT_KEYS[0], _TILED_COMMIT_WARPS))
+_TILED_COMMIT_HEADS_PER_PROGRAM = int(os.environ.get(_ISL1_COMMIT_KEYS[1], _TILED_COMMIT_HEADS_PER_PROGRAM))
+_ISL1_COMMIT_LOGGED: list = []
 # Warps of the tiled commit while tiled_commit_warps is active; None keeps _TILED_COMMIT_WARPS. Each element's fold
 # order does not depend on the warp count.
 _TILED_COMMIT_WARPS_OVERRIDE = None
@@ -1577,6 +1582,15 @@ def commit_gdn_replayssm_circular(
     has_track = mamba_track_indices is not None and mamba_steps_to_track is not None
     # Explicit opt-in owns supported tiles, including FN CUDA-commit arms.
     tiled = _use_tiled_commit(d_cache, k_cache, H, HV, V, K)
+    if not _ISL1_COMMIT_LOGGED and any(k in os.environ for k in _ISL1_COMMIT_KEYS):
+        _ISL1_COMMIT_LOGGED.append(1)
+        import logging
+
+        logging.getLogger(__name__).info(
+            "ISL1_COMMIT_ENGAGED tiled=%s HV=%d layers=%d V=%d K=%d B=%d hpp=%d warps=%d ctas=%d",
+            tiled, HV, num_layers, V, K, B, _TILED_COMMIT_HEADS_PER_PROGRAM, _TILED_COMMIT_WARPS,
+            (V // _TILED_COMMIT_BV) * B * (HV * num_layers // _TILED_COMMIT_HEADS_PER_PROGRAM) if tiled else -1,
+        )
     if use_cuda and not tiled and _commit_cuda(
         checkpoint_state=checkpoint_state,
         d_cache=d_cache,
