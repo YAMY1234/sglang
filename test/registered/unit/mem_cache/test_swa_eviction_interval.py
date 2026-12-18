@@ -170,6 +170,7 @@ class TestForwardCadenceRetirementIsPriced(unittest.TestCase):
                     extend_batch_idx=0,
                     kv=ReqKvInfo(req_pool_idx=0 if held else None),
                     session=session,
+                    skip_radix_cache_insert=False,
                 )
                 batch = ScheduleBatch(
                     reqs=[req],
@@ -194,6 +195,51 @@ class TestForwardCadenceRetirementIsPriced(unittest.TestCase):
                     torch.equal(free.call_args.args[0], torch.arange(frontier - 128))
                 )
                 self.assertEqual(req.kv.get_evicted_seqlen("swa"), frontier - 128)
+
+    def test_chunked_prompt_barred_from_tree_fits_a_window_pool_shorter_than_it(self):
+        # A prefill that keeps no cache (skip_radix_cache_insert) runs no tree
+        # checkpoint, so its extends retire its SWA: a 1,024-token prompt in
+        # 256-token chunks holds at most window + chunk rows (+ the chunk in
+        # flight under overlap), so a pool of that size completes it.
+        window, chunk, prompt = 128, 256, 1024
+        for overlap in (False, True):
+            pool = window + chunk * (2 if overlap else 1)
+            with (
+                self.subTest(overlap=overlap),
+                published_topology(
+                    device="cpu",
+                    chunked_prefill_size=chunk,
+                    disable_overlap_schedule=not overlap,
+                ),
+                envs.SGLANG_OPT_RELEASE_PREFILL_SWA.override(False),
+            ):
+                cache = _SwaCache()
+                req = SimpleNamespace(
+                    extend_batch_idx=0,
+                    kv=ReqKvInfo(req_pool_idx=0),
+                    session=None,
+                    skip_radix_cache_insert=True,
+                )
+                batch = ScheduleBatch(
+                    reqs=[req],
+                    tree_cache=cache,
+                    req_to_token_pool=cache.req_to_token_pool,
+                    token_to_kv_pool_allocator=cache.token_to_kv_pool_allocator,
+                    forward_mode=ForwardMode.EXTEND,
+                )
+                free = cache.token_to_kv_pool_allocator.free_swa_segment
+                held = peak = 0
+                for pre_len in range(0, prompt, chunk):
+                    batch.prefix_lens = [pre_len]
+                    batch.maybe_evict_swa()  # (alloc_for_extend, before the take)
+                    held -= sum(len(c.args[0]) for c in free.call_args_list)
+                    free.reset_mock()
+                    held += chunk
+                    self.assertLessEqual(held, pool)
+                    peak = max(peak, held)
+                    req.extend_batch_idx += 1
+                self.assertLess(pool, prompt)
+                self.assertEqual(peak, pool)
 
 
 if __name__ == "__main__":
