@@ -974,7 +974,14 @@ class TestMambaStateLastPipelined(CustomTestCase):
         # kv_send_ended is the old predicate while the flag is off.
         stage = self.stages[1]
         stage.state_waits = {1: [1, []]}
-        for status in (None, *KVPoll):
+        for status in (
+            None,
+            KVPoll.Failed,
+            KVPoll.Bootstrapping,
+            KVPoll.WaitingForInput,
+            KVPoll.Transferring,
+            KVPoll.Success,
+        ):
             for outstanding in (0, 1):
                 if status is None:
                     stage.request_status.pop(1, None)
