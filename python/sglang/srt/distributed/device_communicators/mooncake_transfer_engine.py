@@ -5,6 +5,8 @@ import logging
 import os
 from typing import Dict, List, Optional, Union
 
+import numpy as np
+
 from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
     KVTransferEngine,
     TransferIntent,
@@ -118,6 +120,7 @@ class MooncakeTransferEngine(KVTransferEngine):
     # Stock Mooncake (0.3.14) has no fence_peer; subclasses with their own
     # engine keep this default.
     _has_fence_peer = False
+    _has_write_arrays = False
 
     def __init__(
         self,
@@ -136,6 +139,9 @@ class MooncakeTransferEngine(KVTransferEngine):
 
         self.engine = TransferEngine()
         self._has_fence_peer = hasattr(self.engine, "fence_peer")
+        self._has_write_arrays = hasattr(
+            self.engine, "batch_transfer_sync_write_arrays"
+        )
         self.hostname = hostname
         self.gpu_id = gpu_id if gpu_id is not None else 0
         # MC_FORCE_TCP=1 makes mooncake install TcpTransport instead of RDMA,
@@ -322,6 +328,32 @@ class MooncakeTransferEngine(KVTransferEngine):
                 buffers,
                 session_id,
                 peer_buffer_addresses,
+            )
+        return ret
+
+    def batch_transfer_sync_arrays(
+        self,
+        session_id: str,
+        buffers: np.ndarray,
+        peer_buffer_addresses: np.ndarray,
+        lengths: np.ndarray,
+        intent: Optional[TransferIntent] = None,
+    ) -> int:
+        if not self._has_write_arrays:
+            return super().batch_transfer_sync_arrays(
+                session_id, buffers, peer_buffer_addresses, lengths, intent
+            )
+        try:
+            ret = self.engine.batch_transfer_sync_write_arrays(
+                session_id, buffers, peer_buffer_addresses, lengths
+            )
+        except Exception:
+            ret = -1
+        if ret < 0:
+            logger.debug(
+                "Failed to batch transfer data. Session: %s, %d buffers",
+                session_id,
+                len(buffers),
             )
         return ret
 

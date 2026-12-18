@@ -35,12 +35,13 @@ class MooncakeRemoteBuffers(RemoteBuffers):
 
 
 class MooncakeWrite(NamedTuple):
-    """One write_all batch as the engine takes it: absolute addresses."""
+    """One write_all batch as the engine takes it: absolute addresses, each a
+    1-D C-contiguous uint64 array."""
 
     session_id: str
-    src: List[int]
-    dst: List[int]
-    lengths: List[int]
+    src: np.ndarray
+    dst: np.ndarray
+    lengths: np.ndarray
 
 
 class MooncakeHandle(Handle):
@@ -147,14 +148,14 @@ class MooncakeTransport(Transport):
         lengths = [c.ranges[:, 2] for c in copies]
         return MooncakeWrite(
             remote.session_id,
-            np.concatenate(src_addrs).tolist(),
-            np.concatenate(dst_addrs).tolist(),
-            np.concatenate(lengths).tolist(),
+            np.concatenate(src_addrs),
+            np.concatenate(dst_addrs),
+            np.concatenate(lengths),
         )
 
     def write_prepared(self, write: MooncakeWrite) -> List[MooncakeHandle]:
         """Write one batch from prepare_all, as write_all does."""
-        ret = self._engine.batch_transfer_sync(
+        ret = self._engine.batch_transfer_sync_arrays(
             write.session_id,
             write.src,
             write.dst,
