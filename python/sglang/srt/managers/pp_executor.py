@@ -43,6 +43,10 @@ program order on sender and receiver; only the interleaving between channels
 changes. Proxies use one NCCL group per edge (_ProxyEdges); outputs use the
 shm fan-out, so no NCCL message needs demultiplexing.
 
+SGLANG_PP_CE_HANDOFF (pp_ce_handoff.py) replaces _ProxyEdges: step 3 takes the
+proxy as views of a receive slot that stage k-1 fills by copy engine, and
+step 4 copies this stage's proxy into stage k+1's slot on its own stream.
+
 Flag off: maybe_run_pp_executor_loop returns False and the stock loop runs.
 Unsupported configs (not shortest-prefill-first, load scaling, prefill
 delayer, dllm, attention DP, pp_size 1, no SGLANG_PP_SHM_HANDOFF) log a
@@ -140,10 +144,13 @@ def maybe_run_pp_executor_loop(sched: "Scheduler") -> bool:
     sched._pp_replay = PPScheduleReplay(
         sched, replay=True, timing=_env_on("SGLANG_PP_SCHED_TIMING"), ex=True
     )
+    from sglang.srt.managers.pp_ce_handoff import maybe_install_pp_ce_handoff
     from sglang.srt.managers.pp_shm_handoff import open_output_fanout
 
     sched._pp_out_fanout = open_output_fanout(sched, sched._pp_shm_handoff)
-    sched._pp_proxy_edges = _ProxyEdges(sched)
+    # The CE decision is the same on every PP rank (it needs one node, tp 1).
+    sched._pp_ce = maybe_install_pp_ce_handoff(sched)
+    sched._pp_proxy_edges = _ProxyEdges(sched) if sched._pp_ce is None else None
     logger.info(
         "PP executor mode on: pp_rank=%d loop slots=%d (pp %d + depth %d); stage 0 "
         "schedules, stages 1..%d replay; launch first, host work after",
@@ -398,6 +405,10 @@ def _event_loop_pp_disagg_prefill_ex(self: "Scheduler") -> None:
     tr = self._pp_trace
     fo = self._pp_out_fanout
     pe = self._pp_proxy_edges
+    ce = self._pp_ce
+    from sglang.srt.managers.pp_ce_handoff import make_proxy_dump
+
+    dump = make_proxy_dump(pp.pp_rank)
     out_stream = self.device_module.Stream() if is_last else None
     st = _PhaseStats(pp.pp_rank)
     L = self.pp_loop_size
@@ -477,7 +488,12 @@ def _event_loop_pp_disagg_prefill_ex(self: "Scheduler") -> None:
             if cur_batch:
                 server_is_idle = False
                 if not is_first:
-                    pp_proxy_tensors = pe.recv(self, n_launched + 1)
+                    if ce is not None:
+                        pp_proxy_tensors = ce.recv(self)
+                    else:
+                        pp_proxy_tensors = pe.recv(self, n_launched + 1)
+                    if dump is not None:
+                        dump(self, pp_proxy_tensors)
             if tr is not None:
                 tr.mark("prx")
             st.lap("recv_proxy")
@@ -495,6 +511,8 @@ def _event_loop_pp_disagg_prefill_ex(self: "Scheduler") -> None:
                     self.last_rank_comm_queue,
                 )
                 n_launched += 1
+                if ce is not None and pp_proxy_tensors is not None:
+                    ce.consumed(self)  # before this stage's own send may wait
                 host = copy_done = None
                 if is_last:
                     ready_event, outputs = self.last_rank_comm_queue.popleft()
@@ -504,6 +522,8 @@ def _event_loop_pp_disagg_prefill_ex(self: "Scheduler") -> None:
                             self, out_stream, ready_event, outputs.tensors
                         )
                     fo.push(n_launched, copy_done, None if host is None else dict(host))
+                elif ce is not None:
+                    ce.send(self, result)
                 else:
                     pe.send(self, result, n_launched)
                 inflight.append(_InFlight(n_launched, mb_id, host, copy_done))
