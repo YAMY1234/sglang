@@ -79,6 +79,9 @@ _Q38C_EXTEND_TOP1_GRAPH = envs.SGLANG_GREEDY_DRAFT_FASTPATH.get() or envs.SGLANG
 # LLK3 I1b (read at each capture): 1 = the full-input tail takes the split partial argmax and
 # _publish finalizes it (no torch argmax); 2 = also keep the head's BF16 logits (no FP32 widening copy).
 _EXTEND_FOLD = int(os.environ.get("SGLANG_Q38_EXTEND_FOLD", "0") or 0)
+# ISL1: in the merged draft extend + draft graph, launch the draft QSA metadata kernel on a forked branch at the graph start
+# (it reads only the post-verify-staged lengths / slots and req_to_token), so it leaves the P1 SDS -> P2 embedding chain.
+_ISL1_META_EARLY = os.environ.get("SGLANG_ISL1_META_EARLY", "0") == "1"
 _EXTEND_FOLD_LOGGED: set = set()
 _EH_STATS = [0, 0]  # SGLANG_Q38_EAGER_EH: rounds whose own hidden copy was skipped / still made
 
@@ -747,10 +750,19 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             logger.warning("Merged draft extend + draft graph refused at capture: %s", refusal)
             return
         meta, run, draft_hook = draft.g4_parts()
+        side = torch.cuda.Stream() if _ISL1_META_EARLY else None
 
         def merged():
-            ret = run_once()
-            meta()
+            if side is None:
+                ret = run_once()
+                meta()
+            else:
+                cur = torch.cuda.current_stream()
+                side.wait_stream(cur)
+                with torch.cuda.stream(side):
+                    meta()
+                ret = run_once()
+                cur.wait_stream(side)
             return ret, run(top1 if top1 is not None else _g4_rs_top1(ret), ret.hidden_states[:1])
 
         def hooks():
@@ -768,6 +780,8 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             "Merged draft extend + draft graph captured key=%s extend_rows=%d draft_passes=%d rs=%d",
             key, self.captured_req_width, draft.speculative_num_steps, top1 is None,
         )
+        if side is not None:
+            logger.info("ISL1_META_EARLY_ENGAGED key=%s", key)
 
     def _g5_capture_meta(self, fb_view) -> None:
         """GLUE5: capture this bs-1 round's QSA metadata launch (static inputs the post-verify graph writes)."""
