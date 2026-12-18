@@ -188,6 +188,34 @@ def _tk_poll_v(addr, need, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _tk_poll_va(addr, need, *, loc=None, ip=None):
+    """D3B1 tqa: _tk_poll_v with ld.acquire.gpu (the acquire replaces the fence.acq_rel.gpu after the poll)."""
+    return Int32(_asm(T.i32(), [Int64(addr).ir_value(loc=loc, ip=ip), Int32(need).ir_value(loc=loc, ip=ip)],
+                      "{ .reg .pred p, q; .reg .b32 t0, t1;\n"
+                      "mov.u32 t0, %globaltimer_lo;\n"
+                      "TKA_${:uid}:\n"
+                      "ld.acquire.gpu.global.b32 $0, [$1];\n"
+                      "setp.lt.s32 p, $0, 0;\n"
+                      "setp.eq.u32 q, $2, 0;\n"
+                      "or.pred p, p, q;\n"
+                      "vote.sync.all.pred p, p, 0xffffffff;\n"
+                      "@p bra.uni TKB_${:uid};\n"
+                      "mov.u32 t1, %globaltimer_lo;\n"
+                      "sub.u32 t1, t1, t0;\n"
+                      f"setp.gt.u32 q, t1, {SPIN_NS};\n"
+                      "@q trap;\n"
+                      "bra.uni TKA_${:uid};\n"
+                      "TKB_${:uid}:\n"
+                      "}", "=r,l,r,~{memory}", loc, ip))
+
+
+@dsl_user_op
+def _ld_nc(addr, *, loc=None, ip=None):
+    """D3B1 tko: one read-only word (ordered as asm, so it issues before the row poll)."""
+    return Int32(_asm(T.i32(), [Int64(addr).ir_value(loc=loc, ip=ip)], "ld.global.nc.b32 $0, [$1];", "=r,l", loc, ip))
+
+
+@dsl_user_op
 def _tk_poll_relp(addr, need3, *, loc=None, ip=None):
     """MOEC17 relp: this lane's flag words at addr, addr + 128 and (need3 != 0) addr + 256 (ld.relaxed.gpu, all three
     per pass) until every one in the warp is valid (bit 31). One asm loop, exit on vote.all with bra.uni. Bounded."""
@@ -344,7 +372,7 @@ TILE = 8                      # the front's tile (trtllm-gen t128x8: one tile pe
 OPTS = ("tmpf", "w2mid", "xu")
 XOPTS = ("pl", "np", "ph", "pq", "ll", "llw", "wu",
          "pub", "tk", "tkb", "tkc", "tq", "tr", "g1", "vp", "vs", "shd", "shw", "sbo", "tkw", "ub", "relp", "pdl",
-         "hs", "sx")          # ll: MOEC7 2a-LL hand-off (poll the front's LL words, PDL wait
+         "hs", "sx", "tko", "tqa")   # ll: MOEC7 2a-LL hand-off (poll the front's LL words, PDL wait
                               # at exit; implies wu); rig probes: llw = ll + the entry PDL wait kept, wu = warp-uniform
                               # role index without ll; pl: pairs after this CTA's FC1 epilogues; np: no shared expert (timing probe);
                               # ph: pairs on the last NPC CTAs; pq: one pair per CTA (0..159), K split over its 4
@@ -475,6 +503,13 @@ class FceFront(fe.FceTep):
         assert not (self.tq or self.tr) or (self.tk and not self.tkc)
         # MOEC19 hs (head-span mock, needs tkw + relp; see C_HS): the tsb argument carries the layer's int64 [4] table
         # (permuted up weight [10240, 384], t_pad [8+, 384], y_w [M, 10240], rstd [M, 4]); the tile writes x at x / xrow
+        # D3B1 (STRAT6 d3 rung-1 bounds, rig only, bitwise): tko = oracle top-k: the token warps take the router's 10
+        # picks per row (global ids in k order) from the tsb slot (int32 [M][10]), loaded before the row poll, so the
+        # post-row top-k costs ~0 (bounds any top-k speedup); tqa = warp 0 acquires the quant flag with ld.acquire.gpu
+        # instead of relaxed poll + fence.acq_rel.gpu (the fence waits on warp 0's in-flight weight loads)
+        self.tko, self.tqa = "tko" in self.opts, "tqa" in self.opts
+        assert not self.tko or (self.tk and M <= 4 and not (self.ts or self.ub or "hs" in self.opts)), "tko: tk, no ts"
+        assert not self.tqa or (self.tq and not ("pdl" in self.opts or "relp" in self.opts)), "tqa needs tq (flag)"
         self.hs = "hs" in self.opts
         if self.hs:
             assert self.tkw and self.relp and not (self.ts or self.shd or self.pdl) and M <= 8
@@ -847,6 +882,9 @@ class FceFront(fe.FceTep):
         row = tok
         if cutlass.const_expr(self.tr):
             row = (Int32(1) + bidx % Int32(TK_REPS - 1)) * Int32(4) + tok
+        pk = Int32(0)
+        if cutlass.const_expr(self.tko):
+            pk = _ld_nc(tsb + Int64(tok * 10 + cutlass.min(lane, Int32(9))) * 4)
         if cutlass.const_expr(self.tkw):
             bar_sync(_QX_BAR, 160)
         wd = _tk_poll16(stage + Int64(row * 512 + lane * 16) * 4, self.tkb)
@@ -855,27 +893,30 @@ class FceFront(fe.FceTep):
                 tkt[1 + tok] = _gtimer()
         if cutlass.const_expr(self.bd0 > 0):
             self._bspin(self.bd0)
-        keys = cute.make_rmem_tensor((16,), Int32)
-        for j in cutlass.range_constexpr(16):
-            keys[j] = _key1(wd[j], lane * 16 + j)
-        for pi in cutlass.range_constexpr(len(_SORT16)):
-            i, jj, imax = _SORT16[pi]
-            hi = _max_u32(keys[i], keys[jj])
-            lo = _min_u32(keys[i], keys[jj])
-            if cutlass.const_expr(imax):
-                keys[i] = hi
-                keys[jj] = lo
-            else:
-                keys[i] = lo
-                keys[jj] = hi
         my_sel = Int32(0)
-        for k in cutlass.range_constexpr(10):
-            head = keys[0]
-            g = _redux_max_u32(head)
-            my_sel = _sel_eq(lane, Int32(k), Int32(65535) - (g & Int32(65535)), my_sel)
-            if cutlass.const_expr(k < 9):
-                for j in cutlass.range_constexpr(9):
-                    keys[j] = _sel_eq(head, g, keys[j + 1], keys[j])
+        if cutlass.const_expr(self.tko):
+            my_sel = _sel_eq(lane, Int32(99), wd[0], pk)   # = pk; keeps the row poll's result live
+        else:
+            keys = cute.make_rmem_tensor((16,), Int32)
+            for j in cutlass.range_constexpr(16):
+                keys[j] = _key1(wd[j], lane * 16 + j)
+            for pi in cutlass.range_constexpr(len(_SORT16)):
+                i, jj, imax = _SORT16[pi]
+                hi = _max_u32(keys[i], keys[jj])
+                lo = _min_u32(keys[i], keys[jj])
+                if cutlass.const_expr(imax):
+                    keys[i] = hi
+                    keys[jj] = lo
+                else:
+                    keys[i] = lo
+                    keys[jj] = hi
+            for k in cutlass.range_constexpr(10):
+                head = keys[0]
+                g = _redux_max_u32(head)
+                my_sel = _sel_eq(lane, Int32(k), Int32(65535) - (g & Int32(65535)), my_sel)
+                if cutlass.const_expr(k < 9):
+                    for j in cutlass.range_constexpr(9):
+                        keys[j] = _sel_eq(head, g, keys[j + 1], keys[j])
         if cutlass.const_expr(self.ub):
             _tk_pick_ub(tkm, base + L.tkb, my_sel, lane, (Int32(1) << tok) | ((lane + 1) << (8 + 4 * tok)))
         else:
@@ -977,13 +1018,16 @@ class FceFront(fe.FceTep):
             _gdc_wait_asm()   # grid completion of the primary: its stores are visible, no fence needed
         elif cutlass.const_expr(self.relp):
             _tk_poll_relp(aux + Int64(RELP_OFF + lane) * 4, ((lane - Int32(RELP_N - 64)) >> 31) & Int32(1))
+        elif cutlass.const_expr(self.tqa):
+            ql = cutlass.min(lane, Int32(self.nq - 1))
+            _tk_poll_va(aux + Int64(LL_QF + ql) * 4, ((lane - Int32(self.nq)) >> 31) & Int32(1))
         else:
             ql = cutlass.min(lane, Int32(self.nq - 1))
             _tk_poll_v(aux + Int64(LL_QF + ql) * 4, ((lane - Int32(self.nq)) >> 31) & Int32(1))
         if cutlass.const_expr(self.ts):
             if lane == 0:
                 tkt[7] = _gtimer()
-        if cutlass.const_expr(not self.pdl):
+        if cutlass.const_expr(not self.pdl and not self.tqa):
             _fence_acq_rel()
         if cutlass.const_expr(self.ts):
             if lane == 0:
