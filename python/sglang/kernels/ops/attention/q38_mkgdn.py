@@ -76,7 +76,7 @@ def _check(result, what):
     return result[1] if len(result) == 2 else result[1:]
 
 @cache
-def _kernel(device, hk, hv, dt_bf16, fused_norm, norm_f32, vrows, variant=0, early_hist=0, store_o=1, gdly=(0, 0), lmp=0, pro2=0):
+def _kernel(device, hk, hv, dt_bf16, fused_norm, norm_f32, vrows, variant=0, early_hist=0, store_o=1, gdly=(0, 0), lmp=0, pro2=0, lmp1w=0):
     from cuda.bindings import driver as cu, nvrtc
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("prewarm MK_GDN before graph capture")
@@ -86,7 +86,7 @@ def _kernel(device, hk, hv, dt_bf16, fused_norm, norm_f32, vrows, variant=0, ear
     # CPATH1 probe (default off): profiler-off stamps into cpath_stamp's ring (measurement only)
     from sglang.srt.model_executor.runner_backend import cpath_stamp
     defs.update(cpath_stamp.cuda_defs("q38_mkgdn_core.cu", "hk=%d hv=%d vrows=%d fused=%d gdly=%d,%d" % (
-        hk, hv, vrows, int(fused_norm), gdly[0], gdly[1]) + (" lmp=%d" % lmp if lmp else "") + (" pro2" if pro2 else "")))
+        hk, hv, vrows, int(fused_norm), gdly[0], gdly[1]) + (" lmp=%d" % lmp if lmp else "") + (" pro2" if pro2 else "") + (" lmp1w=%d" % lmp1w if lmp1w else "")))
     if gdly != (0, 0):
         defs["CPATH1_GDLY_PRE"], defs["CPATH1_GDLY_POST"] = gdly
         import logging
@@ -97,6 +97,11 @@ def _kernel(device, hk, hv, dt_bf16, fused_norm, norm_f32, vrows, variant=0, ear
         defs["LMP_D"] = 1  # GDN6: no cluster; per-key-head ticket for the q / k reset
     if lmp == 5:
         defs["LMP_R"] = 1  # GDN8: no cluster, ticket or tail reset; the next GDN layer's core resets the slots
+    if lmp1w:
+        # CEN1 design #4 arm: one polling warp (v4 volatile loads, nanosleep lmp1w-1 ns between passes) stages the inputs
+        defs["LMP_1W"], defs["LMP_1W_NS"] = 1, lmp1w - 1
+        import logging
+        logging.getLogger(__name__).info("CEN1_LMP1W_ENGAGED hk=%d hv=%d ns=%d", hk, hv, lmp1w - 1)
     if pro2:
         defs["PRO2"] = 1  # GDN8: two dependent prologue loads; the same bits
         import logging
@@ -202,10 +207,18 @@ def core(qkv, a, b, A_log, dt_bias, checkpoint, ring_d, ring_k, ring_g,
     gdly = (int(os.environ.get("SGLANG_CPATH1_GDLY_PRE", "0")), int(os.environ.get("SGLANG_CPATH1_GDLY_POST", "0")))
     # GDN8 PRO2 (read per call, q38_ab key; same bits): the EARLY_HIST prologue in two dependent loads
     pro2 = int(early_hist and vrows == 128 and os.environ.get("SGLANG_GDN8_PRO", "0") == "1")
+    # CEN1 (read per call, q38_ab key): SGLANG_CEN1_LMP1W=<ns + 1> turns LMP_R's poll into the one-warp form; it stages
+    # 16 B volatile loads, so it needs 16 B aligned rows (else LMP_R as is, logged)
+    lmp1w = int(os.environ.get("SGLANG_CEN1_LMP1W", "0") or 0) if lmp == 5 else 0
+    if lmp1w and any(v % 16 for v in (qkv.data_ptr(), 2 * qkv.stride(0), z.data_ptr(), 2 * z.stride(0))):
+        import logging
+        logging.getLogger(__name__).warning("CEN1_LMP1W_FALLBACK unaligned rows: x 0x%x/%d z 0x%x/%d", qkv.data_ptr(),
+                                            qkv.stride(0), z.data_ptr(), z.stride(0))
+        lmp1w = 0
     _, fn = _kernel(qkv.device.index, hk, hv, dt_bias.dtype==torch.bfloat16,
                     fused, norm_weight is not None and norm_weight.dtype==torch.float32, vrows,
                     int(_BS1_VARIANT and rows == 4 and hk == 4 and hv == 12 and fused), early_hist, store_o, gdly,
-                    int(lmp), pro2)
+                    int(lmp), pro2, lmp1w)
     cfg = cu.CUlaunchConfig()
     cfg.gridDimX, cfg.gridDimY, cfg.gridDimZ = rows//4*hv*(128//vrows), 1, 1
     cfg.blockDimX, cfg.blockDimY, cfg.blockDimZ = 128, 1, 1

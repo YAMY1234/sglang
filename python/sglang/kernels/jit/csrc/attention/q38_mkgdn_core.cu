@@ -59,11 +59,21 @@ typedef unsigned int u32;
 #if LMP_D && !LMP
 #error LMP_D needs LMP
 #endif
+#ifndef LMP_1W
+#define LMP_1W 0  // CEN1 (STRAT7 design #4 arm): LMP_R with one polling warp (v4 volatile loads + nanosleep) staging the
+                  // CTA's whole input in smem; the other warps reset the previous layer's slots and wait at a barrier
+#endif
+#ifndef LMP_1W_NS
+#define LMP_1W_NS 32
+#endif
 #ifndef LMP_R
 #define LMP_R 0  // GDN8: LMP without cluster, ticket or tail reset; the next GDN layer's core resets this layer's slots
 #endif
 #if LMP_R && (!LMP || LMP_D)
 #error LMP_R needs LMP and excludes LMP_D
+#endif
+#if LMP_1W && !LMP_R
+#error LMP_1W needs LMP_R
 #endif
 #ifndef PRO2
 #define PRO2 0  // GDN8: the prologue in two dependent loads (indices, then every committed ring row); the same bits
@@ -199,13 +209,32 @@ __device__ __forceinline__ void cp1_stamp() {
       "l"((unsigned long long)CPATH1_BASE), "n"(CPATH1_CID), "l"(line)
       : "memory");
 }
+// CEN1 ext ring line (after the main ring, same slot shape): e0 gridid, e1 smid + 1, e6 first activation load address
+__device__ __forceinline__ void cp1_ext(int f, unsigned long long v) {
+  const unsigned lin = blockIdx.x + gridDim.x * (blockIdx.y + gridDim.y * blockIdx.z);
+  if ((threadIdx.x & 31) != 0 || (lin != 0 && lin != gridDim.x * gridDim.y * gridDim.z - 1)) return;
+  unsigned long long g;
+  asm volatile("mov.u64 %0, %%gridid;" : "=l"(g));
+  unsigned long long* e = reinterpret_cast<unsigned long long*>(
+      (unsigned long long)CPATH1_BASE + (32ull << CPATH1_LOG2N) * 8ull +
+      ((g & ((1ull << CPATH1_LOG2N) - 1)) << 8) + (lin == 0 ? 0ull : 128ull));
+  atomicMax(e, g);
+  atomicMax(e + f, v);
+}
+__device__ __forceinline__ void cp1_smid() {
+  unsigned sm;
+  asm volatile("mov.u32 %0, %%smid;" : "=r"(sm));
+  cp1_ext(1, (unsigned long long)sm + 1ull);
+}
 #define CP1(a, b) cp1_stamp<a, b>()
 #define CP1D(a, b, dep) do { asm volatile("" ::"f"((float)(dep))); cp1_stamp<a, b>(); } while (0)
+#define CP1A(addr) cp1_ext(6, (unsigned long long)(addr))
 struct Cp1Exit {
   __device__ __forceinline__ ~Cp1Exit() { cp1_stamp<10, 11>(); }
 };
-#define CP1_ENTRY() cp1_stamp<8, 9>(); Cp1Exit cp1_exit_
+#define CP1_ENTRY() cp1_stamp<8, 9>(); cp1_smid(); Cp1Exit cp1_exit_
 #else
+#define CP1A(addr) do { } while (0)
 #define CP1(a, b) do { } while (0)
 #define CP1D(a, b, dep) do { } while (0)
 #define CP1_ENTRY() do { } while (0)
@@ -617,6 +646,7 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
 #endif
 #if LMP
   const u16* xr = p.x + (row0 + (r < TT ? r : 0)) * p.x_stride;
+  CP1A(xr + hk * KD);
   const bool rowok = r < TT;
   const bool ok0 = t0 < TT, ok1 = t1 < TT;
   U4 QN[4], KR[4];  // normalized q (BF16) and raw k rows; rows r >= TT zero
@@ -628,6 +658,77 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
 #if LMP_R
   CP1(2, 3);  // CPATH1: the poll's start and end in the PDL wait's PRE / RET fields
 #endif
+#if LMP_1W
+  {
+    __shared__ __align__(16) u16 s_in[4][TT][128];  // q, k, v, z rows of this CTA (key head hk, value head hv)
+    __shared__ u16 s_ab[2][TT];
+    if (warp == 0) {
+      const long long t_lim = clock64();
+      bool reset = false;
+      unsigned pend = 0xffffffffu;  // bit i: chunk (lane + 32 i) of the 4 x TT x 16 chunks not yet seen
+      constexpr int NCH = 4 * TT * 16;
+      for (;;) {
+#pragma unroll
+        for (int i = 0; i < (NCH + 31) / 32; ++i) {
+          const int ch = lane + 32 * i;
+          if (ch < NCH && (pend >> i & 1u)) {
+            const int a = ch / (TT * 16), t = (ch / 16) % TT, j = ch % 16;
+            const u16* src = a == 0 ? p.x + (row0 + t) * p.x_stride + hk * KD + 8 * j
+                           : a == 1 ? p.x + (row0 + t) * p.x_stride + HK * KD + hk * KD + 8 * j
+                           : a == 2 ? p.x + (row0 + t) * p.x_stride + 2 * HK * KD + hv * VD + 8 * j
+                                    : p.z + (row0 + t) * p.z_stride + hv * VD + 8 * j;
+            const U4 v = ldv16(src);
+            if (!sent16(v)) {
+              *reinterpret_cast<U4*>(&s_in[a][t][8 * j]) = v;
+              pend &= ~(1u << i);
+            }
+          } else if (ch >= NCH) {
+            pend &= ~(1u << i);
+          }
+        }
+        if (lane < 2 * TT && (pend >> 31 & 1u)) {
+          const u16 v = ldv2((lane < TT ? p.a : p.b) + (row0 + (lane % TT)) * p.ab_stride + hv);
+          if (v != 0xffff) {
+            s_ab[lane / TT][lane % TT] = v;
+            pend &= ~(1u << 31);
+          }
+        } else if (lane >= 2 * TT) {
+          pend &= ~(1u << 31);
+        }
+        if (!__any_sync(0xffffffffu, pend != 0u)) break;
+        if (!reset) lmp_reset_prev(p, row0, hv, hk, tid);
+        reset = true;
+#if LMP_1W_NS
+        __nanosleep(LMP_1W_NS);
+#endif
+        if (clock64() - t_lim > (1ll << 33)) __trap();
+      }
+      if (!reset) lmp_reset_prev(p, row0, hv, hk, tid);
+    } else {
+      lmp_reset_prev(p, row0, hv, hk, tid);
+    }
+    __syncthreads();
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+      QR[c] = rowok ? *reinterpret_cast<const U4*>(&s_in[0][r < TT ? r : 0][32 * c + 8 * q]) : zero4();
+      KR[c] = rowok ? *reinterpret_cast<const U4*>(&s_in[1][r < TT ? r : 0][32 * c + 8 * q]) : zero4();
+    }
+#pragma unroll
+    for (int m = 0; m < MT; ++m)
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const int v = vb + 16 * m + 8 * h + r;
+        vr[m][2 * h] = ok0 ? s_in[2][t0 < TT ? t0 : 0][v] : (u16)0;
+        vr[m][2 * h + 1] = ok1 ? s_in[2][t1 < TT ? t1 : 0][v] : (u16)0;
+        zr[m][2 * h] = ok0 ? s_in[3][t0 < TT ? t0 : 0][v] : (u16)0;
+        zr[m][2 * h + 1] = ok1 ? s_in[3][t1 < TT ? t1 : 0][v] : (u16)0;
+      }
+    if (lane < TT) {
+      ar = s_ab[0][lane];
+      br_ = s_ab[1][lane];
+    }
+  }
+#else
   {
     const long long t_lim = clock64();
 #if LMP_R
@@ -674,6 +775,7 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
     if (!reset) lmp_reset_prev(p, row0, hv, hk, tid);
 #endif
   }
+#endif  // LMP_1W
 #if LMP_R
   CP1(4, 5);
 #elif !LMP_D
@@ -686,6 +788,7 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
   STAMP(2, 0.f);
 
   const u16* xr = p.x + (row0 + (r < TT ? r : 0)) * p.x_stride;
+  CP1A(xr + hk * KD);
   const bool rowok = r < TT;
   const bool ok0 = t0 < TT, ok1 = t1 < TT;
   // every activation load is issued here, right after the wait
