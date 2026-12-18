@@ -1,5 +1,7 @@
 import concurrent.futures
 import ctypes
+import os
+import sys
 import time
 import unittest
 from collections import defaultdict
@@ -25,6 +27,9 @@ from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager, MooncakeK
 from sglang.srt.disaggregation.transport.base import Copy, Result, Status
 from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
     TransferIntent,
+)
+from sglang.srt.distributed.device_communicators.mooncake_transfer_engine import (
+    MooncakeTransferEngine,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
@@ -537,6 +542,32 @@ class TestMooncakeSliceCap(CustomTestCase):
                 thread.join(10)
         self.assertEqual(manager._slice_budget._inflight, {})
 
+    def test_a_write_hands_the_engine_contiguous_uint64_arrays(self):
+        """The engine's array API reads 1-D C-contiguous 8-byte buffers, so a
+        write passes absolute addresses and lengths in that form, not lists."""
+        seen = []
+
+        def write_arrays(session, src, dst, lengths, intent=None):
+            seen.append((src, dst, lengths))
+            return 0
+
+        engine = SimpleNamespace(
+            batch_register=lambda ptrs, lengths: 0,
+            batch_transfer_sync_arrays=write_arrays,
+        )
+        manager = self._manager(engine, max_slices=64)
+        copies = [self._kv_copy(manager, 6, 8), self._kv_copy(manager, 3)]
+        self.assertEqual(MooncakeKVManager._transfer_copies(manager, "d1", copies), 0)
+        (arrays,) = seen
+        for array in arrays:
+            self.assertIsInstance(array, np.ndarray)
+            self.assertEqual((array.dtype, array.ndim), (np.dtype(np.uint64), 1))
+            self.assertTrue(array.flags.c_contiguous)
+        self.assertEqual(
+            [array.tolist() for array in arrays],
+            [[1000, 1016, 1000], [5000, 5016, 5000], [6, 8, 3]],
+        )
+
     def test_a_capped_decode_rank_ties_up_only_its_own_workers(self):
         """A send waits for its decode rank's cap inside a transfer worker that
         holds one of the decode's K slots, so a decode whose sends hang still
@@ -756,6 +787,44 @@ class TestMooncakeSliceCap(CustomTestCase):
             release.set()
             sender.join(10)
         self.assertEqual(manager._slice_budget._inflight, {})
+
+
+class TestMooncakeArrayWrites(CustomTestCase):
+    @staticmethod
+    def _engine(binding):
+        """MooncakeTransferEngine over a fake mooncake.engine.TransferEngine."""
+        module = SimpleNamespace(TransferEngine=lambda: binding)
+        with (
+            patch.dict(sys.modules, {"mooncake.engine": module}),
+            patch.dict(os.environ, {"MC_FORCE_TCP": "1"}),
+        ):
+            return MooncakeTransferEngine(hostname="127.0.0.1")
+
+    @staticmethod
+    def _binding(**methods):
+        return SimpleNamespace(
+            initialize=lambda *args: 0, get_rpc_port=lambda: 17000, **methods
+        )
+
+    def test_arrays_reach_the_array_api_and_lists_only_without_it(self):
+        arrays = [np.array([1, 2], dtype=np.uint64) + i for i in range(3)]
+        write_arrays, write_lists = MagicMock(return_value=0), MagicMock(return_value=0)
+        engine = self._engine(
+            self._binding(
+                batch_transfer_sync_write_arrays=write_arrays,
+                batch_transfer_sync_write=write_lists,
+            )
+        )
+        self.assertEqual(engine.batch_transfer_sync_arrays("d", *arrays), 0)
+        write_arrays.assert_called_once()
+        self.assertEqual(write_arrays.call_args.args[0], "d")
+        for passed, array in zip(write_arrays.call_args.args[1:], arrays):
+            self.assertIs(passed, array)
+        write_lists.assert_not_called()
+
+        engine = self._engine(self._binding(batch_transfer_sync_write=write_lists))
+        self.assertEqual(engine.batch_transfer_sync_arrays("d", *arrays), 0)
+        write_lists.assert_called_once_with("d", [1, 2], [2, 3], [3, 4])
 
 
 class TestMooncakeTransferBatching(unittest.TestCase):
