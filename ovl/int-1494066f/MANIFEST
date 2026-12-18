@@ -1,0 +1,57 @@
+CURVE-INT overlay int-1494066f
+base e4ecc503f1080792e5d37be91f5504e552c52c0f (image qwen38-fn-vr200-e4ecc50)
+rev 1494066f23789ebc679dd5cf3ea69565cbd4e646 (YAMY1234/sglang q38fn-rubin-curve-int)
+files 87
+commits:
+1494066f23 [Qwen3.8-FN] Breakable CUDA graph capture: return the warmups' cached blocks before each capture
+13074d7dad [Qwen3.8-FN] Rubin prefill MoE GEMM2: early router-scale load on wide calls (>= 40960 rows)
+fc8961b37d [Qwen3.8-FN] Rubin PD prefill: PLE fold (conv tail, scalar weight scale, small cummax, gate chain)
+7935abc745 docker: pin the TreeCore stage's rustup toolchain; give the tree stage's upload-pack safe.directory
+1fec80ef67 qwen4-exp hook: Rubin PD decode (_DP) defaults --gc-threshold to 50000 50 1000
+993db88e28 docker: build the Qwen3.8-FN image from docker/qwen38-fn-rubin.Dockerfile
+e96cb4f01d docker: pin ai-dynamo 1.8.0.dev20261201 and patch it for the Qwen3.8-FN PD points
+15bf3d36b2 q38fn-rubin CURVE-D: DRAFT_FP8_DFIN (MOED4 F7), default on in the Rubin DP hook
+d55b0cc580 qwen4-exp hook: Rubin _TP1_DECODE drops the MK QSA score kernel and the KV prestore
+90df9713bb q38fn-rubin CURVE-INT: Rubin _TP1_DECODE names SGLANG_ENABLE_GDN_UCACHE_PD like its _PREFILL server
+b9e0eee41c q38fn-rubin CURVE-INT: Rubin _TP1_DECODE (c80 D) pins SGLANG_PERFLL_HOST_SIM_PREDRAW to "0"
+0f2bb8532a q38fn-rubin CURVE-INT: Rubin _TP pins SGLANG_PERFLL_HOST_SIM_PREDRAW to "0" (COMPLY1)
+10779b6358 q38fn-rubin CURVE-D: VERIFY_BF16_TOPK (ds10 1373dbc6175), default on in the Rubin DP hook
+bebed3b85c qwen4-exp hook: Rubin TP1 PD decode worker takes the compliant c80 MK set
+763730f98d sm107 small-M routes: accept the e4ecc50 FlashInfer split-K source
+de9c6643cc qwen4-exp hook: Rubin TEP keeps the whole SM107 small-M BF16 route pack off
+023bdbcd6f q38fn-rubin CURVE-D: qwen4-exp hook: Rubin DP-attention decode (_DP) defaults
+e5b74cf49f q38fn-rubin CURVE-D: PLE on DEP4 decode: one shared node table (rank 0 creates), symmetric lookup output
+e908f292a1 q38fn-rubin CURVE-D: DEP4 eager/idle-rank padding fix and EAGER2 R3 key
+9addd57ed3 q38fn-rubin CURVE-D: GDN verify on DEP4: conv epilogue under attention DP, HPC1 wave/batch gates, fused-conv min batch
+e57d683cbb q38fn-rubin CURVE-D: LM head shard on DEP4: draft-only shard with sharded full logits, die-local shard placement
+45801e035f q38fn-rubin CURVE-D: MTP draft path on DEP4: entry concat GEMM + gather, MG tail, logit top-k v2, Lamport region
+8dd26e3469 q38fn-rubin CURVE-D: QSA verify on DEP4: TRT verify block select, sampled top-k (tk_rs, QSAv4/v6 bitmap), dynamic requests
+2ba4909711 q38fn-rubin CURVE-D: HC and mid-rows kernels for DEP4 decode rows
+69a05884d7 q38fn-rubin CURVE-D: DEP4 MoE: D3 FC1+FC2 behind the route front, FX/PX packs, shared-routed-first, RS finalize hoist
+50ad2a5f6d [Qwen3.8 Rubin] qwen4-exp hook: the V2.1 prefill stack as TP1 and PD-prefill defaults
+f8afd2cff7 [Qwen3.8 Rubin] QSA prefill K19: wide sampling for the floor select (SGLANG_QSA_K19_WIDE_SAMPLING)
+6f94e8f7c0 [Qwen3.8 Rubin] FP8D prefill GEMM: per-N PrimsTS tactic pins (SGLANG_Q38_FP8T)
+491e4e4fe6 [Qwen3.8 Rubin] FP8D prefill GEMM: grouped tile raster (SGLANG_Q38_FP8G_GROUP_M)
+e23dd429ef [Qwen3.8 Rubin] HC prefill: K18 for the unprepared reads (SGLANG_Q38_HC_RSTD_READ)
+f570050ed0 [Qwen3.8 Rubin] QSA prefill: output gate + o_proj FP8D quant in one kernel (SGLANG_Q38_GATE_QUANT)
+8f224dceeb [Qwen3.8 Rubin] QSA prefill: one cast write for the FP8 KV store (SGLANG_Q38_PREFILL_KV_CASTSTORE)
+0fafdaf8fd [Qwen3.8 Rubin] QSA indexer prefill: q_prep with one warp per token (SGLANG_Q38_QPREP_WARP)
+19087eb883 [Qwen3.8 Rubin] QSA prefill: defer the top-k expand for the K57 union build (SGLANG_Q38_UNION_DEFER_EXPAND)
+3d326bfe7d [Qwen3.8 Rubin] QSA prefill: union build from the select's block ids (K57, SGLANG_Q38_UNION_BLOCKS)
+7d102b2746 [Qwen3.8 Rubin] QSA prefill: read the output gate in place (SGLANG_Q38_QK_GATE_INPLACE)
+2ad53b80a8 [Qwen3.8 Rubin] QSA prefill K19: batched append epilogue, grouped select loads, N2 skip, wide cfg for large calls
+ed7bc092b8 [Qwen3.8 Rubin] Prefill MoE GEMM2: BF16 reduce on the row-local / early-index / 2-stage path (SGLANG_Q38_MOE_PREFILL_BF16_SW)
+2d144b487e [Qwen3.8 Rubin] Prefill MoE GEMM2: store warps (SGLANG_Q38_MOE_PREFILL_FC2_SW=1/2/4)
+48f76d8aa1 [Qwen3.8 Rubin] Prefill MoE: BF16 combine into the routed GEMM2 (SGLANG_Q38_MOE_PREFILL_BF16_COMBINE)
+00bd8efe92 [Qwen3.8 Rubin] Prefill MoE: 256-row sort (SGLANG_Q38_MOE_PREFILL_T256), GEMM2 early index and two C stages
+216c831ca2 [Qwen3.8 Rubin] GDN prefill conv strip v3 (SGLANG_GDN_PREFILL_CONV_V3)
+81b45d6239 [Test] PD port: fixtures mirror the new init attributes
+70dd554ce8 qwen4-exp hook: Rubin PD prefill and DP-attention decode defaults
+e83e3e208b [HiCache] dtier: decode-DRAM evict tier on the prefill's Mooncake L3 path
+fa7f2147b4 [PD] prefill_complete: accept prefill HiCache L3 write-back
+5ae119da47 [PD] Decode prompt-id elision
+d19858406f [Qwen3.8-FN] HiCache: victim-scoped write-back fence (SGLANG_HICACHE_WRITE_BACK_VICTIM_FENCE, default off)
+014eb8049c q38fn-rubin RB3: issue a parked prefill's KV send from the bootstrap thread and publish its Success from the transfer worker
+89d7ad120d [PD] Decode DP rank bound at prefill completion (rankbind2)
+d785c894e9 Qwen4 PLE: env-configurable cuDNN-shape envelope for 64K prefill chunks
+6cf96f1e61 [PD] prefill_complete: accept Mamba and QSA state pools
