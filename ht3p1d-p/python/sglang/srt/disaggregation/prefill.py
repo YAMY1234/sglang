@@ -2278,6 +2278,10 @@ class SchedulerDisaggregationPrefillMixin:
         sender = req.disagg_kv_sender
         if hasattr(sender, "_inflight_since"):
             sender._inflight_since = None
+        if hasattr(sender, "_prefill_complete_time"):
+            # A stage that did not see the void marked the round complete: its
+            # bootstrap clock starts again with the new round.
+            sender._prefill_complete_time = None
         req.time_stats.reset_prefill_retry_time()
         req.advance_cache_request_handle()
         req.storage_prefetch_retry_attempts = 0
