@@ -471,9 +471,14 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     Store the requests that are preallocating.
     """
 
-    # SGLANG_PD_DECODE_HEADROOM (set in __init__) and the last headroom prefill received.
+    # SGLANG_PD_DECODE_HEADROOM (set in __init__) and the last (tokens, request slots) sent.
     publish_headroom: bool = False
-    _published_headroom: Optional[int] = None
+    _published_headroom: Optional[Tuple[int, int]] = None
+    # Allocation passes whose first waiting request was stopped by a free request slot
+    # (request row, metadata buffer, mamba state, draft staging) or by KV tokens.
+    _prealloc_blocked_slot: int = 0
+    _prealloc_blocked_tokens: int = 0
+    _prealloc_blocked_logged: Tuple[float, int, int] = (0.0, 0, 0)
 
     def __init__(
         self,
@@ -1629,6 +1634,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 continue
 
             if self.req_to_metadata_buffer_idx_allocator.available_size() <= 0:
+                self._prealloc_blocked_slot += 1
                 break
 
             if self.scheduler.enable_lora and not self.scheduler.can_schedule_lora_req(
@@ -1653,16 +1659,19 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 continue
 
             if self.req_to_token_pool.available_size() <= 0:
+                self._prealloc_blocked_slot += 1
                 break
 
             draft_ring = get_draft_kv_ring()
             if draft_ring is not None and not draft_ring.staging_slot_free():
+                self._prealloc_blocked_slot += 1
                 break
 
             reserve_len = self._pre_alloc_fill_len(decode_req.req)
             if prealloc_cap_tokens is not None and not prealloc_cap_fits(
                 reserved_tokens, reserve_len, prealloc_cap_tokens
             ):
+                self._prealloc_blocked_tokens += 1
                 break
 
             # Mamba state last: the slot is taken at the trigger (_send_state_destinations).
@@ -1674,6 +1683,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             if not defer_mamba and not ensure_mamba_capacity(
                 self.req_to_token_pool, [decode_req.req], self.tree_cache
             ):
+                self._prealloc_blocked_slot += 1
                 break
 
             if hisparse_req_budget <= 0:
@@ -1765,6 +1775,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 if prefix_match is not None and prefix_match.l1_prefix_len > 0:
                     self.tree_cache.unlock(decode_req.req.lock)
                     decode_req.req.lock = None
+                self._prealloc_blocked_tokens += 1
                 break
 
             if swa_allocatable_tokens is not None:
@@ -2043,24 +2054,57 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         ]
         if self.publish_headroom:
             self._publish_headroom(full_allocatable_tokens)
+        self._log_prealloc_blocked()
 
         return preallocated_reqs, failed_reqs
 
-    def _publish_headroom(self, allocatable_tokens: int) -> None:
-        """SGLANG_PD_DECODE_HEADROOM: what this pass leaves allocatable, less what
-        readied requests already wait for; zero when request rows or metadata
-        buffers cannot take them. Sent when it changes or the last send failed."""
-        ready = [r for r in self.queue if r.waiting_for_input]
-        rows = min(
+    def _free_request_slots(self) -> int:
+        """Requests this DP can still bind: request rows, metadata buffers and, on a
+        hybrid pool, mamba states (one plus the tracking slots per request)."""
+        slots = min(
             self.req_to_token_pool.available_size(),
             self.req_to_metadata_buffer_idx_allocator.available_size(),
         )
+        pool = self.req_to_token_pool
+        if isinstance(pool, HybridReqToTokenPool):
+            per_req = 1 + pool.mamba_initial_tracking_slots
+            slots = min(
+                slots, pool.mamba_allocator.schedulable_available_size() // per_req
+            )
+        return slots
+
+    def _publish_headroom(self, allocatable_tokens: int) -> None:
+        """SGLANG_PD_DECODE_HEADROOM: the KV tokens and request slots this pass leaves,
+        less what readied requests already wait for. Sent when it changes or the last
+        send failed."""
+        ready = [r for r in self.queue if r.waiting_for_input]
         tokens = allocatable_tokens - sum(self._pre_alloc_fill_len(r.req) for r in ready)
-        tokens = max(0, tokens) if rows > len(ready) else 0
-        if tokens != self._published_headroom and self.kv_manager.publish_decode_headroom(
-            tokens
+        headroom = (max(0, tokens), max(0, self._free_request_slots() - len(ready)))
+        if headroom != self._published_headroom and self.kv_manager.publish_decode_headroom(
+            *headroom
         ):
-            self._published_headroom = tokens
+            self._published_headroom = headroom
+
+    def _log_prealloc_blocked(self) -> None:
+        last_t, slot, tokens = self._prealloc_blocked_logged
+        now = time.monotonic()
+        if now - last_t < 60 or (slot, tokens) == (
+            self._prealloc_blocked_slot,
+            self._prealloc_blocked_tokens,
+        ):
+            return
+        self._prealloc_blocked_logged = (
+            now,
+            self._prealloc_blocked_slot,
+            self._prealloc_blocked_tokens,
+        )
+        logger.info(
+            "PD decode prealloc blocked (allocation passes, cumulative): on a request "
+            "slot %d, on KV tokens %d; waiting for allocation %d.",
+            self._prealloc_blocked_slot,
+            self._prealloc_blocked_tokens,
+            sum(1 for r in self.queue if r.waiting_for_input),
+        )
 
     def _send_kv_metadata(
         self, decode_req, kv_indices, page_size, state_indices=None, **metadata_kwargs
