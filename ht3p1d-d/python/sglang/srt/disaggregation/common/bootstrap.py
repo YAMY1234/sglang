@@ -7,7 +7,9 @@ control endpoints. It performs no I/O, including while holding its lock.
 A room has one decode endpoint per decode attention rank that receives from
 this prefill rank (``expected``, sent by decode with its registration). Each
 endpoint hears readiness once, at completion or at its own later registration,
-and every endpoint hears a failure and the final Success.
+and every endpoint hears a failure or, at close, that the room is closed. The
+transfer's Success is not the table's: the transfer reports it when the KV
+lands, as under early allocation.
 """
 
 from __future__ import annotations
@@ -116,8 +118,8 @@ class DeferredBootstrap:
             if state is None or state.owner is not owner:
                 return []
             if success and not state.failed:
-                # The caller clears transport state before sending Success.
-                # Only then can decode reuse this room for recomputation.
+                # The caller clears transport state before telling decode the
+                # room is closed. Only then can decode reuse it (recomputation).
                 del self.rooms[room]
                 return [(endpoint, False) for endpoint in state.endpoints]
             state.owner = None
@@ -129,3 +131,54 @@ class DeferredBootstrap:
             if already_failed:
                 return []
             return [(endpoint, True) for endpoint in state.endpoints]
+
+
+class ClosingRooms:
+    """Decode side: rooms some prefill rank has not closed yet.
+
+    Each prefill rank reports a transfer's Success when its KV lands, and closes
+    the room later, at its release consensus. Decode reuses a room (true
+    retraction recompute) only once every rank it registered with closed it, so
+    no rank still holds the old transfer's room state when the new one arrives.
+    """
+
+    def __init__(self, timeout: float):
+        self.timeout = timeout
+        # room -> [ranks still to close, deadline once the KV landed]
+        self.rooms: dict[int, list] = {}
+        self.lock = threading.Lock()
+
+    def open(self, room: int, ranks: int) -> None:
+        with self.lock:
+            self.rooms[room] = [ranks, None]
+
+    def landed(self, room: int) -> None:
+        # A rank that never closes (it died) must not hold the room forever.
+        with self.lock:
+            state = self.rooms.get(room)
+            if state is not None:
+                state[1] = time.monotonic() + self.timeout
+
+    def closed(self, room: int) -> None:
+        with self.lock:
+            state = self.rooms.get(room)
+            if state is None:
+                return
+            state[0] -= 1
+            if state[0] <= 0:
+                del self.rooms[room]
+
+    def drop(self, room: int) -> None:
+        # A failed transfer is never reused, and its ranks may not all close.
+        with self.lock:
+            self.rooms.pop(room, None)
+
+    def closing(self, room: int) -> bool:
+        with self.lock:
+            state = self.rooms.get(room)
+            if state is None:
+                return False
+            if state[1] is not None and time.monotonic() >= state[1]:
+                del self.rooms[room]
+                return False
+            return True

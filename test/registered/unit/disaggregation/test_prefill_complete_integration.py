@@ -16,7 +16,7 @@ from sglang.srt.arg_groups.pd_disaggregation_hook import handle_pd_disaggregatio
 from sglang.srt.arg_groups.serving_hook import handle_other_validations
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.base.conn import StateType
-from sglang.srt.disaggregation.common.bootstrap import DeferredBootstrap
+from sglang.srt.disaggregation.common.bootstrap import ClosingRooms, DeferredBootstrap
 from sglang.srt.disaggregation.common.conn import CommonKVReceiver, PrefillServerInfo
 from sglang.srt.disaggregation.common.utils import TransferKVChunk, unpack_int_lists
 from sglang.srt.disaggregation.decode import (
@@ -149,6 +149,7 @@ class TestAllocationIntegration(CustomTestCase):
         mgr.addr_to_rooms_tracker = defaultdict(set)
         mgr.defer_decode_allocation = True
         mgr.deferred_bootstrap = DeferredBootstrap(8) if ip == "prefill" else None
+        mgr.closing_rooms = ClosingRooms(8) if ip == "decode" else None
         mgr.enable_trace = False
         mgr.enable_staging = False
         mgr.is_dummy_cp_rank = False
@@ -167,6 +168,8 @@ class TestAllocationIntegration(CustomTestCase):
                 self.prefill._handle_bootstrap_message(msg)
             else:
                 self.assertEqual(endpoint, "tcp://decode:2")
+                if self.decode.handle_room_closed(msg):
+                    continue
                 room, status, rank, reason = self.decode.parse_kv_status_message(msg)
                 self.decode.apply_prefill_status(
                     bootstrap_room=room,
@@ -260,12 +263,14 @@ class TestAllocationIntegration(CustomTestCase):
                 self.assertEqual(list(self.wire), [])
                 self.prefill.conclude_transfer(bootstrap_room=1, status=KVPoll.Success)
                 self.flush()
-                self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
+                # Decode hears the KV landed before prefill releases the room.
+                self.assertEqual(receiver.poll(), KVPoll.Success)
                 self.assertEqual(sender.poll(), KVPoll.Success)
+                receiver.clear()
+                self.assertTrue(self.decode.closing_rooms.closing(1))
                 sender.clear()
                 self.flush()
-                self.assertEqual(receiver.poll(), KVPoll.Success)
-                receiver.clear()
+                self.assertFalse(self.decode.closing_rooms.closing(1))
                 self.assertNotIn(1, self.prefill.deferred_bootstrap.rooms)
                 self.assertNotIn(1, self.prefill.request_status)
                 self.assertEqual(list(self.wire), [])
@@ -601,20 +606,22 @@ class TestAllocationIntegration(CustomTestCase):
             scheduler.process_disagg_prefill_inflight_queue()
             scheduler.optimistic_release_and_requeue.assert_called_once_with(reqs[0])
 
-    def test_success_is_sent_once_after_all_sender_state_is_cleared(self):
+    def test_room_closed_is_sent_once_after_all_sender_state_is_cleared(self):
         sender, receiver = self.sender(), self.receiver()
         self.flush()
         sender.mark_prefill_complete()
         self.flush()
         self.prefill.conclude_transfer(bootstrap_room=1, status=KVPoll.Success)
         self.assertEqual(sender.poll(), KVPoll.Success)
+        self.flush()
+        self.assertEqual(receiver.poll(), KVPoll.Success)
+        receiver.clear()
         self.prefill.req_to_decode_prefix_len[1] = 0
         self.prefill.transfer_infos[1] = {}
-        send = self.prefill.send_kv_status_message
+        send = self.prefill.send_room_closed
         next_transfer = []
 
-        def success(**kwargs):
-            self.assertEqual(kwargs["status"], KVPoll.Success)
+        def closed(targets, room):
             for table in (
                 self.prefill.deferred_bootstrap.rooms,
                 self.prefill.request_status,
@@ -622,22 +629,25 @@ class TestAllocationIntegration(CustomTestCase):
                 self.prefill.transfer_infos,
             ):
                 self.assertNotIn(1, table)
-            send(**kwargs)
+            send(targets, room)
             self.flush()
-            self.assertEqual(receiver.poll(), KVPoll.Success)
-            receiver.clear()
+            self.assertFalse(self.decode.closing_rooms.closing(1))
             # Resume immediately, before the old clear() call even returns.
             new_sender, new_receiver = self.sender(), self.receiver()
             self.flush()
             next_transfer.extend((new_sender, new_receiver))
 
-        self.prefill.send_kv_status_message = Mock(side_effect=success)
+        self.prefill.send_room_closed = Mock(side_effect=closed)
+        self.prefill.send_kv_status_message = Mock()
         sender.clear()
         sender.clear()
-        self.prefill.send_kv_status_message.assert_called_once()
+        self.prefill.send_room_closed.assert_called_once()
+        # Closing the room never reports a transfer status.
+        self.prefill.send_kv_status_message.assert_not_called()
         new_sender, new_receiver = next_transfer
         self.assertIs(self.prefill.deferred_bootstrap.rooms[1].owner, new_sender)
         self.assertEqual(new_receiver.poll(), KVPoll.Bootstrapping)
+        self.assertTrue(self.decode.closing_rooms.closing(1))
         self.assertEqual(list(self.wire), [])
 
     def test_worker_cleanup_finishes_before_sender_can_report_success(self):
@@ -677,7 +687,9 @@ class TestAllocationIntegration(CustomTestCase):
             self.assertEqual(mgr._staging_outstanding[room], 0)
             self.assertEqual(sender.poll(), KVPoll.Transferring)
             self.flush()
-            self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
+            # The writes are done: decode may start, but not reuse the room.
+            self.assertEqual(receiver.poll(), KVPoll.Success)
+            self.assertTrue(self.decode.closing_rooms.closing(room))
             cleanup_observed.append(room)
 
         mgr.req_to_decode_prefix_len = SimpleNamespace(pop=during_cleanup)
@@ -693,11 +705,11 @@ class TestAllocationIntegration(CustomTestCase):
         self.assertEqual(cleanup_observed, [1])
         self.assertNotIn(1, mgr._staging_outstanding)
         self.assertEqual(sender.poll(), KVPoll.Success)
-        self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
         mgr.req_to_decode_prefix_len = {}
         sender.clear()
         self.flush()
         self.assertEqual(receiver.poll(), KVPoll.Success)
+        self.assertFalse(self.decode.closing_rooms.closing(1))
 
     def test_recompute_http_error_after_success_before_retirement_is_ignored(self):
         sender, receiver = self.sender(), self.receiver()
@@ -810,6 +822,50 @@ class TestAllocationIntegration(CustomTestCase):
                 finally:
                     override.restore()
 
+    def test_rebootstrap_waits_until_every_stage_closed_the_room(self):
+        queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
+        queue._check_if_req_exceed_kv_capacity = Mock(return_value=False)
+        queue.queue = []
+        queue.pending_reqs = []
+        queue.rebootstraps_waiting_close = []
+        queue._create_receiver_and_enqueue = Mock()
+        queue._init_receiver = Mock()
+        queue.kv_manager = self.decode
+        self.decode.prefill_info_table = {
+            "prefill:8998": SimpleNamespace(dp_size=1)
+        }
+        req = SimpleNamespace(
+            bootstrap_room=1,
+            bootstrap_host="prefill",
+            bootstrap_port=8998,
+            disagg_prefill_dp_rank=None,
+        )
+        closing = self.decode.closing_rooms
+        closing.open(1, 2)
+        closing.landed(1)
+        queue.add(req, is_rebootstrap=True)
+        for _ in range(2):
+            self.assertEqual(queue.rebootstraps_waiting_close, [req])
+            queue._create_receiver_and_enqueue.assert_not_called()
+            self.assertTrue(self.decode.handle_room_closed([b"ROOM_CLOSED", b"1"]))
+            queue._add_closed_rebootstraps()
+        queue._add_closed_rebootstraps()
+        queue._create_receiver_and_enqueue.assert_called_once_with(
+            req, is_rebootstrap=True
+        )
+        self.assertEqual(queue.rebootstraps_waiting_close, [])
+        # A rank that never closes (it died) holds the room only until the
+        # timeout counted from the landed KV.
+        closing.open(2, 1)
+        closing.landed(2)
+        self.assertTrue(closing.closing(2))
+        with patch(
+            "sglang.srt.disaggregation.common.bootstrap.time.monotonic",
+            return_value=float("inf"),
+        ):
+            self.assertFalse(closing.closing(2))
+        self.assertNotIn(2, closing.rooms)
+
     def test_normal_bootstrap_keeps_room_without_dispatching_recompute(self):
         queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
         queue._check_if_req_exceed_kv_capacity = Mock(return_value=False)
@@ -900,6 +956,9 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
                 self.stages[port - 10]._handle_bootstrap_message(msg)
                 continue
             mgr = self.ranks[port - 20]
+            if mgr.handle_room_closed(msg):
+                delivered.append((port - 20, "closed"))
+                continue
             room, status, rank, reason = mgr.parse_kv_status_message(msg)
             delivered.append((port - 20, status))
             mgr.apply_prefill_status(
@@ -979,17 +1038,27 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
                 )
         self.assertEqual(self.flush(), [])
 
-    def test_success_needs_every_stage_and_reaches_every_rank(self):
+    def landed(self, room=1):
+        senders = self.senders(room)
+        receivers = [self.receiver(rank, room) for rank in range(self.RANKS)]
+        self.flush()
+        senders[-1].mark_prefill_complete()
+        self.flush()
+        for mgr in self.stages:
+            mgr.conclude_transfer(bootstrap_room=room, status=KVPoll.Success)
+        self.flush()
+        return senders, receivers
+
+    def test_each_stage_reports_success_at_its_transfer_end(self):
         senders = self.senders()
         receivers = [self.receiver(rank) for rank in range(self.RANKS)]
         self.flush()
         senders[-1].mark_prefill_complete()
         self.flush()
-        for stage, sender in enumerate(senders):
-            self.stages[stage].conclude_transfer(
-                bootstrap_room=1, status=KVPoll.Success
-            )
-            sender.clear()
+        # No stage has reached its release consensus (no clear()): each stage's
+        # transfer end alone tells every decode rank its KV landed.
+        for stage, mgr in enumerate(self.stages):
+            mgr.conclude_transfer(bootstrap_room=1, status=KVPoll.Success)
             self.assertEqual(
                 self.flush(), [(rank, KVPoll.Success) for rank in range(self.RANKS)]
             )
@@ -998,8 +1067,73 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
                 {r.poll() for r in receivers},
                 {KVPoll.Success if last else KVPoll.WaitingForInput},
             )
+        for receiver in receivers:
+            receiver.clear()
+        for stage, sender in enumerate(senders):
+            self.assertTrue(all(m.closing_rooms.closing(1) for m in self.ranks))
+            sender.clear()
+            self.assertEqual(
+                self.flush(), [(rank, "closed") for rank in range(self.RANKS)]
+            )
+        self.assertFalse(any(m.closing_rooms.closing(1) for m in self.ranks))
         for mgr in self.stages:
             self.assertNotIn(1, mgr.deferred_bootstrap.rooms)
+
+    def test_late_close_never_reports_success_to_a_later_transfer(self):
+        senders, receivers = self.landed()
+        for receiver in receivers:
+            self.assertEqual(receiver.poll(), KVPoll.Success)
+            receiver.clear()
+        # A later transfer of the room registers before the old stages close.
+        later = [self.receiver(rank) for rank in range(self.RANKS)]
+        self.flush()
+        for sender in senders:
+            sender.clear()
+        self.assertEqual(
+            self.flush(),
+            sorted([(rank, "closed") for rank in range(self.RANKS)] * self.STAGES),
+        )
+        self.assertEqual({r.poll() for r in later}, {KVPoll.Bootstrapping})
+        self.assertTrue(
+            all(1 not in m.prefill_response_tracker.get(1, set()) for m in self.ranks)
+        )
+
+    def test_failure_after_landed_success_ends_as_under_early(self):
+        # A stage fails the room after its KV landed (e.g. the decode peer's
+        # heartbeat): decode keeps the request it already took, as under early;
+        # a failure before the last stage landed fails every decode rank.
+        for after_landed in (True, False):
+            with self.subTest(after_landed=after_landed):
+                self.wire.clear()
+                for mgr in self.stages + self.ranks:
+                    mgr.request_status.clear()
+                    mgr.failure_records.clear()
+                    if mgr.deferred_bootstrap is not None:
+                        mgr.deferred_bootstrap.rooms.clear()
+                senders = self.senders()
+                receivers = [self.receiver(rank) for rank in range(self.RANKS)]
+                self.flush()
+                senders[-1].mark_prefill_complete()
+                self.flush()
+                stages = self.stages if after_landed else self.stages[:-1]
+                for mgr in stages:
+                    mgr.conclude_transfer(bootstrap_room=1, status=KVPoll.Success)
+                self.flush()
+                expected = KVPoll.Success if after_landed else KVPoll.Failed
+                if after_landed:
+                    self.assertEqual({r.poll() for r in receivers}, {expected})
+                    for receiver in receivers:
+                        receiver.clear()
+                self.stages[0].update_status(1, KVPoll.Failed)
+                self.flush()
+                for sender in senders:
+                    sender.clear()
+                self.flush()
+                self.assertEqual({r.poll() for r in receivers}, {expected})
+                if after_landed:
+                    for mgr in self.ranks:
+                        self.assertNotIn(1, mgr.request_status)
+                        self.assertNotIn(1, mgr.failure_records)
 
     def test_any_stage_failure_fails_every_decode_rank(self):
         for failed_stage in range(self.STAGES):

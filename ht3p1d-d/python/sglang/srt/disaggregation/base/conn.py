@@ -140,6 +140,8 @@ class BaseKVManager(ABC):
 
     enable_deferred_decode_kv_release: bool = False
     supports_host_destination: bool = False
+    # Decode under prefill_complete: rooms a prefill rank still holds.
+    closing_rooms = None
 
     def should_verify_kv_checksum(self, bootstrap_addr: str) -> bool:
         """Whether the checksum sent by the prefill at bootstrap_addr is comparable

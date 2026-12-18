@@ -5933,6 +5933,7 @@ class Scheduler(
             if self.disaggregation_mode == DisaggregationMode.DECODE:
                 idle &= len(self.disagg_decode_prealloc_queue.queue) == 0
                 idle &= len(self.disagg_decode_prealloc_queue.retracted_queue) == 0
+                idle &= not self.disagg_decode_prealloc_queue.rebootstraps_waiting_close
                 idle &= len(self.disagg_decode_transfer_queue.queue) == 0
                 idle &= not self.disagg_decode_transfer_queue.has_pending_deferred_releases()
                 from sglang.srt.disaggregation import dp_land_move_glue as dpm_glue

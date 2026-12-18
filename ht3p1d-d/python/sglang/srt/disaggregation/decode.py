@@ -530,6 +530,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         # support aborting them we would need an additional fix in the
         # scheduler. In practice this shouldn't arise in the RL scenario.
         self.held_rebootstrap_reqs: List[Req] = []
+        # prefill_complete: rebootstraps whose room a prefill rank still holds
+        # (see ClosingRooms); added once every rank closed it, within seconds.
+        self.rebootstraps_waiting_close: List[Req] = []
         self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
         if self.enable_staging and self.is_mla_backend:
             raise RuntimeError(
@@ -964,6 +967,14 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             req.retraction_mb_id = None
             self.retracted_queue.append(req)
         else:
+            closing = self.kv_manager.closing_rooms
+            if (
+                is_rebootstrap
+                and closing is not None
+                and closing.closing(req.bootstrap_room)
+            ):
+                self.rebootstraps_waiting_close.append(req)
+                return
             decode_req = self._create_receiver_and_enqueue(
                 req, is_rebootstrap=is_rebootstrap
             )
@@ -1058,6 +1069,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         is recomputed by the prefill worker under the updated weights.
         """
         self.held_rebootstrap_reqs.append(req)
+
+    def _add_closed_rebootstraps(self) -> None:
+        waiting = self.rebootstraps_waiting_close
+        self.rebootstraps_waiting_close = []
+        for req in waiting:
+            self.add(req, is_rebootstrap=True)
 
     def enqueue_held_rebootstrap(self) -> None:
         """Enqueue all staged rebootstrap requests when generation resumes."""
@@ -1472,6 +1489,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         if is_pp_mode and rids_to_check is not None:
             raise ValueError("rids_to_check cannot be used in PP mode")
 
+        if self.rebootstraps_waiting_close:
+            self._add_closed_rebootstraps()
         self._resolve_pending_reqs()
         self._update_handshake_waiters(rids_to_check, pp_good_rids, pp_bad_rids)
         if is_pp_mode:
