@@ -502,7 +502,10 @@ def handle_other_validations(server_args: Any):
 
     # Handle optimistic prefill validation
     if cfg.optimistic_prefill_attempts > 0 and cfg.disaggregation_mode == "prefill":
-        if cfg.pp_size > 1:
+        if (
+            cfg.pp_size > 1
+            and cfg.disaggregation_decode_allocation_policy != "prefill_complete"
+        ):
             logger.warning("Optimistic prefill does not support pp_size > 1")
             declare_resolution(
                 server_args,

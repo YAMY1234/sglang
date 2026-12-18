@@ -308,6 +308,18 @@ class DeferredAbortAckState(msgspec.Struct):
 
 _KV_POLL_NAMES = {v: k for k, v in vars(KVPoll).items() if isinstance(v, int)}
 
+# Auxiliary state that prefill_complete transfers: DSA index pages and tail,
+# Mamba/KDA slots, and the DFLASH/DSpark draft ring with its floor row.
+PREFILL_COMPLETE_STATE_TYPES = frozenset(
+    (
+        StateType.DSA,
+        StateType.DSA_TAIL,
+        StateType.MAMBA,
+        StateType.DRAFT_RING,
+        StateType.REQUEST_ROW,
+    )
+)
+
 
 class CommonKVManager(BaseKVManager):
     defer_decode_allocation: bool = False
@@ -461,9 +473,15 @@ class CommonKVManager(BaseKVManager):
         )
         self.deferred_bootstrap = None
         if self.defer_decode_allocation:
-            if any(state != StateType.DSA for state in args.state_types):
+            # Each of these is request-owned (KV pages, the request row, its
+            # Mamba slot) and built from the request at its last send, as under
+            # early, so a later send reads the same state.
+            if any(
+                state not in PREFILL_COMPLETE_STATE_TYPES for state in args.state_types
+            ):
                 raise ValueError(
-                    "prefill_complete currently supports full-attention and DSA KV pools only"
+                    "prefill_complete supports full-attention KV with DSA, Mamba "
+                    "and draft-ring state only"
                 )
             if disaggregation_mode == DisaggregationMode.PREFILL:
                 self.deferred_bootstrap = DeferredBootstrap(
@@ -730,17 +748,15 @@ class CommonKVManager(BaseKVManager):
         self.request_status[bootstrap_room] = max(current, status)
 
     def _notify_bootstrap(self, room: int, notification: BootstrapNotification) -> None:
-        if notification is None:
-            return
-        endpoint, failed = notification
         # Use the normal status channel; readiness does not authorize writes.
         # No room-table lock is held while sending to a potentially dead peer.
-        self.send_kv_status_message(
-            targets=[endpoint],
-            bootstrap_room=room,
-            status=KVPoll.Failed if failed else KVPoll.WaitingForInput,
-            failure_reason="Prefill bootstrap failed" if failed else None,
-        )
+        for endpoint, failed in notification:
+            self.send_kv_status_message(
+                targets=[endpoint],
+                bootstrap_room=room,
+                status=KVPoll.Failed if failed else KVPoll.WaitingForInput,
+                failure_reason="Prefill bootstrap failed" if failed else None,
+            )
 
     def _handle_bootstrap_message(self, msg: List[bytes]) -> bool:
         if self.deferred_bootstrap is None or not msg:
@@ -750,12 +766,14 @@ class CommonKVManager(BaseKVManager):
         try:
             room = int(msg[1])
             endpoint = (msg[2].decode("ascii"), int(msg[3]))
+            # Decode attention ranks that register this room with this rank.
+            expected = int(msg[4]) if len(msg) > 4 else 1
         except (IndexError, ValueError, UnicodeDecodeError):
             logger.warning("Dropping malformed bootstrap control message")
             return True
         if msg[0] == b"BOOTSTRAP":
             self._notify_bootstrap(
-                room, self.deferred_bootstrap.register(room, endpoint)
+                room, self.deferred_bootstrap.register(room, endpoint, expected)
             )
             return True
         # Retain cancellation even if it beats source creation. Let the backend
@@ -2334,6 +2352,11 @@ class CommonKVSender(BaseKVSender):
         # Give decode admission a fresh budget, excluding prefill queue/compute.
         if self._prefill_complete_time is None:
             self._prefill_complete_time = time.time()
+            # Readiness only lets decode allocate. Stage 0 sends one notice per
+            # decode rank; every stage sends its own KV once the relayed
+            # consensus sees decode's destinations.
+            if self.kv_mgr.pp_rank != 0:
+                return
             self.kv_mgr._notify_bootstrap(
                 self.bootstrap_room,
                 self.kv_mgr.deferred_bootstrap.complete(self.bootstrap_room, self),
@@ -2589,7 +2612,7 @@ class CommonKVSender(BaseKVSender):
         room_rids = getattr(self.kv_mgr, "room_rids", None)
         if room_rids:
             room_rids.pop(self.bootstrap_room, None)
-        notification = None
+        notification = []
         if self.kv_mgr.deferred_bootstrap is not None:
             if not self._owns_bootstrap_room:
                 return
@@ -2616,8 +2639,7 @@ class CommonKVSender(BaseKVSender):
             for key in list(staging_ctx.prefetch_requested):
                 if key[0] == self.bootstrap_room:
                     staging_ctx.prefetch_requested.discard(key)
-        if notification is not None:
-            endpoint, failed = notification
+        for endpoint, failed in notification:
             self.kv_mgr.send_kv_status_message(
                 targets=[endpoint],
                 bootstrap_room=self.bootstrap_room,
@@ -2714,9 +2736,9 @@ class CommonKVReceiver(BaseKVReceiver):
                 "Set --disaggregation-decode-allocation-policy identically on both roles."
             )
         elif policy == "prefill_complete" and (
-            info.attn_tp_size != 1 or info.attn_cp_size != 1 or info.pp_size != 1
+            info.attn_tp_size != 1 or info.attn_cp_size != 1
         ):
-            reason = "prefill_complete requires peer attention TP1/CP1/PP1"
+            reason = "prefill_complete requires peer attention TP1/CP1"
         if reason is not None:
             self.kv_mgr.record_failure(self.bootstrap_room, reason)
             self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
@@ -2759,6 +2781,7 @@ class CommonKVReceiver(BaseKVReceiver):
                             str(self.bootstrap_room).encode("ascii"),
                             self.kv_mgr.local_ip.encode("ascii"),
                             str(self.kv_mgr.rank_port).encode("ascii"),
+                            str(self.required_dst_info_num).encode("ascii"),
                         ]
                     )
         except zmq.ZMQError:
