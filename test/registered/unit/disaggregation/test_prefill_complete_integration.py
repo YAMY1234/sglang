@@ -11,7 +11,9 @@ from unittest.mock import MagicMock, Mock, patch
 import numpy as np
 import torch
 
+from sglang.srt.arg_groups.overrides import resolving_view
 from sglang.srt.arg_groups.pd_disaggregation_hook import handle_pd_disaggregation
+from sglang.srt.arg_groups.serving_hook import handle_other_validations
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.common.bootstrap import DeferredBootstrap
@@ -57,6 +59,7 @@ class TestAllocationConfiguration(CustomTestCase):
             {"disaggregation_transfer_backend": "nixl"},
             {"tp_size": 2},
             {"pp_size": 2},
+            {"disaggregation_mode": "decode", "pp_size": 2},
             {"attn_cp_size": 2},
             {"dcp_size": 2},
             {"enable_hisparse": True},
@@ -87,6 +90,30 @@ class TestAllocationConfiguration(CustomTestCase):
                 with self.assertRaisesRegex(ValueError, "prefill_complete"):
                     handle_pd_disaggregation(ServerArgs(**values))
 
+    def test_pipelined_prefill_and_attention_tp_dcp_decode_are_accepted(self):
+        # K3.1 shape: PP8 TP1 prefill, TP16 attention-DP4 DCP4 decode.
+        prefill = ServerArgs(
+            model_path="dummy",
+            disaggregation_mode="prefill",
+            disaggregation_decode_allocation_policy="prefill_complete",
+            pp_size=8,
+        )
+        with envs.SGLANG_PP_PD_PREFILL_RELEASE_RELAY.override(True):
+            handle_pd_disaggregation(prefill)
+        handle_other_validations(prefill)
+        self.assertEqual(resolving_view(prefill).optimistic_prefill_attempts, 1)
+        handle_pd_disaggregation(
+            ServerArgs(
+                model_path="dummy",
+                disaggregation_mode="decode",
+                disaggregation_decode_allocation_policy="prefill_complete",
+                tp_size=16,
+                dp_size=4,
+                enable_dp_attention=True,
+                dcp_size=4,
+            )
+        )
+
 
 class TestAllocationIntegration(CustomTestCase):
     def setUp(self):
@@ -107,6 +134,7 @@ class TestAllocationIntegration(CustomTestCase):
     def manager(self, ip, port):
         mgr = MooncakeKVManager.__new__(MooncakeKVManager)
         mgr.local_ip, mgr.rank_port = ip, port
+        mgr.pp_rank = 0
         mgr.request_status = {}
         mgr.failure_lock = threading.Lock()
         mgr.failure_records = {}
@@ -832,6 +860,220 @@ class TestAllocationIntegration(CustomTestCase):
         queue.add(req, is_rebootstrap=True)
         self.assertEqual(req.bootstrap_room, 1)
         self.assertEqual(req.disagg_prefill_dp_rank, 3)
+
+
+class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
+    """PP prefill stages to decode attention TP / DCP ranks (K3.1, scaled down)."""
+
+    STAGES = 3
+    RANKS = 4
+
+    def setUp(self):
+        super().setUp()
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(ServerArgs(model_path="dummy"), role="tokenizer")
+        override = get_context().override_server_args(
+            disaggregation_decode_allocation_policy="prefill_complete"
+        )
+        override.install()
+        self.addCleanup(override.restore)
+        self.wire = deque()
+        self.stages = []
+        for stage in range(self.STAGES):
+            mgr = TestAllocationIntegration.manager(self, "prefill", 10 + stage)
+            mgr.pp_rank = stage
+            mgr._prefill_unique_rank = Mock(return_value=stage)
+            self.stages.append(mgr)
+        self.ranks = [
+            TestAllocationIntegration.manager(self, "decode", 20 + rank)
+            for rank in range(self.RANKS)
+        ]
+
+    def flush(self):
+        delivered = []
+        while self.wire:
+            endpoint, msg = self.wire.popleft()
+            port = int(endpoint.rsplit(":", 1)[1])
+            if endpoint.startswith("tcp://prefill:"):
+                self.stages[port - 10]._handle_bootstrap_message(msg)
+                continue
+            mgr = self.ranks[port - 20]
+            room, status, rank, reason = mgr.parse_kv_status_message(msg)
+            delivered.append((port - 20, status))
+            mgr.apply_prefill_status(
+                bootstrap_room=room,
+                status=status,
+                prefill_rank=rank,
+                failure_reason=reason,
+            )
+        return sorted(delivered)
+
+    def senders(self, room=1):
+        return [MooncakeKVSender(mgr, "prefill:8998", room) for mgr in self.stages]
+
+    def receiver(self, rank, room=1):
+        mgr = self.ranks[rank]
+        receiver = MooncakeKVReceiver(mgr, "prefill:8998", room)
+        receiver.bootstrap_infos = [
+            {"rank_ip": "prefill", "rank_port": 10 + stage}
+            for stage in range(self.STAGES)
+        ]
+        mgr.prefill_info_table = {
+            receiver.bootstrap_addr: PrefillServerInfo(
+                attn_tp_size=1,
+                attn_cp_size=1,
+                dp_size=1,
+                pp_size=self.STAGES,
+                page_size=1,
+                kv_cache_dtype=None,
+                follow_bootstrap_room=True,
+                decode_allocation_policy="prefill_complete",
+                target_tp_rank=0,
+                target_tp_ranks=[0],
+                target_cp_ranks=[0],
+                target_pp_ranks=list(range(self.STAGES)),
+                required_dst_info_num=self.RANKS,
+                required_prefill_response_num=self.STAGES,
+            )
+        }
+
+        def connect(info):
+            target = f"tcp://prefill:{info['rank_port']}"
+            sock = SimpleNamespace(
+                send_multipart=lambda msg: self.wire.append((target, msg))
+            )
+            return sock, threading.Lock()
+
+        receiver._connect_to_bootstrap_server = connect
+        with patch.object(receiver, "_setup_bootstrap_infos"):
+            receiver.init(0)
+        return receiver
+
+    def ready(self, ranks):
+        return [(rank, KVPoll.WaitingForInput) for rank in ranks]
+
+    def test_first_stage_readiness_reaches_every_decode_rank_once(self):
+        senders = self.senders()
+        receivers = [self.receiver(rank) for rank in range(self.RANKS - 1)]
+        self.assertEqual(self.flush(), [])
+        for sender in reversed(senders[1:]):
+            sender.mark_prefill_complete()
+        self.assertEqual(self.flush(), [])
+        self.assertEqual({r.poll() for r in receivers}, {KVPoll.Bootstrapping})
+        senders[0].mark_prefill_complete()
+        self.assertEqual(self.flush(), self.ready(range(self.RANKS - 1)))
+        # A decode rank that registers after completion hears readiness itself.
+        receivers.append(self.receiver(self.RANKS - 1))
+        self.assertEqual(self.flush(), self.ready([self.RANKS - 1]))
+        self.assertEqual({r.poll() for r in receivers}, {KVPoll.WaitingForInput})
+        # Prefill has no destinations until decode allocates and publishes them.
+        self.assertEqual({s.poll() for s in senders}, {KVPoll.Bootstrapping})
+        for mgr in self.stages:
+            for rank in range(self.RANKS):
+                port = str(20 + rank).encode()
+                mgr._handle_bootstrap_message(
+                    [b"BOOTSTRAP", b"1", b"decode", port, b"4"]
+                )
+        self.assertEqual(self.flush(), [])
+
+    def test_success_needs_every_stage_and_reaches_every_rank(self):
+        senders = self.senders()
+        receivers = [self.receiver(rank) for rank in range(self.RANKS)]
+        self.flush()
+        senders[0].mark_prefill_complete()
+        self.flush()
+        for stage, sender in enumerate(senders):
+            self.stages[stage].conclude_transfer(
+                bootstrap_room=1, status=KVPoll.Success
+            )
+            sender.clear()
+            self.assertEqual(
+                self.flush(), [(rank, KVPoll.Success) for rank in range(self.RANKS)]
+            )
+            last = stage == self.STAGES - 1
+            self.assertEqual(
+                {r.poll() for r in receivers},
+                {KVPoll.Success if last else KVPoll.WaitingForInput},
+            )
+        for mgr in self.stages:
+            self.assertNotIn(1, mgr.deferred_bootstrap.rooms)
+
+    def test_any_stage_failure_fails_every_decode_rank(self):
+        for failed_stage in range(self.STAGES):
+            with self.subTest(failed_stage=failed_stage):
+                self.wire.clear()
+                for mgr in self.stages + self.ranks:
+                    mgr.request_status.clear()
+                    mgr.failure_records.clear()
+                    if mgr.deferred_bootstrap is not None:
+                        mgr.deferred_bootstrap.rooms.clear()
+                senders = self.senders()
+                receivers = [self.receiver(rank) for rank in range(self.RANKS)]
+                self.flush()
+                senders[0].mark_prefill_complete()
+                self.flush()
+                self.stages[failed_stage].update_status(1, KVPoll.Failed)
+                self.assertEqual(
+                    self.flush(),
+                    [(rank, KVPoll.Failed) for rank in range(self.RANKS)],
+                )
+                self.assertEqual({r.poll() for r in receivers}, {KVPoll.Failed})
+
+    def test_pipelined_chunk_never_polls_its_stage_alone(self):
+        sender = self.senders()[1]
+        self.stages[1].update_status(1, KVPoll.Failed)
+        req = SimpleNamespace(pending_bootstrap=True, disagg_kv_sender=sender)
+        scheduler = SimpleNamespace(attn_cp_cpu_group=None, attn_tp_cpu_group=None)
+        with patch(
+            "sglang.srt.disaggregation.prefill.get_parallel",
+            return_value=SimpleNamespace(pp_size=self.STAGES),
+        ), patch(
+            "sglang.srt.disaggregation.prefill.poll_and_all_reduce_attn_cp_tp_group"
+        ) as poll:
+            self.assertFalse(
+                SchedulerDisaggregationPrefillMixin.check_bootstrap(scheduler, req)
+            )
+        poll.assert_not_called()
+        self.assertTrue(req.pending_bootstrap)
+
+    def test_relayed_consensus_sends_parked_request_without_placeholder_aux(self):
+        for placeholder in (True, False):
+            with self.subTest(placeholder=placeholder):
+                req = SimpleNamespace(
+                    rid="parked",
+                    disagg_kv_sender=Mock(),
+                    pending_bootstrap=True,
+                    disagg_aux_placeholder=placeholder,
+                )
+                scheduler = SchedulerDisaggregationPrefillMixin()
+                scheduler.scheduler_stage_metrics = None
+                scheduler.disagg_prefill_inflight_queue = [req]
+                scheduler.output_streamer = Mock()
+                scheduler.checkpoint_disagg_prefill = Mock()
+                scheduler._pp_pd_local_placeholder = False
+                scheduler.kv_checksum_computer = None
+                scheduler._settle_early_sent_last_chunk = Mock(return_value=False)
+                scheduler._send_kv_chunk = Mock()
+
+                def finalize(r):
+                    r.pending_bootstrap = False
+                    return True
+
+                scheduler.disagg_prefill_bootstrap_queue = SimpleNamespace(
+                    finalize_bootstrap=Mock(side_effect=finalize)
+                )
+                scheduler.process_disagg_prefill_inflight_queue(
+                    pp_consensus_polls=[KVPoll.Bootstrapping]
+                )
+                scheduler._send_kv_chunk.assert_not_called()
+                scheduler.process_disagg_prefill_inflight_queue(
+                    pp_consensus_polls=[KVPoll.WaitingForInput]
+                )
+                scheduler._send_kv_chunk.assert_called_once_with(
+                    req, last_chunk=True, end_idx=None, send_aux=not placeholder
+                )
+                self.assertEqual(scheduler.disagg_prefill_inflight_queue, [req])
 
 
 class TestMambaStateLastPipelined(CustomTestCase):

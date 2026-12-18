@@ -211,11 +211,25 @@ def _validate_prefill_complete(server_args: ServerArgs) -> None:
         unsupported.append("aggregated serving")
     if cfg.disaggregation_transfer_backend != "mooncake":
         unsupported.append("transfer backends other than Mooncake")
-    if cfg.pp_size != 1 or cfg.attn_cp_size != 1 or cfg.dcp_size != 1:
-        unsupported.append("pipeline or attention context parallelism")
+    if cfg.attn_cp_size != 1:
+        unsupported.append("attention context parallelism")
     attn_dp_size = cfg.dp_size if cfg.enable_dp_attention else 1
-    if cfg.tp_size != attn_dp_size:
-        unsupported.append("attention tensor parallelism greater than one")
+    if cfg.disaggregation_mode == "prefill":
+        # Stage 0 announces readiness; the relayed release consensus moves
+        # every stage to its own send in the same pass.
+        if cfg.pp_size != 1 and not envs.SGLANG_PP_PD_PREFILL_RELEASE_RELAY.get():
+            unsupported.append(
+                "prefill pipeline parallelism without "
+                "SGLANG_PP_PD_PREFILL_RELEASE_RELAY"
+            )
+        if cfg.dcp_size != 1:
+            unsupported.append("prefill decode-context parallelism")
+        if cfg.tp_size != attn_dp_size:
+            unsupported.append("prefill attention tensor parallelism greater than one")
+    elif cfg.pp_size != 1:
+        # Decode attention TP and DCP ranks each register with every prefill
+        # rank they read from; decode pipeline stages are untested.
+        unsupported.append("decode pipeline parallelism")
     if cfg.enable_pdmux or cfg.decoupled_spec_role != "null":
         unsupported.append("PD multiplexing or decoupled speculation")
     if cfg.enable_pd_role_switch:
