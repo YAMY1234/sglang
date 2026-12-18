@@ -42,6 +42,11 @@ _GEMMTAC_TEP4_FILE = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
     "layers", "moe", "tactic_pins", "qwen38next_bf16_gb300_tep4_gemmtac.json.py",
 )
+# The same for Rubin (SM107) TEP4: the GB300 keys plus the verify rows 12 and 24-48, measured on VR200.
+_GEMMTAC_TEP4_VR200_FILE = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "layers", "moe", "tactic_pins", "qwen38next_bf16_vr200_tep4_gemmtac.json.py",
+)
 
 _GB300_ENV_DEFAULTS = (
     # Every layout.
@@ -439,6 +444,7 @@ _RUBIN_TP_C1_DEFAULTS = {
 
 _RUBIN_TP_DEFAULTS = {
     "SGLANG_BF16_GEMM_PIN_FILE": "qwen38next_bf16_vr200_gemm_pins.json.py",
+    "SGLANG_Q38_GEMMTAC_FILE": _GEMMTAC_TEP4_VR200_FILE,
     # Greedy-draft fast paths stay off: rejection sampling needs the draft probabilities.
     "SGLANG_GREEDY_DRAFT_FASTPATH": "0",
     # The draft fast paths that also serve rejection sampling: sharded draft sampler (SDS), extend top-1 graph,
