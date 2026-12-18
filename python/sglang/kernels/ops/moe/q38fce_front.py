@@ -226,7 +226,7 @@ NPC = NPT // EPI_WARPS        # CTAs holding the shared gate_up pairs (40)
 TILE = 8                      # the front's tile (trtllm-gen t128x8: one tile per present local expert at M <= 8)
 OPTS = ("tmpf", "w2mid", "xu")
 XOPTS = ("pl", "np", "ph", "pq", "ll", "llw", "wu",
-         "pub", "tk", "tkb", "tkc", "tq", "tr", "g1", "vp", "vs", "shd", "shw", "rb")                # ll: MOEC7 2a-LL hand-off (poll the front's LL words, PDL wait
+         "pub", "tk", "tkb", "tkc", "tq", "tr", "g1", "vp", "vs", "shd", "shw", "rb", "h8")                # ll: MOEC7 2a-LL hand-off (poll the front's LL words, PDL wait
                               # at exit; implies wu); rig probes: llw = ll + the entry PDL wait kept, wu = warp-uniform
                               # role index without ll; pl: pairs after this CTA's FC1 epilogues; np: no shared expert (timing probe);
                               # ph: pairs on the last NPC CTAs; pq: one pair per CTA (0..159), K split over its 4
@@ -276,11 +276,15 @@ class FceFront(fe.FceTep):
         self.rb = "rb" in self.opts
         self.esh = 9 if self.rb else 7  # LL word: token m's (k + 1) nibble at bit esh + 4 m
         self.pub = "pub" in self.opts
+        # D1 h8: 4 helper rings after the 4 main rings (pub table [main 0-3, shared offset, helper 4-7]; same bits)
+        self.h8 = "h8" in self.opts
+        self.npt = 9 if self.h8 else 5
+        assert self.pub or not self.h8
         if self.pub:  # smem: the LL tile words (k of each row) and the pub table
             assert self.ll and not self.np and M <= RING_MAXR
             self.L.kw = self.L.smem
             self.L.pubt = d3._round_up(self.L.kw + NLOC * 4, 8)
-            self.L.smem = d3._round_up(self.L.pubt + 5 * 8, 16)
+            self.L.smem = d3._round_up(self.L.pubt + self.npt * 8, 16)
             assert self.L.smem <= 232448, self.L.smem
         # TEP8H vectorized pub (same ring bits): vp = FC2 rows by a 4x4 lane-group transpose, one 8 B store per lane
         # per ring; vs = shared-down values staged in smem, then coalesced 2 B stores (one warp per ring)
@@ -421,8 +425,8 @@ class FceFront(fe.FceTep):
                 prefetch_tmap(tmap13)
                 prefetch_tmap(tmap2)
         if cutlass.const_expr(self.pub):
-            pts = _smem(base + L.pubt, 5, Int64, 8)  # a tensor (not a call) as the store target in the runtime if
-            if tidx < 5:  # host-written at setup: safe before any wait
+            pts = _smem(base + L.pubt, self.npt, Int64, 8)  # a tensor (not a call) as the store target in the runtime if
+            if tidx < self.npt:  # host-written at setup: safe before any wait
                 pts[tidx] = cute.arch.load(gptr(g2 + Int64(tidx) * 8, Int64, 8), Int64)
         if cutlass.const_expr(self.tk):
             tkz = _smem(base + L.tkm, self.ntk)
@@ -1042,13 +1046,15 @@ class FceFront(fe.FceTep):
             # row m's columns h0 .. h1 - 1 are contiguous in each ring: warp w stores ring w, two rows of 16 columns
             # per store instruction
             cute.arch.barrier(barrier_id=d3._EPI_BAR, number_of_threads=EPI_WARPS * 32)
-            pt = _smem(base + L.pubt, 5, Int64, 8)
+            pt = _smem(base + L.pubt, self.npt, Int64, 8)
             for j in cutlass.range_constexpr((self.M * 16 + 31) // 32):
                 ix = lane + 32 * j
                 if (ix >> 4) < self.M:
                     if (ix & 15) < h1 - h0:
                         off = pt[4] + (Int64(ix >> 4) * H + Int64(h0 + (ix & 15))) * 2
                         st_global_u16(pt[warp] + off, stg[ix])
+                        if cutlass.const_expr(self.h8):
+                            st_global_u16(pt[warp + 5] + off, stg[ix])
         if cutlass.const_expr(self.ts):
             if tidx == 0:
                 self._tsv(tsb, TS_SLOTS + 15, fe._gtimer())
@@ -1057,9 +1063,11 @@ class FceFront(fe.FceTep):
     def _pub_sh(self, base, m, hr, bits, sh):
         """Shared-down value of row m, column hr: sh, or (pub) this rank's shared source in the four rings."""
         if cutlass.const_expr(self.pub):
-            pt = _smem(base + self.L.pubt, 5, Int64, 8)
+            pt = _smem(base + self.L.pubt, self.npt, Int64, 8)
             off = pt[4] + (Int64(m) * H + Int64(hr)) * 2
             pub_u16x4(pt[0] + off, pt[1] + off, pt[2] + off, pt[3] + off, bits)
+            if cutlass.const_expr(self.h8):  # D1: the helper rings, after the main rings
+                pub_u16x4(pt[5] + off, pt[6] + off, pt[7] + off, pt[8] + off, bits)
         else:
             fe.st_global_u16(sh + (Int64(m) * H + hr) * 2, bits)
 
@@ -1074,7 +1082,7 @@ class FceFront(fe.FceTep):
             hh = (4 * u + warp) * 32 + 4 * (lane % 8) + lane // 8
             vv = fe.ld_acc(ta, 8)
             base = self._pbase  # the kernel's smem base (trace-time handle; _fc2_g2 has no base argument)
-            pt = _smem(base + self.L.pubt, 5, Int64, 8)
+            pt = _smem(base + self.L.pubt, self.npt, Int64, 8)
             kw = _smem(base + self.L.kw, NLOC)[v]
             if cutlass.const_expr(self.vp):
                 self._pub_rows_v(pt, kw, al, vv, mk, (4 * u + warp) * 32 + 4 * (lane % 8), lane)
@@ -1083,8 +1091,10 @@ class FceFront(fe.FceTep):
                     if ((mk >> m) & 1) != 0:
                         k = Int64(((kw >> (self.esh + 4 * m)) & Int32(0xF)) - 1)
                         off = (k * RING_MAXR + m) * (H * 2) + Int64(hh) * 2
-                        pub_u16x4(pt[0] + off, pt[1] + off, pt[2] + off, pt[3] + off,
-                                  d3.bf16_bits_from_f32(fe.mul_f32(al, fe.as_f32(vv[m]))))
+                        bits = d3.bf16_bits_from_f32(fe.mul_f32(al, fe.as_f32(vv[m])))
+                        pub_u16x4(pt[0] + off, pt[1] + off, pt[2] + off, pt[3] + off, bits)
+                        if cutlass.const_expr(self.h8):
+                            pub_u16x4(pt[5] + off, pt[6] + off, pt[7] + off, pt[8] + off, bits)
         else:
             fe.FceTep._fc2_g2(self, ta, u, al, v, mk, g2)
 
@@ -1120,6 +1130,9 @@ class FceFront(fe.FceTep):
                 off = (k * RING_MAXR + Int64(mm)) * (H * 2) + Int64(cb) * 2
                 for r in cutlass.range_constexpr(4):
                     st_global_v2(pt[r] + off, lo, hi)
+                if cutlass.const_expr(self.h8):
+                    for r in cutlass.range_constexpr(4):
+                        st_global_v2(pt[r + 5] + off, lo, hi)
 
     @cute.jit
     def _e_epi_f(self, a1, a2, norm, lines, g2, base, nv, tag, dv, wv, item, xbar, act, sh, ctrl, tsb):
@@ -1231,7 +1244,7 @@ class FceFrontRunner:
         stage / local_start (opt tk only): the front's logit staging rows (int32, rows of 512) and the rank's first
         expert (they take the cte / ctl argument slots, which tk does not read)."""
         assert x.shape == (self.M, H) and x.stride(1) == 1 and x.stride(0) % 8 == 0
-        assert (pub is not None) == self.k.pub and (pub is None or (pub.dtype == torch.int64 and pub.numel() == 5))
+        assert (pub is not None) == self.k.pub and (pub is None or (pub.dtype == torch.int64 and pub.numel() == self.k.npt))
         assert wgu.shape == (2 * IS, H) and wd.shape == (H, IS) and w1.shape[0] == (E if self.k.rb else NLOC)
         assert a1.numel() == w1.shape[0] and a2.numel() == w1.shape[0]
         assert (stage is not None) == self.k.tk

@@ -614,12 +614,16 @@ class Ring:
         if t is None:
             self._tabs = getattr(self, "_tabs", {})
             v = [p + slot * NSRC * MAXR * H * 2 for p in self.peers] + [(TOPK + self.rank) * MAXR * H * 2]
+            if len(self.peers) == 2 * WORLD:
+                # D1 (FceFront opt h8): main rings 0-3, this main's shared offset, then helper rings 4-7
+                v = v[:WORLD] + v[-1:] + v[WORLD:2 * WORLD]
             t = self._tabs[slot] = torch.tensor(v, dtype=torch.int64, device=self.buffer.device)
         return t
 
 
-def build_ring(rank: int, group=None) -> Ring:
-    """Collective over the 4-rank group: allocate and rendezvous the ring."""
+def build_ring(rank: int, group=None, world: int = WORLD) -> Ring:
+    """Collective over the 4-rank group (D1: the 8-rank group, world 8; mains 0-3, helpers 4-7): allocate and
+    rendezvous the ring."""
     import torch.distributed as dist
     import torch.distributed._symmetric_memory as symm_mem
 
@@ -628,7 +632,7 @@ def build_ring(rank: int, group=None) -> Ring:
     buffer = symm_mem.empty((SLOTS, NSRC, MAXR, H), dtype=torch.bfloat16, device=dev)
     buffer.view(torch.int16).fill_(NEG0)
     handle = symm_mem.rendezvous(buffer, group=getattr(group, "group_name", group))
-    peer_buffers = [handle.get_buffer(p, buffer.shape, buffer.dtype) for p in range(WORLD)]
+    peer_buffers = [handle.get_buffer(p, buffer.shape, buffer.dtype) for p in range(world)]
     torch.cuda.synchronize(dev)
     dist.barrier(group=group)
     return Ring(buffer, peer_buffers, rank)
