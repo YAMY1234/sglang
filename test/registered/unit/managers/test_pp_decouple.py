@@ -6,6 +6,7 @@ must apply the same allocator and radix tree operations in the same epoch order;
 the digest, compared per epoch, is how a run proves that.
 """
 
+import os
 import random
 import threading
 import time
@@ -15,6 +16,7 @@ from array import array
 from collections import defaultdict, deque
 from contextlib import nullcontext
 from types import SimpleNamespace
+from unittest import mock
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
@@ -1253,17 +1255,20 @@ class TestPPRankInvariantDigest(CustomTestCase):
         )
         batch_log = pp_decouple.PPBatchLog()
         batch_log.add(_batch(("r1", 0, 4)))
-        with (
-            get_parallel().override(pp_rank=0, attn_dp_rank=0),
-            self.assertLogs(
-                "sglang.srt.managers.scheduler_pp_mixin", level="INFO"
-            ) as logs,
+        for device_env, parts in (
+            ({}, ["batches", "slots"]),
+            ({"SGLANG_DEBUG_PP_STATE_DIGEST_DEVICE": "1"}, ["batches", "device", "slots"]),
         ):
-            SchedulerPPMixin._pp_log_state_digest(scheduler, 256, batch_log)
-        (record,) = pp_decouple.parse_digest_lines(logs.output)
-        self.assertEqual(
-            (record.epoch, sorted(record.parts)), (256, ["batches", "device", "slots"])
-        )
+            with (
+                get_parallel().override(pp_rank=0, attn_dp_rank=0),
+                mock.patch.dict(os.environ, device_env),
+                self.assertLogs(
+                    "sglang.srt.managers.scheduler_pp_mixin", level="INFO"
+                ) as logs,
+            ):
+                SchedulerPPMixin._pp_log_state_digest(scheduler, 256, batch_log)
+            (record,) = pp_decouple.parse_digest_lines(logs.output)
+            self.assertEqual((record.epoch, sorted(record.parts)), (256, parts))
         self.assertEqual(
             record.parts["slots"], pp_decouple.slot_map_digest([running, inflight])
         )
