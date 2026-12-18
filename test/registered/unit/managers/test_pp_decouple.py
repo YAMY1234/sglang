@@ -773,7 +773,16 @@ class TestPPSendPool(CustomTestCase):
         prefill = SimpleNamespace(full_prefill_max_req=None, backend=None)
         stack = ExitStack()
         for name, value in (
-            ("get_parallel", SimpleNamespace(launch_world_size=1, world_group=SimpleNamespace(cpu_group=None))),
+            (
+                "get_parallel",
+                # A PP8 TP1 stage: its free memory alone sizes its budget.
+                SimpleNamespace(
+                    pp_size=8,
+                    tp_group=SimpleNamespace(world_size=1, cpu_group=None),
+                    launch_world_size=8,
+                    world_group=SimpleNamespace(cpu_group=None),
+                ),
+            ),
             ("get_schedule", SimpleNamespace(mem_fraction_static=0.8345, prefill_max_requests=None, max_mamba_cache_size=None)),
             ("get_exec", SimpleNamespace(graph=SimpleNamespace(cuda_graph_config=SimpleNamespace(prefill=prefill)))),
             ("get_disagg", SimpleNamespace(disaggregation_mode="prefill")),
@@ -1474,6 +1483,32 @@ class TestBranchSplitKeepsBudget(CustomTestCase):
         whole = self._select(adder, self._req(prefix_len=0, input_len=4000), True)
         self.assertIsInstance(whole, _PrefillAdmission)
         self.assertEqual(whole.extend_len, 4000)
+
+
+class TestPPStageKVBudget(CustomTestCase):
+    """The KV planner sizes each PP stage from its own free memory; only the
+    token capacity is reduced across stages."""
+
+    def test_the_free_memory_minimum_stays_inside_the_stage(self):
+        from sglang.srt.mem_cache.kv_cache_configurator import _free_memory_min_group
+
+        def parallel(pp, tp, launch):
+            return SimpleNamespace(
+                pp_size=pp,
+                tp_group=SimpleNamespace(world_size=tp, cpu_group="tp"),
+                world_group=SimpleNamespace(world_size=pp * tp, cpu_group="world"),
+                launch_world_size=launch,
+            )
+
+        group, distributed = _free_memory_min_group(parallel(8, 1, 8))
+        self.assertEqual((group.cpu_group, distributed), ("tp", False))
+        group, distributed = _free_memory_min_group(parallel(2, 4, 8))
+        self.assertEqual((group.cpu_group, distributed), ("tp", True))
+        # Without PP every rank holds the same layers: the whole world, as before.
+        group, distributed = _free_memory_min_group(parallel(1, 4, 4))
+        self.assertEqual((group.cpu_group, distributed), ("world", True))
+        group, distributed = _free_memory_min_group(parallel(1, 1, 1))
+        self.assertEqual((group.cpu_group, distributed), ("world", False))
 
 if __name__ == "__main__":
     unittest.main()

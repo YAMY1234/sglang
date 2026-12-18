@@ -133,6 +133,18 @@ from sglang.srt.utils.common import (
 logger = logging.getLogger(__name__)
 
 
+def _free_memory_min_group(parallel) -> tuple[Any, bool]:
+    """Ranks whose free memory sizes this rank's KV budget, and whether to reduce.
+
+    PP stages hold different layers and send buffers, so each stage takes the
+    minimum over its own ranks only; _apply_token_constraints then takes the
+    minimum token capacity across stages.
+    """
+    if parallel.pp_size > 1:
+        return parallel.tp_group, parallel.tp_group.world_size > 1
+    return parallel.world_group, parallel.launch_world_size > 1
+
+
 def _should_elide_dsa_index_k(*, is_draft_worker: bool) -> bool:
     """Shared-topk layers get a 0-row index-K buffer; HiCache and PD must skip those entries."""
     memory_config = get_memory()
@@ -3154,11 +3166,12 @@ class KVCacheConfigurator:
         # measured against an understated free-memory figure and the pool can be
         # sized orders of magnitude too small while GPU memory sits idle.
         gc.collect()
+        group, distributed = _free_memory_min_group(get_parallel())
         available_gpu_memory = get_available_gpu_memory(
             self.device,
             self.gpu_id,
-            distributed=get_parallel().launch_world_size > 1,
-            cpu_group=get_parallel().world_group.cpu_group,
+            distributed=distributed,
+            cpu_group=group.cpu_group,
         )
 
         slack_gb = pre_model_load_memory * (1 - get_schedule().mem_fraction_static)
