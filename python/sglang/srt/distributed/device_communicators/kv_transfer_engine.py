@@ -6,6 +6,8 @@ from abc import ABC, abstractmethod
 from enum import Enum
 from typing import List, Optional
 
+import numpy as np
+
 
 class TransferIntent(str, Enum):
     """What a transfer is for; engines that support QoS map it to an isolated lane."""
@@ -61,6 +63,24 @@ class KVTransferEngine(ABC):
         return does not mean nothing was written: some writes may still land
         on the peer, so the caller must treat the target pages as unsettled.
         """
+
+    def batch_transfer_sync_arrays(
+        self,
+        session_id: str,
+        buffers: np.ndarray,
+        peer_buffer_addresses: np.ndarray,
+        lengths: np.ndarray,
+        intent: Optional[TransferIntent] = None,
+    ) -> int:
+        """batch_transfer_sync with 1-D C-contiguous uint64 arrays; engines with
+        an array API take them without a per-element conversion."""
+        return self.batch_transfer_sync(
+            session_id,
+            buffers.tolist(),
+            peer_buffer_addresses.tolist(),
+            lengths.tolist(),
+            intent,
+        )
 
     def transfer_sync(
         self,

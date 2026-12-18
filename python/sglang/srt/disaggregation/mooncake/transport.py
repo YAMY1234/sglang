@@ -129,11 +129,11 @@ class MooncakeTransport(Transport):
         ]
         dst_addrs = [np.uint64(remote.bases[c.dst]) + c.ranges[:, 1] for c in copies]
         lengths = [c.ranges[:, 2] for c in copies]
-        ret = self._engine.batch_transfer_sync(
+        ret = self._engine.batch_transfer_sync_arrays(
             remote.session_id,
-            np.concatenate(src_addrs).tolist(),
-            np.concatenate(dst_addrs).tolist(),
-            np.concatenate(lengths).tolist(),
+            np.concatenate(src_addrs),
+            np.concatenate(dst_addrs),
+            np.concatenate(lengths),
             # Decode waits on every PD write, so all of them ride the foreground lane.
             TransferIntent.FOREGROUND,
         )

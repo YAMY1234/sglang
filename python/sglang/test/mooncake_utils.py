@@ -4,7 +4,9 @@ import socket
 import subprocess
 import tempfile
 import time
+from functools import partial
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import requests
 
@@ -16,6 +18,9 @@ from sglang.srt.disaggregation.mooncake.buffers import (
 )
 from sglang.srt.disaggregation.mooncake.conn import PeerBuffers
 from sglang.srt.disaggregation.mooncake.transport import MooncakeTransport, Registration
+from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
+    KVTransferEngine,
+)
 from sglang.test.server_fixtures.disaggregation_fixture import (
     get_rdma_devices_args,
 )
@@ -208,14 +213,19 @@ class MooncakeTestServices:
 
 
 def engine_writes(fn):
-    """A Mooncake engine stand-in whose batch_transfer_sync hands `fn`
-    (session, [(src, dst, length), ...]) and returns what `fn` returns."""
-    return SimpleNamespace(
+    """A Mooncake engine stand-in whose batch_transfer_sync (lists) and
+    batch_transfer_sync_arrays hand `fn` (session, [(src, dst, length), ...])
+    and return what `fn` returns."""
+    engine = SimpleNamespace(
         batch_register=lambda ptrs, lengths: 0,
         batch_transfer_sync=lambda session, srcs, dsts, lengths, intent=None: fn(
             session, list(zip(srcs, dsts, lengths))
         ),
     )
+    engine.batch_transfer_sync_arrays = partial(
+        KVTransferEngine.batch_transfer_sync_arrays, engine
+    )
+    return engine
 
 
 def attach_mooncake_transport(
@@ -234,6 +244,11 @@ def attach_mooncake_transport(
 ):
     """Give `manager` a real MooncakeTransport over `engine`: this side's buffers
     registered, and every session in `sessions` importing the peer's."""
+    if isinstance(engine, Mock):
+        # Array writes reach the mock's batch_transfer_sync as lists.
+        engine.batch_transfer_sync_arrays.side_effect = partial(
+            KVTransferEngine.batch_transfer_sync_arrays, engine
+        )
     transport = MooncakeTransport(engine=engine)
     staging_keys = {
         ptr: MooncakeBufferKey(BufferKind.STAGING, i) for i, ptr in enumerate(staging)
