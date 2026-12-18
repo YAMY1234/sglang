@@ -15,10 +15,11 @@ from typing import Hashable, Iterable, Mapping, Optional, Sequence
 
 from sglang_simulator.simulation.sglang.kv_transfer import KVTransferEstimator
 
-# A Mooncake transfer queue's worker sends one chunk at a time.
+# The model's queues: each sends one wave at a time, and a request uses queue
+# room_transfer_queue(room, transfer_queues) of its prefill instance. Mooncake
+# instead shares 2 * SGLANG_DISAGGREGATION_QUEUE_SIZE transfer threads among all
+# decodes and caps each decode instance at SGLANG_DISAGGREGATION_QUEUE_SIZE rooms.
 DEFAULT_MAX_INFLIGHT_WAVES = 1
-# SGLANG_DISAGGREGATION_QUEUE_SIZE: each prefill rank shards its sends over this
-# many queues by bootstrap room, so one decode instance can use every queue.
 DEFAULT_TRANSFER_QUEUES = 4
 _UINT64_MASK = (1 << 64) - 1
 
