@@ -65,7 +65,7 @@ from sglang.srt.runtime_context import (
     max_prefill_buffer_tokens,
 )
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.utils.common import ceil_align, get_bool_env_var
+from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.network import (
     NetworkAddress,
     get_local_ip_auto,
@@ -446,10 +446,9 @@ class CommonKVManager(BaseKVManager):
         self._deferred_success_targets: Dict[int, List[Tuple[str, int]]] = {}
         # Q38 rb3: a parked prefill's send is issued by the bootstrap thread when
         # decode publishes destinations, and its deferred Success by the transfer
-        # worker, not at the next prefill scheduler-loop poll.
-        self.rb3 = self.deferred_bootstrap is not None and get_bool_env_var(
-            "SGLANG_Q38_RB3"
-        )
+        # worker, not at the next prefill scheduler-loop poll (PrefillBootstrapQueue
+        # narrows this to the single-segment Mooncake send).
+        self.rb3 = self.deferred_bootstrap is not None
         self._rb3_lock = threading.Lock()
         self._rb3_armed: Dict[int, "CommonKVSender"] = {}
         self._rb3_issued: Dict[int, "CommonKVSender"] = {}
