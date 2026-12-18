@@ -249,6 +249,21 @@ def slot_map_digest(reqs: Iterable[Any]) -> str:
     return hashlib.blake2b(json.dumps(slots).encode(), digest_size=8).hexdigest()
 
 
+def parked_flags_digest(reqs: Iterable[Any]) -> str:
+    """The flags consensus-time code branches on, per inflight request in queue order
+    (the queue is the same on every stage): a stage-local write to one shows here."""
+    rows = [
+        (
+            req.rid,
+            int(req.pending_bootstrap),
+            int(getattr(req, "wd_pending", False)),
+            int(getattr(req, "wd_checkpoint_due", False)),
+        )
+        for req in reqs
+    ]
+    return hashlib.blake2b(json.dumps(rows).encode(), digest_size=8).hexdigest()
+
+
 def combine_parts(parts: Dict[str, str], invariant: Sequence[str]) -> str:
     joined = "|".join(f"{name}={parts[name]}" for name in invariant)
     return hashlib.blake2b(joined.encode(), digest_size=8).hexdigest()

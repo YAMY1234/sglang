@@ -1186,6 +1186,7 @@ class SchedulerPPMixin:
             # Pool and tree sizes in the clear: a stage-local tree change shows here
             # beats before a request's prefix match differs and the batches split.
             "sizes": ",".join(map(str, sizes)),
+            "flags": pp_decouple.parked_flags_digest(self.disagg_prefill_inflight_queue),
         }
         record = pp_decouple.PPStateDigest(
             pp_rank=get_parallel().pp_rank,

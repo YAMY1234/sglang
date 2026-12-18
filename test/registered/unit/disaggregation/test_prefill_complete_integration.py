@@ -1026,33 +1026,22 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
         poll.assert_not_called()
         self.assertTrue(req.pending_bootstrap)
 
-    def test_stage_sends_parked_request_on_its_own_destinations(self):
-        # Stage k's destinations arrived; the consensus still says Bootstrapping.
-        ready = SimpleNamespace(
-            rid="ready",
+    def _parked_stage(self, rid="parked", **fields):
+        req = SimpleNamespace(
+            rid=rid,
             pending_bootstrap=True,
             disagg_kv_sender=Mock(),
             wd_pending=False,
-        )
-        waiting = SimpleNamespace(
-            rid="waiting",
-            pending_bootstrap=True,
-            disagg_kv_sender=Mock(),
-            wd_pending=False,
-        )
-        sent = SimpleNamespace(
-            rid="sent",
-            pending_bootstrap=False,
-            disagg_kv_sender=Mock(),
-            wd_pending=False,
+            **fields,
         )
         scheduler = SchedulerDisaggregationPrefillMixin()
         scheduler.scheduler_stage_metrics = None
         scheduler.attn_cp_cpu_group = scheduler.attn_tp_cpu_group = None
-        scheduler.disagg_prefill_inflight_queue = [ready, waiting, sent]
+        scheduler.disagg_prefill_inflight_queue = [req]
         scheduler.output_streamer = Mock()
         scheduler.checkpoint_disagg_prefill = Mock()
         scheduler.send_kv_chunk = Mock()
+        scheduler.tree_cache = MagicMock()
         scheduler._pp_pd_send_on_arrival = True
 
         def finalize(r):
@@ -1060,70 +1049,63 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
             return True
 
         scheduler.disagg_prefill_bootstrap_queue = SimpleNamespace(
-            finalize_bootstrap=Mock(side_effect=finalize)
+            bind_destinations=Mock(return_value=True),
+            finalize_bootstrap=Mock(side_effect=finalize),
         )
+        return scheduler, req
+
+    def _arrive(self, scheduler, polls):
         with patch(
             "sglang.srt.disaggregation.prefill.poll_and_all_reduce_attn_cp_tp_group",
-            return_value=[KVPoll.WaitingForInput, KVPoll.Bootstrapping],
+            return_value=polls,
         ) as poll:
             scheduler.send_parked_on_arrival()
+        return poll
+
+    def test_stage_sends_parked_request_on_its_own_destinations(self):
+        # Stage k's destinations arrived; the consensus still says Bootstrapping.
+        scheduler, ready = self._parked_stage("ready")
+        waiting = SimpleNamespace(
+            rid="waiting", pending_bootstrap=True, disagg_kv_sender=Mock(), wd_pending=False
+        )
+        scheduler.disagg_prefill_inflight_queue = [ready, waiting]
+        poll = self._arrive(scheduler, [KVPoll.WaitingForInput, KVPoll.Bootstrapping])
         # Only parked requests are polled, and the poll agrees across TP/CP ranks.
         self.assertEqual(
             poll.call_args.args[0],
             [ready.disagg_kv_sender, waiting.disagg_kv_sender],
         )
         scheduler.send_kv_chunk.assert_called_once_with(ready, last_chunk=True)
-        self.assertFalse(ready.pending_bootstrap)
-        self.assertTrue(waiting.pending_bootstrap)
-        # The send leaves the tree alone: the insert waits for the consensus.
+        queue = scheduler.disagg_prefill_bootstrap_queue
+        queue.bind_destinations.assert_called_once_with(ready)
+        # Transport only: bootstrap stays pending until the consensus, on every stage.
+        queue.finalize_bootstrap.assert_not_called()
+        self.assertTrue(ready.pending_bootstrap)
+        self.assertTrue(ready.disagg_sent_on_arrival)
         scheduler.checkpoint_disagg_prefill.assert_not_called()
-        self.assertTrue(ready.disagg_publish_due)
+        # A request sent here is not polled again.
+        poll = self._arrive(scheduler, [KVPoll.Bootstrapping])
+        self.assertEqual(poll.call_args.args[0], [waiting.disagg_kv_sender])
         # Sent here, Bootstrapping at the consensus: it stays in flight, not an error.
-        scheduler.tree_cache = MagicMock()
         with patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache") as ckpt:
             scheduler.process_disagg_prefill_inflight_queue(
-                pp_consensus_polls=[KVPoll.Bootstrapping] * 3
+                pp_consensus_polls=[KVPoll.Bootstrapping] * 2
             )
         ckpt.assert_not_called()
-        self.assertEqual(
-            scheduler.disagg_prefill_inflight_queue, [ready, waiting, sent]
-        )
+        self.assertEqual(scheduler.disagg_prefill_inflight_queue, [ready, waiting])
         scheduler.send_kv_chunk.assert_called_once_with(ready, last_chunk=True)
 
     def test_every_stage_inserts_parked_request_at_the_consensus(self):
         # Stage 0 got decode's destinations a beat early and sent; stage 1 did not.
-        # Both insert at the same consensus beat, with the dedup frees held.
+        # Both conclude bootstrap and insert at the same consensus beat, frees held.
         def stage(arrived):
-            req = SimpleNamespace(
-                rid="parked",
-                pending_bootstrap=True,
-                disagg_kv_sender=Mock(),
-                wd_pending=False,
+            scheduler, req = self._parked_stage()
+            self._arrive(
+                scheduler,
+                [KVPoll.WaitingForInput if arrived else KVPoll.Bootstrapping],
             )
-            scheduler = SchedulerDisaggregationPrefillMixin()
-            scheduler.scheduler_stage_metrics = None
-            scheduler.attn_cp_cpu_group = scheduler.attn_tp_cpu_group = None
-            scheduler.disagg_prefill_inflight_queue = [req]
-            scheduler.output_streamer = Mock()
-            scheduler.checkpoint_disagg_prefill = Mock()
-            scheduler.send_kv_chunk = Mock()
-            scheduler.tree_cache = MagicMock()
-            scheduler._pp_pd_send_on_arrival = True
-
-            def finalize(r):
-                r.pending_bootstrap = False
-                return True
-
-            scheduler.disagg_prefill_bootstrap_queue = SimpleNamespace(
-                finalize_bootstrap=Mock(side_effect=finalize)
-            )
-            with patch(
-                "sglang.srt.disaggregation.prefill.poll_and_all_reduce_attn_cp_tp_group",
-                return_value=[
-                    KVPoll.WaitingForInput if arrived else KVPoll.Bootstrapping
-                ],
-            ):
-                scheduler.send_parked_on_arrival()
+            # The send left every flag the stages decide on as it was.
+            self.assertTrue(req.pending_bootstrap)
             return scheduler, req
 
         # A failure before the consensus ends the request alike on both stages.
@@ -1139,24 +1121,87 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
             scheduler.handle_bootstrap_failure.assert_called_once_with(req)
             self.assertEqual(scheduler.disagg_prefill_inflight_queue, [])
 
-        stages = [stage(arrived=True), stage(arrived=False)]
-        for scheduler, req in stages:
-            with patch(
-                "sglang.srt.disaggregation.prefill.checkpoint_kv_cache"
-            ) as ckpt:
-                scheduler.process_disagg_prefill_inflight_queue(
-                    pp_consensus_polls=[KVPoll.Bootstrapping]
+        # The consensus may first show the request past WaitingForInput: every
+        # stage sent on arrival before PP0 polled. It concludes the same way.
+        for first_seen in (KVPoll.WaitingForInput, KVPoll.Transferring):
+            stages = [stage(arrived=True), stage(arrived=False)]
+            if first_seen == KVPoll.Transferring:
+                stages = stages[:1]
+            for scheduler, req in stages:
+                with patch(
+                    "sglang.srt.disaggregation.prefill.checkpoint_kv_cache"
+                ) as ckpt:
+                    scheduler.process_disagg_prefill_inflight_queue(
+                        pp_consensus_polls=[KVPoll.Bootstrapping]
+                    )
+                    ckpt.assert_not_called()
+                    self.assertTrue(req.pending_bootstrap)
+                    scheduler.process_disagg_prefill_inflight_queue(
+                        pp_consensus_polls=[first_seen]
+                    )
+                    ckpt.assert_called_once_with(req, scheduler.tree_cache)
+                self.assertFalse(req.pending_bootstrap)
+                scheduler.tree_cache.defer_device_frees.assert_called_once()
+                scheduler.checkpoint_disagg_prefill.assert_not_called()
+                # One last-chunk send per stage: on arrival, or at the consensus.
+                scheduler.send_kv_chunk.assert_called_once_with(req, last_chunk=True)
+                self.assertEqual(scheduler.disagg_prefill_inflight_queue, [req])
+
+    @unittest.skipUnless(
+        hasattr(SchedulerDisaggregationPrefillMixin, "_wd_checkpoint"),
+        "this tree has no external load verdict (WDPL)",
+    )
+    def test_load_verdict_holds_frees_alike_on_every_stage(self):
+        # The verdict lands between two stages' arrivals: one has sent, one has not.
+        # Both insert with the dedup frees held until the release (v3 freed them
+        # at once on the stage that had not sent, and the pool sizes split).
+        for arrived in (True, False):
+            with self.subTest(arrived=arrived):
+                scheduler, req = self._parked_stage(
+                    disagg_deferred_frees=None, wd_checkpoint_due=True
                 )
-                ckpt.assert_not_called()
-                scheduler.process_disagg_prefill_inflight_queue(
-                    pp_consensus_polls=[KVPoll.WaitingForInput]
+                req.wd_pending = True
+                self._arrive(
+                    scheduler,
+                    [KVPoll.WaitingForInput if arrived else KVPoll.Bootstrapping],
                 )
+                with patch(
+                    "sglang.srt.disaggregation.prefill.checkpoint_kv_cache"
+                ) as ckpt:
+                    scheduler._wd_checkpoint(req)
                 ckpt.assert_called_once_with(req, scheduler.tree_cache)
-            scheduler.tree_cache.defer_device_frees.assert_called_once()
-            scheduler.checkpoint_disagg_prefill.assert_not_called()
-            scheduler.send_kv_chunk.assert_called_once_with(req, last_chunk=True)
-            self.assertFalse(req.disagg_publish_due)
-            self.assertEqual(scheduler.disagg_prefill_inflight_queue, [req])
+                scheduler.tree_cache.defer_device_frees.assert_called_once()
+                scheduler.checkpoint_disagg_prefill.assert_not_called()
+        # Without a send on arrival nothing reads a pending request's pages: as before.
+        scheduler, req = self._parked_stage()
+        scheduler._pp_pd_send_on_arrival = False
+        scheduler._wd_checkpoint(req)
+        scheduler.checkpoint_disagg_prefill.assert_called_once_with(req)
+        scheduler.tree_cache.defer_device_frees.assert_not_called()
+
+    def test_destinations_bind_once_and_bootstrap_concludes_at_finalize(self):
+        from sglang.srt.disaggregation.prefill import PrefillBootstrapQueue
+
+        sender = Mock()
+        sender.pop_decode_prefix_len.return_value = 4
+        req = SimpleNamespace(
+            pending_bootstrap=True,
+            disagg_kv_sender=sender,
+            metadata_buffer_index=7,
+            time_stats=Mock(),
+        )
+        queue = SimpleNamespace(
+            ensure_metadata_buffer=lambda r: True,
+            _num_pages_to_send=lambda r, prefix: 3,
+        )
+        queue.bind_destinations = MethodType(PrefillBootstrapQueue.bind_destinations, queue)
+        self.assertTrue(queue.bind_destinations(req))
+        self.assertTrue(req.pending_bootstrap)
+        self.assertEqual((req.start_send_idx, req.disagg_decode_prefix_len), (4, 4))
+        self.assertTrue(PrefillBootstrapQueue.finalize_bootstrap(queue, req))
+        self.assertFalse(req.pending_bootstrap)
+        sender.pop_decode_prefix_len.assert_called_once()
+        sender.init.assert_called_once_with(3, 7)
 
     def test_relayed_consensus_sends_parked_request_without_placeholder_aux(self):
         for placeholder in (True, False):

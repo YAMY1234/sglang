@@ -449,6 +449,16 @@ class PrefillBootstrapQueue:
         """Initialize the sender after bootstrap completes.
         Returns False if no metadata buffer is available (non-terminal)."""
         assert req.pending_bootstrap, "finalize_bootstrap is not idempotent"
+        if not self.bind_destinations(req):
+            return False
+        req.pending_bootstrap = False
+        return True
+
+    def bind_destinations(self, req: Req) -> bool:
+        """Point this stage's sender at decode's destinations: transport state only,
+        which no scheduling, tree or pool decision reads. Idempotent."""
+        if getattr(req, "disagg_dst_bound", False):
+            return True
         if not self.ensure_metadata_buffer(req):
             return False
 
@@ -459,7 +469,7 @@ class PrefillBootstrapQueue:
         req.disagg_decode_prefix_len = decode_prefix_len
         num_pages = self._num_pages_to_send(req, decode_prefix_len)
         req.disagg_kv_sender.init(num_pages, req.metadata_buffer_index)
-        req.pending_bootstrap = False
+        req.disagg_dst_bound = True
         return True
 
     def _num_pages_to_send(self, req: Req, decode_prefix_len: int) -> int:
@@ -1240,15 +1250,13 @@ class SchedulerDisaggregationPrefillMixin:
                     undone_reqs.append(req)
                     continue
 
-            if req.pending_bootstrap or (
-                # Sent here before the consensus took it: fails as on a stage that
-                # has not sent, with no insert and the same frees on every stage.
-                poll == KVPoll.Failed
-                and getattr(req, "disagg_publish_due", False)
-            ):
+            if req.pending_bootstrap:
                 # Parked: prefill finished before bootstrap completed.
+                # A send on arrival already posted this stage's last chunk.
+                sent = getattr(req, "disagg_sent_on_arrival", False)
                 if self.handle_pending_bootstrap(req, poll):
-                    self.send_kv_chunk(req, last_chunk=True)
+                    if not sent:
+                        self.send_kv_chunk(req, last_chunk=True)
                     undone_reqs.append(req)
                 elif (
                     poll == KVPoll.Bootstrapping
@@ -1272,17 +1280,7 @@ class SchedulerDisaggregationPrefillMixin:
                     undone_reqs.append(req)
                 continue
 
-            if getattr(req, "disagg_publish_due", False) and poll in (
-                KVPoll.WaitingForInput,
-                KVPoll.Transferring,
-                KVPoll.Success,
-            ):
-                self.publish_parked(req)
-            if poll in [KVPoll.WaitingForInput, KVPoll.Transferring] or (
-                # Sent here on its own destinations; another stage's are on the way.
-                poll == KVPoll.Bootstrapping
-                and self._pp_pd_send_on_arrival
-            ):
+            if poll in [KVPoll.WaitingForInput, KVPoll.Transferring]:
                 # todo: set Transferring correctly in backend
                 undone_reqs.append(req)
             elif poll == KVPoll.Success:  # transfer done
@@ -1454,7 +1452,11 @@ class SchedulerDisaggregationPrefillMixin:
             return False
         elif poll == KVPoll.Bootstrapping:
             return False
-        elif poll == KVPoll.WaitingForInput:
+        elif poll == KVPoll.WaitingForInput or (
+            # Every stage sent on arrival before the consensus saw them all waiting.
+            self._pp_pd_send_on_arrival
+            and poll in (KVPoll.Transferring, KVPoll.Success)
+        ):
             if should_force_retry(req):  # test hook
                 return False
             # Metadata buffer was allocated in pop_bootstrapped before
@@ -1473,9 +1475,12 @@ class SchedulerDisaggregationPrefillMixin:
     def send_parked_on_arrival(self: Scheduler) -> None:
         """prefill_complete under PP: this stage sends a parked request's KV as soon
         as decode's destinations reach it, not when the relayed consensus does.
-        The tree insert, failure and release still follow the consensus."""
+        Transport only: bootstrap-done, the tree insert, failure and release follow
+        the consensus, so nothing the stages decide on depends on this poll."""
         parked = [
-            req for req in self.disagg_prefill_inflight_queue if req.pending_bootstrap
+            req
+            for req in self.disagg_prefill_inflight_queue
+            if req.pending_bootstrap and not getattr(req, "disagg_sent_on_arrival", False)
         ]
         polls = poll_and_all_reduce_attn_cp_tp_group(
             [req.disagg_kv_sender for req in parked],
@@ -1485,8 +1490,8 @@ class SchedulerDisaggregationPrefillMixin:
         for req, poll in zip(parked, polls):
             if poll != KVPoll.WaitingForInput or should_force_retry(req):
                 continue
-            assert self.disagg_prefill_bootstrap_queue.finalize_bootstrap(req)
-            req.disagg_publish_due = True
+            assert self.disagg_prefill_bootstrap_queue.bind_destinations(req)
+            req.disagg_sent_on_arrival = True
             self.send_kv_chunk(req, last_chunk=True)
 
     def publish_parked(self: Scheduler, req: Req) -> None:
@@ -1494,8 +1499,7 @@ class SchedulerDisaggregationPrefillMixin:
         stage alike: a stage-local insert changes that stage's later prefix matches,
         evictions and pool sizes alone, and the stages build different batches. A
         stage may still be sending the pages the insert dedups: frees wait for the
-        release."""
-        req.disagg_publish_due = False
+        release, on every stage alike."""
         sink = getattr(req, "disagg_deferred_frees", None) or []
         with self.tree_cache.defer_device_frees(sink):
             checkpoint_kv_cache(req, self.tree_cache)
