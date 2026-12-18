@@ -1695,6 +1695,7 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
         scheduler.req_to_token_pool = pool
         scheduler.tree_cache = MagicMock()
         scheduler.output_streamer = Mock()
+        scheduler.req_to_metadata_buffer_idx_allocator = Mock()
         scheduler.disagg_prefill_inflight_queue = [req]
         scheduler._pp_local_release_rounds = 2
         scheduler._wait_local_send_ended = Mock()
@@ -1842,7 +1843,7 @@ class TestMambaStateLastDecodePool(CustomTestCase):
             kda_fold_pending=None,
         )
         pool.req_index_to_mamba_index_mapping = torch.zeros(5, dtype=torch.int32)
-        req = SimpleNamespace(kv=ReqKvInfo())
+        req = SimpleNamespace(kv=ReqKvInfo(), disagg_hold_mamba=False)
         self.assertEqual(pool.alloc([req], defer_mamba=True), [4])
         return pool, req
 
