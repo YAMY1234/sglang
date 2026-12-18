@@ -39,6 +39,8 @@ _HEAD_GEMM_FOLD = os.environ.get("SGLANG_Q38_HEAD_GEMM_FOLD", "0") == "1"  # L42
 _l42_zero_gate = None
 # LLK2: fc_embedding / fc_hidden through the SM107 small-M routes (SGLANG_Q38_TP1_LOWM_ROUTES keys N=K=2560)
 _MTP_FC_ROUTE = os.environ.get("SGLANG_Q38_MTP_FC_ROUTE", "0") == "1"
+# C1: a full replicated draft embedding table (+vocab x hidden x 2 B per rank) so the draft passes skip the embed AR
+_EMBED_REPL_DRAFT = os.environ.get("SGLANG_Q38_EMBED_REPL_DRAFT", "0") == "1"
 # Rubin TEP: norms + fc_embedding + fc_hidden + add as one CuTe DSL launch (T <= 4 rows)
 from sglang.kernels.ops.speculative import q38_mtp_input_fused as i1a  # noqa: E402
 
@@ -106,6 +108,11 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
         )
         self.logits_processor = LogitsProcessor(config)
         self.logits_processor._q38_is_draft_lm_head = True
+
+    def set_embed_and_head(self, embed, head):
+        super().set_embed_and_head(embed, head)
+        if _EMBED_REPL_DRAFT and get_parallel().tp_size > 1:
+            self.model.embed_tokens.build_q38_full_table()
 
     def _init_pre_fc_norms(self, config: PretrainedConfig) -> None:
         self.pre_fc_norm_embedding = GemmaRMSNorm(

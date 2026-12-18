@@ -53,6 +53,10 @@ _is_cpu = is_cpu()
 _is_npu = is_npu()
 _SPEC_GLUE = not _is_npu and os.environ.get("SGLANG_Q38_SPEC_GLUE", "0").lower() in ("1", "true", "yes")
 _EMBED_REPL = envs.SGLANG_ENABLE_EMBED_REPLICATION.get()
+# SGLANG_Q38_EMBED_REPL_DRAFT=1 (C1): an embedding that holds a full replicated table (build_q38_full_table, the MTP
+# draft's) gathers its rows locally and skips the vocab-shard all-reduce. Same rows, same bits.
+_Q38_EMBED_REPL_DRAFT = os.environ.get("SGLANG_Q38_EMBED_REPL_DRAFT", "0") == "1"
+_q38_repl_logged = False
 if _SPEC_GLUE:
     from sglang.kernels.ops.memory import spec_glue
 
@@ -522,12 +526,32 @@ class VocabParallelEmbedding(torch.nn.Module):
         output_parallel.masked_fill_(input_mask.unsqueeze(-1), 0)
         return output_parallel
 
+    _q38_full_weight: Optional[torch.Tensor] = None
+
+    def build_q38_full_table(self) -> None:
+        """All-gather the TP vocab shards into one full (padded) table on every rank, once at boot."""
+        assert self.tp_size > 1 and not self.use_attn_tp_group and self.num_embeddings == self.org_vocab_size
+        shard = self.weight.data.contiguous()
+        full = torch.empty((shard.shape[0] * self.tp_size, shard.shape[1]), dtype=shard.dtype, device=shard.device)
+        torch.distributed.all_gather_into_tensor(full, shard, group=get_parallel().tp_group.device_group)
+        self._q38_full_weight = full
+        logger.info("E1R_TABLE rows=%d dim=%d bytes=%d", full.shape[0], full.shape[1], full.numel() * full.element_size())
+
     def forward(self, input_):
         # Surface a bad token id (>= vocab_size, or a negative / unmasked sentinel) as a
         # located async assert instead of a silent OOB embedding gather (tp=1 does not mask).
         maybe_detect_oob(
             input_, 0, self.num_embeddings, "VocabParallelEmbedding input id"
         )
+        if (_Q38_EMBED_REPL_DRAFT and self._q38_full_weight is not None
+                and not get_attn_tp_context().input_scattered):
+            global _q38_repl_logged
+            if not _q38_repl_logged and torch.cuda.is_current_stream_capturing():
+                _q38_repl_logged = True
+                logger.info("E1R_ENGAGED rows=%d", input_.numel())
+            v = self.org_vocab_size
+            out = fused_vocab_parallel_embedding(input_, self._q38_full_weight, 0, v, 0, v, v)
+            return out if self.output_dtype is None else out.to(self.output_dtype)
         output_parallel = self._embed_local_shard(input_)
         # Replicated attention-TP peers have matching shapes, so all of them
         # can skip the collective for an empty idle batch.
