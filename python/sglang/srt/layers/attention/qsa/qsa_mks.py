@@ -206,7 +206,7 @@ class MksSel(TK._SbiKernel):
         self.slots = int(slots)
         self.nwr = CS * self.slots
         self.E = -(-self.nwr // self.threads)
-        assert self.E <= 2 and k <= 4096 and width <= 65536, (self.nwr, k, width)
+        assert self.E <= 2 and self.threads == 1024 and k <= 4096 and width <= 65536, (self.nwr, k, width)
 
     def smem_bytes(self) -> int:
         return super().smem_bytes() + 16 * 4 + 64 * 4
@@ -321,8 +321,6 @@ class MksSel(TK._SbiKernel):
                 else:
                     v[e] = lo
                     vid[e] = hi & 0xFFFF
-                    if lo >= 0:
-                        cute.arch.atomic_add(uh1.iterator + (lo >> 19), cutlass.Int32(1), scope="cta")
         cute.arch.sync_threads()
         st64(dbg + 64 + I64(bidx) * 16, gtime(), (dbg != 0) & (tidx == 0))  # rigs only: gather done
         st_rel32(st + I64(CS + bidx) * 4, epoch + 1, tidx == 0)  # every thread read it before the gather's sync
@@ -354,33 +352,48 @@ class MksSel(TK._SbiKernel):
         NB: cutlass.Constexpr = self.nb
         WPT: cutlass.Constexpr = self.wpt
         E: cutlass.Constexpr = self.E
-        # 5. narrow 1 over the 128 bins from the highest cut bin up (a CTA's candidates lie within 127 bins of its
-        # cut bin, so U has no bin above maxb + 127); warp 0 alone. Not found (U short of kk at >= maxb): incomplete.
+        # 5. narrow over the 2048 16-bit bins of the 128 12-bit bins from the highest cut bin up (no candidate lies above
+        # maxb + 127; entries below maxb cannot hold an exact threshold). Not found: incomplete.
+        b0 = maxb << 4
+        for e in cutlass.range_constexpr(E):
+            if v[e] >= 0:
+                if (v[e] >> 15) >= b0:
+                    cute.arch.atomic_add(uh1.iterator + ((v[e] >> 15) - b0), cutlass.Int32(1), scope="cta")
+        cute.arch.sync_threads()
+        wt = cute.arch.warp_reduction_sum(uh1[2047 - 2 * tidx] + uh1[2046 - 2 * tidx])  # thread t: 2 bins, descending
+        if lane == 0:
+            wsum[warp] = wt
+        cute.arch.sync_threads()
         if warp == 0:
             need = stu[2]
-            hh = cute.make_rmem_tensor(cute.make_layout((4,), stride=(1,)), cutlass.Int32)
-            cw = cutlass.Int32(0)
-            for j in cutlass.range_constexpr(4):
-                b = maxb + (WB - 1) - (lane * 4 + j)
-                hv = cutlass.Int32(0)
-                if b < TK._HIST:
-                    hv = uh1[b]
-                hh[j] = hv
-                cw = cw + hv
-            incl = cw
+            ws = wsum[lane]
+            incl = ws
             for dd in (1, 2, 4, 8, 16):
                 incl = TK._tk1_scan_add(incl, dd)
-            run = incl - cw
-            if (run < need) & (need <= incl):
-                for j in cutlass.range_constexpr(4):
-                    if (run < need) & (need <= run + hh[j]):
-                        stu[0] = (maxb + (WB - 1) - (lane * 4 + j)) << 19
-                        stu[1] = cutlass.Int32(4095 << 19)
-                        stu[2] = need - run
-                        stu[3] = hh[j]
-                        stu[4] = cutlass.Int32(cutlass.select_(hh[j] == need - run, 1, 0))
-                        stu[5] = cutlass.Int32(1)
-                    run = run + hh[j]
+            bal = ballot((incl - ws < need) & (need <= incl))
+            if bal != 0:
+                wf = TK._tk1_popc((bal & (I32(0) - bal)) - 1)
+                run = TK._tk1_shfl_idx(incl - ws, wf)
+                d0 = 2047 - 2 * (32 * wf + lane)
+                a0 = uh1[d0]
+                a1 = uh1[d0 - 1]
+                inc2 = a0 + a1
+                for dd in (1, 2, 4, 8, 16):
+                    inc2 = TK._tk1_scan_add(inc2, dd)
+                r0 = run + inc2 - (a0 + a1)
+                if (r0 < need) & (need <= r0 + a0 + a1):
+                    d = d0
+                    hb = a0
+                    if need > r0 + a0:
+                        d = d0 - 1
+                        hb = a1
+                        r0 = r0 + a0
+                    stu[0] = (b0 + d) << 15
+                    stu[1] = cutlass.Int32(0xFFFF << 15)
+                    stu[2] = need - r0
+                    stu[3] = hb
+                    stu[4] = cutlass.Int32(cutlass.select_(hb == need - r0, 1, 0))
+                    stu[5] = cutlass.Int32(1)
         cute.arch.sync_threads()
         p1 = stu[0]
         m1 = stu[1]
@@ -429,9 +442,9 @@ class MksSel(TK._SbiKernel):
                     for e in cutlass.range_constexpr(E):
                         if v[e] >= 0:
                             if (v[e] & m1) == p1:
-                                cute.arch.atomic_add(uh2.iterator + ((v[e] >> 11) & 255), cutlass.Int32(1), scope="cta")
+                                cute.arch.atomic_add(uh2.iterator + ((v[e] >> 7) & 255), cutlass.Int32(1), scope="cta")
                     cute.arch.sync_threads()
-                    self._narrow(uh2, tidx, warp, lane, wsum, stu, 11, 8)
+                    self._narrow(uh2, tidx, warp, lane, wsum, stu, 7, 8)
                     p2 = stu[0]
                     m2 = stu[1]
                     vt = p2
