@@ -2795,8 +2795,8 @@ _ARD2_BAR_P = 8  # all threads of the CTA: B stages written
 _ARD2_BAR_E = 10  # warps 4-7: trees -> rstd
 # AR2 p1 (SGLANG_AR2_P1, rows <= 4): one (vector, peer) poll a thread instead of one thread polling a vector from 3
 # peers; the vectors of peer slots 1 and 2 reach the vector's summing thread through smem (bar M). Same loads, same
-# sums: bitwise. At rows 3 / 4 the CTA needs more threads than the served 96 registers fit, so the warpgroups past the
-# produce warps only poll (setmaxnreg 24) and exit; the produce warpgroups take 128.
+# sums: bitwise. Form 1: at rows 3 / 4 the warpgroups past the produce warps only poll (setmaxnreg 24) and exit, the
+# produce warpgroups take 128. Form 2: no split, every warp produces under the CTA's register cap (64 at 1024 threads).
 _ARD2_BAR_M = 11
 _AR2_REGSPLIT = (24, 128)
 
@@ -2821,11 +2821,11 @@ def _exit_thread(*, loc=None, ip=None) -> None:
     _fasm(None, [], "exit;", "", loc, ip)
 
 
-def ar2_p1_layout(rows: int, base_warps: int):
+def ar2_p1_layout(rows: int, base_warps: int, split: bool = True):
     """AR2 p1 at rows <= 4: (CTA warps, produce warps, regsplit or None). Without a split every warp produces."""
     pw = (base_warps + 3) // 4 * 4
     tw = max(pw, (3 * 80 * rows + 127) // 128 * 4)
-    if 65536 // (32 * tw) >= 128:
+    if 65536 // (32 * tw) >= (128 if split else 64):
         return tw, tw, None
     return tw, pw, _AR2_REGSPLIT
 
@@ -2871,7 +2871,7 @@ class SplitKArd2Kernel(SplitKArdKernel):
         if p1:
             if prod_rows > 4:
                 raise ValueError("AR2 p1: rows <= 4")
-            tw, pw_, self.regsplit = ar2_p1_layout(prod_rows, warps)
+            tw, pw_, self.regsplit = ar2_p1_layout(prod_rows, warps, p1 != 2)
             self.threads_per_cta, self.prod_threads = 32 * tw, 32 * pw_
         self.hk = HK_RING  # HCK4 ring stamps (0: off)
         self.hk_ctr = HK_CTR
@@ -3459,8 +3459,9 @@ def run_splitk_dense_silu_ard(x, slot_buf, res, pprev, normw, b, out, tactic: Sp
     part [rows, 16 * 4] and out; all bitwise the _TpSumFold -> down' chain. Rows 1..8.
     ver (default 2): 1 = HCK2 v1 (4 producer warps, rows buckets 1/2/4/8), 2 = HCK3 v2 (every
     warp produces, sized by the exact rows); warps (v2; default 0 = ard2_warps(rows)).
-    SGLANG_AR2_P1=1 (read per call; v2, rows <= 4, default warps): the AR2 p1 poll form, bitwise. When the key is set
-    at all, a compile-only call builds both forms (q38_ab arms capture either)."""
+    SGLANG_AR2_P1=1|2 (read per call; v2, rows <= 4, default warps): the AR2 p1 poll form (2 = no register split),
+    bitwise. When the key is set at all, a compile-only call builds the forms of SGLANG_AR2_P1_FORMS (default 0,1) too,
+    so q38_ab arms capture any of them."""
     rows = x.shape[0]
     m, n, k = _validate_runtime_tensors(yw, b, None, out)
     validate_tactic(tactic, m, n, k)
@@ -3484,19 +3485,22 @@ def run_splitk_dense_silu_ard(x, slot_buf, res, pprev, normw, b, out, tactic: Sp
         nw, pr = nw or ard2_warps(rows), rows
         v2x = (0, 0, 2, 1, 0)
     p1e = _os.environ.get("SGLANG_AR2_P1")
-    p1 = int(p1e == "1" and ver == 2 and rows <= 4 and not warps)
+    p1 = int(p1e) if p1e in ("1", "2") and ver == 2 and rows <= 4 and not warps else 0
     if compile_only and p1e is not None and ver == 2 and rows <= 4 and not warps and not _AR2_BOTH:
-        _AR2_BOTH.add(0)  # once: the other form too
+        _AR2_BOTH.add(0)  # once: the other forms of SGLANG_AR2_P1_FORMS (default 0,1) too
         try:
-            _os.environ["SGLANG_AR2_P1"] = "0" if p1 else "1"
-            run_splitk_dense_silu_ard(x, slot_buf, res, pprev, normw, b, out, tactic, scale, rstd, inject, part, yw,
-                                      comb, y, cnt, rank=rank, eps=eps, slots=slots, compile_only=True, ver=ver)
+            for f in _os.environ.get("SGLANG_AR2_P1_FORMS", "0,1").split(","):
+                if int(f) != p1:
+                    _os.environ["SGLANG_AR2_P1"] = f
+                    run_splitk_dense_silu_ard(x, slot_buf, res, pprev, normw, b, out, tactic, scale, rstd, inject,
+                                              part, yw, comb, y, cnt, rank=rank, eps=eps, slots=slots,
+                                              compile_only=True, ver=ver)
         finally:
             _os.environ["SGLANG_AR2_P1"] = p1e
             _AR2_BOTH.discard(0)
     if p1:
         from sglang.kernels.ops import q38_engaged
-        tw, pw_, rsp = ar2_p1_layout(rows, nw)
+        tw, pw_, rsp = ar2_p1_layout(rows, nw, p1 != 2)
         q38_engaged.log_captured("AR2_P1", (rows, npin), "rows=%d npin=%d threads=%d prod=%d split=%s", rows, npin,
                                  32 * tw, 32 * pw_, rsp)
     key = (ver, nw, pr, rs, sgf, int(rank), npin, fr, x.dtype, tactic, float(scale), float(eps), cute_tensors[4],
