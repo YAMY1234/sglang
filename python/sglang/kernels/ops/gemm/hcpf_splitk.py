@@ -508,6 +508,22 @@ def _red_add_v4_f32(addr: Int64, a: Float32, b: Float32, c: Float32, d: Float32,
 
 
 @dsl_user_op
+def _mma_bf16_16816(a0, a1, a2, a3, b0, b1, c0, c1, c2, c3, *, loc=None, ip=None):
+    res = _fasm(llvm.StructType.get_literal([T.f32()] * 4),
+                [v.ir_value(loc=loc, ip=ip) for v in (a0, a1, a2, a3, b0, b1, c0, c1, c2, c3)],
+                "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {$0, $1, $2, $3}, {$4, $5, $6, $7}, {$8, $9}, "
+                "{$10, $11, $12, $13};", "=f,=f,=f,=f,r,r,r,r,r,r,f,f,f,f", loc, ip)
+    return tuple(Float32(llvm.extractvalue(T.f32(), res, [i], loc=loc, ip=ip)) for i in range(4))
+
+
+@dsl_user_op
+def _shfl_bfly1_f32(v: Float32, *, loc=None, ip=None) -> Float32:
+    return Float32(_fasm(T.f32(), [v.ir_value(loc=loc, ip=ip)],
+                         "{\n.reg .b32 t;\nmov.b32 t, $1;\nshfl.sync.bfly.b32 t, t, 1, 0x1f, 0xffffffff;\n"
+                         "mov.b32 $0, t;\n}\n", "=f,f", loc, ip))
+
+
+@dsl_user_op
 def _bf16_pack2(a: Float32, b: Float32, *, loc=None, ip=None) -> Int32:
     """Two bf16-exact floats -> one word (a in the low half), the front's x staging order."""
     return Int32(_fasm(T.i32(), [a.ir_value(loc=loc, ip=ip), b.ir_value(loc=loc, ip=ip)],
@@ -536,8 +552,12 @@ RELP_OFF, RELP_N = 128, 80
 #   5: the partials and the quant, with plain v4 stores into this CTA's private slot (no red): the compute cost alone.
 #   6 / 7: 4 / 3 with the reds striped over RM_K logit buffers (CTA b adds into stripe b % RM_K; the reader sums the
 #      stripes): 80 / RM_K-way contention per address instead of 80; 8: 5 without the quant (the partials alone).
+# MOEC22 rung 3: 9 = 7 with tensor-core partials (mma.sync m16n8k16, tokens as M padded to 16, experts as N, K permuted
+#   so each thread's B is one 16 B load of 8 consecutive weights; lane pairs merge to red.v4); 10 / 11 = 9 / 8 with
+#   runtime-made weight words instead of the loads (timing only: the weight-load share of the tail).
 RM_ROWS, RM_H, RM_E, RM_K = 4, 2560, 512, 8
-_RM_PART, _RM_RED, _RM_QUANT, _RM_STRIPE = (3, 5, 7, 8), (3, 4, 6, 7), (3, 5, 7), (6, 7)
+_RM_PART, _RM_RED, _RM_QUANT, _RM_STRIPE = (3, 5, 7, 8, 11), (3, 4, 6, 7, 9, 10), (3, 5, 7, 9, 10), (6, 7, 9, 10)
+_RM_MMA, _RM_NOLD = (9, 10), (10, 11)
 
 
 def _gptr32(addr):
@@ -1339,10 +1359,25 @@ class SplitKDenseGemmKernel:
             for k_ in cutlass.range_constexpr(6):
                 rm_p.append(_ld_b64(rp0 + Int64(8 * k_)))
             rm_p.append(_ld_f32(rm_p[4]))
-            for q_ in cutlass.range_constexpr(4):
-                wa = rm_p[0] + (Int64(4 * epi_tid + q_) * Int64(RM_H) + Int64(bidx * 32)) * Int64(2)
-                for c_ in cutlass.range_constexpr(4 if self.rel in _RM_PART else 1):
-                    rm_w.extend(_ld_v4_b32(wa + Int64(16 * c_)))
+            if cutlass.const_expr(self.rel in _RM_MMA):
+                # MOEC22: B of N-tile i = experts 8 (16 w + i) + lane / 4, x columns 8 (lane % 4) .. + 7 (one 16 B load)
+                for i_ in cutlass.range_constexpr(16):
+                    e_ = (epi_tid // 32 * 16 + i_) * 8 + epi_tid % 32 // 4
+                    if cutlass.const_expr(self.rel in _RM_NOLD):
+                        for c_ in cutlass.range_constexpr(4):
+                            rm_w.append(Int32(0x3C003C00) + epi_tid + bidx * 64 + (4 * i_ + c_))
+                    else:
+                        rm_w.extend(_ld_v4_b32(rm_p[0] + (Int64(e_) * Int64(RM_H) + Int64(bidx * 32 + 8 * (epi_tid % 4)))
+                                               * Int64(2)))
+            else:
+                for q_ in cutlass.range_constexpr(4):
+                    wa = rm_p[0] + (Int64(4 * epi_tid + q_) * Int64(RM_H) + Int64(bidx * 32)) * Int64(2)
+                    for c_ in cutlass.range_constexpr(4 if self.rel in _RM_PART else 1):
+                        if cutlass.const_expr(self.rel in _RM_NOLD):
+                            for k_ in cutlass.range_constexpr(4):
+                                rm_w.append(Int32(0x3C003C00) + epi_tid + bidx * 64 + (16 * q_ + 4 * c_ + k_))
+                        else:
+                            rm_w.extend(_ld_v4_b32(wa + Int64(16 * c_)))
         if cutlass.const_expr(self.fold == "down"):
             # rstd of this split's branch for the tile's rows, before the MMA completes.
             if cutlass.const_expr(not (self.ko & 16)):
@@ -1647,6 +1682,48 @@ class SplitKDenseGemmKernel:
     def _rm_tail(self, xt, rm_w, rm_p, epi_tid, bidx):
         """MOEC21 rm (rel 3-5): router partials of this CTA's 32 x columns + NVFP4 quant of its blocks (see RM_ROWS)."""
         cute.arch.barrier(barrier_id=_GATE_BARRIER_ID, number_of_threads=self.epilog_threads)
+        if cutlass.const_expr(self.rel in _RM_MMA):
+            self._rm_mma(xt, rm_w, rm_p, epi_tid, bidx)
+        else:
+            self._rm_ffma(xt, rm_w, rm_p, epi_tid, bidx)
+        if cutlass.const_expr(self.rel in _RM_QUANT):
+            if epi_tid < 2 * RM_ROWS:
+                qm = epi_tid // 2
+                qh = epi_tid % 2
+                ws = []
+                for i_ in cutlass.range_constexpr(8):
+                    ws.append(_bf16_pack2(xt[qh * 16 + 2 * i_, qm], xt[qh * 16 + 2 * i_ + 1, qm]))
+                lo, hi, sf = _mdf._nvfp4_block(*ws, rm_p[6])
+                _mdf._st_v2(rm_p[2] + Int64(qm * (RM_H // 2)) + Int64((2 * bidx + qh) * 8), lo, hi)
+                _mdf._st_u8(rm_p[3] + Int64(qm * (RM_H // 16)) + Int64(2 * bidx + qh), sf)
+
+    @cute.experimental.jit
+    def _rm_mma(self, xt, rm_w, rm_p, epi_tid, bidx):
+        """MOEC22 rm 9/10: logits^T [16 (4 tokens + pad), 512] += x [16, 32] W^T over this CTA's 32 columns with mma.sync.
+        Lane (g, t) = (lane / 4, lane % 4); K slot (step s, 2t + i) <-> column 8t + 4s + i, slot 2t + 8 + i <-> 8t + 4s + 2 + i
+        (the same permutation on A and B). A rows 4..15 are zero (x tile pad rows are 0, rows 8..15 are registers 0)."""
+        ln = epi_tid % 32
+        g = ln // 4
+        t = ln % 4
+        z = Int32(0)
+        af = []
+        for s_ in cutlass.range_constexpr(2):
+            j0 = 8 * t + 4 * s_
+            af.append((_bf16_pack2(xt[j0, g], xt[j0 + 1, g]), _bf16_pack2(xt[j0 + 2, g], xt[j0 + 3, g])))
+        cs = []
+        for i_ in cutlass.range_constexpr(16):
+            c = (Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0))
+            for s_ in cutlass.range_constexpr(2):
+                c = _mma_bf16_16816(af[s_][0], z, af[s_][1], z, rm_w[4 * i_ + 2 * s_], rm_w[4 * i_ + 2 * s_ + 1], *c)
+            cs.append((c[0], c[1], _shfl_bfly1_f32(c[0]), _shfl_bfly1_f32(c[1])))
+        if (ln & 17) == 0:   # tokens g < 4, even t: experts 8 nt + 2t .. + 3 of token g
+            for i_ in cutlass.range_constexpr(16):
+                nt = epi_tid // 32 * 16 + i_
+                _red_add_v4_f32(rm_p[1] + (Int64((bidx % RM_K) * RM_ROWS * RM_E + g * RM_E + 8 * nt + 2 * t))
+                                * Int64(4), *cs[i_])
+
+    @cute.experimental.jit
+    def _rm_ffma(self, xt, rm_w, rm_p, epi_tid, bidx):
         acc = []
         for q_ in cutlass.range_constexpr(4):
             for m_ in cutlass.range_constexpr(RM_ROWS):
@@ -1676,16 +1753,6 @@ class SplitKDenseGemmKernel:
                                 * Int64(4), a0, a1, a2, a3)
             else:
                 _red_add_v4_f32(rm_p[1] + (Int64(m_ * RM_E) + Int64(4 * epi_tid)) * Int64(4), a0, a1, a2, a3)
-        if cutlass.const_expr(self.rel in _RM_QUANT):
-            if epi_tid < 2 * RM_ROWS:
-                qm = epi_tid // 2
-                qh = epi_tid % 2
-                ws = []
-                for i_ in cutlass.range_constexpr(8):
-                    ws.append(_bf16_pack2(xt[qh * 16 + 2 * i_, qm], xt[qh * 16 + 2 * i_ + 1, qm]))
-                lo, hi, sf = _mdf._nvfp4_block(*ws, rm_p[6])
-                _mdf._st_v2(rm_p[2] + Int64(qm * (RM_H // 2)) + Int64((2 * bidx + qh) * 8), lo, hi)
-                _mdf._st_u8(rm_p[3] + Int64(qm * (RM_H // 16)) + Int64(2 * bidx + qh), sf)
 
     @cute.experimental.jit
     def fold_reduce_store(
