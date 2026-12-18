@@ -455,14 +455,6 @@ _RUBIN_TP_DEFAULTS = {
     "SGLANG_Q38_LMHEAD_WSK_LD": "1",
     "SGLANG_Q38_CTX_ALL_GPUS": "1",
     "SGLANG_TRTLLM_MOE_SM107_PDL_EP": "1",
-    # Fused verify sampling K1 on a 4-row tile with the gathered keys kept in registers (same bits as the served K1).
-    "SGLANG_TSEL4_K1SLIM": "NGLA",
-    # Post-verify graph inputs staged during the verify forward (same copies, earlier; undone if the key changes).
-    "SGLANG_TSEL2_PRESTAGE": "1",
-    # HC up' gate tail: fast-form store first, served redo only in a warp with an out-of-range sigmoid (same bits).
-    "SGLANG_HCX5_UT": "132",
-    # QSA block top-k with a one-round SBI selection (same ids as the served SBI).
-    "SGLANG_SBI1R": "1",
     # Stock's padded PLE extend conv OOMs TEP4 B128 prefill (17 seqs to a 14656-token longest: 4.75 GiB x3);
     # the fused conv is stock's bytes and needs only the [T, C] rows.
     "SGLANG_PLE_FUSED_EXTEND_CONV": "1",

@@ -670,7 +670,7 @@ def _s1_k1_slim_kernel(
     W: tl.constexpr, WB: tl.constexpr, BR: tl.constexpr, FLOOR: tl.constexpr, NOGK: tl.constexpr,
     ACCREG: tl.constexpr,
 ):
-    # K1 slim (SGLANG_TSEL4_K1SLIM): _s1_k1_kernel (MERGE, no AMAX) with _final_kernel's body inlined on a BR-row
+    # K1 slim (k1slim_form): _s1_k1_kernel (MERGE, no AMAX) with _final_kernel's body inlined on a BR-row
     # tile (BR 4: no FLOOR padding rows). Every float op and the layout of every float reduce / scan stay the served
     # ones, so the outputs are bitwise. NOGK 2: the gathered keys stay
     # in registers (no gk store / CTA barrier / reload); the never-reading gk load anchors the served math layout.
@@ -1064,16 +1064,13 @@ _k1slim_logged: set = set()
 
 
 def k1slim_form(rows, width, world, nk, amax):
-    """SGLANG_TSEL4_K1SLIM (Rubin TEP default NGLA): B4 | NGL | NGLA, or "" (served K1). B4 needs rows <= 4; NGL / NGLA
-    need the 4-row gathered tile (rows 3-4) and NGLA a 4-wide accept."""
-    form = envs.SGLANG_TSEL4_K1SLIM.get()
-    if not form or amax is not None or world * KP != nk or nk != 128:
+    """K1 slim form NGLA (4-row gathered tile, accept kept in registers; same bits as the served K1), or "" (served
+    K1). Needs rows 3-4, a 4-wide accept and the 128-key gather."""
+    if amax is not None or world * KP != nk or nk != 128:
         return ""
-    if form not in ("B4", "NGL", "NGLA"):
-        raise ValueError(f"SGLANG_TSEL4_K1SLIM={form!r}: B4, NGL or NGLA")
-    if rows > 4 or (form != "B4" and rows < 3) or (form == "NGLA" and triton.next_power_of_2(width) != 4):
+    if rows > 4 or rows < 3 or triton.next_power_of_2(width) != 4:
         return ""
-    return form
+    return "NGLA"
 
 
 def race_target_tokens_s1(logits, shard, sampling_info, width, tp_group, accept, amax=None):

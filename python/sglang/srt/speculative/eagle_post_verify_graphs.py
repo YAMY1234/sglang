@@ -41,9 +41,9 @@ _SIM_PREDRAW = envs.SGLANG_PERFLL_HOST_SIM_PREDRAW.get()
 _BONUS_DTYPE = torch.int64 if envs.SGLANG_PERFLL_STEP5A_BONUS_I64.get() else torch.int32
 # SGLANG_PERFLL_STEP5A_SEQ_LENS: a batch's lengths may be a slot's new_seq_lens output
 _STAGED_SEQ_LENS = envs.SGLANG_PERFLL_STEP5A_SEQ_LENS.get()
-# TSEL2 S0 (SGLANG_TSEL2_PRESTAGE, Rubin TEP default): a replayable round's staging copy is enqueued before the
-# verify forward on a staging stream, so it runs during the verify instead of between the verify and post-verify graphs
-_PRESTAGE = envs.SGLANG_TSEL2_PRESTAGE.get()
+# TSEL2 S0 (Rubin TEP, is_sm107_tep): a replayable round's staging copy is enqueued before the verify forward on a
+# staging stream, so it runs during the verify instead of between the verify and post-verify graphs. Read per call:
+# is_sm107_tep needs the parallel state, which does not exist at import.
 _H2_WHY: set = set()
 
 
@@ -146,7 +146,7 @@ class EaglePostVerifyGraphs:
         stage this round's inputs now (see _PostVerifyGraphs.prestage); run() then only waits for the copy. The key
         reads logits_output for a logprob batch on vocab shards (old path) and for the verify output pointers: those
         come from the last run() with the same partial key; run() drops a prestage whose key turns out different."""
-        if not _PRESTAGE or (_SHARDED_VERIFY and batch.return_logprob):
+        if not is_sm107_tep() or (_SHARDED_VERIFY and batch.return_logprob):
             return
         part = self._key(batch, verify_input, None, can_run_cuda_graph, max_top_k)
         key = None if part is None else self._full_keys.get(part)
@@ -179,7 +179,7 @@ class EaglePostVerifyGraphs:
             self._h2_count(key is not None, verify_input, batch)
         if key is None:
             return None
-        if _PRESTAGE:
+        if is_sm107_tep():
             self._full_keys[_partial_key(key)] = key
         outputs = self._graphs.run(
             key=key,

@@ -2407,14 +2407,10 @@ def _get_compiled_splitk_kernel(
     dx = 25 if (
         fold == "down" and tactic.mma_m == 64 and tactic.mma_n == 8 and tactic.split_k == 16 and rs == 1
         and not ts) else 0
-    # up' GSH gate tail (SGLANG_HCX5_UT, Rubin TEP default 132; bits 4 x4 TMEM load, 128 speculative store; 0 = served)
-    ut = 0
+    # up' GSH gate tail (HCX5): bits 4 (x4 TMEM load) and 128 (speculative fast-form store, served redo only in a warp
+    # with an out-of-range sigmoid denominator); same bits as the plain tail (ut 0).
+    ut = 132 if gsh else 0
     if gsh:
-        from sglang.srt.environ import envs
-
-        ut = envs.SGLANG_HCX5_UT.get()
-        if ut & ~132:
-            raise ValueError(f"SGLANG_HCX5_UT={ut}: bits 4 and 128 only")
         if log_rows and (ut, log_rows) not in _UT_LOGGED:
             _UT_LOGGED.add((ut, log_rows))
             logging.getLogger(__name__).info(

@@ -726,7 +726,7 @@ def run_eagle_verify(
     if post_verify_graphs is not None and not isinstance(
         token_to_kv_pool_allocator.get_kvcache(), DeepSeekV4TokenToKVPool
     ):
-        # TSEL2 S0 (SGLANG_TSEL2_PRESTAGE): the post-verify staging copy overlaps the verify forward
+        # TSEL2 S0 (Rubin TEP): the post-verify staging copy overlaps the verify forward
         post_verify_graphs.prestage(
             batch=batch,
             verify_input=verify_input,
