@@ -670,6 +670,9 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
       // bit i < NCH / 32: chunk (lane + 32 i) of the 4 x TT x 16 chunks not yet seen; bit 31: this lane's a / b word
       unsigned pend = ((1u << ((NCH + 31) / 32)) - 1u) | (1u << 31);
       for (;;) {
+        // all of this pass's loads issue before any is tested (a test between loads serializes the pass: m2b hop 3.4 us)
+        U4 v[(NCH + 31) / 32];
+        u16 vab = 0xffff;
 #pragma unroll
         for (int i = 0; i < (NCH + 31) / 32; ++i) {
           const int ch = lane + 32 * i;
@@ -679,9 +682,18 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
                            : a == 1 ? p.x + (row0 + t) * p.x_stride + HK * KD + hk * KD + 8 * j
                            : a == 2 ? p.x + (row0 + t) * p.x_stride + 2 * HK * KD + hv * VD + 8 * j
                                     : p.z + (row0 + t) * p.z_stride + hv * VD + 8 * j;
-            const U4 v = ldv16(src);
-            if (!sent16(v)) {
-              *reinterpret_cast<U4*>(&s_in[a][t][8 * j]) = v;
+            v[i] = ldv16(src);
+          }
+        }
+        if (lane < 2 * TT && (pend >> 31 & 1u))
+          vab = ldv2((lane < TT ? p.a : p.b) + (row0 + (lane % TT)) * p.ab_stride + hv);
+#pragma unroll
+        for (int i = 0; i < (NCH + 31) / 32; ++i) {
+          const int ch = lane + 32 * i;
+          if (ch < NCH && (pend >> i & 1u)) {
+            if (!sent16(v[i])) {
+              const int a = ch / (TT * 16), t = (ch / 16) % TT, j = ch % 16;
+              *reinterpret_cast<U4*>(&s_in[a][t][8 * j]) = v[i];
               pend &= ~(1u << i);
             }
           } else if (ch >= NCH) {
@@ -689,9 +701,8 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
           }
         }
         if (lane < 2 * TT && (pend >> 31 & 1u)) {
-          const u16 v = ldv2((lane < TT ? p.a : p.b) + (row0 + (lane % TT)) * p.ab_stride + hv);
-          if (v != 0xffff) {
-            s_ab[lane / TT][lane % TT] = v;
+          if (vab != 0xffff) {
+            s_ab[lane / TT][lane % TT] = vab;
             pend &= ~(1u << 31);
           }
         } else if (lane >= 2 * TT) {
