@@ -435,6 +435,8 @@ _RUBIN_TP_C1_DEFAULTS = {
     "SGLANG_Q38_MOE_RB": "1",
     # Fold-score (FG) launches the block top-k after its PDL wait, not at entry (same ids). 0 turns it off.
     "SGLANG_QSA_FG_LATE_TRIGGER": "1",
+    # QSA block top-k from FG's published per-CTA cuts (MKS, qsa_mks.py; same ids as SBI). 0 turns it off.
+    "SGLANG_QSA_MKS": "1",
 }
 
 _RUBIN_TP_DEFAULTS = {

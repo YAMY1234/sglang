@@ -29,11 +29,12 @@ import torch
 from cutlass.cute.runtime import make_fake_stream
 
 from sglang.srt.layers.attention.qsa import fold_score as FS
+from sglang.srt.layers.attention.qsa import qsa_mks as MK
 from sglang.srt.layers.attention.qsa.fold_score import (
     BN, D, DESC_HI, IDESC, RATIO, RD, I32, I64, _epilogue, _x, add, ballot, bar_or, bf4, bsum8, clz, fence_proxy_async,
     gtime, ld32, ld64, ldf, ldsv4, ldv2, ldv4, lds32, mbar_init, mbar_wait, mul, norm_apply, pk, rbf, rope_e4, sel,
     shidx, smid, st32, st64, sts32, stv2, t_alloc, t_commit, t_dealloc, t_fence_after, t_fence_before, t_relinquish,
-    t_mma, t_st16z, t_wait_st, bar)
+    t_mma, t_st16z, t_wait_st, bar, divf, relu, stf, t_ld16)
 
 C_DEFAULT = 48
 NT_DEFAULT = 512
@@ -97,6 +98,23 @@ def t_mma_ss(dt, adesc, bdesc):
        "r,l,l,r", [I32(dt), I64(adesc), I64(bdesc), I32(IDESC)])
 
 
+def _kcol(j, m, cta, C, g4):
+    """Key of row m in subtile j of CTA cta: 128-key subtiles cta, cta + C, ... or (g4) 4-key groups cta, cta + C, ..."""
+    if g4:
+        return ((j * (BN // 4) + m // 4) * C + cta) * 4 + m % 4
+    return (cta + j * C) * BN + m
+
+
+def _epilogue_kv(tl, col, L, base, outp, o_sr, scale, kvt, u):
+    """fold_score._epilogue, and kvt[4 u + r] = the stored logit's bits clamped at 0 (SBI's key; MKS)."""
+    R = [relu(v) for v in t_ld16(tl)]
+    for r in range(4):
+        v = add(add(R[4 * r], R[4 * r + 1]), add(R[4 * r + 2], R[4 * r + 3]))
+        y = divf(v, scale)
+        stf(outp + (I64(base + r) * I64(o_sr) + I64(col)) * 4, y, col < L[r])
+        kvt[u * 4 + r] = sel(col < L[r], cutlass.max(MK.f2i(y), I32(0)), I32(-1))
+
+
 def rope_cs_ax(cs, ax, pos3, lane, on, cvt=True):
     """fold_score.rope_cs with the axis_map words (ldv4 at (lane % 8) * 4) already loaded; on includes lane < 16.
     cvt False: the raw f32 loads (bf16 rounding left to the caller, so the loads stay in flight)."""
@@ -121,10 +139,11 @@ def _fg_kernel(
     scale: cutlass.Float32, qeps: cutlass.Float32, keps: cutlass.Float32,
     qk_sr: cutlass.Int32, pos_sr: cutlass.Int32, pt_sr: cutlass.Int32, o_sr: cutlass.Int32,
     max_pages: cutlass.Int32, min_scored: cutlass.Int32, n_tok: cutlass.Int32, n_grp: cutlass.Int32,
+    mob: cutlass.Int64, mst: cutlass.Int64,
     C: cutlass.Constexpr[int], PDL: cutlass.Constexpr[bool], NAX: cutlass.Constexpr[int],
     DBG: cutlass.Constexpr[bool], SMAX: cutlass.Constexpr[int], NT: cutlass.Constexpr[int],
     HQ: cutlass.Constexpr[bool], NCOL: cutlass.Constexpr[int], TS: cutlass.Constexpr[bool],
-    PV: cutlass.Constexpr[int],
+    PV: cutlass.Constexpr[int], MKS: cutlass.Constexpr[int],
 ):
     tidx, _, _ = cute.arch.thread_idx()
     PS = (PV & 1) != 0  # patch scan over the <= NF newest keys only, decided after the wait
@@ -144,7 +163,7 @@ def _fg_kernel(
         if tidx == 0:
             st64(tsa, gtime(), tidx >= 0)
             st64(tsa + 48, I64(smid()), tidx >= 0)
-    if cutlass.const_expr(PDL and not LATE):
+    if cutlass.const_expr(PDL and not LATE and MKS == 0):
         cute.arch.griddepcontrol_launch_dependents()
     warp = cute.arch.make_warp_uniform(tidx // 32)
     lane = tidx % 32
@@ -154,6 +173,17 @@ def _fg_kernel(
     sB = smem.allocate_tensor(cutlass.Uint8, cute.make_layout((2048,)), byte_alignment=1024)
     sC = smem.allocate_tensor(cutlass.Uint8, cute.make_layout((512,)), byte_alignment=128)
     sW = smem.allocate_tensor(cutlass.Int64, cute.make_layout((4,)), byte_alignment=16)  # TMEM base, MMA, keys
+    NKU = (SMAX + NG - 1) // NG  # subtiles a thread's epilogue covers
+    kvt = cute.make_rmem_tensor(cute.make_layout((4 * NKU,), stride=(1,)), cutlass.Int32)
+    tagw = I32(0)
+    bX = I32(0)
+    if cutlass.const_expr(MKS > 0):  # MKS: this CTA's cut of each row, published after the epilogue
+        sX = smem.allocate_tensor(cutlass.Int32, cute.make_layout((MK.SX_WORDS,)), byte_alignment=128)
+        bX = I32(sX.iterator.toint())
+        MK.sx_init(bX, tidx, NT)
+        tagw = MK.ld_rel32(mst + I64(cta) * 4)  # this CTA's call count (its own word: no wait needed)
+        for iu in cutlass.range_constexpr(4 * NKU):
+            kvt[iu] = I32(-1)
     bA = I32(sA.iterator.toint())
     bB = I32(sB.iterator.toint())
     bC = I32(sC.iterator.toint())
@@ -161,6 +191,9 @@ def _fg_kernel(
     bM = bW + 8
     bK = bW + 16  # keys landed (TSA)
     base = g * 4
+    G4 = MKS > 0  # MKS: keys dealt to CTAs in 4-key groups (group q -> CTA q % C), so each CTA's cut sees an even share
+    # of every hot region (the 128-key subtile deal falls back on ~99 % of real calls)
+
     is_c = warp < 4  # compress warps after the wait
     is_q = (warp >= 4) & (warp < 8)  # q_prep warps after the wait
     side = cta == 0
@@ -173,7 +206,7 @@ def _fg_kernel(
     pids = []
     for j in cutlass.range_constexpr(SMAX):
         for i in cutlass.range_constexpr(CPT):
-            col = (cta + j * C) * BN + mk + RSTEP * i
+            col = _kcol(j, mk + RSTEP * i, cta, C, G4)
             pg = cutlass.min(col // 16, max_pages - 1)
             pids.append(ld32(pt + (I64(base + 3) * I64(pt_sr) + I64(pg)) * 4, col < max_pages * 16))
     gi = base + sel(is_c, warp, I32(0))
@@ -192,8 +225,12 @@ def _fg_kernel(
     # ------------------------------------------------ level 2
     glen = L[3]
     fresh = L[0] - 2
-    nsub = (glen + BN - 1) // BN
-    cnt = sel(nsub > cta, (nsub - cta + C - 1) // C, I32(0))  # subtiles cta, cta + C, ... below nsub
+    if cutlass.const_expr(G4):
+        ngr = (glen + 3) // 4
+        cnt = (sel(ngr > cta, (ngr - cta + C - 1) // C, I32(0)) + (BN // 4 - 1)) // (BN // 4)
+    else:
+        nsub = (glen + BN - 1) // BN
+        cnt = sel(nsub > cta, (nsub - cta + C - 1) // C, I32(0))  # subtiles cta, cta + C, ... below nsub
     score_on = (glen > min_scored) & (cnt > 0)
     if score_on | side:
         if score_on:
@@ -218,7 +255,7 @@ def _fg_kernel(
         for j in cutlass.range_constexpr(SMAX):
             if score_on & (cnt > j):
                 for i in cutlass.range_constexpr(CPT):
-                    col = (cta + j * C) * BN + mk + RSTEP * i
+                    col = _kcol(j, mk + RSTEP * i, cta, C, G4)
                     kv = col < glen  # page-table entries past the row's length are not read
                     src = kc + I64(sel(kv, pids[CPT * j + i], I32(0))) * 2048 + I64(col % 16) * 128 + I64(qc * 16)
                     cpa16(bA + j * SUB + i * RSTEP * 128 + swz, src, sel(kv, I32(16), I32(0)))
@@ -228,8 +265,13 @@ def _fg_kernel(
             # only keys at or past fresh can sit in a live write slot: this thread's chunk of key fresh + f, if any
             for f in cutlass.range_constexpr(NF):
                 col = fresh + f
-                sf = col // BN
-                rw = col % BN
+                if cutlass.const_expr(G4):  # sf = this CTA's subtile index, rw = row (CTA-uniform owner test)
+                    gq = col // 4
+                    sf = (gq // C) // (BN // 4) * C + gq % C
+                    rw = ((gq // C) % (BN // 4)) * 4 + col % 4
+                else:
+                    sf = col // BN
+                    rw = col % BN
                 own = score_on & (col >= 0) & (col < glen) & ((sf % C) == cta)  # CTA-uniform
                 fpid.append(ld32(pt + (I64(base + 3) * I64(pt_sr) + I64(col // 16)) * 4, own))
                 fown.append(own)
@@ -240,7 +282,7 @@ def _fg_kernel(
         else:
             for j in cutlass.range_constexpr(SMAX):
                 for i in cutlass.range_constexpr(CPT):
-                    col = (cta + j * C) * BN + mk + RSTEP * i
+                    col = _kcol(j, mk + RSTEP * i, cta, C, G4)
                     on = score_on & (cnt > j) & (col >= fresh) & (col < glen)
                     ph = I64(pids[CPT * j + i]) * 16 + I64(col % 16)
                     pj = I32(-1)
@@ -304,7 +346,9 @@ def _fg_kernel(
                 st64(tsa + 8, gtime(), tidx >= 0)
         if cutlass.const_expr(PDL):
             cute.arch.griddepcontrol_wait()
-            if cutlass.const_expr(LATE):  # non-scoring CTAs exit without a wait, which also counts as their trigger
+            # LATE / MKS: dependents launch only now (non-scoring CTAs exit without a wait, which also counts as their
+            # trigger); an MKS selector launched at FG's entry sat through FG's pre-wait phase (QSA19 st2 stamps)
+            if cutlass.const_expr(LATE or MKS > 0):
                 cute.arch.griddepcontrol_launch_dependents()
         if cutlass.const_expr(TS):
             if tidx == 0:
@@ -436,8 +480,12 @@ def _fg_kernel(
             for jr in cutlass.range_constexpr((SMAX + NG - 1) // NG):
                 jj = jr * NG + wg
                 if jj < cnt:
-                    _epilogue(taddr + loff + jj * DSTR, (cta + jj * C) * BN + 32 * (warp % 4) + lane, L, base, outp,
-                              o_sr, scale)
+                    if cutlass.const_expr(MKS > 0):
+                        _epilogue_kv(taddr + loff + jj * DSTR, _kcol(jj, 32 * (warp % 4) + lane, cta, C, G4), L, base, outp, o_sr,
+                                     scale, kvt, jr)
+                    else:
+                        _epilogue(taddr + loff + jj * DSTR, (cta + jj * C) * BN + 32 * (warp % 4) + lane, L, base,
+                                  outp, o_sr, scale)
             if cutlass.const_expr(TS):
                 if tidx == 0:
                     st64(tsa + 32, gtime(), tidx >= 0)
@@ -445,6 +493,17 @@ def _fg_kernel(
             bar()
             if warp == 0:
                 t_dealloc(taddr, NCOL)
+    if cutlass.const_expr(MKS > 0):
+        # Every CTA publishes every word of its 4 rows each call (non-scoring CTAs: header + empty markers).
+        if sel(score_on | side, I32(1), I32(0)) == 0:
+            if cutlass.const_expr(PDL):
+                cute.arch.griddepcontrol_wait()
+                cute.arch.griddepcontrol_launch_dependents()
+        MK.cut_publish(bX, kvt, tidx, warp, lane, mob, cta, base, tagw & 0xFFFF, cnt, NKU, NG, MKS, C)
+        MK.st_rel32(mst + I64(cta) * 4, tagw + 1, tidx == 0)  # after cut_publish's barriers: every thread has read it
+        if cutlass.const_expr(TS):
+            if tidx == 0:
+                st64(tsa + 80, gtime(), tidx >= 0)  # slot 10: this CTA's MKS words published
 
 
 @cute.jit
@@ -456,27 +515,29 @@ def _fg_launch(
     scale: cutlass.Float32, qeps: cutlass.Float32, keps: cutlass.Float32,
     qk_sr: cutlass.Int32, pos_sr: cutlass.Int32, pt_sr: cutlass.Int32, o_sr: cutlass.Int32,
     max_pages: cutlass.Int32, min_scored: cutlass.Int32, n_tok: cutlass.Int32, n_grp: cutlass.Int32,
-    stream: cuda.CUstream,
+    mob: cutlass.Int64, mst: cutlass.Int64, stream: cuda.CUstream,
     C: cutlass.Constexpr[int], PDL: cutlass.Constexpr[bool], NAX: cutlass.Constexpr[int],
     DBG: cutlass.Constexpr[bool], SMAX: cutlass.Constexpr[int], NT: cutlass.Constexpr[int],
     HQ: cutlass.Constexpr[bool], NCOL: cutlass.Constexpr[int], TS: cutlass.Constexpr[bool],
-    PV: cutlass.Constexpr[int],
+    PV: cutlass.Constexpr[int], MKS: cutlass.Constexpr[int],
 ):
     _fg_kernel(qk, cs, amap, posp, cloc, ring, ropeb, qwp, kwp, glocs, wlocs, ckb, kc, pt, lenp, outp, dbgq, dbgk,
-               tsp, scale, qeps, keps, qk_sr, pos_sr, pt_sr, o_sr, max_pages, min_scored, n_tok, n_grp,
-               C, PDL, NAX, DBG, SMAX, NT, HQ, NCOL, TS, PV).launch(
-        grid=(n_tok // 4, C, 1), block=(NT, 1, 1), smem=SMAX * SUB + 4096, stream=stream, use_pdl=PDL)
+               tsp, scale, qeps, keps, qk_sr, pos_sr, pt_sr, o_sr, max_pages, min_scored, n_tok, n_grp, mob, mst,
+               C, PDL, NAX, DBG, SMAX, NT, HQ, NCOL, TS, PV, MKS).launch(
+        grid=(n_tok // 4, C, 1), block=(NT, 1, 1), smem=SMAX * SUB + 4096 + (MK.SX_WORDS * 4 + 128 if MKS else 0),
+        stream=stream, use_pdl=PDL)
 
 
 @functools.lru_cache(maxsize=None)
-def _compiled(device_index: int, C: int, pdl: bool, nax: int, dbg: bool, nt: int, hq: bool, ts: bool, pv: int):
+def _compiled(device_index: int, C: int, pdl: bool, nax: int, dbg: bool, nt: int, hq: bool, ts: bool, pv: int,
+              mks: int = 0):
     cutlass.cuda.initialize_cuda_context(device_index)
     smax = smax_for(C)
     p = I64(1 << 20)
     i = I32(1)
     f = cutlass.Float32(1.0)
-    return cute.compile(_fg_launch, *([p] * 19), f, f, f, *([i] * 8), make_fake_stream(), C, pdl, nax, dbg, smax,
-                        nt, hq, _ncol(smax, pv), ts, pv, options="--enable-tvm-ffi")
+    return cute.compile(_fg_launch, *([p] * 19), f, f, f, *([i] * 8), p, p, make_fake_stream(), C, pdl, nax, dbg,
+                        smax, nt, hq, _ncol(smax, pv), ts, pv, int(mks), options="--enable-tvm-ffi")
 
 
 def fits(ctas: int, max_pages: int, nt: int = NT_DEFAULT) -> bool:
@@ -494,18 +555,21 @@ def warm(device_index: int, ctas: int = C_DEFAULT, nt: int = NT_DEFAULT, hq: boo
 def fold_score(qk, positions, cos_sin_cache, axis_map, q_weight, cache_loc, key_state_buffer,
                rope_position_buffer, q_eps, group_locs, k_weight, write_locs, compressed_k_buffer, k_eps,
                k_cache, page_table, context_lens, logits, scale, min_scored_len, pdl=True, ctas=C_DEFAULT,
-               dbg_q=None, dbg_k=None, ts=None, nt=NT_DEFAULT, hq=True, pv=PV_DEFAULT):
+               dbg_q=None, dbg_k=None, ts=None, nt=NT_DEFAULT, hq=True, pv=PV_DEFAULT, mks=None):
     """fold_score.fold_score's contract (same arguments, logits and stores bit for bit), C = ctas CTAs per group.
     ts: optional int64 [requests * ctas * 16] per-CTA %globaltimer marks (entry, before the wait, after the wait,
     before the MMA, after the epilogue, MMA done (slot 5), %smid (slot 6), before the pre-wait barrier (slot 7),
-    keys in tensor memory (slot 9, TSA))."""
+    keys in tensor memory (slot 9, TSA)).
+    mks: a qsa_mks.State (one 4-row group, ctas = qsa_mks.CS): each CTA also publishes its cut of the rows for
+    qsa_mks.select, which must run exactly once after this launch."""
     n = qk.shape[0]
     if positions.dim() == 1:
         positions = positions.unsqueeze(0)
     dbg = dbg_q is not None
     assert not (pv & 4) or ((pv & 1) and nt == 512), pv  # TSA: post-wait patch check, 4 warpgroups
+    assert mks is None or (n == 4 and int(ctas) == MK.CS), (n, ctas)
     fn = _compiled(qk.device.index, int(ctas), bool(pdl), int(positions.shape[0]), dbg, int(nt), bool(hq),
-                   ts is not None, int(pv))
+                   ts is not None, int(pv), mks.slots if mks is not None else 0)
     fn(qk.data_ptr(), cos_sin_cache.data_ptr(), axis_map.data_ptr(), positions.data_ptr(), cache_loc.data_ptr(),
        key_state_buffer.data_ptr(), rope_position_buffer.data_ptr(), q_weight.data_ptr(), k_weight.data_ptr(),
        group_locs.data_ptr(), write_locs.data_ptr(), compressed_k_buffer.data_ptr(), k_cache.data_ptr(),
@@ -514,5 +578,6 @@ def fold_score(qk, positions, cos_sin_cache, axis_map, q_weight, cache_loc, key_
        float(scale), float(q_eps), float(k_eps),
        qk.stride(0), positions.stride(0), page_table.stride(0), logits.stride(0), page_table.shape[1],
        int(min_scored_len), n, write_locs.shape[0],
+       mks.ob.data_ptr() if mks is not None else 0, mks.st.data_ptr() if mks is not None else 0,
        torch.cuda.current_stream(qk.device).cuda_stream)
     return logits
