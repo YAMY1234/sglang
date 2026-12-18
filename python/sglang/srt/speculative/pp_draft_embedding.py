@@ -258,8 +258,10 @@ def resolve_draft_embed_and_head(
 ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
     """Embed/head to bind into a draft; a stage without the target embedding
     loads the draft's own from the checkpoint."""
+    from sglang.srt.layers.dp_attention import is_d1_helper
+
     embed, head = resolve_target_embed_and_head(target_model, draft_model=draft_model)
-    if embed is None:
+    if embed is None and not is_d1_helper():  # D1: a helper's draft embeds nothing either
         embed = load_draft_embedding_from_checkpoint(
             draft_model, model_path, revision=revision, load_config=load_config
         )
