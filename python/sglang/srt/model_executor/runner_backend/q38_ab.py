@@ -77,6 +77,9 @@ _PDL_MODS = _PDL_EARLY_MODS + [
                      "speculative.q38_mk_mtp.metadata", "activation.softcap")] + ["sglang.srt.models.qwen4_exp"]
 
 KEYS = {
+    # E1R (lab): the MTP draft's embedding looks up its full replicated table (boot SGLANG_Q38_EMBED_REPL_TABLE=1)
+    # with no vocab-shard all-reduce; read per call in VocabParallelEmbedding.forward
+    "SGLANG_Q38_EMBED_REPL_DRAFT": [("sglang.srt.layers.vocab_parallel_embedding", "_Q38_EMBED_REPL_DRAFT", _b())],
     # GLUE8: PLE prep / gather (1) and the hidden-independent PLE chain (2) on the PLE prefetch stream
     "SGLANG_GLUE8_PLE_EARLY": [("sglang.srt.models.qwen4_exp", "_GLUE8_PLE_EARLY",
                                 lambda v: int(("0" if v is None else v) or 0))],
