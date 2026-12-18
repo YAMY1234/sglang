@@ -2513,6 +2513,9 @@ class UnifiedRadixCache(BasePrefixCache):
     # Quarantine entries put, and given back (taken or cleared), since start.
     _held_puts = 0
     _held_given_back = 0
+    # KV tokens and state slots in the quarantine now: held, not leaked (idle check).
+    _held_kv_tokens = 0
+    _held_mamba_slots = 0
     # Set by the PP PD prefill loop (prefill.py _wd_init): a failed load is voided on
     # every stage and computed again, not aborted here.
     load_void_recompute = False
@@ -2949,6 +2952,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 self.linker.cache_linker.quarantine_clear()
                 self._held_failed_loads = 0
                 self._held_given_back = self._held_puts
+                self._held_kv_tokens = self._held_mamba_slots = 0
             self.linker.reset()
         self._reset_full()
 
@@ -9953,6 +9957,8 @@ class UnifiedRadixCache(BasePrefixCache):
             slots[PoolName.MAMBA] = self._swap_out_loaded_state(req)
         self.linker.cache_linker.quarantine(req.rid, slots)
         self._held_puts += 1
+        self._held_kv_tokens += len(slots[PoolName.KV])
+        self._held_mamba_slots += len(slots.get(PoolName.MAMBA, ()))
 
     def _swap_out_loaded_state(self, req: Req) -> torch.Tensor:
         # The load wrote req's own state slot (MambaComponent PREPARE); the release
@@ -9983,6 +9989,11 @@ class UnifiedRadixCache(BasePrefixCache):
         if quarantine_count:
             self.give_back_held_loads(quarantine_count)
 
+    def quarantine_held(self) -> tuple[int, int]:
+        """KV tokens and state slots in the load quarantine: out of the allocator and
+        the tree until given back, so the idle leak check counts them as held."""
+        return self._held_kv_tokens, self._held_mamba_slots
+
     def give_back_held_loads(self, n: int) -> None:
         """Free the first ``n`` quarantine entries (every rank of the group takes the same n)."""
         taken = self.linker.cache_linker.quarantine_take(n)
@@ -9991,8 +10002,10 @@ class UnifiedRadixCache(BasePrefixCache):
         for slots in taken:
             # A held range starts on a page (the load's first page).
             self.token_to_kv_pool_allocator.free_segment(slots[PoolName.KV], start_pos=0)
+            self._held_kv_tokens -= len(slots[PoolName.KV])
             if PoolName.MAMBA in slots:
                 self.req_to_token_pool.mamba_allocator.free(slots[PoolName.MAMBA])
+                self._held_mamba_slots -= len(slots[PoolName.MAMBA])
 
     def check_hicache_events(self) -> None:
         """Called per scheduler step to poll async HiCache events."""

@@ -584,6 +584,24 @@ _is_hip = is_hip()
 _PP_DIP_STEPS_PER_STAGE = 4
 
 
+class _HeldLoadInvariantChecker(SchedulerInvariantChecker):
+    """The idle leak check with SGLANG_ENABLE_EXTERNAL_LOAD_QUARANTINE: the slots a
+    failed load may still write wait in the quarantine (UnifiedRadixCache.quarantine_held),
+    out of the allocator and the tree; they are held, not leaked."""
+
+    __slots__ = ()
+
+    def _check_pool_invariant(
+        self, pool_name, available, evictable, protected, session_held, total, uncached=0
+    ):
+        kv, mamba = self.tree_cache.quarantine_held()
+        held = {"full": kv, "mamba": mamba, "mamba-active": mamba}.get(pool_name, 0)
+        leak, msg = super()._check_pool_invariant(
+            pool_name, available, evictable, protected, session_held + held, total, uncached
+        )
+        return leak, f"{msg}, load_quarantine_held={held}" if held else msg
+
+
 class Scheduler(
     SchedulerDisaggregationDecodeMixin,
     SchedulerDisaggregationPrefillMixin,
@@ -3011,7 +3029,14 @@ class Scheduler(
         )
 
     def init_invariant_checker(self) -> None:
-        self.invariant_checker = SchedulerInvariantChecker(
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+        checker = (
+            _HeldLoadInvariantChecker
+            if isinstance(self.tree_cache, UnifiedRadixCache)
+            else SchedulerInvariantChecker
+        )
+        self.invariant_checker = checker(
             is_hybrid_swa=self.is_hybrid_swa,
             is_hybrid_ssm=self.is_hybrid_ssm,
             disaggregation_mode=self.disaggregation_mode,
