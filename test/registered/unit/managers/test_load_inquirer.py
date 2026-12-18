@@ -94,15 +94,16 @@ class TestSchedulerLoadInquirer(unittest.TestCase):
                     CacheRequestHandle("waiting", 0)
                 )
 
-    def decode_loads(self, host_pool_blocked=False, input_arrived=True):
+    def decode_loads(self, host_pool_blocked=False, input_arrived=True, landed=None):
         ready, pending = FakeReq(seqlen=30), FakeReq(seqlen=70)
+        receiver = None if landed is None else SimpleNamespace(landed=landed)
         prealloc = decode_queue(
             ListKind.PD_PREALLOC,
             [
                 DecodeRequest(
-                    req=ready, kv_receiver=None, waiting_for_input=input_arrived
+                    req=ready, kv_receiver=receiver, waiting_for_input=input_arrived
                 ),
-                DecodeRequest(req=pending, kv_receiver=None),
+                DecodeRequest(req=pending, kv_receiver=receiver),
             ],
         )
         inquirer = replace(
@@ -152,6 +153,36 @@ class TestSchedulerLoadInquirer(unittest.TestCase):
             loads = self.decode_loads()
         # Waiting 100 + preallocated 30 + 70.
         self.assertEqual((loads.num_context_tokens, loads.last_dispatch_seq), (200, 7))
+
+    def test_decode_loads_leave_out_requests_whose_kv_has_not_landed(self):
+        """Bind at landing: a request its rank got on the waiting timeout, before its
+        prefill completed, is no step work until its KV lands or starts to."""
+        module = "sglang.srt.managers.scheduler_components.load_inquirer"
+        with (
+            patch(f"{module}._REPORT_PLACEMENT_LOADS", True),
+            patch(f"{module}._BIND_AT_LANDING", True),
+        ):
+            # Waiting 100 + the ready 30 (its input arrived); not the pending 70.
+            loads = self.decode_loads(landed=False)
+            self.assertEqual(
+                (loads.num_context_tokens, loads.num_context_reqs), (130, 2)
+            )
+            self.assertEqual(loads.num_waiting_reqs, 3)
+            loads = self.decode_loads(landed=False, input_arrived=False)
+            self.assertEqual(
+                (loads.num_context_tokens, loads.num_context_reqs), (100, 1)
+            )
+            # Placed when its prefill completed: counted from its arrival.
+            loads = self.decode_loads(landed=True, input_arrived=False)
+            self.assertEqual(
+                (loads.num_context_tokens, loads.num_context_reqs), (200, 3)
+            )
+        with patch(f"{module}._REPORT_PLACEMENT_LOADS", True):
+            # Placed at dispatch: every queued request is work to come.
+            loads = self.decode_loads(landed=False, input_arrived=False)
+            self.assertEqual(
+                (loads.num_context_tokens, loads.num_context_reqs), (200, 3)
+            )
 
     def test_decode_loads_count_prealloc_requests_waiting_for_input(self):
         """A preallocated request whose input has arrived is ready, with its tokens."""

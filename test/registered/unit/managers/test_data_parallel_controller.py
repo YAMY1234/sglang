@@ -927,6 +927,24 @@ class TestDecodeBindAtLanding(CustomTestCase):
         self.assertEqual((budget.reqs, budget.tokens), ([1, 1], [50, 50]))
         self.assertEqual(list(budget.inflight[1]), [(10.0, 50, 1)])
 
+    def test_requests_held_without_their_kv_add_no_step_work(self):
+        """Rank 0 runs 2 and holds 15 requests dispatched on their waiting timeout,
+        whose KV has not landed; rank 1 runs 3. The step reads rank 0's 2."""
+        budget = TestDecodeRebind._placement(2, [10.0])
+        held = dict(num_running_reqs=2, num_waiting_reqs=15, num_context_tokens=200)
+        busy = dict(num_running_reqs=3, num_context_tokens=300)
+        budget.update_budget(
+            [
+                _load(dp_rank=0, timestamp=10.0, num_context_reqs=2, **held),
+                _load(dp_rank=1, timestamp=10.0, **busy),
+            ]
+        )
+        self.assertEqual((budget.reqs, budget.tokens), ([2, 3], [200, 300]))
+        self.assertEqual(budget.place_at_landing([0, 1], 50), 0)
+        # A scheduler that reports no count: running plus queued, as before.
+        budget.update_budget([_load(dp_rank=0, timestamp=11.0, **held)])
+        self.assertEqual(budget.reqs[0], 17)
+
     @staticmethod
     def _snapshot(budget, timestamp, held, last):
         """Rank 0 reports ``held`` context tokens per request and its last dispatch
