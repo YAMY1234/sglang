@@ -764,9 +764,18 @@ class ModelRunner:
             is_draft_worker=self.is_draft_worker,
             mem_fraction_static=self.mem_fraction_static,
         )
+        # SGLANG_K31_LOAD_EXPANDABLE=1: load-time temporaries (BF16 loads cast at post-load,
+        # warmup inputs) share no fixed-size segment with a weight, so empty_cache returns
+        # their pages instead of leaving rank-dependent holes that the KV budget cannot see.
+        load_expandable = os.environ.get("SGLANG_K31_LOAD_EXPANDABLE") == "1"
+        if load_expandable:
+            torch._C._accelerator_setAllocatorSettings("expandable_segments:True")
         self.load_model()
         prepare_moe_topk(model=self.model, model_config=self.model_config)
         self.maybe_warmup_bf16_gemms()
+        if load_expandable:
+            torch._C._accelerator_setAllocatorSettings("expandable_segments:False")
+            torch.cuda.empty_cache()
 
         self.maybe_init_dwdp()
 

@@ -40,6 +40,7 @@ from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
 )
 from sglang.srt.mem_cache.allocation_sizing import (
     get_mamba_tracking_slots,
+    kflow_buffer_bytes,
     get_req_to_token_extra_context_len,
 )
 from sglang.srt.mem_cache.allocator import (
@@ -3361,6 +3362,23 @@ class KVCacheConfigurator:
             )
         return config
 
+    def _decode_mamba_slots_needed(self) -> Optional[int]:
+        """Mamba slots the PD decode req pool allocates (without its padding slot):
+        (requests per DP worker + pre-allocated requests) * slots per request."""
+        disagg = get_disagg()
+        if disagg.disaggregation_mode != "decode" and not disagg.enable_pd_role_switch:
+            return None
+        if get_schedule().max_running_requests is None:
+            return None
+        reqs = max(1, get_schedule().max_running_requests // self.attn_dp_size)
+        pre_alloc = disagg.disaggregation_decode_extra_slots or 0
+        tracking = get_mamba_tracking_slots(
+            extra_buffer=get_exec().mamba.enable_mamba_extra_buffer,
+            overlap=not get_schedule().disable_overlap_schedule,
+            lazy=False,
+        )
+        return (reqs + pre_alloc) * (1 + tracking)
+
     def _handle_max_mamba_cache(self, total_rest_memory):
         config = self.mambaish_config
         assert config is not None
@@ -3423,6 +3441,22 @@ class KVCacheConfigurator:
         else:
             replayssm_fixed_bytes = 0
             replayssm_ring_per_slot = replayssm_ring_per_req
+        # SGLANG_K31_KDA_KFLOW: the pool skips the KDA ring (MambaPool._kflow_skip_ring) and
+        # KDAAttnBackend._kflow_alloc allocates its records per slot instead; charge those.
+        if (
+            replayssm_active
+            and self.hybrid_kda_config is not None
+            and envs.SGLANG_K31_KDA_KFLOW.get()
+        ):
+            kflow_shape = dict(
+                num_layers=max_stage_mamba_layers,
+                heads=config.mamba2_cache_params.shape.temporal[0],
+                q=get_spec().speculative_num_draft_tokens,
+            )
+            replayssm_fixed_bytes = kflow_buffer_bytes(slots=0, **kflow_shape)
+            replayssm_ring_per_slot = (
+                kflow_buffer_bytes(slots=1, **kflow_shape) - replayssm_fixed_bytes
+            )
         extra_per_slot = replayssm_ring_per_slot + int(
             self.extra_mamba_cache_bytes_per_req * pp_layer_scale
         )
@@ -3520,6 +3554,17 @@ class KVCacheConfigurator:
                         // per_slot
                     ),
                 )
+
+        # PD decode: HybridMambaDecodeReqToTokenPool raises its pool to one slot set per
+        # running plus pre-allocated request; size it here so the charge below is the pool.
+        decode_slots = self._decode_mamba_slots_needed()
+        if (
+            decode_slots is not None
+            and get_schedule().max_mamba_cache_size < decode_slots
+        ):
+            get_context().override(
+                "mamba_pool.decode_pre_alloc", max_mamba_cache_size=decode_slots
+            )
 
         # Validate: max_mamba_cache_size must be positive after memory allocation.
         # A non-positive value means GPU memory is insufficient for the requested

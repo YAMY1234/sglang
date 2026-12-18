@@ -19,6 +19,31 @@ def get_mamba_tracking_slots(
     return 2 if overlap else 1
 
 
+def kflow_buffer_specs(*, num_layers: int, slots: int, heads: int, q: int):
+    """(shape, dtype name) of the SGLANG_K31_KDA_KFLOW buffers for a mamba pool of
+    `slots` slots (padding slot included): fp32 and bf16 records per layer and slot
+    (+1 scratch row), accepted, and the MX path's staged BF16 scratch."""
+    return (
+        ((num_layers, 1 + slots, heads, q, 128), "float32"),
+        ((num_layers, 1 + slots, heads, q, 256), "bfloat16"),
+        ((slots,), "int32"),
+        ((slots * q, heads * 128), "bfloat16"),
+    )
+
+
+def kflow_buffer_bytes(*, num_layers: int, slots: int, heads: int, q: int) -> int:
+    itemsize = {"float32": 4, "bfloat16": 2, "int32": 4}
+    total = 0
+    for shape, dtype in kflow_buffer_specs(
+        num_layers=num_layers, slots=slots, heads=heads, q=q
+    ):
+        n = 1
+        for d in shape:
+            n *= d
+        total += n * itemsize[dtype]
+    return total
+
+
 def get_alloc_page_size() -> int:
     # Mirrors _build_token_to_kv_pool_allocator's DCP branch; the platform
     # allocators that skip it page smaller, so this is an upper bound for them.

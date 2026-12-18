@@ -1433,17 +1433,24 @@ class KDAAttnBackend(MambaAttnBackendBase):
     def _kflow_alloc(self, kpool, kq):
         """SGLANG_K31_KDA_KFLOW buffers (once, at init, before graph capture): KdaFlow records per mamba layer and slot, the
         shared accepted ones and the MX path's staged BF16 scratch."""
+        from sglang.srt.mem_cache.allocation_sizing import kflow_buffer_specs
+
         ktemp = kpool.mamba_cache.temporal  # [mamba layers, slots, H, V, K]
         knl, kns, knh = ktemp.shape[0], ktemp.shape[1], ktemp.shape[2]
+        # The KV configurator charges these same specs (allocation_sizing.kflow_buffer_specs).
+        rec32, rec16, acc, stg = (
+            (shape, getattr(torch, dtype))
+            for shape, dtype in kflow_buffer_specs(num_layers=knl, slots=kns, heads=knh, q=kq)
+        )
         # Records per mamba layer and slot (+1 scratch row in front: record row -1).
         self.kflow_records = (
-            torch.empty((knl, 1 + kns, knh, kq, 128), dtype=torch.float32, device=ktemp.device),
-            torch.empty((knl, 1 + kns, knh, kq, 256), dtype=torch.bfloat16, device=ktemp.device),
+            torch.empty(rec32[0], dtype=rec32[1], device=ktemp.device),
+            torch.empty(rec16[0], dtype=rec16[1], device=ktemp.device),
         )
         # v0.2: accepted (ones) and the MX path's staged BF16 scratch, one each for all layers, sized here, before graph capture
         # (no buffer grows during capture); rows per verify <= slots * q.
-        self.kflow_accepted = torch.ones(kns, dtype=torch.int32, device=ktemp.device)
-        self.kflow_staged = torch.empty((kns * kq, knh * 128), dtype=torch.bfloat16, device=ktemp.device)
+        self.kflow_accepted = torch.ones(acc[0], dtype=acc[1], device=ktemp.device)
+        self.kflow_staged = torch.empty(stg[0], dtype=stg[1], device=ktemp.device)
         kgb = sum(t.numel() * t.element_size() for t in self.kflow_records) / 2**30
         rgb = getattr(kpool, "kflow_ring_skipped_bytes", 0) / 2**30
         rank0_log(
