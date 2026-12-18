@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import logging
-from typing import List, Optional, Sequence, Tuple
+from typing import List, NamedTuple, Optional, Sequence, Tuple
 
 import numpy as np
 import numpy.typing as npt
 import torch
 
-from sglang.kernels.ops.kvcache.pd_dcp_gather import copy_mla_rows_into_pack
+from sglang.kernels.ops.kvcache.pd_dcp_gather import (
+    copy_mla_rows_into_pack,
+    copy_paged_rows_into_pack,
+)
 from sglang.srt.disaggregation.common.staging_buffer import StagingBuffer
 from sglang.srt.disaggregation.common.utils import wait_cuda
 from sglang.srt.utils import device_stream_context
@@ -100,17 +103,38 @@ _MAX_GATHER_GRID_Y = 65535
 _GATHER_BLOCK_BYTES = 1024
 
 
+class PagedSegment(NamedTuple):
+    """Rows packed in their destination's page layout (``paged_pack_rows``).
+
+    Row ``src_rows[i]`` of each source buffer lands in row ``out_rows[i]`` of
+    that buffer's region, ``region_nbytes`` long. A page holds ``page_rows``
+    rows; ``pieces`` holds (offset in the page, bytes per row) per piece of a
+    row, as in a DSA index-K page (keys, then scales).
+    """
+
+    src_ptrs: Sequence[int]
+    src_rows: npt.NDArray[np.int64]
+    out_rows: npt.NDArray[np.int64]
+    region_nbytes: int
+    page_rows: int
+    page_nbytes: int
+    pieces: Sequence[Tuple[int, int]]
+
+
 def pack_dcp_row_segments(
     pack_buffer: StagingBuffer,
     segments: Sequence[Tuple[Sequence[int], npt.NDArray[np.integer], Sequence[int]]],
+    paged: Optional[PagedSegment] = None,
 ) -> Optional[List[List[int]]]:
     """Gather several row sets into the pack buffer, then wait once.
 
     Each segment is (source buffers, row indices, row bytes): row ``i`` of
     buffer ``j`` is the ``row_bytes[j]`` bytes at ``rows[i] * row_bytes[j]``.
     The segments are packed one after another, each buffer by buffer (a
-    buffer's rows are contiguous, in ``rows`` order). Returns each segment's
-    packed base per buffer, or None when the rows do not fit the buffer or one
+    buffer's rows are contiguous, in ``rows`` order). ``paged`` rows follow in
+    their destination's page layout, one region per buffer (see
+    ``PagedSegment``). Returns each segment's packed base per buffer, then the
+    paged regions' bases, or None when the rows do not fit the buffer or one
     gather launch, so the caller falls back to smaller packs.
     """
     plan = []
@@ -129,6 +153,14 @@ def pack_dcp_row_segments(
             return None
         plan.append((ptrs, rows, widths, offset, n))
         offset += n * sum(widths)
+    paged_offset = offset
+    if paged is not None:
+        n = int(paged.src_rows.size)
+        if -(-n * max(b for _, b in paged.pieces) // _GATHER_BLOCK_BYTES) > (
+            _MAX_GATHER_GRID_Y
+        ):
+            return None
+        offset += len(paged.src_ptrs) * paged.region_nbytes
     if not pack_buffer.fits(offset):
         return None
 
@@ -141,6 +173,8 @@ def pack_dcp_row_segments(
     base_ptr = pack_buffer.get_ptr()
     with device_stream_context(gather_stream):
         all_rows = [np.asarray(rows, dtype=np.int64) for _, rows, _, _, n in plan if n]
+        if paged is not None:
+            all_rows += [paged.src_rows, paged.out_rows]
         if all_rows:
             # One host-to-device copy, ordered on the gather stream.
             row_indices = torch.from_numpy(np.concatenate(all_rows)).to(pack.device)
@@ -161,6 +195,25 @@ def pack_dcp_row_segments(
                 widths,
             )
             row_offset += n
+        if paged is not None:
+            regions = [
+                paged_offset + j * paged.region_nbytes
+                for j in range(len(paged.src_ptrs))
+            ]
+            bases.append([base_ptr + region for region in regions])
+            n = int(paged.src_rows.size)
+            copy_paged_rows_into_pack(
+                [
+                    (src + piece_offset, row_nbytes, region + piece_offset)
+                    for src, region in zip(paged.src_ptrs, regions)
+                    for piece_offset, row_nbytes in paged.pieces
+                ],
+                row_indices.narrow(0, row_offset, n),
+                row_indices.narrow(0, row_offset + n, n),
+                pack,
+                page_rows=paged.page_rows,
+                page_nbytes=paged.page_nbytes,
+            )
     gather_stream.synchronize()
     return bases
 
@@ -216,6 +269,8 @@ def init_dcp_pack_buffers(
         item_len // kv_args.page_size for item_len in dsa_index_k_item_lens(kv_args)
     )
     size_bytes += dcp_size * -(-max_tokens // dcp_size) * index_k_token_bytes
+    # Packed in decode's page layout, a rank's rows may start and end mid-page.
+    size_bytes += dcp_size * 2 * sum(dsa_index_k_item_lens(kv_args))
     gpu_id = kv_args.gpu_id
     device = f"{device_type}:{gpu_id}"
     custom_mem_pool, _ = _get_custom_mem_pool(device)
