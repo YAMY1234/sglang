@@ -233,6 +233,10 @@ def _autotune_tactic_sync_group(
     group so every rank minimizes over the same numbers. TP is the scope: those
     ranks run the same dummy forward, and PP stages are already separate groups.
     """
+    from sglang.srt.layers.dp_attention import d1_w4_group
+
+    # D1: mains and helpers run different dummy forwards (helpers tune no layer op); each W4 group agrees on its own.
+    tp_group = d1_w4_group() or tp_group
     if tp_group.world_size <= 1:
         return None
     # The CPU group keeps the reduction of these scalars off the profiled stream.
