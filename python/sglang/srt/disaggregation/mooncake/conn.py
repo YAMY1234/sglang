@@ -439,6 +439,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     def init_engine(self):
         self.engine = get_mooncake_transfer_engine()
 
+    def _registered_session_id(self) -> Optional[str]:
+        # Registration runs before init_engine, which picks up this engine.
+        return get_mooncake_transfer_engine().get_session_id()
+
     def _kv_args_registrations(self) -> List[Registration]:
         """KV, aux and state buffers; the transport dedups regions the unified
         pool reports as both KV and mamba state."""
@@ -4361,6 +4365,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             return self.transport.send_probe(session_id)
         except Exception as e:
             logger.warning("send_probe(%s) raised: %s", session_id, e)
+            return -1
+
+    def _fence_prefill(self, session_id: str) -> int:
+        try:
+            return self.transport.fence_peer(session_id)
+        except Exception as e:
+            logger.warning("fence_peer(%s) raised: %s", session_id, e)
             return -1
 
     def _run_one_probe_pass(self) -> None:
