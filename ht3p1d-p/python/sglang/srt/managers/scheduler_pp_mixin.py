@@ -340,6 +340,8 @@ class SchedulerPPMixin:
             release_relay
             and get_disagg().disaggregation_decode_allocation_policy
             == "prefill_complete"
+            # The consensus insert must hold its dedup frees while a stage sends.
+            and hasattr(self.tree_cache, "defer_device_frees")
         )
         fence_reads = self._pp_fence_init()
         local_release = self._pp_local_release_rounds > 0
@@ -1181,6 +1183,9 @@ class SchedulerPPMixin:
             # Free-page order and tree values: these differ across stages on the
             # lockstep loop too once load is heavy, so they are informational.
             "device": pp_decouple.pp_state_digest(sizes=sizes, tensors=tensors),
+            # Pool and tree sizes in the clear: a stage-local tree change shows here
+            # beats before a request's prefix match differs and the batches split.
+            "sizes": ",".join(map(str, sizes)),
         }
         record = pp_decouple.PPStateDigest(
             pp_rank=get_parallel().pp_rank,
