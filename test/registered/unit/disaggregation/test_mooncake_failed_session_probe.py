@@ -1,18 +1,25 @@
 """Mooncake failed sessions: blacklisting a decode whose connection drops, and
-the probe loop's backoff and idle pruning."""
+the probe loop's backoff and idle pruning; on the decode, confirming a prefill
+rank dead."""
 
+import errno
+import socket
 import threading
 import time
 import unittest
 from collections import defaultdict
 from types import SimpleNamespace
+from typing import NamedTuple
 from unittest.mock import Mock, patch
 
 import numpy as np
 import zmq
 
 from sglang.srt.disaggregation.base.conn import KVPoll
-from sglang.srt.disaggregation.common.conn import PeerDisconnectWatcher
+from sglang.srt.disaggregation.common.conn import (
+    CommonKVReceiver,
+    PeerDisconnectWatcher,
+)
 from sglang.srt.disaggregation.common.utils import TransferKVChunk, TransferScheduler
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
 from sglang.srt.disaggregation.mooncake.peer_info import TransferInfo
@@ -269,6 +276,334 @@ class TestMooncakeDecodeDisconnect(CustomTestCase):
         self.assertFalse(self.manager.failed_sessions)
         self.assertFalse(self.manager.session_failures)
         self.assertIsNot(self.manager._connect(endpoint), sock)
+
+
+class _Prefill(NamedTuple):
+    sock: zmq.Socket
+    port: int
+    endpoint: str
+    room: int
+    instance: str
+
+
+class TestDecodePrefillRankDeath(CustomTestCase):
+    """A decode fails the rooms in flight from a prefill instance once its
+    socket to one of the instance's ranks drops and a fresh connection there is
+    then refused. Real ZMQ sockets, watcher and probe threads."""
+
+    def setUp(self):
+        manager = self.manager = _manager()
+        manager._prefill_connected_at = {}
+        manager.connection_lock = threading.Lock()
+        manager.connection_pool = {}
+        manager.prefill_info_table = {}
+        manager.heartbeat_failures = {}
+        manager.addr_to_rooms_tracker = defaultdict(set)
+        manager.request_status = {}
+        manager.failure_lock = threading.Lock()
+        manager.failure_records = {}
+        manager._prefill_refused = set()
+        manager._dead_prefill_instances = {}
+        manager._lost_prefill_ranks = {}
+        manager.defer_decode_allocation = False
+        manager.enable_deferred_decode_kv_release = True
+        manager._deferred_abort_ack_tracker = {}
+        manager._deferred_abort_generation = 0
+        manager.prefill_response_tracker = {}
+        manager.local_ip, manager.rank_port = "127.0.0.1", 5000
+        # Cleanups run last-in first-out: the context goes after the watcher stops.
+        self.ctx = zmq.Context()
+        self.addCleanup(self.ctx.destroy, linger=0)
+        self.watcher = PeerDisconnectWatcher(
+            on_disconnect=manager._on_prefill_disconnected,
+            on_connect=manager._on_prefill_connected,
+        )
+        self.watcher.thread.start()
+        self.addCleanup(self.watcher.thread.join, 5)
+        self.addCleanup(self.watcher.stop)
+        CommonKVReceiver._disconnect_watcher = self.watcher
+        self.addCleanup(setattr, CommonKVReceiver, "_disconnect_watcher", None)
+        self.endpoints = []
+        self.prefill = self._start_prefill(room=ROOM)
+
+    def _start_prefill(self, *, room: int, instance=None) -> _Prefill:
+        """A rank of the prefill instance at bootstrap addr `instance` (a new
+        one if None), writing `room` to this decode."""
+        sock = self.ctx.socket(zmq.PULL)
+        port = sock.bind_to_random_port("tcp://127.0.0.1")
+        endpoint = NetworkAddress("127.0.0.1", port).to_tcp()
+        self.endpoints.append(endpoint)
+        self.addCleanup(CommonKVReceiver.disconnect_endpoint, endpoint)
+        info = {"rank_ip": "127.0.0.1", "rank_port": port}
+        instance = instance or f"10.0.1.{len(self.endpoints)}:8998"
+        manager = self.manager
+        manager.connection_pool.setdefault(f"{instance}_0_0_0", []).append(info)
+        manager.prefill_info_table.setdefault(
+            instance, SimpleNamespace(header_ver=None)
+        )
+        manager.addr_to_rooms_tracker[instance].add(room)
+        manager.request_status[room] = KVPoll.Transferring
+        return _Prefill(
+            sock=sock, port=port, endpoint=endpoint, room=room, instance=instance
+        )
+
+    def _wait_for(self, condition, what: str) -> None:
+        deadline = time.monotonic() + 5
+        while not condition():
+            self.assertLess(time.monotonic(), deadline, what)
+            time.sleep(0.01)
+
+    def _connect_decode(self, prefill: _Prefill) -> None:
+        sock, lock = CommonKVReceiver._connect(prefill.endpoint)
+        with lock:
+            sock.send_multipart([b"bootstrap"])
+        self.assertTrue(prefill.sock.poll(5000))
+        prefill.sock.recv_multipart()
+        self._wait_for(
+            lambda: prefill.endpoint in self.manager._prefill_connected_at,
+            "no connect",
+        )
+
+    def _receiver(self, prefill: _Prefill) -> CommonKVReceiver:
+        """The receiver of the prefill's room, built from its instance's current
+        info, with the rank's bootstrap info."""
+        receiver = CommonKVReceiver(self.manager, prefill.instance, prefill.room)
+        receiver.prefill_info = self.manager.prefill_info_table[prefill.instance]
+        receiver.bootstrap_infos = [{"rank_ip": "127.0.0.1", "rank_port": prefill.port}]
+        return receiver
+
+    @staticmethod
+    def _notified(prefill: _Prefill) -> bool:
+        """Whether the rank received the decode's abort notification."""
+        return bool(prefill.sock.poll(5000)) and (
+            prefill.sock.recv_multipart()[0] == b"ABORT"
+        )
+
+    def _kill(self, prefill: _Prefill) -> None:
+        self._connect_decode(prefill)
+        self._close(prefill)
+
+    def _close(self, prefill: _Prefill) -> None:
+        """Close the rank's socket, then wait until the decode's probe found its
+        port refused and all that follows returned."""
+        with self.assertLogs("sglang.srt.disaggregation.common.conn") as logs:
+            prefill.sock.close(linger=0)
+            self._wait_for(
+                lambda: any(
+                    f"{prefill.endpoint} is dead" in line for line in logs.output
+                ),
+                "no refusal after the drop",
+            )
+            self._join_probes()
+
+    def _probe(self, prefill: _Prefill) -> None:
+        self.manager._on_prefill_disconnected(prefill.endpoint, time.monotonic())
+        self._join_probes()
+
+    def _join_probes(self) -> None:
+        for thread in threading.enumerate():
+            if thread.name == "KVPrefillDisconnectProbe":
+                thread.join(10)
+
+    def test_a_refusal_fails_the_instance_rooms_without_a_heartbeat(self):
+        """REGRESSION: a proven-dead rank's rooms failed only at the next
+        heartbeat, seconds later, and their pages free only once they fail."""
+        done = ROOM + 1
+        self.manager.addr_to_rooms_tracker[self.prefill.instance].add(done)
+        self.manager.request_status[done] = KVPoll.Success
+        other = self._start_prefill(room=ROOM + 2)
+
+        self._kill(self.prefill)
+
+        self.assertEqual(self.manager.request_status[ROOM], KVPoll.Failed)
+        self.assertIn(self.prefill.instance, self.manager.failure_records[ROOM])
+        self.assertEqual(self.manager.request_status[done], KVPoll.Success)
+        self.assertEqual(self.manager.request_status[other.room], KVPoll.Transferring)
+        self.assertNotIn(self.prefill.instance, self.manager.prefill_info_table)
+        self.assertIn(other.instance, self.manager.prefill_info_table)
+
+    def test_a_room_that_comes_after_the_proof_fails_at_once(self):
+        """A dead prefill's bootstrap server refuses too: a room registered for
+        it after the proof fails at its first fetch of the instance's info, not
+        after the retries for a prefill that may still be starting."""
+        self._kill(self.prefill)
+        late = ROOM + 1
+        # As a receiver registers its room before the decode fetches the info.
+        self.manager.addr_to_rooms_tracker[self.prefill.instance].add(late)
+        self.manager.request_status[late] = KVPoll.Bootstrapping
+        unproven = self._start_prefill(room=ROOM + 2)
+        del self.manager.prefill_info_table[unproven.instance]
+
+        with patch(
+            "sglang.srt.disaggregation.common.conn.requests.get",
+            side_effect=ConnectionRefusedError,
+        ):
+            for instance in (self.prefill.instance, unproven.instance):
+                self.assertFalse(self.manager.try_ensure_parallel_info(instance))
+
+        self.assertEqual(self.manager.request_status[late], KVPoll.Failed)
+        self.assertEqual(
+            self.manager.request_status[unproven.room], KVPoll.Transferring
+        )
+
+    def test_a_refused_rank_is_probed_again_when_bootstrap_info_names_it(self):
+        """A dead prefill's bootstrap server may answer a while longer and name
+        the dead rank; a process listening at the endpoint again is live."""
+        self._kill(self.prefill)
+
+        self.assertTrue(self.manager.prefill_rank_refuses(self.prefill.endpoint))
+        sock = self.ctx.socket(zmq.PULL)
+        self._wait_for(lambda: self._bind(sock, self.prefill.port), "port busy")
+        self.assertFalse(self.manager.prefill_rank_refuses(self.prefill.endpoint))
+        self.assertNotIn(self.prefill.endpoint, self.manager._prefill_refused)
+
+    def test_the_heartbeat_then_finds_the_loss_handled(self):
+        self._kill(self.prefill)
+        failures = dict(self.manager.failure_records)
+
+        with self.assertNoLogs("sglang.srt.disaggregation.common.conn", "ERROR"):
+            self.manager._handle_node_failure(self.prefill.instance)
+
+        self.assertEqual(self.manager.failure_records, failures)
+
+    def test_a_refusal_closes_the_instance_sockets_as_the_heartbeat_does(self):
+        """Sockets left open to a lost instance's ranks keep reconnecting to
+        their ports for as long as the decode lives."""
+        rank1 = self._start_prefill(room=ROOM + 1, instance=self.prefill.instance)
+        self._connect_decode(rank1)
+
+        self._kill(self.prefill)
+
+        self.assertEqual(self.manager.request_status[rank1.room], KVPoll.Failed)
+        for endpoint in (self.prefill.endpoint, rank1.endpoint):
+            self.assertNotIn(endpoint, CommonKVReceiver._socket_cache)
+
+    def test_a_failed_room_opens_no_socket_to_its_dead_rank(self):
+        """REGRESSION: the abort notification of a room the proof failed opened
+        a new socket to the dead rank right after the proof closed the old one;
+        the rank's port stays dead, so it reconnected for the decode's life."""
+        receiver = self._receiver(self.prefill)
+
+        self._kill(self.prefill)
+        self.assertEqual(self.manager.request_status[ROOM], KVPoll.Failed)
+        receiver.ensure_abort_notified(force_arm=True)
+
+        self.assertTrue(receiver.abort_notified)
+        self.assertNotIn(self.prefill.endpoint, CommonKVReceiver._socket_cache)
+
+    def test_a_failed_room_opens_no_socket_after_a_heartbeat_loss(self):
+        """The same on the heartbeat's path, which main has too: no proof, and
+        the instance's sockets are closed on the loss."""
+        receiver = self._receiver(self.prefill)
+        self._connect_decode(self.prefill)
+
+        self.manager._handle_node_failure(self.prefill.instance)
+        self.assertEqual(self.manager.request_status[ROOM], KVPoll.Failed)
+        self.assertNotIn(self.prefill.endpoint, CommonKVReceiver._socket_cache)
+        receiver.ensure_abort_notified(force_arm=True)
+
+        self.assertTrue(receiver.abort_notified)
+        self.assertNotIn(self.prefill.endpoint, CommonKVReceiver._socket_cache)
+
+    def test_a_live_instance_still_gets_the_notification(self):
+        live = self._start_prefill(room=ROOM + 1)
+        receiver = self._receiver(live)
+
+        self._kill(self.prefill)
+        receiver.ensure_abort_notified(force_arm=True)
+
+        self.assertTrue(self._notified(live))
+
+    def test_a_new_listener_at_a_lost_rank_is_notified_again(self):
+        """A prefill restarted at the dead rank's port: once a fresh fetch finds
+        the port live, the new instance's rooms reach it."""
+        old_receiver = self._receiver(self.prefill)
+        self._kill(self.prefill)
+        sock = self.ctx.socket(zmq.PULL)
+        self._wait_for(lambda: self._bind(sock, self.prefill.port), "port busy")
+        # The restarted instance registered again, and a new room came for it.
+        restarted = self.prefill._replace(sock=sock, room=ROOM + 1)
+        manager = self.manager
+        manager.prefill_info_table[restarted.instance] = SimpleNamespace(
+            header_ver=None
+        )
+        manager.addr_to_rooms_tracker[restarted.instance].add(restarted.room)
+        manager.request_status[restarted.room] = KVPoll.Transferring
+
+        old_receiver.ensure_abort_notified(force_arm=True)
+        self.assertNotIn(self.prefill.endpoint, CommonKVReceiver._socket_cache)
+        self.assertFalse(self.manager.prefill_rank_refuses(self.prefill.endpoint))
+        self._receiver(restarted).ensure_abort_notified(force_arm=True)
+
+        self.assertTrue(self._notified(restarted))
+
+    def test_dead_rank_state_stays_bounded_over_restarts(self):
+        """A prefill killed and restarted at its bootstrap addr on new ports,
+        over and over: the decode keeps no socket and no state per dead rank
+        beyond the last loss."""
+        prefill = self.prefill
+        dead = []
+        for cycle in range(1, 6):
+            receiver = self._receiver(prefill)
+            self._kill(prefill)
+            receiver.ensure_abort_notified(force_arm=True)
+            dead.append(prefill.endpoint)
+            prefill = self._start_prefill(
+                room=ROOM + cycle, instance=self.prefill.instance
+            )
+
+            self.assertFalse(set(dead) & set(CommonKVReceiver._socket_cache))
+            self.assertEqual(self.manager._prefill_refused, {dead[-1]})
+            self.assertEqual(set(self.manager._prefill_connected_at), {dead[-1]})
+            self.assertEqual(
+                self.manager._lost_prefill_ranks,
+                {self.prefill.instance: {dead[-1]}},
+            )
+
+    @staticmethod
+    def _bind(sock: zmq.Socket, port: int) -> bool:
+        try:
+            sock.bind(f"tcp://127.0.0.1:{port}")
+        except zmq.ZMQError:
+            return False
+        return True
+
+    def test_a_rank_that_accepts_a_connection_is_not_dead(self):
+        """A drop alone may be a network blip."""
+        self._probe(self.prefill)
+
+        self.assertEqual(self.manager._prefill_refused, set())
+        self.assertEqual(self.manager.request_status[ROOM], KVPoll.Transferring)
+
+    def test_a_refusal_after_a_reconnect_fails_nothing(self):
+        """A connect since the drop means some process listened there again."""
+        self.prefill.sock.close(linger=0)
+        dropped_at = time.monotonic()
+        self.manager._on_prefill_connected(self.prefill.endpoint, dropped_at + 1e-3)
+
+        self.manager._confirm_prefill_dead(self.prefill.endpoint, dropped_at)
+
+        self.assertEqual(self.manager.request_status[ROOM], KVPoll.Transferring)
+        self.assertIn(self.prefill.instance, self.manager.prefill_info_table)
+
+    def test_a_probe_that_times_out_or_cannot_reach_the_host_proves_nothing(self):
+        """The rank may be alive behind a partition and write again."""
+        self.prefill.sock.close(linger=0)
+        for error in (
+            socket.timeout("timed out"),
+            OSError(errno.EHOSTUNREACH, "No route to host"),
+        ):
+            with (
+                self.subTest(error=error),
+                patch(
+                    "sglang.srt.disaggregation.common.conn.socket.create_connection",
+                    side_effect=error,
+                ),
+            ):
+                self._probe(self.prefill)
+
+            self.assertEqual(self.manager._prefill_refused, set())
+            self.assertEqual(self.manager.request_status[ROOM], KVPoll.Transferring)
 
 
 if __name__ == "__main__":
