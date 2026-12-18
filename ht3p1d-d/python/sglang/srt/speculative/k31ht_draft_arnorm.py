@@ -242,11 +242,13 @@ class ArNormPlane:
         dist.barrier(group=self._group)
 
     def run(self, partial, delta, base1, residual, weight, eps: float, block_size: int, plant: int = 0, gate: bool = True,
-            sleep: bool = False, grid_cap: int = 0, lit: bool = False, var: int = 0):
+            sleep: bool = False, grid_cap: int = 0, lit: bool = False, var: int = 0, out=None):
         """``partial`` unreduced projection rows; returns the normed rows, ``residual`` updated in place (as the epilogue).
         ``lit`` (v2.2) runs the literal-barrier form; it needs grid_cap = 2 x SMs to pay (grid2()).
-        ``var`` 0 = the v2 kernel; else the v3 kernel with that kVar (both keep ctl as parity + zero ticket between calls)."""
-        out = torch.empty_like(partial)
+        ``var`` 0 = the v2 kernel; else the v3 kernel with that kVar (both keep ctl as parity + zero ticket between calls).
+        ``out``: a view like ``partial`` to write (SGLANG_K31_GRAPH_SHARED_OUT)."""
+        if out is None:
+            out = torch.empty_like(partial)
         if var and lit:
             raise ValueError("K31HT_DRAFT_ARNORM: lit (GRID2) and var (V3) are exclusive")
         if var:
@@ -325,7 +327,7 @@ def _check_site(k31ht_site, linear, p0, res0, out, residual, kernel, conv, norm,
     return out
 
 
-def site(k31ht_site, linear, partial, conv, kernel, residual, norm):
+def site(k31ht_site, linear, partial, conv, kernel, residual, norm, out=None):
     """The fused site, or None (caller runs the LEAN + epilogue chain). Engages only where lean_all_reduce would run the
     stock 2shot_push kernel (same route checks), so the outputs are those of the chain bit for bit. The plane is built on the
     first eager call (one rendezvous on the group's CPU group, every TP rank in the same forward); a first call under graph
@@ -383,13 +385,13 @@ def site(k31ht_site, linear, partial, conv, kernel, residual, norm):
         var = 0
     if var:
         out = plane.run(partial, kernel, conv.base_kernel[1], residual, norm.weight, norm.variance_epsilon, q,
-                        gate=gate, sleep=sleep, grid_cap=grid_cap, var=var)
+                        gate=gate, sleep=sleep, grid_cap=grid_cap, var=var, out=out)
         if rows not in _ENGAGED3:
             _ENGAGED3.add(rows)
             logger.info("K31HT_DRAFT_ARNORM V3 ENGAGED at %d rows: k31ht_draft_arnorm3.cuh kVar %d (%s)", rows, var, V3_VARS[var])
     else:
         out = plane.run(partial, kernel, conv.base_kernel[1], residual, norm.weight, norm.variance_epsilon, q,
-                        gate=gate, sleep=sleep, grid_cap=grid_cap, lit=lit)
+                        gate=gate, sleep=sleep, grid_cap=grid_cap, lit=lit, out=out)
     if chk:
         out = _check_site(k31ht_site, linear, p0, res0, out, residual, kernel, conv, norm, q, rows)
     if rows not in _ENGAGED:
