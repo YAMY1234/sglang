@@ -5690,6 +5690,8 @@ class Scheduler(
             else None
         )
         decode_room_used = decode_reqs_used = 0
+        if self._decode_credit is not None:
+            decode_room_used, decode_reqs_used = self._pp_pd_decode_inflight()
         # Get requests from the waiting queue to a new prefill batch
         for req in self.waiting_queue:
             # A spent pass budget admits no one, even before the first

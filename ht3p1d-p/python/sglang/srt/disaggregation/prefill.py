@@ -19,6 +19,7 @@ Life cycle of a request in the prefill server
 
 from __future__ import annotations
 
+import bisect
 import hashlib
 import logging
 import os
@@ -28,7 +29,7 @@ from array import array
 from collections import deque
 from types import MappingProxyType
 from http import HTTPStatus
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -119,6 +120,10 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 
 logger = logging.getLogger(__name__)
+
+# Upper bounds (s) of the park-wait histogram: a parked request's result to decode's
+# destinations at this stage.
+PARK_WAIT_BOUNDS = (0.05, 0.25, 1.0, 5.0, 30.0)
 
 # SGLANG_PP_PD_FENCE_TRANSFER_READS=1 (PP PD prefill; default off, read once per PP loop): under PP a chunked request's
 # middle chunk is sent at the next build (process_prefill_chunk), while the forward that wrote its rows may still be
@@ -330,6 +335,11 @@ class PrefillBootstrapQueue:
         # the queue (PP0's poll, relayed), and those bound by this pass's poll.
         self.admit_unbound: List[Req] = []
         self.just_bound: List[Req] = []
+        # SGLANG_PD_DECODE_HEADROOM: admitted requests decode has not given destinations to
+        # (unbound or parked). Decode's report does not count them yet.
+        self.admit_inflight: List[Req] = []
+        self.park_waits = [0] * (len(PARK_WAIT_BOUNDS) + 1)
+        self.park_wait_sum = 0.0
         if envs.SGLANG_DISAGG_STAGING_BUFFER.get():
             if self.is_mla_backend:
                 raise RuntimeError(
@@ -571,6 +581,11 @@ class PrefillBootstrapQueue:
         num_pages = self._num_pages_to_send(req, decode_prefix_len)
         req.disagg_kv_sender.init(num_pages, req.metadata_buffer_index)
         req.disagg_dst_bound = True
+        parked_at = getattr(req, "disagg_parked_at", None)
+        if parked_at is not None:
+            wait = time.perf_counter() - parked_at
+            self.park_waits[bisect.bisect_left(PARK_WAIT_BOUNDS, wait)] += 1
+            self.park_wait_sum += wait
         return True
 
     def _num_pages_to_send(self, req: Req, decode_prefix_len: int) -> int:
@@ -743,8 +758,9 @@ class SchedulerDisaggregationPrefillMixin:
     # SGLANG_PD_DECODE_HEADROOM with SGLANG_PP_PD_READY_AT_ADMIT (set by
     # event_loop_pp_disagg_prefill): admission stops when decode's relayed credit is spent.
     _pp_headroom_gate: bool = False
-    # KV tokens and requests decode can still take, from the last relayed DecodeHeadroomReq
-    # less what was admitted since; None until the first report.
+    # KV tokens and requests decode can still take, from the last relayed DecodeHeadroomReq;
+    # admission spends it less what decode has not yet given destinations to. None until the
+    # first report.
     _decode_credit: Optional[int] = None
     _decode_slot_credit: int = 0
     # PP0's first rank: sequence sum of the reports it last relayed.
@@ -753,6 +769,8 @@ class SchedulerDisaggregationPrefillMixin:
     # admitted requests whose result came before decode's destinations (they park).
     _decode_credit_holds: int = 0
     _pp_admit_parked: int = 0
+    _pp_admit_noted: int = 0
+    _pp_admit_stats_logged: float = 0.0
     # SGLANG_PP_PD_EARLY_SEND_EXTERNAL_LINKER below LANDED, with an external linker
     # (set by event_loop_pp_disagg_prefill).
     _pp_early_send_hold_loaded: bool = False
@@ -1288,6 +1306,7 @@ class SchedulerDisaggregationPrefillMixin:
                     req.disagg_aux_placeholder = self._pp_pd_local_placeholder
                     req.disagg_admit_stash = None
                     req.disagg_admit_resulted = True
+                    req.disagg_parked_at = time.perf_counter()
                     self._pp_admit_parked += 1
                 req.time_stats.set_prefill_transfer_queue_entry_time()
 
@@ -1945,6 +1964,7 @@ class SchedulerDisaggregationPrefillMixin:
         for the first time (the same batch on every stage) for the relayed binding poll;
         PP0's sender tells decode to allocate now, so its destinations reach each stage
         before that stage's forward of the request ends."""
+        self._pp_pd_log_admit_stats()
         if batch is None:
             return
         queue = self.disagg_prefill_bootstrap_queue
@@ -1953,10 +1973,48 @@ class SchedulerDisaggregationPrefillMixin:
                 continue
             req.disagg_admit_noted = True
             queue.admit_unbound.append(req)
+            if self._pp_headroom_gate:
+                queue.admit_inflight.append(req)
+            self._pp_admit_noted += 1
             req.disagg_kv_sender.mark_admitted()
-            if self._decode_credit is not None:
-                self._decode_credit -= len(req.origin_input_ids)
-                self._decode_slot_credit -= 1
+
+    def _pp_pd_decode_inflight(self: Scheduler) -> Tuple[int, int]:
+        """KV tokens and requests this prefill admitted that decode has not given
+        destinations to. Decode's report may not count them yet (a report sent before
+        decode saw their readiness), so the credit covers them first; a report that does
+        count them is spent twice for at most a pass. Same on every stage: binding and
+        aborts follow the consensus."""
+        queue = self.disagg_prefill_bootstrap_queue
+        queue.admit_inflight = [
+            req
+            for req in queue.admit_inflight
+            if req.pending_bootstrap and not is_aborted(req)
+        ]
+        tokens = sum(len(req.origin_input_ids) for req in queue.admit_inflight)
+        return tokens, len(queue.admit_inflight)
+
+    def _pp_pd_log_admit_stats(self: Scheduler) -> None:
+        now = time.monotonic()
+        if now - self._pp_admit_stats_logged < 60:
+            return
+        self._pp_admit_stats_logged = now
+        queue = self.disagg_prefill_bootstrap_queue
+        parked = sum(queue.park_waits)
+        logger.info(
+            "PP PD prefill admission (cumulative): %d admitted with decode told to "
+            "allocate, %d parked (result before decode's destinations), %d passes held "
+            "by decode headroom; park wait n %d, mean %.3f s, per bound %s s: %s; decode "
+            "credit %s tokens / %s requests.",
+            self._pp_admit_noted,
+            self._pp_admit_parked,
+            self._decode_credit_holds,
+            parked,
+            queue.park_wait_sum / max(parked, 1),
+            "/".join(map(str, PARK_WAIT_BOUNDS + ("inf",))),
+            "/".join(map(str, queue.park_waits)),
+            self._decode_credit,
+            self._decode_slot_credit,
+        )
 
     def _pp_pd_headroom_snapshot(self: Scheduler) -> List[DecodeHeadroomReq]:
         """PP0's first rank, each pass: decode's latest headroom reports as one credit,
