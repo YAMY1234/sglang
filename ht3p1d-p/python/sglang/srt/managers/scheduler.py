@@ -5706,6 +5706,7 @@ class Scheduler(
                 # is admitted; one that does not fit waits here, holding nothing.
                 decode_room_need = len(req.origin_input_ids)
                 if decode_room_used + decode_room_need > self._decode_credit:
+                    self._decode_credit_holds += 1
                     break
             if self.enable_lora and not self.can_schedule_lora_req(req, running_loras):
                 continue

@@ -748,6 +748,10 @@ class SchedulerDisaggregationPrefillMixin:
     _decode_credit: Optional[int] = None
     # PP0's first rank: sequence sum of the reports it last relayed.
     _headroom_seq_sum: int = -1
+    # Logged with the early-send counts: passes whose admission the credit stopped, and
+    # admitted requests whose result came before decode's destinations (they park).
+    _decode_credit_holds: int = 0
+    _pp_admit_parked: int = 0
     # SGLANG_PP_PD_EARLY_SEND_EXTERNAL_LINKER below LANDED, with an external linker
     # (set by event_loop_pp_disagg_prefill).
     _pp_early_send_hold_loaded: bool = False
@@ -1283,6 +1287,7 @@ class SchedulerDisaggregationPrefillMixin:
                     req.disagg_aux_placeholder = self._pp_pd_local_placeholder
                     req.disagg_admit_stash = None
                     req.disagg_admit_resulted = True
+                    self._pp_admit_parked += 1
                 req.time_stats.set_prefill_transfer_queue_entry_time()
 
             else:
@@ -2049,9 +2054,12 @@ class SchedulerDisaggregationPrefillMixin:
         if stats["early"] % 4096 == 0:
             logger.info(
                 "PP PD prefill early send: %d last chunks sent at forward "
-                "completion; %d results waited for their transfer.",
+                "completion; %d results waited for their transfer; %d admitted "
+                "requests parked; %d passes held by decode headroom.",
                 stats["early"],
                 stats["waited"],
+                self._pp_admit_parked,
+                self._decode_credit_holds,
             )
 
     def _pp_pd_settle_early_sends(self: Scheduler, batch: ScheduleBatch) -> None:
