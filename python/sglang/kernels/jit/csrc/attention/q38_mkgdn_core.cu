@@ -665,8 +665,10 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
     if (warp == 0) {
       const long long t_lim = clock64();
       bool reset = false;
-      unsigned pend = 0xffffffffu;  // bit i: chunk (lane + 32 i) of the 4 x TT x 16 chunks not yet seen
       constexpr int NCH = 4 * TT * 16;
+      static_assert((NCH + 31) / 32 <= 31, "LMP_1W: chunk bits overlap the a / b bit");
+      // bit i < NCH / 32: chunk (lane + 32 i) of the 4 x TT x 16 chunks not yet seen; bit 31: this lane's a / b word
+      unsigned pend = ((1u << ((NCH + 31) / 32)) - 1u) | (1u << 31);
       for (;;) {
 #pragma unroll
         for (int i = 0; i < (NCH + 31) / 32; ++i) {
