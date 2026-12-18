@@ -264,7 +264,7 @@ _Q38C_MK_QSA = os.environ.get("SGLANG_Q38C_MK_QSA", "0") == "1"
 _QSA11_FG_CTAS = 48
 _QSA11_FG_PV = 3  # fold_score_fg PV bits (7 = keys in TMEM)
 # QSA18 MKS: FG publishes each CTA's cut of the 4 verify rows and qsa_mks.select replaces SBI (same ids; qsa_mks.py)
-# QSA19 lab: 0 off, 1 v4, 2 late trigger, 3 poll backoff, 4 both
+# QSA19 lab: 0 off, 1 v4, 2 late trigger, 3 poll backoff, 4 both, 5 MKS off + FG late trigger (SBI1R selects)
 _QSA18_MKS = int(os.environ.get("SGLANG_QSA18_MKS", "0") or "0")
 # QSA19 lab (stamp trace, never served): SGLANG_QSA19_ST="layer,layer:records:outdir" stamps FG (ts) and MksSel (dbg)
 _QSA19_ST = os.environ.get("SGLANG_QSA19_ST", "")
@@ -1183,8 +1183,8 @@ class QSAIndexer(MultiPlatformOp):
         from sglang.srt.layers.attention.qsa import fold_score_fg as FG
 
         if FG.fits(_QSA11_FG_CTAS, pt.shape[1]):
-            mks = self._mks_engage(logits) if _QSA18_MKS else None
-            FG.fold_score(*fs_call, ctas=_QSA11_FG_CTAS, pv=_QSA11_FG_PV, mks=mks, mks_late=_QSA18_MKS in (2, 4),
+            mks = self._mks_engage(logits) if _QSA18_MKS in (1, 2, 3, 4) else None
+            FG.fold_score(*fs_call, ctas=_QSA11_FG_CTAS, pv=_QSA11_FG_PV, mks=mks, mks_late=_QSA18_MKS in (2, 4, 5),
                           ts=self._st_ts if self in _ST_LAYERS else None)
             self._mks_live = mks  # select_decode_tokens runs qsa_mks.select on it (one select per publish)
             return logits

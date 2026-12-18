@@ -173,7 +173,7 @@ def _fg_kernel(
     kvt = cute.make_rmem_tensor(cute.make_layout((4 * NKU,), stride=(1,)), cutlass.Int32)
     tagw = I32(0)
     bX = I32(0)
-    if cutlass.const_expr(MKS > 0):  # QSA18 MKS: this CTA's cut of each row, published after the epilogue
+    if cutlass.const_expr((MKS & 255) > 0):  # QSA18 MKS: this CTA's cut of each row, published after the epilogue
         sX = smem.allocate_tensor(cutlass.Int32, cute.make_layout((MK.SX_WORDS,)), byte_alignment=128)
         bX = I32(sX.iterator.toint())
         MK.sx_init(bX, tidx, NT)
@@ -187,7 +187,7 @@ def _fg_kernel(
     bM = bW + 8
     bK = bW + 16  # keys landed (TSA)
     base = g * 4
-    G4 = MKS > 0  # MKS: keys dealt to CTAs in 4-key groups (group q -> CTA q % C), so each CTA's cut sees an even share
+    G4 = (MKS & 255) > 0  # MKS: keys dealt to CTAs in 4-key groups (group q -> CTA q % C), so each CTA's cut sees an even share
     # of every hot region (the 128-key subtile deal falls back on ~99 % of real calls, QSA18 mksrig3)
 
     is_c = warp < 4  # compress warps after the wait
@@ -474,7 +474,7 @@ def _fg_kernel(
             for jr in cutlass.range_constexpr((SMAX + NG - 1) // NG):
                 jj = jr * NG + wg
                 if jj < cnt:
-                    if cutlass.const_expr(MKS > 0):
+                    if cutlass.const_expr((MKS & 255) > 0):
                         _epilogue_kv(taddr + loff + jj * DSTR, _kcol(jj, 32 * (warp % 4) + lane, cta, C, G4), L, base, outp, o_sr,
                                      scale, kvt, jr)
                     else:
@@ -487,7 +487,7 @@ def _fg_kernel(
             bar()
             if warp == 0:
                 t_dealloc(taddr, NCOL)
-    if cutlass.const_expr(MKS > 0):
+    if cutlass.const_expr((MKS & 255) > 0):
         # Every CTA publishes every word of its 4 rows each call (non-scoring CTAs: header + empty markers).
         if sel(score_on | side, I32(1), I32(0)) == 0:
             if cutlass.const_expr(PDL):
@@ -519,7 +519,7 @@ def _fg_launch(
     _fg_kernel(qk, cs, amap, posp, cloc, ring, ropeb, qwp, kwp, glocs, wlocs, ckb, kc, pt, lenp, outp, dbgq, dbgk,
                tsp, scale, qeps, keps, qk_sr, pos_sr, pt_sr, o_sr, max_pages, min_scored, n_tok, n_grp, mob, mst,
                C, PDL, NAX, DBG, SMAX, NT, HQ, NCOL, TS, PV, MKS).launch(
-        grid=(n_tok // 4, C, 1), block=(NT, 1, 1), smem=SMAX * SUB + 4096 + (MK.SX_WORDS * 4 + 128 if MKS else 0),
+        grid=(n_tok // 4, C, 1), block=(NT, 1, 1), smem=SMAX * SUB + 4096 + (MK.SX_WORDS * 4 + 128 if MKS & 255 else 0),
         stream=stream, use_pdl=PDL)
 
 
@@ -564,7 +564,7 @@ def fold_score(qk, positions, cos_sin_cache, axis_map, q_weight, cache_loc, key_
     assert not (pv & 4) or ((pv & 1) and nt == 512), pv  # TSA: post-wait patch check, 4 warpgroups
     assert mks is None or (n == 4 and int(ctas) == MK.CS), (n, ctas)
     fn = _compiled(qk.device.index, int(ctas), bool(pdl), int(positions.shape[0]), dbg, int(nt), bool(hq),
-                   ts is not None, int(pv), (mks.slots | (256 if mks_late else 0)) if mks is not None else 0)
+                   ts is not None, int(pv), (mks.slots if mks is not None else 0) | (256 if mks_late else 0))
     fn(qk.data_ptr(), cos_sin_cache.data_ptr(), axis_map.data_ptr(), positions.data_ptr(), cache_loc.data_ptr(),
        key_state_buffer.data_ptr(), rope_position_buffer.data_ptr(), q_weight.data_ptr(), k_weight.data_ptr(),
        group_locs.data_ptr(), write_locs.data_ptr(), compressed_k_buffer.data_ptr(), k_cache.data_ptr(),
