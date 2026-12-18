@@ -29,6 +29,7 @@ SLOTS = 40  # words a source: header + 39 candidates (mksrig2 M40: fallback 1 % 
 WB = 128  # 12-bit bins of a source's window under its max bin
 SX_WORDS = 4 * WB + 16 + 64  # FG smem for the cut: [4][WB] counts, max bin, cut bin, count, -, [16 warps][4] counts
 ROWS = 4
+DBG_STRIDE = 8  # rigs: int64 stamps a selector CTA (globaltimer gather/ids, clock64 start..ids)
 
 
 def redux_add(v):
@@ -61,6 +62,10 @@ def pack64(lo, hi):
 
 def f2i(v):
     return _x("mov.b32 $0, $1;", "=r,f", [cutlass.Float32(v)], ("i32",))
+
+
+def clk():
+    return _x("mov.u64 $0, %clock64;", "=l", [], ("i64",), True)
 
 
 def ld_rel32(a):
@@ -296,6 +301,8 @@ class MksSel(TK._SbiKernel):
             sx[1] = cutlass.Int32(0)
         cute.arch.cluster_arrive()
         cute.arch.griddepcontrol_launch_dependents()
+        db = dbg + 64 + I64(bidx) * (DBG_STRIDE * 8)
+        st64(db + 56, clk(), (dbg != 0) & (tidx == 0))
         # 1. Gather U: words tidx and tidx + nt of the row's CS x SLOTS outbox (no PDL wait: Lamport tags).
         obr = ob + I64(row) * (NWR * 8)
         w1 = tidx + nt
@@ -326,7 +333,8 @@ class MksSel(TK._SbiKernel):
                     if lo >= 0:
                         cute.arch.atomic_add(uh1.iterator + (lo >> 19), cutlass.Int32(1), scope="cta")
         cute.arch.sync_threads()
-        st64(dbg + 64 + I64(bidx) * 16, gtime(), (dbg != 0) & (tidx == 0))  # rigs only: gather done
+        st64(db, gtime(), (dbg != 0) & (tidx == 0))  # rigs only: gather done
+        st64(db + 16, clk(), (dbg != 0) & (tidx == 0))
         if tidx == 0:  # gather done in this CTA: the last of the grid's CTAs moves the layer's epoch on
             old = atom_add_rel(st + 4, 1)
             if old == nct - 1:
@@ -335,7 +343,7 @@ class MksSel(TK._SbiKernel):
         usz = sx[0]
         maxb = sx[1]
         complete = self._mks_select(mTopk, uh1, uh2, bmp, sub, bpre, wsum, stu, tidx, warp, lane, rank, row, kk,
-                                    v, vid, own, usz, maxb)
+                                    v, vid, own, usz, maxb, db, dbg)
         n4 = (n + (TK.KPT - 1)) // TK.KPT
         if complete == 0:
             cute.arch.griddepcontrol_wait()  # the logits are complete only when the FG grid is
@@ -349,12 +357,13 @@ class MksSel(TK._SbiKernel):
                     mTopk[row, pslot] = cutlass.Int32(-1)
         st_rel32(dbg + I64(row) * 4, complete | (cutlass.min(usz, 0xFFF) << 4) | (maxb << 16),
                  (dbg != 0) & (tidx == 0) & (rank == 0))  # rigs only: complete, |U|, max cut bin
-        st64(dbg + 72 + I64(bidx) * 16, gtime(), (dbg != 0) & (tidx == 0))  # rigs only: this CTA's ids written
+        st64(db + 8, gtime(), (dbg != 0) & (tidx == 0))  # rigs only: this CTA's ids written
+        st64(db + 48, clk(), (dbg != 0) & (tidx == 0))
         cute.arch.griddepcontrol_wait()  # completion order: this grid ends after the FG grid
 
     @cute.jit
     def _mks_select(self, mTopk, uh1, uh2, bmp, sub, bpre, wsum, stu, tidx, warp, lane, rank, row, kk, v, vid, own,
-                    usz, maxb):
+                    usz, maxb, db, dbg):
         """SBI's steps 5-7 (`_sbi_select`) on up to two U entries a thread; returns complete (CTA-uniform)."""
         nt: cutlass.Constexpr = self.threads
         NB: cutlass.Constexpr = self.nb
@@ -363,6 +372,7 @@ class MksSel(TK._SbiKernel):
         self._narrow(uh1, tidx, warp, lane, wsum, stu, 19, 12)
         p1 = stu[0]
         m1 = stu[1]
+        st64(db + 24, clk(), (dbg != 0) & (tidx == 0))
         complete = cutlass.Int32(0)
         if usz >= kk:
             if (p1 >> 19) >= maxb:
@@ -413,6 +423,7 @@ class MksSel(TK._SbiKernel):
                         cute.arch.sync_threads()
                         vt = stu[10]
                         idt = stu[11]
+        st64(db + 32, clk(), (dbg != 0) & (tidx == 0))
         if complete == 1:
             sel1 = cute.make_rmem_tensor(cute.make_layout((2,), stride=(1,)), cutlass.Int32)
             for e in cutlass.range_constexpr(2):
@@ -430,6 +441,7 @@ class MksSel(TK._SbiKernel):
                     pc = pc + TK._tk1_popc(bmp[tidx * WPT + w])
             bpre[tidx] = self._exclusive_scan(pc, warp, lane, wsum)
             cute.arch.sync_threads()
+            st64(db + 40, clk(), (dbg != 0) & (tidx == 0))
             for e in cutlass.range_constexpr(E):
                 if sel1[e] == 1:
                     if own[e] == 1:
@@ -460,8 +472,8 @@ _SEL: dict = {}
 
 def select(logits, lens, k: int, state: State, out=None, dbg=None):
     """[4, k] int32 block ids from FG's published candidates (the served SBI's ids for any input).
-    dbg (rigs): int32 [16 + 4 * 32 * 8]: [row] = complete | |U| << 4 | max cut bin << 16; int64 at byte 64 + 16 CTA
-    (+ 8): %globaltimer at gather done (ids written)."""
+    dbg (rigs): int32 [16 + 32 * 2 * DBG_STRIDE]: [row] = complete | |U| << 4 | max cut bin << 16; int64 at byte
+    64 + 64 CTA: %globaltimer gather done, ids written; %clock64 gather, narrow 1, tie, bitmap scan, ids, start."""
     rows, width = logits.shape
     assert rows == ROWS, rows
     n = lens if lens.dtype == torch.int32 else lens.to(torch.int32)
