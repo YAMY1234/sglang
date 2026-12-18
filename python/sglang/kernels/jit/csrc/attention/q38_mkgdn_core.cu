@@ -19,7 +19,7 @@
 // and every read of the step's activations (q / k / v, z, a, b) follows the wait. The commit that writes the
 // ring cursors and checkpoint rows must stay out of this launch's PDL window (it runs in the previous round).
 //
-// Defines: TT (rows a request), HK / HV (key / value heads), NORM_F32 (FP32 norm weight), TRIGGER (2: release dependents at entry, 0: at exit),
+// Defines: TT (rows a request), HK / HV (key / value heads), NORM_F32 (FP32 norm weight), TRIGGER (2: release dependents at entry, 1: right after the wait, 0: at exit),
 // STORE_O (also store the BF16 replay output, checks only), EARLY_HIST (1: the committed history -- keys, log-decays,
 // update vectors and their decays -- before the wait, held there; the same arithmetic, the same bits), FLAT_STORES
 // (1: the ring entries and BF16 outputs computed first and only their stores predicated, one low-part test, the update
@@ -348,6 +348,9 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
   STAMP(1, bflo(H[1][1][3].w) + bflo(H[0][0][0].x) + rscale);
   // ---------------- the wait: the step's activations from here on ----------------
   pdl_wait();
+#if TRIGGER == 1
+  pdl_launch();
+#endif
   STAMP(2, 0.f);
 
   const u16* xr = p.x + (row0 + (r < TT ? r : 0)) * p.x_stride;
