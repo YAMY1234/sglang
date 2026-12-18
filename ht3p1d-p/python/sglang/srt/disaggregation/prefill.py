@@ -74,6 +74,7 @@ from sglang.srt.disaggregation.utils import (
     setup_state_kv_args,
 )
 from sglang.srt.environ import PPEarlySendLinkerLevel, envs
+from sglang.srt.managers.io_struct import DecodeHeadroomReq
 from sglang.srt.speculative.dflash_draft_ring import get_draft_kv_ring
 from sglang.srt.managers.schedule_batch import (
     FINISH_ABORT,
@@ -739,6 +740,14 @@ class SchedulerDisaggregationPrefillMixin:
     # SGLANG_PP_PD_READY_AT_ADMIT (set by event_loop_pp_disagg_prefill): decode allocates at
     # admission; a request bound before its result sends and frees as under early.
     _pp_ready_at_admit: bool = False
+    # SGLANG_PD_DECODE_HEADROOM with SGLANG_PP_PD_READY_AT_ADMIT (set by
+    # event_loop_pp_disagg_prefill): admission stops when decode's relayed credit is spent.
+    _pp_headroom_gate: bool = False
+    # Tokens decode can still take, from the last relayed DecodeHeadroomReq less what was
+    # admitted since; None until the first report.
+    _decode_credit: Optional[int] = None
+    # PP0's first rank: sequence sum of the reports it last relayed.
+    _headroom_seq_sum: int = -1
     # SGLANG_PP_PD_EARLY_SEND_EXTERNAL_LINKER below LANDED, with an external linker
     # (set by event_loop_pp_disagg_prefill).
     _pp_early_send_hold_loaded: bool = False
@@ -1939,6 +1948,25 @@ class SchedulerDisaggregationPrefillMixin:
             req.disagg_admit_noted = True
             queue.admit_unbound.append(req)
             req.disagg_kv_sender.mark_admitted()
+            if self._decode_credit is not None:
+                self._decode_credit -= len(req.origin_input_ids)
+
+    def _pp_pd_headroom_snapshot(self: Scheduler) -> List[DecodeHeadroomReq]:
+        """PP0's first rank, each pass: decode's latest headroom reports as one credit,
+        relayed with the requests so every stage admits against it in the same pass.
+        The sum, not the smallest DP times the count: a request that lands on a full DP
+        parks until it frees, while the smallest would stop all admission."""
+        reports = list(
+            self.disagg_prefill_bootstrap_queue.kv_manager.decode_headroom.values()
+        )
+        seq_sum = sum(seq for seq, _ in reports)
+        if not reports or seq_sum == self._headroom_seq_sum:
+            return []
+        self._headroom_seq_sum = seq_sum
+        return [DecodeHeadroomReq(credit=sum(tokens for _, tokens in reports))]
+
+    def handle_decode_headroom(self: Scheduler, recv_req: DecodeHeadroomReq) -> None:
+        self._decode_credit = recv_req.credit
 
     def _pp_pd_stash_admitted(
         self: Scheduler,
@@ -2121,6 +2149,11 @@ class SchedulerDisaggregationPrefillMixin:
         kv_mgr = self.disagg_prefill_bootstrap_queue.kv_manager
         if isinstance(kv_mgr, CommonKVManager):
             kv_mgr.ready_at_admit = self._pp_ready_at_admit
+        self._pp_headroom_gate = (
+            self._pp_ready_at_admit
+            and envs.SGLANG_PD_DECODE_HEADROOM.get()
+            and isinstance(kv_mgr, CommonKVManager)
+        )
         if envs.SGLANG_PP_PD_READY_AT_ADMIT.get() and not self._pp_ready_at_admit:
             logger.warning(
                 "SGLANG_PP_PD_READY_AT_ADMIT ignored: it needs "
@@ -2133,7 +2166,8 @@ class SchedulerDisaggregationPrefillMixin:
             logger.info(
                 "PP PD prefill: PP0 tells decode to allocate at admission; a request "
                 "bound at PP0's relayed poll sends at forward end and frees as under "
-                "early (SGLANG_PP_PD_READY_AT_ADMIT)."
+                "early (SGLANG_PP_PD_READY_AT_ADMIT). Decode headroom gate: %s.",
+                self._pp_headroom_gate,
             )
         return self._pp_ready_at_admit
 
