@@ -102,14 +102,17 @@ def sx_init(b0: cutlass.Int32, tidx: cutlass.Int32, nt: cutlass.Constexpr[int]):
 
 @cute.jit
 def cut_publish(b0: cutlass.Int32, kv: cute.Tensor, tidx: cutlass.Int32, warp: cutlass.Int32, lane: cutlass.Int32,
-                ob: cutlass.Int64, cta: cutlass.Int32, base: cutlass.Int32, tag: cutlass.Int32,
+                ob: cutlass.Int64, cta: cutlass.Int32, base: cutlass.Int32, tag: cutlass.Int32, nsub: cutlass.Int32,
                 nk: cutlass.Constexpr[int], ng: cutlass.Constexpr[int], slots: cutlass.Constexpr[int],
                 cs: cutlass.Constexpr[int]):
     """Every thread of every FG CTA: cut each of the group's 4 rows over the CTA's keys and publish header + candidates
-    + empty markers. kv[u * 4 + r]: int32 key (fp32 bits of the logit, >= 0) of FG's epilogue column of subtile
-    u * ng + warpgroup, -1 when absent."""
+    + empty markers. kv[u * 4 + r]: int32 key (fp32 bits of the logit, >= 0) of FG's epilogue row 32 (warp % 4) + lane
+    of subtile u * ng + warpgroup (FG's 4-key-group deal), -1 when absent; nsub: the CTA's subtiles (warp-uniform
+    skip of the empty ones)."""
     cps = slots - 1
-    cols = [(cta + (u * ng + warp // 4) * cs) * 128 + 32 * (warp % 4) + lane for u in range(nk)]
+    cols = [(((u * ng + warp // 4) * 32 + (32 * (warp % 4) + lane) // 4) * cs + cta) * 4 + lane % 4
+            for u in range(nk)]
+    live = [(u * ng + warp // 4) < nsub for u in range(nk)]
     aH = b0
     aM = b0 + 4 * WB * 4
     aB = aM + 16
@@ -126,10 +129,11 @@ def cut_publish(b0: cutlass.Int32, kv: cute.Tensor, tidx: cutlass.Int32, warp: c
     bar()
     bms = [lds32(aM + r * 4) for r in range(4)]
     for u in cutlass.range_constexpr(nk):
-        for r in cutlass.range_constexpr(4):
-            d = bms[r] - (kv[u * 4 + r] >> 19)
-            if (kv[u * 4 + r] >= 0) & (d < WB):
-                sred_add(aH + (r * WB + d) * 4, I32(1))
+        if live[u]:
+            for r in cutlass.range_constexpr(4):
+                d = bms[r] - (kv[u * 4 + r] >> 19)
+                if (kv[u * 4 + r] >= 0) & (d < WB):
+                    sred_add(aH + (r * WB + d) * 4, I32(1))
     bar()
     if warp < 4:
         need = I32(cps + 1)
@@ -160,18 +164,20 @@ def cut_publish(b0: cutlass.Int32, kv: cute.Tensor, tidx: cutlass.Int32, warp: c
                 sts32(aN + warp * 4, incl)
     bar()
     hi_t = tag << 16
+    bcs = [lds32(aB + r * 4) for r in range(4)]
     for u in cutlass.range_constexpr(nk):
-        for r in cutlass.range_constexpr(4):
-            v = kv[u * 4 + r]
-            cand = (v >= 0) & ((v >> 19) >= lds32(aB + r * 4))
-            bl = ballot(cand)
-            if bl != 0:
-                bs = I32(0)
-                if lane == 0:
-                    bs = TK._tk1_atom_add(aU + r * 4, TK._tk1_popc(bl))
-                slot = TK._tk1_shfl_idx(bs, 0) + TK._tk1_popc(bl & lanelt())
-                a = ob + ((I64(base + r) * cs + I64(cta)) * slots + I64(1) + I64(slot)) * 8
-                st_rel64(a, pack64(v, hi_t | (cols[u] & 0xFFFF)), cand)
+        if live[u]:
+            for r in cutlass.range_constexpr(4):
+                v = kv[u * 4 + r]
+                cand = (v >= 0) & ((v >> 19) >= bcs[r])
+                bl = ballot(cand)
+                if bl != 0:
+                    bs = I32(0)
+                    if lane == 0:
+                        bs = TK._tk1_atom_add(aU + r * 4, TK._tk1_popc(bl))
+                    slot = TK._tk1_shfl_idx(bs, 0) + TK._tk1_popc(bl & lanelt())
+                    a = ob + ((I64(base + r) * cs + I64(cta)) * slots + I64(1) + I64(slot)) * 8
+                    st_rel64(a, pack64(v, hi_t | (cols[u] & 0xFFFF)), cand)
     if tidx < 4 * slots:
         r2 = tidx // slots
         j2 = tidx - r2 * slots
