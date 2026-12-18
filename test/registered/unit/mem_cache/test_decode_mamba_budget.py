@@ -106,7 +106,12 @@ class TestDecodeMambaBudget(unittest.TestCase):
             speculative_algorithm="DFLASH",
             speculative_num_draft_tokens=Q,
         )
-        with envs.SGLANG_K31_KDA_KFLOW.override(True), rc.get_context().override_server_args(**args):
+        # The served KDA layout: dim-first conv window, standard conv wire, KdaFlow.
+        with envs.SGLANG_K31_KDA_KFLOW.override(True), envs.SGLANG_K31_KDA_CONV_DS_WINDOW.override(
+            10
+        ), envs.SGLANG_K31_KDA_CONV_STD_WIRE.override(True), envs.SGLANG_OPT_KDA_PENDING_FOLD.override(
+            True
+        ), rc.get_context().override_server_args(**args):
             params = _params()
             charged = _charged_bytes(params)
             charged_slots = rc.get_schedule().max_mamba_cache_size + 1
