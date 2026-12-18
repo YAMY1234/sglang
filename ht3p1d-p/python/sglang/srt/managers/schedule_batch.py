@@ -1056,6 +1056,8 @@ class Req(ReqDllmMixin):
     # of the round; the result checkpoint waits for the verdict; this round may not load.
     wd_pending = False
     wd_taint = False
+    # forward_safe_free.ForwardClock (armed only): (seq, done event) of this request's latest forward
+    fsf_forward = None
     wd_hold_sends = False
     wd_checkpoint_due = False
     wd_no_load = False

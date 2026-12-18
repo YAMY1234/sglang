@@ -2523,6 +2523,8 @@ class UnifiedRadixCache(BasePrefixCache):
     _mamba_path_cap_counts_host = False
     # SGLANG_MAMBA_BRANCH_HEAD_FATE_STATS: the Mamba component's MambaBranchHeadFate.
     branch_head_fate = None
+    # forward_safe_free.ForwardClock, set when an external linker arms forward-safe frees.
+    forward_clock = None
     # SGLANG_HICACHE_MAMBA_BACKUP_BEFORE_DEMOTE / SGLANG_LOG_MAMBA_DEMOTE_DROPS,
     # set by _init_mamba_demote_watch.
     _mamba_demote_watch = False
@@ -3633,6 +3635,13 @@ class UnifiedRadixCache(BasePrefixCache):
         raise ValueError(f"Unsupported cache component: {component_type}")
 
     def _evict(self, params: EvictParams, *args, **kwargs) -> EvictResult:
+        if self.forward_clock is not None:
+            # Unlocked nodes: no launched forward touches them (forward_safe_free).
+            with self.forward_clock.evicting_tree():
+                return self._evict_deferred(params, *args, **kwargs)
+        return self._evict_deferred(params, *args, **kwargs)
+
+    def _evict_deferred(self, params: EvictParams, *args, **kwargs) -> EvictResult:
         # Eviction frees unlocked nodes only, never an in-flight transfer's pages: apply them
         # now even under defer_device_frees, or an allocation that evicts to make room fails.
         sink = getattr(self, "_deferred_free_sink", None)

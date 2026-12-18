@@ -367,7 +367,12 @@ def checkpoint_kv_cache(req: Req, tree_cache: BasePrefixCache) -> None:
     # A load with no PP-wide verdict yet stays the row's: no insert, no dedup free
     # (prefill.py _wd_*; every stage holds the same pending set).
     if not req.skip_radix_cache_insert and not req.wd_pending:
-        tree_cache.checkpoint(req, up_to=req.extend_end)
+        if req.fsf_forward is None:
+            tree_cache.checkpoint(req, up_to=req.extend_end)
+        else:
+            # dedup frees wait for the chunk's own forward, not for every launched one
+            with tree_cache.forward_clock.request(req.fsf_forward):
+                tree_cache.checkpoint(req, up_to=req.extend_end)
     # The next extend resumes after this one, published or not.
     req.prefix_len = req.extend_end
 
@@ -513,6 +518,15 @@ def discard_kv_cache_backup(
 def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool):
     """Give the request's kv row back; with ``checkpoint`` the tree first keeps
     what it can key."""
+    if req.fsf_forward is None:
+        _release_kv_cache(req, tree_cache, checkpoint=checkpoint)
+        return
+    # Forward-safe frees: the row waits for the request's own last forward only.
+    with tree_cache.forward_clock.request(req.fsf_forward, release=True):
+        _release_kv_cache(req, tree_cache, checkpoint=checkpoint)
+
+
+def _release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool):
     draft_ring = get_draft_kv_ring()
     if draft_ring is not None and req.kv.req_pool_idx is not None:
         # A pending draft KV unstage of this row has no request left to serve.
