@@ -100,7 +100,7 @@ def _allocated(params, cap: int):
 
 
 class TestDecodeMambaBudget(unittest.TestCase):
-    def _check(self, cap: int, extra: int):
+    def _check(self, cap: int, extra: int, window: int = 10):
         args = dict(
             disaggregation_mode="decode",
             disaggregation_decode_extra_slots=extra,
@@ -116,7 +116,7 @@ class TestDecodeMambaBudget(unittest.TestCase):
         )
         # The served KDA layout: dim-first conv window, standard conv wire, KdaFlow.
         with envs.SGLANG_K31_KDA_KFLOW.override(True), envs.SGLANG_K31_KDA_CONV_DS_WINDOW.override(
-            10
+            window
         ), envs.SGLANG_K31_KDA_CONV_STD_WIRE.override(True), envs.SGLANG_OPT_KDA_PENDING_FOLD.override(
             True
         ), rc.get_context().override_server_args(**args):
@@ -131,12 +131,20 @@ class TestDecodeMambaBudget(unittest.TestCase):
         self.assertEqual(charged, allocated)
         self.assertEqual(rows, cap + extra + 1)
         self.assertEqual(charged_rows, row_bytes)
+        return slots, charged
 
     def test_cap120_extra56(self):
         self._check(120, 56)
 
     def test_cap128_extra40(self):
         self._check(128, 40)
+
+    def test_window_q_plus_2(self):
+        # KdaFlow needs W >= q + 2: W 8 at q 6 frees two BF16 window columns per channel, slot and layer.
+        slots, charged10 = self._check(120, 56)
+        _, charged8 = self._check(120, 56, window=Q + 2)
+        conv_dim = 3 * 8 * 16 // 4  # q, k, v channels per rank of _params()
+        self.assertEqual(charged10 - charged8, slots * 3 * conv_dim * 2 * 2)
 
 
 if __name__ == "__main__":
