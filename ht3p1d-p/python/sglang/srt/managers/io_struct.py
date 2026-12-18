@@ -2297,9 +2297,10 @@ class PdRoleSwitchReqOutput(BaseReq, kw_only=True):
 
 
 class DecodeHeadroomReq(BaseReq, kw_only=True):
-    # PP prefill (SGLANG_PD_DECODE_HEADROOM): tokens decode can still take, from PP0's
-    # latest reports; every stage admits against it in the pass it arrives.
+    # PP prefill (SGLANG_PD_DECODE_HEADROOM): KV tokens and requests decode can still
+    # take, from PP0's latest reports; every stage admits against them in the pass they arrive.
     credit: int = 0
+    slots: int = 0
 
 
 class AbortReq(BaseReq, kw_only=True):

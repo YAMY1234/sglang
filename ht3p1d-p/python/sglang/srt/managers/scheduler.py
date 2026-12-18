@@ -5428,7 +5428,7 @@ class Scheduler(
             and (self.enable_hicache_storage or self.enable_lmcache)
             else None
         )
-        decode_room_used = 0
+        decode_room_used = decode_reqs_used = 0
         # Get requests from the waiting queue to a new prefill batch
         for req in self.waiting_queue:
             # A spent pass budget admits no one, even before the first
@@ -5444,7 +5444,10 @@ class Scheduler(
                 # SGLANG_PD_DECODE_HEADROOM: decode has to allocate this request when it
                 # is admitted; one that does not fit waits here, holding nothing.
                 decode_room_need = len(req.origin_input_ids)
-                if decode_room_used + decode_room_need > self._decode_credit:
+                if (
+                    decode_room_used + decode_room_need > self._decode_credit
+                    or decode_reqs_used >= self._decode_slot_credit
+                ):
                     self._decode_credit_holds += 1
                     break
             if self.enable_lora and not self.can_schedule_lora_req(req, running_loras):
@@ -5545,7 +5548,9 @@ class Scheduler(
             if self.enable_lora:
                 running_loras.add(req.lora_id)
 
-            decode_room_used += decode_room_need
+            if decode_room_need:
+                decode_room_used += decode_room_need
+                decode_reqs_used += 1
             if res != AddReqResult.CONTINUE:
                 if res == AddReqResult.NO_TOKEN:
                     # Set batch_is_full after making sure there are requests that can be served

@@ -741,9 +741,10 @@ class SchedulerDisaggregationPrefillMixin:
     # SGLANG_PD_DECODE_HEADROOM with SGLANG_PP_PD_READY_AT_ADMIT (set by
     # event_loop_pp_disagg_prefill): admission stops when decode's relayed credit is spent.
     _pp_headroom_gate: bool = False
-    # Tokens decode can still take, from the last relayed DecodeHeadroomReq less what was
-    # admitted since; None until the first report.
+    # KV tokens and requests decode can still take, from the last relayed DecodeHeadroomReq
+    # less what was admitted since; None until the first report.
     _decode_credit: Optional[int] = None
+    _decode_slot_credit: int = 0
     # PP0's first rank: sequence sum of the reports it last relayed.
     _headroom_seq_sum: int = -1
     # Logged with the early-send counts: passes whose admission the credit stopped, and
@@ -1948,6 +1949,7 @@ class SchedulerDisaggregationPrefillMixin:
             req.disagg_kv_sender.mark_admitted()
             if self._decode_credit is not None:
                 self._decode_credit -= len(req.origin_input_ids)
+                self._decode_slot_credit -= 1
 
     def _pp_pd_headroom_snapshot(self: Scheduler) -> List[DecodeHeadroomReq]:
         """PP0's first rank, each pass: decode's latest headroom reports as one credit,
@@ -1957,14 +1959,20 @@ class SchedulerDisaggregationPrefillMixin:
         reports = list(
             self.disagg_prefill_bootstrap_queue.kv_manager.decode_headroom.values()
         )
-        seq_sum = sum(seq for seq, _ in reports)
+        seq_sum = sum(seq for seq, _, _ in reports)
         if not reports or seq_sum == self._headroom_seq_sum:
             return []
         self._headroom_seq_sum = seq_sum
-        return [DecodeHeadroomReq(credit=sum(tokens for _, tokens in reports))]
+        return [
+            DecodeHeadroomReq(
+                credit=sum(tokens for _, tokens, _ in reports),
+                slots=sum(slots for _, _, slots in reports),
+            )
+        ]
 
     def handle_decode_headroom(self: Scheduler, recv_req: DecodeHeadroomReq) -> None:
         self._decode_credit = recv_req.credit
+        self._decode_slot_credit = recv_req.slots
 
     def _pp_pd_stash_admitted(
         self: Scheduler,
