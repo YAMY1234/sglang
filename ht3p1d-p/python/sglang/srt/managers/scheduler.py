@@ -2291,6 +2291,131 @@ class Scheduler(
 
         rank_consensus_checker.shutdown()
 
+    def _k31_p_preload_triton(self) -> None:
+        """Prefill only: launch every Triton kernel variant a prefill batch can
+        first hit, so no module load (cuModuleLoadData) runs after READY. A load
+        while serving can wait on the GPU while a spinning kernel waits on this
+        thread (R37 18553 PP3 hang, 12-17). SGLANG_K31_P_TRITON_PRELOAD=0 skips it."""
+        if (
+            self.disaggregation_mode != DisaggregationMode.PREFILL
+            or not is_cuda()
+            or os.environ.get("SGLANG_K31_P_TRITON_PRELOAD", "1") == "0"
+        ):
+            return
+        import sglang.kernels.ops.memory.small_copy as small_copy
+        from sglang.kernels.ops.attention.kv_indices import (
+            create_flashinfer_kv_indices_triton,
+        )
+        from sglang.kernels.ops.kvcache.pd_dcp_gather import copy_mla_rows_into_pack
+        from sglang.kernels.ops.memory.allocator import alloc_extend_kernel
+        from sglang.srt.layers.moe.moe_runner import cutedsl_a4w4_prefill as a4
+
+        t0 = time.perf_counter()
+        r2t = self.req_to_token_pool.req_to_token
+        dev = r2t.device
+        free0 = torch.cuda.mem_get_info(dev)[0]
+        i32, i64 = torch.int32, torch.int64
+
+        def z(*shape, dtype=i64):
+            return torch.zeros(shape, dtype=dtype, device=dev)
+
+        counts = dict.fromkeys(("idxk", "alloc", "p2c", "kvidx", "mla", "pack"), 0)
+        # Batch-size constexprs are next_power_of_2(bs) with bs <= the request cap.
+        cap = max(self.max_running_requests, self.req_to_token_pool.size)
+        pows = [1 << i for i in range((cap - 1).bit_length() + 1)]
+        pool = self.token_to_kv_pool_allocator.get_kvcache()
+        mods = list(self.tp_worker.model_runner.model.modules())
+
+        # DSA index-K gather: seq pow2 x page-table width class (Triton int keys:
+        # == 1, % 16 == 0, other). All seq_lens 0, so every program returns at once.
+        full_ids = getattr(pool, "full_attention_layer_id_mapping", None)
+        if getattr(pool, "use_dsa", False) and full_ids:
+            lid = next(iter(full_ids))
+            for p in pows:
+                for width in (1, 16, 17):
+                    pool.get_index_k_scale_buffer(lid, z(p), z(p, width, dtype=i32), 1, 1)
+                    counts["idxk"] += 1
+
+        # Extend allocation: bs_upper = next_power_of_2(bs); prefix = seq = 0 is a no-op.
+        for p in pows:
+            alloc_extend_kernel[(1,)](z(1), z(1), z(1), z(1), z(1), p, self.page_size)
+            counts["alloc"] += 1
+
+        # P2C joint maps: BT = next_pow2(num_tiles) and the G2V visit pointer
+        # (jl2[nt:], 16 B aligned iff nt % 4 == 0) over every row count the die
+        # path takes. count = 0, so the kernel only writes num_pairs / s_start.
+        if a4._p2c_dl_ws is not None:
+            from flashinfer.fused_moe.cute_dsl.moe_utils import get_max_num_tiles
+
+            moe = next(m for m in mods if getattr(m, "a4w4_prefill_moe", None) is not None)
+            top_k, n_exp = moe.top_k, moe.a4w4_prefill_moe.num_experts
+            g2v = "g2v_vf" in a4._DL_STATE
+            keys = {}
+            lo = max(a4._p2c_min_rows, a4._DL["min_rows"])
+            # Rows per MoE call <= the largest prefill forward; a larger BT is never launched, and
+            # BT 8192 alone reserves ~1.3 GiB of local memory (5.5 KB stack spill per thread).
+            hi = max(self.chunked_prefill_size or 0, self.max_prefill_tokens)
+            for rows in range(lo, min(a4._table.max_tokens, hi) + 1):
+                nt = get_max_num_tiles(rows, top_k, n_exp, 128)
+                if nt <= a4._p2c_dl_ws[0]["tiles"]:
+                    keys.setdefault(((max(nt, 2) - 1).bit_length(), g2v and nt % 4 == 0), nt)
+            pm = a4._p2c_core().PM
+            for nt in keys.values():
+                nx2, jl2 = z(2, dtype=i32), z(2 * nt if g2v else nt, dtype=i32)
+                maps = {
+                    "j_expert": z(nt, dtype=i32),
+                    "j_limit": jl2[:nt],
+                    "p_expert": z(nt // 2 + 1, dtype=i32),
+                    "p_limit": z(nt // 2 + 1, dtype=i32),
+                    "perm2exp": z(nt * 128, dtype=i32),
+                    "num_pairs": z(1, dtype=i32),
+                    "s_start": nx2[1:2],
+                }
+                if g2v:
+                    maps["visit"] = jl2[nt:]
+                te, tl_, p2e = z(nt, dtype=i32), z(nt, dtype=i32), z(nt * 128, dtype=i32)
+                pm.p2c_maps(te, tl_, p2e, nx2[0:1], maps)
+                counts["p2c"] += 1
+
+        # MHA prefix read ids (one variant); seq_lens 0 = no-op.
+        create_flashinfer_kv_indices_triton[(1,)](
+            r2t, z(1), z(1), z(2, dtype=i32), None, z(1, dtype=i32), r2t.shape[1]
+        )
+        counts["kvidx"] += 1
+
+        # MHA prefix KV read of slot 0 (the padding slot) into scratch; an empty
+        # loc takes the no-rope kernel, so load both.
+        attn = next((m.attn_mha for m in mods if hasattr(m, "attn_mha")), None)
+        if attn is not None and getattr(pool, "use_mla", False):
+            for n in (0, 1):
+                pool.get_mla_kv_buffer(attn, z(n, dtype=i32), self.model_config.dtype)
+                counts["mla"] += 1
+
+        # PD DCP pack gather (transfer thread): row_indices / pack alignment x
+        # num_rows class (1, % 16 == 0, other). Reads and writes scratch only.
+        src, rows, buf = z(64, dtype=torch.int8), z(64), z(1024, dtype=torch.int8)
+        for n in (1, 16, 17):
+            for ro in (0, 1):
+                for po in (0, 1):
+                    copy_mla_rows_into_pack(
+                        [src.data_ptr()], rows.narrow(0, ro, n), buf.narrow(0, po, n * 8), [8]
+                    )
+                    counts["pack"] += 1
+
+        # _small_copy_kernel keys on every tuple value (Triton 3.9 ignores
+        # do_not_specialize on tuples), so it cannot be preloaded: P fills graph
+        # inputs with the grouped torch._foreach_copy_ fallback instead.
+        small_copy.try_small_copy = lambda dsts, srcs: False
+
+        torch.cuda.synchronize(dev)
+        logger.info(
+            "K31 P Triton preload: %s in %.1f s, free %.2f -> %.2f GiB",
+            counts,
+            time.perf_counter() - t0,
+            free0 / 2**30,
+            torch.cuda.mem_get_info(dev)[0] / 2**30,
+        )
+
     def run_event_loop(self) -> None:
         """Run the scheduler's event loop.
 
@@ -2299,6 +2424,7 @@ class Scheduler(
         # Engine init (graph capture, warmups) is done; from here on any
         # Triton kernel device-load is a lazy first-use at serving time.
         triton_load_watch.install()
+        self._k31_p_preload_triton()
         triton_load_watch.mark_serving_started()
 
         if use_mlx():
@@ -6083,7 +6209,10 @@ class Scheduler(
 
         if self.enable_unified_cache_external_linker:
             failed = self.tree_cache.finish_external_linker_loads(batch.reqs)
-            if self.chunked_req in failed:
+            if self._wd_on:
+                # PP PD prefill: settled across the stages (prefill.py _wd_*).
+                self._wd_on_verdict(batch, failed, ret)
+            elif self.chunked_req in failed:
                 # Result processing finishes the others; a chunked one is
                 # released like a client abort so its next chunk never runs.
                 self._pending_chunked_abort_req = self.chunked_req

@@ -1048,6 +1048,22 @@ class Req(ReqDllmMixin):
     # before the prompt's last tokens, so nothing may read the rest of it.
     decode_compact_prompt = False
 
+    # SGLANG_ENABLE_EXTERNAL_LOAD_QUARANTINE (prefill.py _wd_*): [start, end) row positions a failed external
+    # load may still write, set at its verdict and consumed by release_kv_cache.
+    load_quarantine: Optional[Tuple[int, int]] = None
+    # PP PD prefill void recompute: a load of this round has no PP-wide verdict yet (no tree insert);
+    # this stage's KV of the round is void (a load here or upstream failed); this stage sends nothing
+    # of the round; the result checkpoint waits for the verdict; this round may not load.
+    wd_pending = False
+    wd_taint = False
+    wd_hold_sends = False
+    wd_checkpoint_due = False
+    wd_no_load = False
+    # This stage queued a send of the round (its transfer must end before the round's rows are freed).
+    wd_posted = False
+    # The relayed PP-wide verdict voided the round: requeue for recompute (_wd_requeue_voided).
+    wd_void = False
+
     def __init__(
         self,
         rid: str,

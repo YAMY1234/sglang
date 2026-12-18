@@ -48,6 +48,7 @@ from sglang.srt.disaggregation.common.staging_buffer import (
 )
 from sglang.srt.disaggregation.fake.conn import FakeKVSender
 from sglang.srt.disaggregation.minimax import minimax_index_transfer_pages
+from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.utils import (
     FAKE_BOOTSTRAP_HOST,
     DisaggregationMode,
@@ -79,6 +80,7 @@ from sglang.srt.managers.schedule_batch import (
     FINISH_LENGTH,
     NextBatchPlan,
     Req,
+    ReqLogprob,
     ScheduleBatch,
 )
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome
@@ -697,6 +699,11 @@ class SchedulerDisaggregationPrefillMixin:
     _pp_early_send_hold_loaded: bool = False
     # SGLANG_PP_PD_PREFILL_LOCAL_RELEASE_ROUNDS once event_loop_pp_disagg_prefill accepts it; 0 = off.
     _pp_local_release_rounds: int = 0
+    # SGLANG_ENABLE_EXTERNAL_LOAD_QUARANTINE on event_loop_pp_disagg_prefill (_wd_init): a failed
+    # external load voids its request on every stage at one relayed verdict; it computes again.
+    _wd_on: bool = False
+    # Proxy word from the previous stage: its load of this micro-batch, or one before it, failed.
+    _WD_TAINT_KEY = "__wd_taint__"
 
     def maybe_prefetch_staging_for_batch(self: Scheduler, batch: ScheduleBatch) -> None:
         """Pre-send STAGING_REQ so decode allocates staging during GPU forward."""
@@ -1168,7 +1175,11 @@ class SchedulerDisaggregationPrefillMixin:
                         advance_logprob_pt(i, req)
                         continue
 
-                self.checkpoint_disagg_prefill(req)
+                if req.wd_pending:
+                    # Inserted at the PP-wide load verdict (_wd_apply), if it holds.
+                    req.wd_checkpoint_due = True
+                else:
+                    self.checkpoint_disagg_prefill(req)
                 self.disagg_prefill_inflight_queue.append(req)
                 if self.spec_algorithm.is_eagle() and draft_input is not None:
                     req.output_topk_p = draft_input.topk_p[i]
@@ -1948,6 +1959,248 @@ class SchedulerDisaggregationPrefillMixin:
             rounds,
         )
 
+    def _wd_init(self: Scheduler, *, release_relay: bool) -> None:
+        """SGLANG_ENABLE_EXTERNAL_LOAD_QUARANTINE, at event_loop_pp_disagg_prefill entry.
+
+        A stage's load verdict is its own, and the stages before it have sent and
+        inserted by then, so a failed load is settled across PP: the verdict travels
+        down with the proxy (a stage after a failed one computed on bad input), the
+        last stage publishes it in the consensus store, PP0 relays it with the
+        release polls, and every stage applies it at the same pass. Until then a
+        loaded request is not inserted and not freed locally; a stage whose round is
+        void sends nothing of it. A voided request is requeued on every stage and
+        computes again without a load; the stages that sent theirs send nothing more.
+        The slots a failed load may still write go to the linker's quarantine on every
+        stage, and come back at one relayed take."""
+        if not (
+            envs.SGLANG_ENABLE_EXTERNAL_LOAD_QUARANTINE.get()
+            and self.enable_unified_cache_external_linker
+        ):
+            return
+        kv_mgr = self.disagg_prefill_bootstrap_queue.kv_manager
+        refused = [
+            why
+            for why, bad in (
+                ("SGLANG_PP_PD_PREFILL_RELEASE_RELAY off", not release_relay),
+                (
+                    "decode allocation policy prefill_complete",
+                    get_disagg().disaggregation_decode_allocation_policy
+                    == "prefill_complete",
+                ),
+                (
+                    "transfer backend not mooncake",
+                    get_disagg().disaggregation_transfer_backend != "mooncake",
+                ),
+                ("staging on", self.enable_staging),
+                (
+                    "no PP consensus store",
+                    not isinstance(kv_mgr.request_status, PPConsensusStore),
+                ),
+            )
+            if bad
+        ]
+        if refused:
+            logger.error(
+                "SGLANG_ENABLE_EXTERNAL_LOAD_QUARANTINE: no void recompute on this loop "
+                "(%s); a failed load aborts its request.",
+                "; ".join(refused),
+            )
+            return
+        self._wd_on = True
+        self.tree_cache.use_void_recompute()
+        self._wd_store = kv_mgr.request_status
+        self._wd_last = self.pp_group.is_last_rank
+        self._wd_first = self.pp_group.is_first_rank
+        self._wd_upstream_taint = 0
+        # Load batches waiting for the PP-wide verdict, in launch order: (seq, reqs).
+        self._wd_batches: deque = deque()
+        self._wd_seq = 0
+        # Voided requests not requeued yet (still chunking, or not back in the queue).
+        self._wd_voided: List[Req] = []
+        # The quarantine horizon this stage last published.
+        self._wd_published = -1
+        self._wd_stats = {"batches": 0, "voided": 0, "requeued": 0, "taken": 0}
+        if not hasattr(self, "_pp_local_release_stats"):
+            self._pp_local_release_stats = {
+                "released": 0, "waited": 0, "wait_s": 0.0, "wait_max_s": 0.0,
+                "timed_out": 0, "consensus_failed": 0,
+            }
+        logger.info(
+            "External load quarantine with void recompute on the PP PD prefill loop: a "
+            "failed load voids its request on every stage at PP0's relayed verdict and it "
+            "computes again without a load (SGLANG_ENABLE_EXTERNAL_LOAD_QUARANTINE)."
+        )
+
+    def _wd_on_verdict(
+        self: Scheduler, batch: ScheduleBatch, failed: List[Req], result
+    ) -> None:
+        """run_batch, after this stage's verdict on the loads of the batch it launched."""
+        rids = self.tree_cache.linker.last_load_rids
+        upstream, self._wd_upstream_taint = self._wd_upstream_taint, 0
+        if not rids:
+            return
+        taint = bool(failed or upstream)
+        reqs = [req for req in batch.reqs if req.rid in rids]
+        for req in reqs:
+            req.wd_pending = True
+            if taint:
+                req.wd_taint = req.wd_hold_sends = True
+        seq = self._wd_seq
+        self._wd_seq += 1
+        self._wd_batches.append((seq, reqs))
+        self._wd_stats["batches"] += 1
+        if self._wd_last:
+            self._wd_store[f"wd:{seq}"] = -1 if taint else 1
+        else:
+            result.pp_hidden_states_proxy_tensors.tensors[self._WD_TAINT_KEY] = int(taint)
+
+    def _wd_horizon(self: Scheduler) -> int:
+        """Quarantine entries this stage can give back, counted from the first ever
+        (a stale value is a lower bound)."""
+        cache = self.tree_cache
+        ready = torch.tensor(
+            [cache.linker.cache_linker.quarantine_ready()], dtype=torch.int
+        )
+        cache._all_reduce_attn_groups(ready, torch.distributed.ReduceOp.MIN)
+        return cache._held_given_back + int(ready.item())
+
+    def _wd_relay_word(self: Scheduler) -> Optional[tuple]:
+        """Before the release relay. PP0: the verdicts the last stage published, in
+        launch order, and the quarantine entries every stage can give back; called
+        after PP0 polled, so a room that concluded on the last stage finds its verdict
+        (one replication stream per rank). Later stages: publish their horizon."""
+        held = self.tree_cache._held_failed_loads > 0
+        if not self._wd_first:
+            if held:
+                horizon = self._wd_horizon()
+                if horizon != self._wd_published:
+                    self._wd_store["wd:q"] = horizon
+                    self._wd_published = horizon
+            return None
+        verdicts = []
+        for seq, _ in self._wd_batches:
+            value = self._wd_store.collect(f"wd:{seq}")[-1]
+            if value is None:
+                break
+            verdicts.append(value > 0)
+        take = 0
+        if held:
+            horizons = [self._wd_horizon()] + self._wd_store.collect("wd:q")[1:]
+            if None not in horizons:
+                take = max(0, min(horizons) - self.tree_cache._held_given_back)
+        if not verdicts and not take:
+            return None
+        first = self._wd_batches[0][0] if verdicts else -1
+        return first, verdicts, take
+
+    def _wd_apply(self: Scheduler, first: int, verdicts: List[bool], take: int) -> None:
+        """Every stage, before the release relay's polls are processed."""
+        for i, ok in enumerate(verdicts):
+            seq, reqs = self._wd_batches.popleft()
+            assert seq == first + i, f"load verdict {first + i} arrived for batch {seq}"
+            if self._wd_last:
+                self._wd_store.pop(f"wd:{seq}", None)
+            for req in reqs:
+                if ok:
+                    req.wd_pending = False
+                    if req.wd_checkpoint_due:
+                        req.wd_checkpoint_due = False
+                        if req.kv.holds_kv and not req.finished():
+                            self._wd_checkpoint(req)
+                elif req.kv.holds_kv and not req.wd_void:
+                    # Stays pending: never inserted; its release holds the load's slots.
+                    req.wd_void = True
+                    self._wd_voided.append(req)
+                    self._wd_stats["voided"] += 1
+        if take:
+            self.tree_cache.give_back_held_loads(take)
+            self._wd_stats["taken"] += take
+
+    def _wd_checkpoint(self: Scheduler, req: Req) -> None:
+        """The result's checkpoint, held for the verdict. Its last chunk may be in flight
+        here, so dedup frees wait for the release (as with deferred early settles)."""
+        cache = self.tree_cache
+        if req.pending_bootstrap:
+            self.checkpoint_disagg_prefill(req)
+            return
+        sink = getattr(req, "disagg_deferred_frees", None) or []
+        with cache.defer_device_frees(sink):
+            checkpoint_kv_cache(req, cache)
+        req.disagg_deferred_frees = sink
+
+    def _wd_requeue_voided(self: Scheduler) -> None:
+        """After the inflight queue's polls: requeue the voided requests that finished
+        their round, in queue order (the same on every stage)."""
+        if not self._wd_voided:
+            return
+        queue = self.disagg_prefill_inflight_queue
+        done = [req for req in queue if req.wd_void]
+        if done:
+            self.disagg_prefill_inflight_queue = [req for req in queue if not req.wd_void]
+            for req in done:
+                self._wd_requeue(req)
+        self._wd_voided = [r for r in self._wd_voided if r.wd_void and r.kv.holds_kv]
+
+    def _wd_requeue(self: Scheduler, req: Req) -> None:
+        if req.wd_posted:
+            # This stage's KV of the round was good and sent: let the send end before
+            # the rows go back; decode keeps it, so the new round sends nothing here.
+            self._wait_local_send_ended(req)
+        self._apply_deferred_frees(req)
+        self.clear_pending_chunk_send(req)
+        if req.rid in self.disagg_prefill_early_sent_rids:
+            self.disagg_prefill_early_sent_rids.discard(req.rid)
+        req.disagg_settle_deferred = False
+        req.disagg_local_release_age = None
+        self.tree_cache.finish(req.cache_request_handle, CacheRequestOutcome.ABORT)
+        release_kv_cache(req, self.tree_cache, checkpoint=False)
+        req.reset_for_retract()
+        if req.grammar is not None and req.output_ids:
+            req.grammar.rollback(len(req.output_ids))
+            req.grammar.finished = False
+        req.output_ids = array("q")
+        if req.return_logprob:
+            old = req.logprob
+            req.logprob = ReqLogprob(
+                top_logprobs_num=old.top_logprobs_num,
+                token_ids_logprob=old.token_ids_logprob,
+                output_token_logprobs_val=[],
+                output_token_logprobs_idx=[],
+                output_top_logprobs_val=[],
+                output_top_logprobs_idx=[],
+                output_token_ids_logprobs_val=[],
+                output_token_ids_logprobs_idx=[],
+            )
+            req.input_logprob_sent = False
+        req.wd_hold_sends = req.wd_posted
+        req.wd_void = req.wd_pending = req.wd_taint = False
+        req.wd_checkpoint_due = req.wd_posted = False
+        req.wd_no_load = True
+        # start_send_idx stays: it is where this stage's sender stands.
+        req.tmp_end_idx = -1
+        req.early_send_prefix_end = None
+        req.hidden_states_tensor = None
+        req.output_dsa_topk_indices = None
+        req.output_topk_p = req.output_topk_index = None
+        sender = req.disagg_kv_sender
+        if hasattr(sender, "_inflight_since"):
+            sender._inflight_since = None
+        req.time_stats.reset_prefill_retry_time()
+        req.advance_cache_request_handle()
+        req.storage_prefetch_retry_attempts = 0
+        req.storage_prefetch_last_match_len = None
+        req.time_stats.set_wait_queue_entry_time()
+        req.arrival_processed_tokens = self.processed_tokens_counter
+        self.waiting_queue.insert(0, req)
+        stats = self._wd_stats
+        stats["requeued"] += 1
+        logger.warning(
+            "External load void: rid %s computes again without a load (stage %s; %s)",
+            req.rid,
+            "sent its KV" if req.wd_hold_sends else "sends its KV in the new round",
+            stats,
+        )
+
     def _pp_pd_local_release_due(self: Scheduler) -> None:
         """Free the rows of the inflight requests whose release round came. Decided from
         the round count and early-send membership only, so every PP/TP rank frees the
@@ -1959,7 +2212,8 @@ class SchedulerDisaggregationPrefillMixin:
             if age is None:
                 continue
             age += 1
-            if age < rounds:
+            if age < rounds or req.wd_pending:
+                # (A load's verdict decides whether its rows enter the tree: _wd_apply.)
                 req.disagg_local_release_age = age
                 continue
             req.disagg_local_release_age = None
@@ -2047,6 +2301,8 @@ class SchedulerDisaggregationPrefillMixin:
             return False
         if forget:
             self.disagg_prefill_early_sent_rids.discard(req.rid)
+        if req.wd_hold_sends:
+            return True  # Its send was held: nothing of it in flight here (_wd_*).
         kv_mgr = req.disagg_kv_sender.kv_mgr
         room = req.bootstrap_room
         waited = False
@@ -2131,6 +2387,8 @@ class SchedulerDisaggregationPrefillMixin:
         first_output_id / send_aux: a last chunk sent before the result appends the
         first token (see _pp_pd_early_send_last_chunks).
         """
+        if req.wd_hold_sends:
+            return  # This stage's KV of the round is void, or decode has it (_wd_*).
         page_size = self.token_to_kv_pool_allocator.page_size
         start_idx = req.start_send_idx
         transfer_input_len = len(req.origin_input_ids)
@@ -2428,6 +2686,8 @@ class SchedulerDisaggregationPrefillMixin:
         # already put the request on `disagg_prefill_inflight_queue`.
         if last_chunk:
             self.disagg_prefill_pending_chunk_rids.discard(req.rid)
+            if req.wd_pending:
+                req.wd_posted = True  # (its void round's send must end first: _wd_requeue)
         else:
             self.disagg_prefill_pending_chunk_rids.add(req.rid)
 

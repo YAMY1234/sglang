@@ -335,6 +335,7 @@ class SchedulerPPMixin:
         self._pp_pd_init_local_release(
             early_send=early_send, release_relay=release_relay
         )
+        self._wd_init(release_relay=release_relay)
         fence_reads = self._pp_fence_init()
         local_release = self._pp_local_release_rounds > 0
         decoupled = self._pp_maybe_init_decouple()
@@ -553,6 +554,8 @@ class SchedulerPPMixin:
                     self.process_disagg_prefill_inflight_queue(
                         pp_consensus_polls=self._pp_pd_relay_prefill_release_polls()
                     )
+                    if self._wd_on:
+                        self._wd_requeue_voided()
                     if local_release:
                         # After the consensus, which concludes what it can first.
                         self._pp_pd_local_release_due()
@@ -1274,7 +1277,11 @@ class SchedulerPPMixin:
                     self.attn_tp_cpu_group,
                 ),
             )
-        relayed_rids, polls = pp_sync_polls(
+        # External load verdicts ride along, read after the polls (prefill.py _wd_*).
+        wd = self._wd_relay_word() if self._wd_on else None
+        if wd is not None:
+            data = data + (wd,)
+        relayed = pp_sync_polls(
             data,
             self.pp_group,
             get_parallel().pp_rank,
@@ -1283,9 +1290,12 @@ class SchedulerPPMixin:
             tag=P2PTag.DISAGG_RELEASE_PP_SYNC,
             window=pp_sync_window(),
         )
+        relayed_rids, polls = relayed[0], relayed[1]
         assert (
             relayed_rids == rids
         ), f"PP rank {get_parallel().pp_rank}: inflight queue differs from PP0's"
+        if len(relayed) > 2:
+            self._wd_apply(*relayed[2])
         return polls
 
     def _pp_pd_send_consensus_bootstrapped_ids(
@@ -1664,6 +1674,8 @@ class SchedulerPPMixin:
                 expected_kind="proxy",
                 all_gather_group=(self.attn_tp_group),
             )
+            if self._wd_on:
+                self._wd_upstream_taint = tensor_dict.pop(self._WD_TAINT_KEY, 0)
             pp_proxy_tensors = PPProxyTensors(tensor_dict)
         return pp_proxy_tensors
 
