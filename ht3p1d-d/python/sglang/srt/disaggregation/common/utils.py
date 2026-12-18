@@ -291,7 +291,7 @@ def build_dcp_token_transfer_plan(
     return DCPTokenTransferPlan(target_src, target_dst, draft_src, draft_dst)
 
 
-def build_dcp_chunk_src_rows(
+def build_dcp_chunk_rows(
     src_page_indices: npt.NDArray[np.int32],
     dst_page_indices: npt.NDArray[np.int32],
     *,
@@ -301,18 +301,21 @@ def build_dcp_chunk_src_rows(
     src_page_offset: int = 0,
     decode_prefix_len: int = 0,
     num_kv_tokens: Optional[int] = None,
-) -> Tuple[npt.NDArray[np.int64], Dict[int, Tuple[int, int]]]:
-    """Source rows of one transfer chunk for several decode DCP ranks.
+) -> Tuple[
+    npt.NDArray[np.int64], npt.NDArray[np.int64], Dict[int, Tuple[int, int]]
+]:
+    """Target rows of one transfer chunk for several decode DCP ranks.
 
     Concatenates each rank's ``build_dcp_token_transfer_plan`` target source
-    rows (in ``dcp_ranks`` order) and returns each rank's ``[start, end)`` span
-    in them, so one gather can pack the chunk for all ranks.
+    and destination rows (in ``dcp_ranks`` order) and returns each rank's
+    ``[start, end)`` span in them, so one gather can pack the chunk for all
+    ranks.
     """
-    parts = []
+    src_parts, dst_parts = [], []
     spans: Dict[int, Tuple[int, int]] = {}
     start = 0
     for rank in dcp_ranks:
-        rank_rows = build_dcp_token_transfer_plan(
+        plan = build_dcp_token_transfer_plan(
             src_page_indices,
             dst_page_indices,
             physical_page_size=physical_page_size,
@@ -323,12 +326,124 @@ def build_dcp_chunk_src_rows(
             num_kv_tokens=num_kv_tokens,
             # Only the target rows are used; this skips the replicated draft rows.
             draft_rows_collapsed=True,
-        ).target_src_token_indices
-        parts.append(rank_rows)
-        spans[rank] = (start, start + rank_rows.size)
-        start += rank_rows.size
-    rows = np.concatenate(parts) if parts else np.empty((0,), dtype=np.int64)
+        )
+        src_parts.append(plan.target_src_token_indices)
+        dst_parts.append(plan.target_dst_token_indices)
+        spans[rank] = (start, start + plan.target_src_token_indices.size)
+        start = spans[rank][1]
+    empty = np.empty((0,), dtype=np.int64)
+    return (
+        np.concatenate(src_parts) if src_parts else empty,
+        np.concatenate(dst_parts) if dst_parts else empty.copy(),
+        spans,
+    )
+
+
+def build_dcp_chunk_src_rows(
+    src_page_indices: npt.NDArray[np.int32],
+    dst_page_indices: npt.NDArray[np.int32],
+    **kwargs,
+) -> Tuple[npt.NDArray[np.int64], Dict[int, Tuple[int, int]]]:
+    """Source rows of ``build_dcp_chunk_rows`` and each rank's span in them."""
+    rows, _, spans = build_dcp_chunk_rows(src_page_indices, dst_page_indices, **kwargs)
     return rows, spans
+
+
+def paged_pack_rows(
+    dst_rows: npt.NDArray[np.int64],
+    spans: Dict[int, Tuple[int, int]],
+    page_rows: int,
+) -> Tuple[npt.NDArray[np.int64], Dict[int, int], int]:
+    """Lay packed rows out in their destination's pages.
+
+    Each destination page a rank's rows touch gets one packed page, in row
+    order, and each row keeps its slot. Returns every row's packed row, each
+    rank's first packed page and the number of packed pages, so that pages
+    consecutive on a destination move as one block (``paged_transfer_blocks``).
+    """
+    dst_rows = np.asarray(dst_rows, dtype=np.int64)
+    if dst_rows.size == 0:
+        return dst_rows.copy(), {rank: 0 for rank in spans}, 0
+    pages = dst_rows // page_rows
+    new_page = np.empty(dst_rows.size, dtype=bool)
+    new_page[0] = True
+    np.not_equal(pages[1:], pages[:-1], out=new_page[1:])
+    # Ranks are different buffers, so each starts its own packed page.
+    starts = [start for start, end in spans.values() if end > start]
+    new_page[starts] = True
+    packed_pages = np.cumsum(new_page) - 1
+    first_pages = {
+        rank: int(packed_pages[start]) if end > start else 0
+        for rank, (start, end) in spans.items()
+    }
+    return (
+        packed_pages * page_rows + dst_rows % page_rows,
+        first_pages,
+        int(packed_pages[-1]) + 1,
+    )
+
+
+def paged_transfer_blocks(
+    dst_rows: npt.NDArray[np.int64],
+    first_packed_page: int,
+    entries: Sequence[Tuple[int, int]],
+    *,
+    page_rows: int,
+    page_nbytes: int,
+    pieces: Sequence[Tuple[int, int]],
+) -> List[List[Tuple[int, int, int]]]:
+    """Transfer blocks for one rank's rows packed by ``paged_pack_rows``.
+
+    ``entries`` holds (packed base, destination base) per buffer and ``pieces``
+    (offset in the page, bytes per row) per piece of a row. A run of whole
+    pages consecutive on the destination is one block; a partial page is one
+    block per piece. A page's rows must be consecutive slots.
+    """
+    dst_rows = np.asarray(dst_rows, dtype=np.int64)
+    if dst_rows.size == 0:
+        return [[] for _ in entries]
+    pages = dst_rows // page_rows
+    page_change = pages[1:] != pages[:-1]
+    if np.any(~page_change & (np.diff(dst_rows) != 1)):
+        raise ValueError("Paged transfer requires consecutive slots within a page")
+    starts = np.concatenate(([0], np.flatnonzero(page_change) + 1))
+    counts = np.diff(np.append(starts, dst_rows.size))
+    dst_pages = pages[starts]
+    slots = dst_rows[starts] % page_rows
+    packed_pages = first_packed_page + np.arange(starts.size, dtype=np.int64)
+
+    whole = np.flatnonzero(counts == page_rows)
+    run_firsts = np.empty((0,), dtype=np.int64)
+    run_pages = run_firsts
+    if whole.size:
+        breaks = np.flatnonzero(
+            (np.diff(whole) != 1) | (np.diff(dst_pages[whole]) != 1)
+        )
+        run_firsts = whole[np.concatenate(([0], breaks + 1))]
+        run_pages = np.diff(np.append(np.concatenate(([0], breaks + 1)), whole.size))
+    partial = np.flatnonzero(counts != page_rows)
+
+    blocks = []
+    for packed_base, dst_base in entries:
+        entry_blocks = list(
+            zip(
+                (packed_base + packed_pages[run_firsts] * page_nbytes).tolist(),
+                (dst_base + dst_pages[run_firsts] * page_nbytes).tolist(),
+                (run_pages * page_nbytes).tolist(),
+            )
+        )
+        for i in partial.tolist():
+            for offset, row_nbytes in pieces:
+                at = offset + int(slots[i]) * row_nbytes
+                entry_blocks.append(
+                    (
+                        packed_base + int(packed_pages[i]) * page_nbytes + at,
+                        dst_base + int(dst_pages[i]) * page_nbytes + at,
+                        int(counts[i]) * row_nbytes,
+                    )
+                )
+        blocks.append(entry_blocks)
+    return blocks
 
 
 def row_transfer_blocks(

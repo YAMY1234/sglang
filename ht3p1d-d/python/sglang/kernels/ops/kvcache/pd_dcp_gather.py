@@ -1,4 +1,4 @@
-from typing import Optional, Sequence
+from typing import Optional, Sequence, Tuple
 
 import torch
 import triton
@@ -69,4 +69,67 @@ def copy_mla_rows_into_pack(
         pack,
         n,
         BLOCK_SIZE=1024,
+    )
+
+
+
+@triton.jit
+def _copy_paged_rows_into_pack_kernel(
+    metadata,
+    src_rows,
+    out_rows,
+    pack,
+    num_rows,
+    PAGE_ROWS: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    entry = tl.program_id(0)
+    block_id = tl.program_id(1)
+    src = tl.load(metadata + entry * 4).to(pack.dtype)
+    row_nbytes = tl.load(metadata + entry * 4 + 1)
+    pack_offset = tl.load(metadata + entry * 4 + 2)
+    page_nbytes = tl.load(metadata + entry * 4 + 3)
+
+    offsets = block_id * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < num_rows * row_nbytes
+    row = offsets // row_nbytes
+    byte = offsets % row_nbytes
+    src_row = tl.load(src_rows + row, mask=mask, other=0)
+    out_row = tl.load(out_rows + row, mask=mask, other=0)
+    src_at = (src_row // PAGE_ROWS) * page_nbytes + (src_row % PAGE_ROWS) * row_nbytes
+    out_at = (out_row // PAGE_ROWS) * page_nbytes + (out_row % PAGE_ROWS) * row_nbytes
+    values = tl.load(src + src_at + byte, mask=mask)
+    tl.store(pack + pack_offset + out_at + byte, values, mask=mask)
+
+
+def copy_paged_rows_into_pack(
+    entries: Sequence[Tuple[int, int, int]],
+    src_rows: torch.Tensor,
+    out_rows: torch.Tensor,
+    pack: torch.Tensor,
+    *,
+    page_rows: int,
+    page_nbytes: int,
+) -> None:
+    """Copy rows between paged buffers of one page layout, slot for slot.
+
+    A page holds ``page_rows`` rows, and each piece of a row (an index key, its
+    scale) sits at ``page * page_nbytes + piece offset + slot * piece bytes``.
+    ``entries`` holds (source address of the piece, piece bytes, its offset in
+    ``pack``), one per buffer and piece. Row ``src_rows[i]`` of each source
+    lands in row ``out_rows[i]`` of its region of ``pack``.
+    """
+    n = int(src_rows.numel())
+    if not entries or n == 0:
+        return
+    metadata = []
+    for src, row_nbytes, pack_offset in entries:
+        if int(row_nbytes) <= 0:
+            raise ValueError(f"Paged row piece must be positive, got {row_nbytes}")
+        metadata.extend((int(src), int(row_nbytes), int(pack_offset), int(page_nbytes)))
+    metadata = torch.tensor(metadata, dtype=torch.int64, device=pack.device)
+    max_row_nbytes = max(int(row_nbytes) for _, row_nbytes, _ in entries)
+    grid = (len(entries), triton.cdiv(n * max_row_nbytes, 1024))
+    _copy_paged_rows_into_pack_kernel[grid](
+        metadata, src_rows, out_rows, pack, n, PAGE_ROWS=page_rows, BLOCK_SIZE=1024
     )
