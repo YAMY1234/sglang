@@ -1139,6 +1139,19 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
                 scheduler.send_parked_on_arrival()
             return scheduler, req
 
+        # A failure before the consensus ends the request alike on both stages.
+        for scheduler, req in [stage(arrived=True), stage(arrived=False)]:
+            scheduler.handle_bootstrap_failure = Mock()
+            with patch(
+                "sglang.srt.disaggregation.prefill.checkpoint_kv_cache"
+            ) as ckpt:
+                scheduler.process_disagg_prefill_inflight_queue(
+                    pp_consensus_polls=[KVPoll.Failed]
+                )
+            ckpt.assert_not_called()
+            scheduler.handle_bootstrap_failure.assert_called_once_with(req)
+            self.assertEqual(scheduler.disagg_prefill_inflight_queue, [])
+
         stages = [stage(arrived=True), stage(arrived=False)]
         for scheduler, req in stages:
             with patch(
