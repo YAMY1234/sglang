@@ -35,7 +35,7 @@ from sglang.srt.disaggregation.mooncake.conn import (
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
 from sglang.srt.disaggregation.utils import poll_and_all_reduce_state_last
 from sglang.srt.environ import envs
-from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
+from sglang.srt.managers.schedule_batch import FINISH_ABORT, Req, ReqKvInfo
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
@@ -1074,6 +1074,39 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
                 )
         self.assertEqual(self.flush(), [])
 
+    def test_ready_at_admit_notifies_once_from_first_stage(self):
+        for mgr in self.stages:
+            mgr.ready_at_admit = True
+        senders = self.senders()
+        receivers = [self.receiver(rank) for rank in range(self.RANKS - 1)]
+        self.flush()
+        # Every stage notes the admission; only PP0 tells decode to allocate.
+        for sender in senders[1:]:
+            sender.mark_admitted()
+        self.assertEqual(self.flush(), [])
+        senders[0].mark_admitted()
+        self.assertEqual(self.flush(), self.ready(range(self.RANKS - 1)))
+        # A second admission (void round) and the last stage's completion send nothing.
+        senders[0].mark_admitted()
+        for sender in senders:
+            sender.mark_prefill_complete()
+        self.assertEqual(self.flush(), [])
+        # A decode rank that registers after admission hears readiness from PP0 alone.
+        receivers.append(self.receiver(self.RANKS - 1))
+        self.assertEqual(self.flush(), self.ready([self.RANKS - 1]))
+        self.assertEqual({r.poll() for r in receivers}, {KVPoll.WaitingForInput})
+        # Every stage's bootstrap timer starts at admission.
+        self.assertTrue(all(s._prefill_complete_time is not None for s in senders))
+
+    def test_admission_does_not_notify_without_ready_at_admit(self):
+        senders = self.senders()
+        [self.receiver(rank) for rank in range(self.RANKS)]
+        self.flush()
+        for sender in senders:
+            sender.mark_admitted()
+        self.assertEqual(self.flush(), [])
+        self.assertTrue(all(s._prefill_complete_time is None for s in senders))
+
     def landed(self, room=1):
         senders = self.senders(room)
         receivers = [self.receiver(rank, room) for rank in range(self.RANKS)]
@@ -1430,6 +1463,159 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
                     req, last_chunk=True, end_idx=None, send_aux=not placeholder
                 )
                 self.assertEqual(scheduler.disagg_prefill_inflight_queue, [req])
+
+    def _admit_req(self, rid, **fields):
+        base = dict(
+            rid=rid,
+            pending_bootstrap=True,
+            disagg_kv_sender=Mock(),
+            disagg_admit_noted=False,
+            disagg_admit_stash=None,
+            disagg_admit_resulted=False,
+            to_finish=None,
+            finished_reason=None,
+        )
+        base.update(fields)
+        return SimpleNamespace(**base)
+
+    @unittest.skipUnless(
+        hasattr(SchedulerDisaggregationPrefillMixin, "_pp_pd_note_admitted"),
+        "this tree has no ready-at-admit (P overlay)",
+    )
+    def test_admission_is_noted_once_for_the_relayed_binding(self):
+        scheduler = SchedulerDisaggregationPrefillMixin()
+        queue = SimpleNamespace(admit_unbound=[])
+        scheduler.disagg_prefill_bootstrap_queue = queue
+        new, bound = self._admit_req("new"), self._admit_req("bound")
+        bound.pending_bootstrap = False
+        batch = SimpleNamespace(reqs=[new, bound])
+        scheduler._pp_pd_note_admitted(batch)
+        # The next chunk of the same request is not a second admission.
+        scheduler._pp_pd_note_admitted(batch)
+        scheduler._pp_pd_note_admitted(None)
+        self.assertEqual(queue.admit_unbound, [new])
+        new.disagg_kv_sender.mark_admitted.assert_called_once_with()
+        bound.disagg_kv_sender.mark_admitted.assert_not_called()
+
+    @unittest.skipUnless(
+        hasattr(SchedulerDisaggregationPrefillMixin, "_pp_pd_note_admitted"),
+        "this tree has no ready-at-admit (P overlay)",
+    )
+    def test_admitted_requests_bind_at_the_relayed_poll_on_every_stage(self):
+        from sglang.srt.disaggregation.prefill import PrefillBootstrapQueue
+
+        def stage(pp_rank):
+            queue = PrefillBootstrapQueue.__new__(PrefillBootstrapQueue)
+            queue.queue = []
+            queue.pp_rank, queue.pp_size = pp_rank, self.STAGES
+            queue.pp_poll_sync_work_list = []
+            queue.scheduler_stage_metrics = None
+            queue.scheduler = SimpleNamespace(
+                attn_cp_cpu_group=None, attn_tp_cpu_group=None, pp_group=None
+            )
+            queue.bind_destinations = Mock(return_value=True)
+            reqs = {
+                rid: self._admit_req(rid)
+                for rid in ("ready", "waiting", "resulted", "aborted")
+            }
+            reqs["resulted"].disagg_admit_resulted = True
+            reqs["aborted"].finished_reason = FINISH_ABORT()
+            queue.admit_unbound = list(reqs.values())
+            queue.just_bound = []
+            return queue, reqs
+
+        # Each stage applies PP0's relayed polls, whatever its own senders say.
+        for pp_rank in range(self.STAGES):
+            queue, reqs = stage(pp_rank)
+            with patch(
+                "sglang.srt.disaggregation.prefill.poll_and_all_reduce_prefill_pp",
+                return_value=[KVPoll.WaitingForInput, KVPoll.Bootstrapping],
+            ) as poll:
+                self.assertEqual(queue.pop_bootstrapped(), [])
+            # The parked path owns requests whose result came first, and ended ones.
+            self.assertEqual(
+                poll.call_args.args[0],
+                [reqs["ready"].disagg_kv_sender, reqs["waiting"].disagg_kv_sender],
+            )
+            self.assertEqual(queue.just_bound, [reqs["ready"]])
+            self.assertEqual(queue.admit_unbound, [reqs["waiting"]])
+            self.assertFalse(reqs["ready"].pending_bootstrap)
+            self.assertTrue(reqs["waiting"].pending_bootstrap)
+            queue.bind_destinations.assert_called_once_with(reqs["ready"])
+        # Nothing queued and nothing unbound: no relay round at all, on every stage.
+        queue.admit_unbound, queue.just_bound = [], []
+        with patch(
+            "sglang.srt.disaggregation.prefill.poll_and_all_reduce_prefill_pp"
+        ) as poll:
+            self.assertEqual(queue.pop_bootstrapped(), [])
+        poll.assert_not_called()
+
+    @unittest.skipUnless(
+        hasattr(SchedulerDisaggregationPrefillMixin, "_pp_pd_note_admitted"),
+        "this tree has no ready-at-admit (P overlay)",
+    )
+    def test_unbound_last_chunk_waits_at_launch_and_early_sends_once_bound(self):
+        scheduler = SchedulerDisaggregationPrefillMixin()
+        scheduler.chunked_req = None
+        scheduler._pp_early_send_hold_loaded = False
+        scheduler._pp_early_send_when_ready = True
+        scheduler.pp_group = SimpleNamespace(is_last_rank=False)
+        scheduler.disagg_prefill_early_send_pending = deque()
+        scheduler.disagg_prefill_early_sent_rids = set()
+        scheduler.disagg_prefill_early_send_stats = {"early": 0, "waited": 0}
+        scheduler._send_kv_chunk = Mock()
+        queue = SimpleNamespace(just_bound=[])
+        scheduler.disagg_prefill_bootstrap_queue = queue
+
+        def last_chunk(rid, **fields):
+            return self._admit_req(
+                rid,
+                extend_end=4,
+                origin_input_ids=[0] * 4,
+                metadata_buffer_index=0,
+                discard_output_reason=None,
+                return_logprob=False,
+                return_sampling_mask=False,
+                grammar=None,
+                bootstrap_host="decode",
+                disagg_kv_sender=SimpleNamespace(supports_host_tensor_indices=True),
+                **fields,
+            )
+
+        unbound = last_chunk("unbound", disagg_admit_noted=True)
+        bound = last_chunk("bound", disagg_admit_noted=True, pending_bootstrap=False)
+        event = Mock()
+        event.query.return_value = True
+        batch = SimpleNamespace(reqs=[bound, unbound], forward_iter=5)
+        scheduler._pp_pd_early_send_last_chunks(batch, None, event)
+        # The bound request early-sends as under early; the unbound one waits.
+        self.assertEqual(
+            list(scheduler.disagg_prefill_early_send_pending),
+            [(5, event, None, [(0, bound)])],
+        )
+        self.assertEqual(unbound.disagg_admit_stash, (5, event, None, 1))
+        self.assertIsNone(bound.disagg_admit_stash)
+        # A later forward is already queued when the relayed poll binds it.
+        later = (6, event, None, [])
+        scheduler.disagg_prefill_early_send_pending.append(later)
+        unbound.pending_bootstrap = False
+        queue.just_bound = [unbound]
+        scheduler._pp_pd_send_bound()
+        self.assertEqual(queue.just_bound, [])
+        self.assertIsNone(unbound.disagg_admit_stash)
+        # In forward order, so the flush before forward 5's result reaches it.
+        self.assertEqual(
+            list(scheduler.disagg_prefill_early_send_pending),
+            [(5, event, None, [(0, bound)]), (5, event, None, [(1, unbound)]), later],
+        )
+        scheduler._pp_pd_flush_early_sends(5)
+        self.assertEqual(scheduler.disagg_prefill_early_sent_rids, {"bound", "unbound"})
+        self.assertEqual(scheduler._send_kv_chunk.call_count, 2)
+        # Bound again (a second relayed WaitingForInput) sends nothing more.
+        queue.just_bound = [unbound]
+        scheduler._pp_pd_send_bound()
+        scheduler._pp_pd_flush_early_sends(6)
+        self.assertEqual(scheduler._send_kv_chunk.call_count, 2)
 
 
 class TestMambaStateLastPipelined(CustomTestCase):

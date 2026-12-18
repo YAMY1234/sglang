@@ -1067,6 +1067,12 @@ class Req(ReqDllmMixin):
     # main mamba slot here, as the stage may still send its final state from it.
     disagg_hold_mamba = False
     disagg_held_mamba: Optional[List[torch.Tensor]] = None
+    # SGLANG_PP_PD_READY_AT_ADMIT (prefill.py _pp_pd_note_admitted): decode was told to allocate;
+    # this stage's last-chunk forward (event, first-token D2H, row) awaiting the relayed binding;
+    # the last chunk's result came before the binding (the parked path owns the request).
+    disagg_admit_noted = False
+    disagg_admit_stash = None
+    disagg_admit_resulted = False
 
     def __init__(
         self,
