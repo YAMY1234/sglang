@@ -474,6 +474,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     # SGLANG_PD_DECODE_HEADROOM (set in __init__) and the last (tokens, request slots) sent.
     publish_headroom: bool = False
     _published_headroom: Optional[Tuple[int, int]] = None
+    # SGLANG_PD_MAMBA_STATE_LAST (set in __init__): the mamba slot is bound at KV landing.
+    mamba_state_last: bool = False
     # Allocation passes whose first waiting request was stopped by a free request slot
     # (request row, metadata buffer, mamba state, draft staging) or by KV tokens.
     _prealloc_blocked_slot: int = 0
@@ -2060,13 +2062,15 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
     def _free_request_slots(self) -> int:
         """Requests this DP can still bind: request rows, metadata buffers and, on a
-        hybrid pool, mamba states (one plus the tracking slots per request)."""
+        hybrid pool, mamba states (one plus the tracking slots per request). Under mamba
+        state last a request takes its mamba slot only when its KV lands, so mamba
+        states do not limit binding."""
         slots = min(
             self.req_to_token_pool.available_size(),
             self.req_to_metadata_buffer_idx_allocator.available_size(),
         )
         pool = self.req_to_token_pool
-        if isinstance(pool, HybridReqToTokenPool):
+        if isinstance(pool, HybridReqToTokenPool) and not self.mamba_state_last:
             per_req = 1 + pool.mamba_initial_tracking_slots
             slots = min(
                 slots, pool.mamba_allocator.schedulable_available_size() // per_req

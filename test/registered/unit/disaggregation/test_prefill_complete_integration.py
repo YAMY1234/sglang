@@ -416,6 +416,9 @@ class TestAllocationIntegration(CustomTestCase):
         )
         queue.req_to_token_pool = pool
         self.assertEqual(queue._free_request_slots(), 2)
+        # Mamba state last binds the mamba slot at KV landing: rows and metadata only.
+        queue.mamba_state_last = True
+        self.assertEqual(queue._free_request_slots(), 5)
 
     def test_exhausted_optimistic_attempt_follows_allocation_policy(self):
         override = get_context().override_server_args(
