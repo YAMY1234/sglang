@@ -526,6 +526,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         # support aborting them we would need an additional fix in the
         # scheduler. In practice this shouldn't arise in the RL scenario.
         self.held_rebootstrap_reqs: List[Req] = []
+        # prefill_complete: rebootstraps waiting until no prefill rank holds
+        # their room (see ClosingRooms); usually under one release consensus.
+        self.rebootstraps_waiting_close: List[Req] = []
         self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
         if self.enable_staging and self.is_mla_backend:
             raise RuntimeError(
@@ -959,24 +962,30 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         if is_retracted:
             req.retraction_mb_id = None
             self.retracted_queue.append(req)
+        elif is_rebootstrap and self.kv_manager.closing_rooms is not None:
+            # A prefill rank may still hold this room; see _add_closed_rebootstraps.
+            self.rebootstraps_waiting_close.append(req)
         else:
-            decode_req = self._create_receiver_and_enqueue(
-                req, is_rebootstrap=is_rebootstrap
-            )
+            self._enqueue(req, is_rebootstrap=is_rebootstrap)
 
-            # NOTE: fake transfer does not need to resolve prefill dp rank in the pending queue
-            if _is_fake_transfer(req):
-                decode_req.kv_receiver.init(0)
-                return
+    def _enqueue(self, req: Req, is_rebootstrap: bool = False) -> None:
+        decode_req = self._create_receiver_and_enqueue(
+            req, is_rebootstrap=is_rebootstrap
+        )
 
-            # Fast path: cache-only lookup, no network calls
-            prefill_dp_rank = self._resolve_prefill_dp_rank(req)
-            logger.debug(f"prefill_dp_rank: {prefill_dp_rank}")
-            if prefill_dp_rank is not None:
-                self._init_receiver(decode_req, prefill_dp_rank)
-                return
+        # NOTE: fake transfer does not need to resolve prefill dp rank in the pending queue
+        if _is_fake_transfer(req):
+            decode_req.kv_receiver.init(0)
+            return
 
-            self.pending_reqs.append(decode_req)
+        # Fast path: cache-only lookup, no network calls
+        prefill_dp_rank = self._resolve_prefill_dp_rank(req)
+        logger.debug(f"prefill_dp_rank: {prefill_dp_rank}")
+        if prefill_dp_rank is not None:
+            self._init_receiver(decode_req, prefill_dp_rank)
+            return
+
+        self.pending_reqs.append(decode_req)
 
     def _match_prefix_and_lock(self, req: Req) -> DecodePrefixMatch:
         max_prefix_len = None
@@ -1054,6 +1063,23 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         is recomputed by the prefill worker under the updated weights.
         """
         self.held_rebootstrap_reqs.append(req)
+
+    def _add_closed_rebootstraps(self) -> None:
+        # Closing is rank-local. Enqueue a room only once no rank still holds
+        # it, so every rank enqueues the same requests in the same order.
+        closing = self.kv_manager.closing_rooms
+        waiting = self.rebootstraps_waiting_close
+        held = all_reduce_flags(
+            flags=[int(closing.closing(req.bootstrap_room)) for req in waiting],
+            group=self.gloo_group,
+            op=torch.distributed.ReduceOp.MAX,
+        )
+        self.rebootstraps_waiting_close = [
+            req for req, hold in zip(waiting, held) if hold
+        ]
+        for req, hold in zip(waiting, held):
+            if not hold:
+                self._enqueue(req, is_rebootstrap=True)
 
     def enqueue_held_rebootstrap(self) -> None:
         """Enqueue all staged rebootstrap requests when generation resumes."""
@@ -1468,6 +1494,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         if is_pp_mode and rids_to_check is not None:
             raise ValueError("rids_to_check cannot be used in PP mode")
 
+        if self.rebootstraps_waiting_close:
+            self._add_closed_rebootstraps()
         self._resolve_pending_reqs()
         self._update_handshake_waiters(rids_to_check, pp_good_rids, pp_bad_rids)
         if is_pp_mode:
