@@ -527,7 +527,7 @@ def is_d1() -> bool:
         and parallel.attn_dp_size == 1
         and parallel.attn_cp_size == 2
         and parallel.moe_dp_size == 2
-        and parallel.moe_ep_size == parallel.attn_tp_size == 4
+        and parallel.moe_ep_size == parallel.attn_tp_size
         and not get_server_args().enable_prefill_cp
     )
 
