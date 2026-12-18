@@ -3755,8 +3755,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 # _stopped alone can never wake a parked worker during a role switch.
                 if kv_chunk is None:
                     break
-                deq_t = time.perf_counter() if kv_chunk.enqueued_at else 0.0
-                self._xt_split.v = [0.0, 0.0, 0.0, 0, 0] if kv_chunk.enqueued_at else None
+                deq_t = 0.0
+                if kv_chunk.enqueued_at:
+                    deq_t = time.perf_counter()
+                    self._xt_split.v = [0.0, 0.0, 0.0, 0, 0]
                 if self.enable_trace:
                     kv_chunk.trace_ctx.rebuild_thread_context()
                     kv_chunk.trace_ctx.trace_slice_start(
