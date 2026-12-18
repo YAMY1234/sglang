@@ -3104,6 +3104,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             if req.kv_fork_at is not None and req.kv_fork is None and pre_len < req.kv_fork_at <= seq_len:
                 slot = self.req_to_token_pool.mamba_allocator.alloc(1)
                 if slot is not None:
+                    self.tree_cache.detached_mamba_slots += 1  # (free_detached_state gives it back)
                     req.kv_fork = (req.kv_fork_at, slot)
                     fork_rows.append(i)
                     fork_offsets.append(req.kv_fork_at - pre_len)
