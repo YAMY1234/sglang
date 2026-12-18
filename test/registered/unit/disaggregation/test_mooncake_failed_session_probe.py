@@ -3,7 +3,9 @@ the probe loop's backoff and idle pruning; on the decode, confirming a prefill
 rank dead."""
 
 import errno
+import os
 import socket
+import sys
 import threading
 import time
 import unittest
@@ -23,6 +25,10 @@ from sglang.srt.disaggregation.common.conn import (
 from sglang.srt.disaggregation.common.utils import TransferKVChunk, TransferScheduler
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
 from sglang.srt.disaggregation.mooncake.peer_info import TransferInfo
+from sglang.srt.disaggregation.mooncake.transport import MooncakeTransport
+from sglang.srt.distributed.device_communicators.mooncake_transfer_engine import (
+    MooncakeTransferEngine,
+)
 from sglang.srt.utils.network import NetworkAddress
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -283,6 +289,42 @@ class TestMooncakeDecodeDisconnect(CustomTestCase):
         self.assertIsNot(self.manager._connect(endpoint), sock)
 
 
+PREFILL_SESSION = "127.0.0.1:16001"
+
+
+class _StockEngine:
+    """mooncake.engine.TransferEngine of a Mooncake without fence_peer (0.3.14)."""
+
+    def initialize(self, *args):
+        return 0
+
+    def get_rpc_port(self):
+        return 17000
+
+
+class _FencingEngine(_StockEngine):
+    """With fence_peer, returning what `fence` returns for the session."""
+
+    def __init__(self, fence=lambda target_hostname: 1):
+        self.fence = fence
+        self.fenced = []
+
+    def fence_peer(self, target_hostname):
+        self.fenced.append(target_hostname)
+        return self.fence(target_hostname)
+
+
+def _transport_over(engine) -> MooncakeTransport:
+    """The decode's transport and MooncakeTransferEngine over a fake
+    mooncake.engine.TransferEngine."""
+    module = SimpleNamespace(TransferEngine=lambda: engine)
+    with (
+        patch.dict(sys.modules, {"mooncake.engine": module}),
+        patch.dict(os.environ, {"MC_FORCE_TCP": "1"}),
+    ):
+        return MooncakeTransport(engine=MooncakeTransferEngine(hostname="127.0.0.1"))
+
+
 class _Prefill(NamedTuple):
     sock: zmq.Socket
     port: int
@@ -292,13 +334,19 @@ class _Prefill(NamedTuple):
 
 
 class TestDecodePrefillRankDeath(CustomTestCase):
-    """A decode fails the rooms in flight from a prefill instance once its
-    socket to one of the instance's ranks drops and a fresh connection there is
-    then refused. Real ZMQ sockets, watcher and probe threads."""
+    """A decode counts a prefill rank dead for its held rooms only when its
+    socket to the rank drops, a fresh connection is then refused, and its fence
+    of the rank's Mooncake session has returned >= 0; the refusal also fails
+    the rooms in flight from the rank's prefill instance. Real ZMQ sockets,
+    watcher and probe threads, transport and engine wrapper."""
 
     def setUp(self):
         manager = self.manager = _manager()
+        manager._deferred_abort_ack_tracker = {}
+        manager._deferred_abort_generation = 0
+        manager._prefill_fenced = {}
         manager._prefill_connected_at = {}
+        manager._prefill_sessions = {}
         manager.connection_lock = threading.Lock()
         manager.connection_pool = {}
         manager.prefill_info_table = {}
@@ -309,6 +357,7 @@ class TestDecodePrefillRankDeath(CustomTestCase):
         manager.failure_records = {}
         manager._prefill_refused = set()
         manager._dead_prefill_instances = {}
+        self._use_engine(_FencingEngine())
         self.watcher = PeerDisconnectWatcher(
             on_disconnect=manager._on_prefill_disconnected,
             on_connect=manager._on_prefill_connected,
@@ -327,7 +376,13 @@ class TestDecodePrefillRankDeath(CustomTestCase):
         self.watcher.thread.join(5)
         self.ctx.destroy(linger=0)
 
-    def _start_prefill(self, *, room: int, instance=None) -> _Prefill:
+    def _use_engine(self, engine) -> None:
+        self.engine = engine
+        self.manager.transport = _transport_over(engine)
+
+    def _start_prefill(
+        self, *, room: int, session=PREFILL_SESSION, instance=None
+    ) -> _Prefill:
         """A rank of the prefill instance at bootstrap addr `instance` (a new
         one if None), writing `room` to this decode."""
         sock = self.ctx.socket(zmq.PULL)
@@ -335,6 +390,16 @@ class TestDecodePrefillRankDeath(CustomTestCase):
         endpoint = NetworkAddress("127.0.0.1", port).to_tcp()
         self.endpoints.append(endpoint)
         info = {"rank_ip": "127.0.0.1", "rank_port": port}
+        if session is not None:
+            info["mooncake_session_id"] = session
+        # As a receiver does on its first fetch of the rank's bootstrap info,
+        # and when it holds a room the rank was writing.
+        self.manager.note_prefill_sessions([info])
+        self.manager.register_deferred_abort_room(
+            room,
+            endpoints=[endpoint],
+            sessions={endpoint: session} if session is not None else {},
+        )
         instance = instance or f"10.0.1.{len(self.endpoints)}:8998"
         manager = self.manager
         manager.connection_pool.setdefault(f"{instance}_0_0_0", []).append(info)
@@ -379,6 +444,9 @@ class TestDecodePrefillRankDeath(CustomTestCase):
             )
             self._join_probes()
 
+    def _released(self, prefill: _Prefill) -> bool:
+        return self.manager.abort_peers_dead(prefill.room)
+
     def _probe(self, prefill: _Prefill) -> None:
         self.manager._on_prefill_disconnected(prefill.endpoint, time.monotonic())
         self._join_probes()
@@ -388,18 +456,28 @@ class TestDecodePrefillRankDeath(CustomTestCase):
             if thread.name == "KVPrefillDisconnectProbe":
                 thread.join(10)
 
+    def test_a_drop_a_refusal_and_a_fence_release_the_room(self):
+        self._connect_decode(self.prefill)
+        self.assertFalse(self._released(self.prefill))
+
+        self._kill(self.prefill)
+
+        self.assertEqual(self.engine.fenced, [PREFILL_SESSION])
+        self.assertTrue(self._released(self.prefill))
+
     def test_a_refusal_fails_the_instance_rooms_without_a_heartbeat(self):
         """REGRESSION: a proven-dead rank's rooms failed only at the next
         heartbeat, seconds later, and their pages free only once they fail."""
         done = ROOM + 1
         self.manager.addr_to_rooms_tracker[self.prefill.instance].add(done)
         self.manager.request_status[done] = KVPoll.Success
-        other = self._start_prefill(room=ROOM + 2)
+        other = self._start_prefill(room=ROOM + 2, session="127.0.0.1:16002")
 
         self._kill(self.prefill)
 
         self.assertEqual(self.manager.request_status[ROOM], KVPoll.Failed)
         self.assertIn(self.prefill.instance, self.manager.failure_records[ROOM])
+        self.assertTrue(self._released(self.prefill))
         self.assertEqual(self.manager.request_status[done], KVPoll.Success)
         self.assertEqual(self.manager.request_status[other.room], KVPoll.Transferring)
         self.assertNotIn(self.prefill.instance, self.manager.prefill_info_table)
@@ -414,7 +492,7 @@ class TestDecodePrefillRankDeath(CustomTestCase):
         # As a receiver registers its room before the decode fetches the info.
         self.manager.addr_to_rooms_tracker[self.prefill.instance].add(late)
         self.manager.request_status[late] = KVPoll.Bootstrapping
-        unproven = self._start_prefill(room=ROOM + 2)
+        unproven = self._start_prefill(room=ROOM + 2, session="127.0.0.1:16002")
         del self.manager.prefill_info_table[unproven.instance]
 
         with patch(
@@ -449,17 +527,96 @@ class TestDecodePrefillRankDeath(CustomTestCase):
 
         self.assertEqual(self.manager.failure_records, failures)
 
-    def test_a_refusal_closes_the_instance_sockets_as_the_heartbeat_does(self):
-        """Sockets left open to a lost instance's ranks keep reconnecting to
-        their ports for as long as the decode lives."""
-        rank1 = self._start_prefill(room=ROOM + 1, instance=self.prefill.instance)
+    def test_the_other_ranks_of_a_failed_instance_stay_watched(self):
+        """Each rank's held rooms free on its own drop, which only its socket
+        reports: failing the instance at the first rank's death keeps them."""
+        rank1 = self._start_prefill(
+            room=ROOM + 1, session="127.0.0.1:16002", instance=self.prefill.instance
+        )
         self._connect_decode(rank1)
 
         self._kill(self.prefill)
-
         self.assertEqual(self.manager.request_status[rank1.room], KVPoll.Failed)
-        for endpoint in (self.prefill.endpoint, rank1.endpoint):
-            self.assertNotIn(endpoint, CommonKVReceiver._socket_cache)
+        self.assertFalse(self._released(rank1))
+
+        self._close(rank1)
+        self.assertTrue(self._released(rank1))
+
+    def test_the_room_releases_only_once_the_fence_returns(self):
+        """The dead rank's writes still land while the fence call runs."""
+        entered, leave = threading.Event(), threading.Event()
+
+        def fence(target_hostname):
+            entered.set()
+            leave.wait(10)
+            return 1
+
+        self.engine.fence = fence
+        self._connect_decode(self.prefill)
+        self.prefill.sock.close(linger=0)
+        self.assertTrue(entered.wait(5), "no fence after the drop")
+
+        self.assertFalse(self._released(self.prefill))
+        # A room failed before the fence returns would not release at the
+        # scheduler's first check of it.
+        self.assertEqual(self.manager.request_status[ROOM], KVPoll.Transferring)
+        leave.set()
+        self._join_probes()
+        self.assertTrue(self._released(self.prefill))
+        self.assertEqual(self.manager.request_status[ROOM], KVPoll.Failed)
+
+    def test_without_a_fence_the_room_waits_for_its_deadline(self):
+        """The dead rank's posted writes may still land."""
+
+        def fence_raises(target_hostname):
+            raise RuntimeError("fence failed")
+
+        cases = {
+            "a transport other than RDMA (MNNVL, TCP)": (
+                _FencingEngine(lambda target_hostname: -1),
+                PREFILL_SESSION,
+            ),
+            # 0 is also what a session name that matches nothing returns.
+            "a fence that retired no connection": (
+                _FencingEngine(lambda target_hostname: 0),
+                PREFILL_SESSION,
+            ),
+            "the fence raises": (_FencingEngine(fence_raises), PREFILL_SESSION),
+            "a Mooncake without fence_peer": (_StockEngine(), PREFILL_SESSION),
+            "a prefill that registered no session": (_FencingEngine(), None),
+        }
+        for room, (name, (engine, session)) in enumerate(cases.items(), ROOM + 1):
+            with self.subTest(name):
+                self._use_engine(engine)
+                prefill = self._start_prefill(room=room, session=session)
+
+                self._kill(prefill)
+
+                self.assertNotIn(prefill.endpoint, self.manager._prefill_fenced)
+                self.assertFalse(self._released(prefill))
+                self.assertEqual(
+                    self.manager.request_status[prefill.room], KVPoll.Failed
+                )
+
+    def test_a_dead_rank_fences_and_releases_only_its_own_rooms(self):
+        other = self._start_prefill(room=ROOM + 1, session="127.0.0.1:16002")
+        self._connect_decode(other)
+
+        self._kill(self.prefill)
+
+        self.assertEqual(self.engine.fenced, [PREFILL_SESSION])
+        self.assertTrue(self._released(self.prefill))
+        self.assertFalse(self._released(other))
+
+    def test_a_new_listener_at_the_endpoint_revokes_the_death(self):
+        self._kill(self.prefill)
+        self.assertTrue(self._released(self.prefill))
+        sock = self.ctx.socket(zmq.PULL)
+        self._wait_for(lambda: self._bind(sock, self.prefill.port), "port not free")
+
+        self._wait_for(
+            lambda: not self._released(self.prefill), "no reconnect after a rebind"
+        )
 
     @staticmethod
     def _bind(sock: zmq.Socket, port: int) -> bool:
@@ -470,10 +627,13 @@ class TestDecodePrefillRankDeath(CustomTestCase):
         return True
 
     def test_a_rank_that_accepts_a_connection_is_not_dead(self):
-        """A drop alone may be a network blip."""
+        """A drop alone may be a network blip; a live rank is never fenced."""
         self._probe(self.prefill)
 
         self.assertEqual(self.manager._prefill_refused, set())
+        self.assertEqual(self.manager._prefill_fenced, {})
+        self.assertEqual(self.engine.fenced, [])
+        self.assertFalse(self._released(self.prefill))
         self.assertEqual(self.manager.request_status[ROOM], KVPoll.Transferring)
 
     def test_a_refusal_after_a_reconnect_fails_nothing(self):
@@ -504,6 +664,9 @@ class TestDecodePrefillRankDeath(CustomTestCase):
                 self._probe(self.prefill)
 
             self.assertEqual(self.manager._prefill_refused, set())
+            self.assertEqual(self.manager._prefill_fenced, {})
+            self.assertEqual(self.engine.fenced, [])
+            self.assertFalse(self._released(self.prefill))
             self.assertEqual(self.manager.request_status[ROOM], KVPoll.Transferring)
 
 

@@ -15,6 +15,7 @@ from typing import (
     List,
     Literal,
     Optional,
+    Sequence,
     Set,
     Tuple,
     Union,
@@ -252,6 +253,9 @@ class PrefillServerInfo:
 class PrefillRankInfo:
     rank_ip: str
     rank_port: int
+    # The rank's Mooncake engine session; None from other backends and from
+    # prefills that predate it.
+    mooncake_session_id: Optional[str] = None
 
     def __post_init__(self):
         self.rank_ip = str(self.rank_ip)
@@ -261,6 +265,24 @@ class PrefillRankInfo:
 class DeferredAbortAckState(msgspec.Struct):
     generation: int
     prefill_ranks: Set[int]
+    # The notified prefill ranks' endpoints, the i-th told generation + i, so an
+    # ack names its sender.
+    endpoints: List[str] = []
+    acked_endpoints: Set[str] = set()
+    # Endpoint -> the engine session the room's bootstrap info names for it.
+    sessions: Dict[str, str] = {}
+
+
+def _prefill_rank_sessions(bootstrap_infos: Sequence[dict]) -> Dict[str, str]:
+    """Prefill rank endpoint -> the Mooncake session it registered, for the
+    ranks that registered one."""
+    sessions = {}
+    for info in bootstrap_infos:
+        session = info.get("mooncake_session_id")
+        if session is not None:
+            endpoint = NetworkAddress(info["rank_ip"], info["rank_port"]).to_tcp()
+            sessions[endpoint] = session
+    return sessions
 
 
 # Arbitrary: only a refused connection proves a rank dead, so a probe that times
@@ -628,9 +650,13 @@ class CommonKVManager(BaseKVManager):
             # reuse.
             self._deferred_abort_ack_tracker: Dict[int, DeferredAbortAckState] = {}
             self._deferred_abort_generation = 0
-            # Prefill rank endpoint -> monotonic time the decode's socket to it
-            # last connected.
+            # Prefill rank endpoint -> (engine session this decode fenced, monotonic
+            # time of the refused connection before it), and time the decode's
+            # socket last connected.
+            self._prefill_fenced: Dict[str, Tuple[str, float]] = {}
             self._prefill_connected_at: Dict[str, float] = {}
+            # Prefill rank endpoint -> the session its bootstrap info names.
+            self._prefill_sessions: Dict[str, str] = {}
             # Prefill rank endpoints a connection was refused at, and bootstrap
             # addr -> its rank proven dead, until its info is fetched again.
             self._prefill_refused: Set[str] = set()
@@ -1720,13 +1746,21 @@ class CommonKVManager(BaseKVManager):
             prefill_rank,
         )
 
-    def register_deferred_abort_room(self, bootstrap_room: int) -> int:
-        """Arm a new generation for a held room and return its wire id."""
-        self._deferred_abort_generation += 1
-        generation = self._deferred_abort_generation
+    def register_deferred_abort_room(
+        self,
+        bootstrap_room: int,
+        endpoints: Sequence[str] = (),
+        sessions: Optional[Dict[str, str]] = None,
+    ) -> int:
+        """Arm a new generation for a held room and return its wire id; the
+        i-th of the notified prefill ``endpoints`` is told generation + i."""
+        generation = self._deferred_abort_generation + 1
+        self._deferred_abort_generation += max(len(endpoints), 1)
         self._deferred_abort_ack_tracker[bootstrap_room] = DeferredAbortAckState(
             generation=generation,
             prefill_ranks=set(),
+            endpoints=list(endpoints),
+            sessions=dict(sessions or {}),
         )
         return generation
 
@@ -1735,8 +1769,13 @@ class CommonKVManager(BaseKVManager):
     ) -> None:
         """Record an ACK only for the generation currently holding the room."""
         state = self._deferred_abort_ack_tracker.get(bootstrap_room)
-        if state is not None and state.generation == generation:
+        if state is None:
+            return
+        i = generation - state.generation
+        if 0 <= i < max(len(state.endpoints), 1):
             state.prefill_ranks.add(prefill_rank)
+            if state.endpoints:
+                state.acked_endpoints.add(state.endpoints[i])
 
     def on_abort_ack(self, ack: AbortAck) -> None:
         """Record an ABORT_ACK for an armed decode room."""
@@ -1755,6 +1794,35 @@ class CommonKVManager(BaseKVManager):
         state = self._deferred_abort_ack_tracker.get(bootstrap_room)
         acks = state.prefill_ranks if state is not None else ()
         return len(acks) >= required_acks
+
+    def abort_peers_dead(self, bootstrap_room: int) -> bool:
+        """True once every notified prefill rank that has not acked is confirmed
+        dead and fenced, so none of them can still write these pages."""
+        state = self._deferred_abort_ack_tracker.get(bootstrap_room)
+        if state is None:
+            return False
+        unacked = [e for e in state.endpoints if e not in state.acked_endpoints]
+        return bool(unacked) and all(
+            self._prefill_dead(endpoint=e, session=state.sessions.get(e))
+            for e in unacked
+        )
+
+    def _prefill_dead(self, *, endpoint: str, session: Optional[str]) -> bool:
+        fence = self._prefill_fenced.get(endpoint)
+        if fence is None:
+            return False
+        fenced_session, refused_at = fence
+        # Another session at the endpoint is another process; a connect after
+        # the refusal means some process listens there again.
+        return (
+            fenced_session == session
+            and refused_at > self._prefill_connected_at.get(endpoint, float("-inf"))
+        )
+
+    def note_prefill_sessions(self, bootstrap_infos: Sequence[dict]) -> None:
+        """Remember the session of each prefill rank this decode will connect
+        to, which a fence names if the rank dies."""
+        self._prefill_sessions.update(_prefill_rank_sessions(bootstrap_infos))
 
     def clear_deferred_abort_state(self, bootstrap_room: int) -> None:
         self._deferred_abort_ack_tracker.pop(bootstrap_room, None)
@@ -2382,6 +2450,11 @@ class CommonKVManager(BaseKVManager):
             )
         return synced_port
 
+    def _registered_session_id(self) -> Optional[str]:
+        """The Mooncake engine session this prefill rank writes from, which a
+        decode fences once the rank is dead; None for other backends."""
+        return None
+
     def register_to_bootstrap(self):
         """Register prefill server info to bootstrap server via HTTP PUT."""
         if self.dist_init_addr:
@@ -2443,6 +2516,9 @@ class CommonKVManager(BaseKVManager):
         if wire:
             payload["state_wire"] = wire
         payload["aux_item_lens"] = self._required_aux_item_lens()
+        session_id = self._registered_session_id()
+        if session_id is not None:
+            payload["mooncake_session_id"] = session_id
 
         if envs.SGLANG_RUST_SERVER.get() and self.attn_dp_size > 1:
             topology_rows = get_parallel().world_group.all_gather_object(payload)
@@ -2976,8 +3052,11 @@ class CommonKVManager(BaseKVManager):
             if dead_rank is not None:
                 self._dead_prefill_instances[failed_bootstrap_addr] = dead_rank
 
-        for endpoint in stale_endpoints:
-            CommonKVReceiver.disconnect_endpoint(endpoint)
+        # After one rank's death, each other rank's socket must still report
+        # that rank's own drop: its held rooms free only on that proof.
+        if dead_rank is None:
+            for endpoint in stale_endpoints:
+                CommonKVReceiver.disconnect_endpoint(endpoint)
         # The heartbeat and every dead rank's proof may report the same loss.
         if not was_known and not possible_affected_rooms:
             return
@@ -3013,6 +3092,11 @@ class CommonKVManager(BaseKVManager):
             name="KVPrefillDisconnectProbe",
             daemon=True,
         ).start()
+
+    def _fence_prefill(self, session_id: str) -> int:
+        """Stop every write from a dead prefill rank's engine session to this
+        decode: the connections retired, or -1 if this backend cannot fence."""
+        return -1
 
     def _prefill_instances_of(self, endpoint: str) -> List[str]:
         """Bootstrap addrs whose cached bootstrap infos name the prefill rank at
@@ -3056,21 +3140,34 @@ class CommonKVManager(BaseKVManager):
             self._handle_node_failure(bootstrap_addr, dead_rank=dead_rank)
 
     def _confirm_prefill_dead(self, endpoint: str, disconnected_at: float) -> None:
-        """Fail the rooms of the prefill instances that name the rank at
-        endpoint once a fresh connection there is refused; a timeout or an
-        unreachable host may hide a rank still alive."""
+        """Mark the prefill rank at endpoint dead only if a fresh connection is
+        refused and its session is then fenced, and fail its instance's rooms
+        on the refusal; a timeout or an unreachable host may hide a rank still
+        writing."""
         try:
             _probe_endpoint(endpoint)
         except ConnectionRefusedError:
             refused_at = time.monotonic()
             self._prefill_refused.add(endpoint)
+            session = self._prefill_sessions.get(endpoint)
+            # A dead rank's posted writes land until its QPs die; this decode's
+            # fence of its own QPs to that session ends them when it returns.
+            # 0 retired may be a session name that matched nothing: not proof.
+            fenced = -1 if session is None else self._fence_prefill(session)
+            if fenced > 0:
+                self._prefill_fenced[endpoint] = (session, refused_at)
             logger.warning(
                 "Prefill rank %s is dead: disconnected, and a connection %.0f ms "
-                "later was refused",
+                "later was refused; fencing session %s returned %d, so rooms it "
+                "has not acked %s",
                 endpoint,
                 (refused_at - disconnected_at) * 1000,
+                session,
+                fenced,
+                "release now" if fenced > 0 else "wait for acks or the deadline",
             )
-            # A connect since the drop means some process listens there.
+            # After the mark, so the first release check of a failed room sees
+            # it; a connect since the drop means some process listens there.
             if (
                 self._prefill_connected_at.get(endpoint, float("-inf"))
                 < disconnected_at
@@ -3754,6 +3851,7 @@ class CommonKVReceiver(BaseKVReceiver):
 
                 self.bootstrap_infos = bootstrap_infos
                 self._connection_pool_entries[bootstrap_key] = self.bootstrap_infos
+                self.kv_mgr.note_prefill_sessions(bootstrap_infos)
 
                 # Register kv_args only once to prefill KVManager according to the info fetched
                 # from the bootstrap server. Do this before caching in connection_pool so a failed
@@ -4129,9 +4227,14 @@ class CommonKVReceiver(BaseKVReceiver):
             force_arm or self.init_time is not None
         ):
             self._abort_generation = self.kv_mgr.register_deferred_abort_room(
-                self.bootstrap_room
+                self.bootstrap_room,
+                endpoints=[
+                    NetworkAddress(info["rank_ip"], info["rank_port"]).to_tcp()
+                    for info in self.bootstrap_infos
+                ],
+                sessions=_prefill_rank_sessions(self.bootstrap_infos),
             )
-        for bootstrap_info in self.bootstrap_infos:
+        for i, bootstrap_info in enumerate(self.bootstrap_infos):
             # Best-effort notification to prefill side that this request was aborted.
             try:
                 sock, lock = self._connect_to_bootstrap_server(bootstrap_info)
@@ -4142,7 +4245,11 @@ class CommonKVReceiver(BaseKVReceiver):
                                 room=self.bootstrap_room,
                                 decode_ip=self.kv_mgr.local_ip,
                                 decode_port=self.kv_mgr.rank_port,
-                                generation=self._abort_generation,
+                                generation=(
+                                    None
+                                    if self._abort_generation is None
+                                    else self._abort_generation + i
+                                ),
                             )
                         )
                     )
@@ -4400,6 +4507,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
             tp_group_table[pp_rank] = PrefillRankInfo(
                 rank_ip=rank_ip,
                 rank_port=rank_port,
+                mooncake_session_id=data.get("mooncake_session_id"),
             )
 
         expected = self.dp_size * self.attn_cp_size * self.attn_tp_size * self.pp_size
@@ -4514,6 +4622,8 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         payload = dataclasses.asdict(bootstrap_info)
         if self.watermark_policy is not None:
             payload["watermark_policy"] = self.watermark_policy
+        if bootstrap_info.mooncake_session_id is None:
+            payload.pop("mooncake_session_id")
         return web.json_response(payload, status=200)
 
     async def _handle_register_dp_rank(self, request: web.Request):

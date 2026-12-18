@@ -4101,8 +4101,9 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
 
     def _failed_receive_quiescent(self, decode_req: DecodeRequest) -> bool:
         """Whether no prefill rank still writes a failed receive's rows, by
-        deferred release's rule: every bootstrap peer's ack, or the deadline
-        from the first sight of the failure, which a later hold keeps."""
+        deferred release's rule: every bootstrap peer's ack or fenced death,
+        or the deadline from the first sight of the failure, which a later hold
+        keeps."""
         # TODO(ch-wan): neither the deadline nor a release without deferred
         # release proves the remote writer stopped, so the network waiter can
         # let rows be moved or reused while a late write still lands in them.
@@ -4127,12 +4128,12 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             if decode_req.receive_failed_at is None:
                 decode_req.receive_failed_at = time.monotonic()
             deadline = decode_req.receive_failed_at + self.deferred_kv_release_timeout
+        room = decode_req.req.bootstrap_room
         # Once the deadline passes the answer stays true, so ranks that saw
         # the failure at different times still agree in the waiter's reduction.
         return (
-            receiver.kv_mgr.is_abort_release_safe(
-                decode_req.req.bootstrap_room, required_acks
-            )
+            receiver.kv_mgr.is_abort_release_safe(room, required_acks)
+            or receiver.kv_mgr.abort_peers_dead(room)
             or time.monotonic() >= deadline
         )
 
@@ -4167,6 +4168,30 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 outcome=outcome,
             )
 
+    def _release_outcome(
+        self,
+        *,
+        decode_req: DecodeRequest,
+        deadline: float,
+        required_acks: int,
+        now: float,
+    ) -> Optional[str]:
+        """How this rank may release a held entry now, or None to keep it."""
+        if self._is_host_destination(decode_req):
+            # A timeout cannot prove that a remote write has stopped.
+            if decode_req.kv_receiver.is_abort_release_safe():
+                return "drained"
+            return None
+        kv_mgr = decode_req.kv_receiver.kv_mgr
+        room = decode_req.req.bootstrap_room
+        if kv_mgr.is_abort_release_safe(room, required_acks):
+            return "drained"
+        if kv_mgr.abort_peers_dead(room):
+            return "peer_dead"
+        if now >= deadline:
+            return "timeout"
+        return None
+
     def resolve_deferred_releases(self) -> None:
         """Release drained transfers; device destinations may also time out."""
         # FIXME: a device destination released at its deadline has no proof
@@ -4175,30 +4200,28 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         if not self._deferred_releases:
             return
         now = time.monotonic()
-        drained = []
-        ready = []
+        outcomes = []
         releases = list(self._deferred_releases.items())
         for decode_req, _, deadline, _, required_acks in releases:
-            if self._is_host_destination(decode_req):
-                # A timeout cannot prove that a remote write has stopped.
-                is_drained = decode_req.kv_receiver.is_abort_release_safe()
-                is_ready = is_drained
-            else:
-                is_drained = decode_req.kv_receiver.kv_mgr.is_abort_release_safe(
-                    decode_req.req.bootstrap_room, required_acks
+            outcomes.append(
+                self._release_outcome(
+                    decode_req=decode_req,
+                    deadline=deadline,
+                    required_acks=required_acks,
+                    now=now,
                 )
-                is_ready = is_drained or now >= deadline
-            drained.append(is_drained)
-            ready.append(is_ready)
-        # Acks and deadlines are rank-local. Releasing only on some ranks would
-        # diverge admission and the sizes of subsequent polling collectives.
+            )
+        # Acks, deaths and deadlines are rank-local. Releasing only on some ranks
+        # would diverge admission and the sizes of subsequent polling collectives.
         # Entries are appended from agreed holds, so every rank reduces the same
         # list in the same order.
         ready = all_reduce_flags(
-            flags=ready, group=self.gloo_group, op=torch.distributed.ReduceOp.MIN
+            flags=[outcome is not None for outcome in outcomes],
+            group=self.gloo_group,
+            op=torch.distributed.ReduceOp.MIN,
         )
         to_release = []
-        for entry, is_ready, is_drained in zip(releases, ready, drained):
+        for entry, is_ready, outcome in zip(releases, ready, outcomes):
             decode_req, start_time, _, idx, _ = entry
             if is_ready:
                 to_release.append(
@@ -4207,19 +4230,23 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                         start_time,
                         idx,
                         decode_req.req.bootstrap_room,
-                        is_drained,
+                        outcome,
                     )
                 )
         # Each release takes its entry out; a failed one is abandoned, not retried,
         # so the ranks' lists stay the same.
-        for decode_req, start_time, idx, room, drained in to_release:
-            if not drained:
+        for decode_req, start_time, idx, room, outcome in to_release:
+            if outcome == "timeout":
                 logger.warning(
                     f"Deferred KV release for room {room} timed out after "
                     f"{self.deferred_kv_release_timeout}s without a full drain "
                     f"ack from prefill; releasing anyway."
                 )
-            outcome = "drained" if drained else "timeout"
+            elif outcome == "peer_dead":
+                logger.info(
+                    f"Deferred KV release for room {room}: every prefill rank "
+                    f"that has not acked is dead; releasing."
+                )
             try:
                 self._do_release(decode_req, idx)
             except Exception as error:

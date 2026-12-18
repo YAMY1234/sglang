@@ -115,6 +115,10 @@ def get_ib_devices_for_gpu(ib_device_str: Optional[str], gpu_id: int) -> Optiona
 class MooncakeTransferEngine(KVTransferEngine):
     """Shared Mooncake transfer engine for RDMA/transfer operations."""
 
+    # Stock Mooncake (0.3.14) has no fence_peer; subclasses with their own
+    # engine keep this default.
+    _has_fence_peer = False
+
     def __init__(
         self,
         hostname: str,
@@ -131,6 +135,7 @@ class MooncakeTransferEngine(KVTransferEngine):
             ) from e
 
         self.engine = TransferEngine()
+        self._has_fence_peer = hasattr(self.engine, "fence_peer")
         self.hostname = hostname
         self.gpu_id = gpu_id if gpu_id is not None else 0
         # MC_FORCE_TCP=1 makes mooncake install TcpTransport instead of RDMA,
@@ -325,6 +330,13 @@ class MooncakeTransferEngine(KVTransferEngine):
 
     def send_probe(self, peer_session_id: str) -> int:
         return self.engine.send_probe(peer_session_id)
+
+    def fence_peer(self, peer_session_id: str) -> int:
+        """Moves every QP to the peer's NICs to ERR, on all local NICs; -1
+        unless RDMA is the only transport, or without the engine API."""
+        if not self._has_fence_peer:
+            return -1
+        return self.engine.fence_peer(peer_session_id)
 
     def get_engine(self):
         return self.engine.get_engine()

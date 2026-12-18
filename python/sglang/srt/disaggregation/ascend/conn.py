@@ -45,6 +45,10 @@ class AscendKVManager(MooncakeKVManager):
             disaggregation_mode=self.disaggregation_mode,
         )
 
+    def _registered_session_id(self) -> Optional[str]:
+        # The engine is built later, in init_engine, and it cannot be fenced.
+        return None
+
     def get_mla_kv_ptrs_with_pp(
         self, src_kv_ptrs: List[int], dst_kv_ptrs: List[int], state_type=None
     ) -> Tuple[List[int], List[int], int]:

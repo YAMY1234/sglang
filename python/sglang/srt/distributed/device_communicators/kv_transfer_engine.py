@@ -78,6 +78,12 @@ class KVTransferEngine(ABC):
     def send_probe(self, peer_session_id: str) -> int:
         """Return 0 if the peer is reachable."""
 
+    def fence_peer(self, peer_session_id: str) -> int:
+        """Retire this engine's connections to a dead peer and return how many;
+        once that returns, none of the peer's writes can land here. -1: this
+        engine cannot fence (for example a transport other than RDMA)."""
+        return -1
+
     def get_session_id(self) -> str:
         return self.session_id
 

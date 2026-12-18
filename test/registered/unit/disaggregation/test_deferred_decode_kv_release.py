@@ -52,6 +52,9 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=17, suite="base-a-test-cpu")
 
 ABORT_GENERATION = 7
+PREFILL_A = "tcp://10.0.0.2:6000"
+PREFILL_B = "tcp://10.0.0.3:6000"
+SESSIONS = {PREFILL_A: "10.0.0.2:15000", PREFILL_B: "10.0.0.3:15000"}
 
 
 class AbortScenario(NamedTuple):
@@ -109,6 +112,9 @@ def _make_manager():
     mgr = CommonKVManager.__new__(CommonKVManager)
     mgr._deferred_abort_ack_tracker = {}
     mgr._deferred_abort_generation = 0
+    mgr._prefill_fenced = {}
+    mgr._prefill_connected_at = {}
+    mgr._prefill_sessions = {}
     mgr.enable_deferred_decode_kv_release = True
     return mgr
 
@@ -293,6 +299,32 @@ class TestCommonAbortAckDispatch(CustomTestCase):
             notification.generation,
             mgr._deferred_abort_ack_tracker[104].generation,
         )
+
+    def test_each_prefill_rank_is_told_its_own_generation(self):
+        """An ack names the prefill rank that sent it, so a dead rank covers
+        only the rooms it has not acked; the room keeps the session each rank
+        registered, which a fence of that rank must name."""
+        mgr = _make_manager()
+        receiver, sent = self._make_notifying_receiver(mgr, 105, init_time=1.0)
+        receiver.bootstrap_infos = [
+            {
+                "rank_ip": "10.0.0.2",
+                "rank_port": 6000,
+                "mooncake_session_id": SESSIONS[PREFILL_A],
+            },
+            # A prefill that predates registering its session.
+            {"rank_ip": "10.0.0.3", "rank_port": 6000},
+        ]
+
+        receiver.abort()
+
+        state = mgr._deferred_abort_ack_tracker[105]
+        generations = [notification.generation for _, notification in sent]
+        self.assertEqual(generations, [state.generation, state.generation + 1])
+        self.assertEqual(state.sessions, {PREFILL_A: SESSIONS[PREFILL_A]})
+        mgr.note_abort_ack(105, 3, generations[1])
+        self.assertEqual(state.acked_endpoints, {PREFILL_B})
+        self.assertFalse(mgr.is_abort_release_safe(105, required_acks=2))
 
 
 class TestDeferredAckTargets(CustomTestCase):
@@ -659,6 +691,112 @@ class TestResolveDeferredReleases(CustomTestCase):
             )
 
 
+class TestReleaseOnDeadPrefillRanks(CustomTestCase):
+    """A held room frees before its deadline once every prefill rank that has
+    not acked it is confirmed dead and this decode has fenced the session the
+    room names for it; a dead rank covers nothing else."""
+
+    def setUp(self):
+        super().setUp()
+        _run_as_single_rank(self)
+        self.mgr = _make_manager()
+        self.q = _make_queue(enable_metrics=True)
+        self.now = 0.0
+        clock = patch.object(decode_mod.time, "monotonic", lambda: self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def _hold(self, room, endpoints, sessions=SESSIONS):
+        dreq = _make_decode_req(room, room, self.mgr, n_prefill_ranks=len(endpoints))
+        generation = self.mgr.register_deferred_abort_room(
+            room,
+            endpoints=endpoints,
+            sessions={e: sessions[e] for e in endpoints if e in sessions},
+        )
+        move([dreq], self.q.queue)
+        self.q._defer_release(dreq)
+        return dreq, generation
+
+    def _fence(self, endpoint, *, refused_at=0.0, session=None):
+        """As the probe thread records a refusal once its fence has returned."""
+        self.mgr._prefill_fenced[endpoint] = (
+            session or SESSIONS[endpoint],
+            refused_at,
+        )
+
+    def _released_at(self, now):
+        self.now = now
+        self.q.resolve_deferred_releases()
+        return _released(self.q)
+
+    def _assert_outcome(self, outcome):
+        observe = self.q.scheduler.metrics_collector.observe_decode_deferred_kv_release
+        self.assertEqual(observe.call_args.kwargs["outcome"], outcome)
+
+    def test_a_fenced_dead_unacked_rank_releases_the_room_at_once(self):
+        dreq, _ = self._hold(1, [PREFILL_A])
+
+        self.assertEqual(self._released_at(2.0), [])
+        self._fence(PREFILL_A, refused_at=1.0)
+        self.assertEqual(self._released_at(2.0), [dreq.req])
+        self._assert_outcome("peer_dead")
+
+    def test_a_dead_rank_releases_only_the_rooms_it_was_notified_of(self):
+        mine, _ = self._hold(1, [PREFILL_A])
+        self._hold(2, [PREFILL_B])
+        self._fence(PREFILL_A)
+
+        self.assertEqual(self._released_at(5.0), [mine.req])
+        self.assertEqual(len(self.q._deferred_releases), 1)
+
+    def test_a_live_unacked_rank_holds_the_room_until_it_acks(self):
+        dreq, generation = self._hold(1, [PREFILL_A, PREFILL_B])
+        self._fence(PREFILL_A)
+
+        self.assertEqual(self._released_at(5.0), [])
+        self.mgr.note_abort_ack(1, 1, generation + 1)
+        self.assertEqual(self._released_at(6.0), [dreq.req])
+        self._assert_outcome("peer_dead")
+
+    def test_a_rank_that_acked_and_died_does_not_cover_a_live_one(self):
+        """REGRESSION: counting acks and deaths together would count the dead
+        rank twice and free pages the live rank may still write."""
+        dreq, generation = self._hold(1, [PREFILL_A, PREFILL_B])
+        self.mgr.note_abort_ack(1, 0, generation)
+        self._fence(PREFILL_A)
+
+        self.assertEqual(self._released_at(5.0), [])
+        self.mgr.note_abort_ack(1, 1, generation + 1)
+        self.assertEqual(self._released_at(6.0), [dreq.req])
+        self._assert_outcome("drained")
+
+    def test_a_connect_after_the_refusal_revokes_the_death(self):
+        """A process that listens at the endpoint again may be writing."""
+        dreq, _ = self._hold(1, [PREFILL_A])
+        self._fence(PREFILL_A, refused_at=1.0)
+        self.mgr._prefill_connected_at[PREFILL_A] = 1.5
+
+        self.assertEqual(self._released_at(5.0), [])
+        self.assertEqual(self._released_at(30.0), [dreq.req])
+        self._assert_outcome("timeout")
+
+    def test_a_fence_of_another_session_does_not_cover_the_room(self):
+        """The room's writer at the endpoint is the session its bootstrap info
+        names; another process there, or none named, leaves it unfenced."""
+        for room, sessions in (
+            (1, {PREFILL_A: "10.0.0.2:15999"}),
+            (2, {}),  # The prefill predates registering its session.
+        ):
+            with self.subTest(sessions=sessions):
+                held_at = self.now
+                dreq, _ = self._hold(room, [PREFILL_A], sessions=sessions)
+                self._fence(PREFILL_A)
+
+                self.assertNotIn(dreq.req, self._released_at(held_at + 5.0))
+                self.assertIn(dreq.req, self._released_at(held_at + 30.0))
+                self._assert_outcome("timeout")
+
+
 def _run_release_consensus(rank: int, rendezvous: str) -> None:
     dist.init_process_group(
         "gloo",
@@ -676,6 +814,9 @@ def _run_release_consensus(rank: int, rendezvous: str) -> None:
             ("mixed", False, rank == 0, 31.0, [0, 1]),
             ("host_ack", True, rank == 0, 10.0, [1]),
             ("host_timeout", True, False, 31.0, [1]),
+            # Deaths are rank-local too: one rank may see the drop first.
+            ("dead", False, False, 10.0, [1]),
+            ("all_dead", False, False, 10.0, [0, 1]),
         ):
             mgr = _make_manager()
             q = _make_queue()
@@ -683,7 +824,11 @@ def _run_release_consensus(rank: int, rendezvous: str) -> None:
             dreq = _make_decode_req(42, 0, mgr)
             dreq.host_staged = host
             dreq.kv_receiver.is_abort_release_safe = lambda: drained
-            generation = mgr.register_deferred_abort_room(42)
+            generation = mgr.register_deferred_abort_room(
+                42, endpoints=[PREFILL_A], sessions=SESSIONS
+            )
+            if scenario == "all_dead" or (scenario == "dead" and rank == 0):
+                mgr._prefill_fenced[PREFILL_A] = (SESSIONS[PREFILL_A], 0.0)
             if drained:
                 mgr.note_abort_ack(42, 0, generation)
             # An independently ready entry must be released even while the
@@ -718,7 +863,10 @@ def _run_release_consensus(rank: int, rendezvous: str) -> None:
                     )
                 )
                 expected.append(
-                    (scenario + "_drained", [0, 1] if scenario == "mixed" else [1, 0])
+                    (
+                        scenario + "_drained",
+                        [0, 1] if scenario in ("mixed", "all_dead") else [1, 0],
+                    )
                 )
 
         for notification in ("some", "all", "none", "disabled"):
