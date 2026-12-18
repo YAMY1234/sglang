@@ -2579,7 +2579,7 @@ class Scheduler(
             i = 0
             while True:
                 i += 1
-                time.sleep(60 if i <= 10 else 600)
+                time.sleep(60)
                 c = k31_p_alloc_watch.counts(dev)
                 secs = time.monotonic() - t0
                 logger.info(
@@ -2603,14 +2603,16 @@ class Scheduler(
     _K31_ZW_RID = "k31-zeroalloc-warm-"
 
     def _k31_p_zeroalloc_arm(self) -> None:
-        """P, before READY: allocate the pinned staging pool, and run the worst-case
-        serving shapes as fake-bootstrap requests while dynamo's own warm-up request is
-        held: one full chunk over the most requests a micro-batch takes, then full
-        chunks up to the longest admitted prefix. The CUDA caching allocator thus
-        reaches its high-water mark before READY: serving neither grows it nor, failing
-        to grow, releases cached blocks to retry; a shape that does not fit fails the
-        boot. Fake-bootstrap requests skip the radix insert, so nothing reaches the
-        shared cache."""
+        """P, before READY: allocate the pinned staging pool, and run the serving shapes
+        as fake-bootstrap requests while dynamo's own warm-up request is held, in phases
+        (each injected when the last is done): first full chunks over the most requests a
+        micro-batch takes, enough to fill every PP micro-batch slot, then full chunks up
+        to the longest admitted prefix; then, per power of two e below the chunk, a
+        chunk + e request whose e-token tail runs behind its first chunk together with
+        the most e-token requests a micro-batch takes. Small extends take other paths
+        (the MoE router's side stream, exact attention plans, the small block pool) that
+        full chunks never reach. Fake-bootstrap requests skip the radix insert, so
+        nothing reaches the shared cache."""
         spec = os.environ.get("SGLANG_K31_P_PINNED_STAGING", "4096x1024,65536x256,1048576x48")
         if spec != "0":
             pool = init_pinned_staging(
@@ -2622,67 +2624,82 @@ class Scheduler(
             return
         self._k31_zw = {"reqs": None, "done": set(), "held": [], "ingests": 0}
 
-    def _k31_zw_requests(self) -> List[TokenizedGenerateReqInput]:
+    def _k31_zw_requests(self) -> List[List[TokenizedGenerateReqInput]]:
         chunk = get_schedule().chunked_prefill_size
         n_mb = min(get_parallel().pp_max_micro_batch_size or self.max_running_requests, self.max_running_requests)
         longest = min(self.max_req_input_len, self.disagg_prefill_bootstrap_queue.max_input_len) - 16
-        lens = [max(1, chunk // n_mb)] * n_mb + [longest]
+        slots = get_parallel().pp_size + get_parallel().pp_async_batch_depth
+        n_fill = max(n_mb, min(self.max_running_requests - 1, slots * n_mb))
+        phases = [[max(1, chunk // n_mb)] * n_fill + [longest]]
+        e = 1
+        while e < chunk:
+            phases.append([chunk + e] + [e] * min(n_mb - 1, (chunk - e) // e))
+            e *= 2
         rng = np.random.default_rng(0)
         vocab = self.model_config.vocab_size
-        reqs = []
-        for i, n in enumerate(lens):
-            sp = SamplingParams(temperature=0.0, max_new_tokens=8, ignore_eos=True)
-            sp.normalize(None)
-            sp.verify(vocab)
-            ids = rng.integers(1000, vocab - 1000, size=n, dtype=np.int64)
-            reqs.append(
-                TokenizedGenerateReqInput(
-                    rid=f"{self._K31_ZW_RID}{i}",
-                    input_text=None,
-                    input_ids=array("q", ids.tobytes()),
-                    input_embeds=None,
-                    mm_inputs=None,
-                    token_type_ids=None,
-                    sampling_params=sp,
-                    return_logprob=False,
-                    logprob_start_len=-1,
-                    top_logprobs_num=0,
-                    token_ids_logprob=None,
-                    stream=False,
-                    bootstrap_host=FAKE_BOOTSTRAP_HOST,
-                    bootstrap_room=(1 << 62) + i,
+        out, i = [], 0
+        for lens in phases:
+            reqs = []
+            for n in lens:
+                sp = SamplingParams(temperature=0.0, max_new_tokens=8, ignore_eos=True)
+                sp.normalize(None)
+                sp.verify(vocab)
+                ids = rng.integers(1000, vocab - 1000, size=n, dtype=np.int64)
+                reqs.append(
+                    TokenizedGenerateReqInput(
+                        rid=f"{self._K31_ZW_RID}{i}",
+                        input_text=None,
+                        input_ids=array("q", ids.tobytes()),
+                        input_embeds=None,
+                        mm_inputs=None,
+                        token_type_ids=None,
+                        sampling_params=sp,
+                        return_logprob=False,
+                        logprob_start_len=-1,
+                        top_logprobs_num=0,
+                        token_ids_logprob=None,
+                        stream=False,
+                        bootstrap_host=FAKE_BOOTSTRAP_HOST,
+                        bootstrap_room=(1 << 62) + i,
+                    )
                 )
-            )
+                i += 1
+            out.append(reqs)
         logger.info(
-            "K31 P worst-case warm-up: %d fake requests, prompt lengths %s (chunk %d, micro-batch %d)",
-            len(reqs), lens, chunk, n_mb,
+            "K31 P worst-case warm-up: %d fake requests in %d phases, prompt lengths %s (chunk %d, micro-batch %d)",
+            i, len(phases), phases, chunk, n_mb,
         )
-        return reqs
+        return out
 
     def _k31_zw_gate(self, recv_reqs: List) -> List:
-        """First stage, every ingest while armed: inject the warm-up requests on the
-        first pass (they ride the same broadcast and stage relay as tokenizer input),
-        and hold every other fake-bootstrap request but health checks until they are
-        released (transfer done or aborted)."""
+        """First stage, every ingest while armed: inject the warm-up phases (they ride
+        the same broadcast and stage relay as tokenizer input), each once the requests
+        before it are done or aborted, and hold every other fake-bootstrap request but
+        health checks until the last phase is."""
         zw = self._k31_zw
         zw["ingests"] += 1
         if zw["reqs"] is None:
             zw["reqs"], zw["t0"], zw["base"] = [], time.monotonic(), k31_p_alloc_watch.counts(self.device)
-            recv_reqs = self._k31_zw_requests() + recv_reqs
-        # Requests rejected before queueing are never tracked: wait one pass for tracking.
+            zw["phases"] = self._k31_zw_requests()
+            recv_reqs = zw["phases"].pop(0) + recv_reqs
+        # A phase's requests are tracked in the ingest that injects them; requests
+        # rejected before queueing never are.
         elif all(r.rid in zw["done"] or isinstance(r.finished_reason, FINISH_ABORT) for r in zw["reqs"]):
-            self._k31_zw = None
-            self.output_streamer.defer_outputs = bool(self._deferred_responses)
-            c, reqs = k31_p_alloc_watch.counts(self.device), zw["reqs"]
-            logger.info(
-                "K31 P worst-case warm-up done in %.1f s: %d requests (%d aborted); device allocs +%d, "
-                "reserved %+d MiB to %d MiB, pinned host allocs +%d; releasing %d held request(s)",
-                time.monotonic() - zw["t0"], len(reqs), sum(isinstance(r.finished_reason, FINISH_ABORT) for r in reqs),
-                c["num_device_alloc"] - zw["base"]["num_device_alloc"],
-                (c["reserved"] - zw["base"]["reserved"]) >> 20, c["reserved"] >> 20,
-                c["num_host_alloc"] - zw["base"]["num_host_alloc"], len(zw["held"]),
-            )
-            return zw["held"] + recv_reqs
+            if zw["phases"]:
+                recv_reqs = zw["phases"].pop(0) + recv_reqs
+            else:
+                self._k31_zw = None
+                self.output_streamer.defer_outputs = bool(self._deferred_responses)
+                c, reqs = k31_p_alloc_watch.counts(self.device), zw["reqs"]
+                logger.info(
+                    "K31 P worst-case warm-up done in %.1f s: %d requests (%d aborted); device allocs +%d, "
+                    "reserved %+d MiB to %d MiB, pinned host allocs +%d; releasing %d held request(s)",
+                    time.monotonic() - zw["t0"], len(reqs), sum(isinstance(r.finished_reason, FINISH_ABORT) for r in reqs),
+                    c["num_device_alloc"] - zw["base"]["num_device_alloc"],
+                    (c["reserved"] - zw["base"]["reserved"]) >> 20, c["reserved"] >> 20,
+                    c["num_host_alloc"] - zw["base"]["num_host_alloc"], len(zw["held"]),
+                )
+                return zw["held"] + recv_reqs
 
         def fake(r):
             return (
