@@ -1,4 +1,5 @@
 import importlib.util
+import itertools
 from typing import Optional, Tuple, Union
 
 import torch
@@ -924,25 +925,50 @@ class KDAAttnBackend(MambaAttnBackendBase):
                     self.forward_metadata.mamba_track_mask_indices
                 ]
             )
-            if (
-                self.kernel_dispatcher.extend_kernel.uses_state_checkpoints
-                and forward_batch.forward_mode.is_extend_without_speculative()
-                and self.forward_metadata.track_ssm_h_src is not None
-                and self.forward_metadata.track_ssm_h_src.numel() > 0
-            ):
-                from sglang.srt.layers.attention.linear.kernels.kda_flashinfer_prefill import (
-                    build_flashinfer_kda_checkpoint_plan,
-                )
+        fork = forward_batch.mamba_fork
+        h_rows = (
+            self.forward_metadata.has_mamba_track_mask
+            and self.forward_metadata.track_ssm_h_src is not None
+            and self.forward_metadata.track_ssm_h_src.numel() > 0
+        )
+        if (
+            self.kernel_dispatcher.extend_kernel.uses_state_checkpoints
+            and forward_batch.forward_mode.is_extend_without_speculative()
+            and (h_rows or fork is not None)
+        ):
+            from sglang.srt.layers.attention.linear.kernels.kda_flashinfer_prefill import (
+                build_flashinfer_kda_checkpoint_plan,
+            )
 
-                assert self._has_cpu_prefill_track_metadata(forward_batch), (
-                    "FlashInfer KDA checkpoints require host prefill tracking metadata"
-                )
-                build_flashinfer_kda_checkpoint_plan(
-                    forward_batch,
-                    self.forward_metadata,
-                    self.device,
-                    self.mamba_chunk_size,
-                )
+            assert self._has_cpu_prefill_track_metadata(forward_batch), (
+                "FlashInfer KDA checkpoints require host prefill tracking metadata"
+            )
+            build_flashinfer_kda_checkpoint_plan(
+                forward_batch,
+                self.forward_metadata,
+                self.device,
+                self.mamba_chunk_size,
+                fork_slots=(
+                    None if fork is None else self._translate_mamba_indices(fork[2])
+                ),
+            )
+        if fork is not None:
+            # Atrium fork states: the SSM state comes from the FlashInfer checkpoint map, the
+            # conv window is the conv_len raw input rows ending at the fork position.
+            assert self.forward_metadata.state_checkpoint_fork is not None and not _K31PF_CONVFE, (
+                "fork states need FlashInfer KDA prefill checkpoints and the plain conv path"
+            )
+            conv_len = self.conv_states_shape[-1]
+            starts = list(itertools.accumulate(forward_batch.extend_seq_lens_cpu, initial=0))
+            rows = [
+                starts[r] + offset - conv_len + j
+                for r, offset in zip(fork[0], fork[1])
+                for j in range(conv_len)
+            ]
+            self.forward_metadata.fork_conv = (
+                self._track_indices_to_device(rows).view(len(fork[0]), conv_len),
+                self.forward_metadata.state_checkpoint_fork[1],
+            )
         if _K31PF_CONVFE:
             _k31pf_convfe_plan(self, forward_batch)
 
@@ -1337,6 +1363,9 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 logical_num_tokens,
             )
         else:
+            if self.forward_metadata.fork_conv is not None:
+                rows, slots = self.forward_metadata.fork_conv
+                mamba_cache_params.conv[0][slots] = mixed_qkv[rows]
             if self.forward_metadata.has_mamba_track_mask:
                 # Snapshot the conv sliding window at the last track-aligned chunk
                 # boundary into the ping-pong track slots (the prefix-cache restore
@@ -1387,6 +1416,11 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 dtype=torch.float32,
                 device=ssm_states.device,
             )
+        fork_ckpt = self.forward_metadata.state_checkpoint_fork
+        if fork_ckpt is not None:
+            assert self.kernel_dispatcher.effective_extend_kernel(
+                layer.lower_bound, q.shape[1], query_start_loc.numel() - 1
+            ).uses_state_checkpoints, "fork states need the FlashInfer KDA prefill"
         core_attn_out = self.kernel_dispatcher.extend(
             q=q,
             k=k,
@@ -1423,6 +1457,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
             ),
             state_checkpoint_indices=self.forward_metadata.state_checkpoint_indices,
             track_ssm_h_batch_src=self.forward_metadata.track_ssm_h_batch_src,
+            state_checkpoint_fork=fork_ckpt,
         )
         if track_ssm:
             # Snapshot the SSM state at the last track-aligned chunk boundary
