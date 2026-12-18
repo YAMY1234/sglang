@@ -26,10 +26,11 @@ import os
 import threading
 import time
 from array import array
-from collections import deque
+from collections import defaultdict, deque
+from itertools import chain
 from types import MappingProxyType
 from http import HTTPStatus
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -753,18 +754,20 @@ class SchedulerDisaggregationPrefillMixin:
     # admission; a request bound before its result sends and frees as under early.
     _pp_ready_at_admit: bool = False
     # SGLANG_PD_DECODE_HEADROOM with SGLANG_PP_PD_READY_AT_ADMIT (set by
-    # event_loop_pp_disagg_prefill): admission stops when decode's relayed credit is spent.
+    # event_loop_pp_disagg_prefill): admission skips a decode DP whose relayed credit is spent.
     _pp_headroom_gate: bool = False
-    # KV tokens and requests decode can still take, from the last relayed DecodeHeadroomReq;
-    # admission spends it less the admitted requests no report counts yet. None until the
-    # first report.
-    _decode_credit: Optional[int] = None
-    _decode_slot_credit: int = 0
+    # Per decode DP ("ip:port" of its first rank): KV tokens and requests it can still
+    # take, from the last relayed DecodeHeadroomReq; admission spends a DP's credit less
+    # its admitted requests no report counts yet. None until the first report.
+    _decode_credits: Optional[Dict[str, Tuple[int, int]]] = None
     # PP0's first rank: sequence sum of the reports it last relayed.
     _headroom_seq_sum: int = -1
-    # Logged with the early-send counts: passes whose admission the credit stopped, and
-    # admitted requests whose result came before decode's destinations (they park).
+    # Logged with the early-send counts: passes in which the credit closed a decode DP
+    # (in all, and per DP; set at the first report), candidates checked before their DP
+    # was known, and admitted requests whose result came before decode's destinations.
     _decode_credit_holds: int = 0
+    _decode_dp_holds: Optional[Dict[str, int]] = None
+    _decode_unkeyed_waits: int = 0
     _pp_admit_parked: int = 0
     _pp_admit_noted: int = 0
     _pp_admit_stats_logged: float = 0.0
@@ -1972,21 +1975,55 @@ class SchedulerDisaggregationPrefillMixin:
             self._pp_admit_noted += 1
             req.disagg_kv_sender.mark_admitted()
 
-    def _pp_pd_decode_inflight(self: Scheduler) -> Tuple[int, int]:
-        """KV tokens and requests this prefill admitted that no relayed decode report
-        counts yet, bound or not: a report decode sent before allocating one leaves its
-        room in the credit. Same on every stage: the relayed reports and aborts decide."""
+    def _pp_pd_decode_inflight(self: Scheduler) -> Dict[Optional[str], List[int]]:
+        """Per decode DP: KV tokens and requests this prefill admitted that no relayed
+        decode report counts yet, bound or not: a report decode sent before allocating one
+        leaves its room in the credit. Same on every stage: the relayed reports and aborts
+        decide."""
         queue = self.disagg_prefill_bootstrap_queue
         stamps = queue.kv_manager.decode_headroom_stamps
         kept = []
+        inflight = {}
         for req in queue.admit_inflight:
             if req.disagg_headroom_counted or is_aborted(req):
                 stamps.pop(req.bootstrap_room, None)
-            else:
-                kept.append(req)
+                continue
+            kept.append(req)
+            used = inflight.setdefault(req.disagg_dst_dp, [0, 0])
+            used[0] += len(req.origin_input_ids)
+            used[1] += 1
         queue.admit_inflight = kept
-        tokens = sum(len(req.origin_input_ids) for req in kept)
-        return tokens, len(kept)
+        return inflight
+
+    def _pp_pd_decode_left(self: Scheduler) -> Dict[str, List[int]]:
+        """Per decode DP, the KV tokens and request slots admission may still spend this
+        pass: its relayed credit less its admitted requests no report counts yet."""
+        inflight = self._pp_pd_decode_inflight()
+        left = {}
+        for key, (tokens, slots) in self._decode_credits.items():
+            used_tokens, used_reqs = inflight.get(key, (0, 0))
+            left[key] = [tokens - used_tokens, slots - used_reqs]
+        return left
+
+    def _pp_pd_decode_room(
+        self: Scheduler, req: Req, left: Dict[str, List[int]]
+    ) -> Optional[List[int]]:
+        """The credit left on the decode DP of req if req fits it, else None. A DP that
+        does not fit closes for the rest of the pass (shortest-first order holds within
+        it) while the others go on; a request whose DP is not known yet waits."""
+        dst = req.disagg_dst_dp
+        room = left.get(dst)
+        if room is None:
+            if dst is None:
+                self._decode_unkeyed_waits += 1
+            return None
+        if room[0] < len(req.origin_input_ids) or room[1] < 1:
+            if len(left) == len(self._decode_credits):
+                self._decode_credit_holds += 1  # the pass's first closed DP
+            self._decode_dp_holds[dst] += 1
+            del left[dst]
+            return None
+        return room
 
     def _pp_pd_log_admit_stats(self: Scheduler) -> None:
         now = time.monotonic()
@@ -1995,12 +2032,26 @@ class SchedulerDisaggregationPrefillMixin:
         self._pp_admit_stats_logged = now
         queue = self.disagg_prefill_bootstrap_queue
         parked = sum(queue.park_waits)
+        credits = self._decode_credits or {}
+        inflight = {}
+        for req in queue.admit_inflight:
+            n = inflight.setdefault(req.disagg_dst_dp, [0, 0])
+            n[0] += 1
+            n[1] += req.pending_bootstrap
+        per_dp = "; ".join(
+            f"{key} credit {tokens}/{slots}, closed {self._decode_dp_holds[key]}, "
+            f"not counted {inflight.get(key, (0, 0))[0]} "
+            f"({inflight.get(key, (0, 0))[1]} unbound)"
+            for key, (tokens, slots) in sorted(credits.items())
+        )
         logger.info(
             "PP PD prefill admission (cumulative): %d admitted with decode told to "
             "allocate, %d parked (result before decode's destinations), %d passes held "
             "by decode headroom; park wait n %d, mean %.3f s, per bound %s s: %s; decode "
             "credit %s tokens / %s requests, %d admitted not yet counted by a report "
-            "(%d of them bound).",
+            "(%d of them bound); %d candidate checks before the decode DP was known; "
+            "per decode DP (credit tokens/requests, passes closed, admitted not yet "
+            "counted): %s.",
             self._pp_admit_noted,
             self._pp_admit_parked,
             self._decode_credit_holds,
@@ -2008,21 +2059,29 @@ class SchedulerDisaggregationPrefillMixin:
             queue.park_wait_sum / max(parked, 1),
             "/".join(map(str, PARK_WAIT_BOUNDS + ("inf",))),
             "/".join(map(str, queue.park_waits)),
-            self._decode_credit,
-            self._decode_slot_credit,
+            sum(tokens for tokens, _ in credits.values()) if credits else None,
+            sum(slots for _, slots in credits.values()) if credits else None,
             len(queue.admit_inflight),
             sum(not req.pending_bootstrap for req in queue.admit_inflight),
+            self._decode_unkeyed_waits,
+            per_dp or "none",
         )
 
     def _pp_pd_headroom_snapshot(self: Scheduler) -> List[DecodeHeadroomReq]:
-        """PP0's first rank, each pass: decode's latest headroom reports as one credit,
-        relayed with the requests so every stage admits against it in the same pass.
-        The sum, not the smallest DP times the count: a request that lands on a full DP
-        parks until it frees, while the smallest would stop all admission."""
+        """PP0's first rank, each pass: decode's latest headroom report per DP and the
+        queued requests whose decode DP is newly known, relayed with the requests so every
+        stage admits against them in the same pass."""
         queue = self.disagg_prefill_bootstrap_queue
         headroom = dict(queue.kv_manager.decode_headroom)
+        if not headroom:
+            return []
+        credits = {
+            key.decode("ascii"): (tokens, slots)
+            for key, (_, tokens, slots) in headroom.items()
+        }
+        dsts = self._pp_pd_new_decode_dsts(credits)
         seq_sum = sum(seq for seq, _, _ in headroom.values())
-        if not headroom or seq_sum == self._headroom_seq_sum:
+        if seq_sum == self._headroom_seq_sum and not dsts:
             return []
         self._headroom_seq_sum = seq_sum
         # A request is counted once its decode rank reported after its destinations
@@ -2036,22 +2095,52 @@ class SchedulerDisaggregationPrefillMixin:
                 for key, seq in tuple(stamps.get(req.bootstrap_room, {}).items())
             )
         ]
-        return [
-            DecodeHeadroomReq(
-                credit=sum(tokens for _, tokens, _ in headroom.values()),
-                slots=sum(slots for _, _, slots in headroom.values()),
-                counted=counted,
-            )
-        ]
+        return [DecodeHeadroomReq(credits=credits, counted=counted, dsts=dsts)]
+
+    def _pp_pd_new_decode_dsts(
+        self: Scheduler, credits: Dict[str, Tuple[int, int]]
+    ) -> Dict[str, str]:
+        """PP0: rid -> decode DP of each queued request not yet admitted or keyed. The DP
+        is the room's registered decode endpoint (BOOTSTRAP) that reports headroom, its
+        first rank; prefill_complete's attention TP1 makes this rank hear every DP rank."""
+        queue = self.disagg_prefill_bootstrap_queue
+        # Read without the table's lock: a registration only appends an endpoint.
+        rooms = queue.kv_manager.deferred_bootstrap.rooms
+        dsts = {}
+        for req in chain(queue.queue, self.waiting_queue):
+            if (
+                req.disagg_dst_dp is not None
+                or req.disagg_admit_noted
+                or not req.pending_bootstrap
+            ):
+                continue
+            state = rooms.get(req.bootstrap_room)
+            if state is None:
+                continue
+            for ip, port in tuple(state.endpoints):
+                key = f"{ip}:{port}"
+                if key in credits:
+                    dsts[req.rid] = key
+                    break
+        return dsts
 
     def handle_decode_headroom(self: Scheduler, recv_req: DecodeHeadroomReq) -> None:
-        self._decode_credit = recv_req.credit
-        self._decode_slot_credit = recv_req.slots
+        if self._decode_credits is None:
+            self._decode_dp_holds = defaultdict(int)
+        self._decode_credits = recv_req.credits
         if recv_req.counted:
             counted = set(recv_req.counted)
             for req in self.disagg_prefill_bootstrap_queue.admit_inflight:
                 if req.rid in counted:
                     req.disagg_headroom_counted = True
+        if recv_req.dsts:
+            # Every stage holds the queues PP0 keyed: they change only at relayed points.
+            dsts = recv_req.dsts
+            queue = self.disagg_prefill_bootstrap_queue
+            for req in chain(queue.queue, self.waiting_queue):
+                dst = dsts.get(req.rid)
+                if dst is not None:
+                    req.disagg_dst_dp = dst
 
     def _pp_pd_stash_admitted(
         self: Scheduler,

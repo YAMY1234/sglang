@@ -5428,30 +5428,26 @@ class Scheduler(
             and (self.enable_hicache_storage or self.enable_lmcache)
             else None
         )
-        decode_room_used = decode_reqs_used = 0
-        if self._decode_credit is not None:
-            decode_room_used, decode_reqs_used = self._pp_pd_decode_inflight()
+        decode_left = None
+        if self._decode_credits is not None:
+            decode_left = self._pp_pd_decode_left()
         # Get requests from the waiting queue to a new prefill batch
         for req in self.waiting_queue:
             # A spent pass budget admits no one, even before the first
             # candidate: the resumed chunk or mixed decode rows can spend it.
             if chunk_parked or adder.budget_state() == AddReqResult.OTHER:
                 break
-            decode_room_need = 0
+            decode_room = None
             if (
-                self._decode_credit is not None
+                decode_left is not None
                 and req.pending_bootstrap
                 and not req.disagg_admit_noted
             ):
-                # SGLANG_PD_DECODE_HEADROOM: decode has to allocate this request when it
-                # is admitted; one that does not fit waits here, holding nothing.
-                decode_room_need = len(req.origin_input_ids)
-                if (
-                    decode_room_used + decode_room_need > self._decode_credit
-                    or decode_reqs_used >= self._decode_slot_credit
-                ):
-                    self._decode_credit_holds += 1
-                    break
+                # SGLANG_PD_DECODE_HEADROOM: decode allocates this request on its DP when
+                # it is admitted; one that does not fit waits here, holding nothing.
+                decode_room = self._pp_pd_decode_room(req, decode_left)
+                if decode_room is None:
+                    continue
             if self.enable_lora and not self.can_schedule_lora_req(req, running_loras):
                 continue
 
@@ -5550,9 +5546,9 @@ class Scheduler(
             if self.enable_lora:
                 running_loras.add(req.lora_id)
 
-            if decode_room_need:
-                decode_room_used += decode_room_need
-                decode_reqs_used += 1
+            if decode_room is not None:
+                decode_room[0] -= len(req.origin_input_ids)
+                decode_room[1] -= 1
             if res != AddReqResult.CONTINUE:
                 if res == AddReqResult.NO_TOKEN:
                     # Set batch_is_full after making sure there are requests that can be served
