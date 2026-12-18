@@ -1,0 +1,227 @@
+schema: 2
+name: inferencex-vr200-nv_00-rel3acc-h48
+model:
+  path: hf:nvidia/Qwen3.8-Flash-Next-NVFP4
+  container: lmsysorg/sglang:qwen38-fn-vr200-e4ecc50@sha256:cf4daa7f7dba9e478bc04a4a54ae07c47667927c4cb4149b0ba73df52723953a
+  precision: fp4
+identity:
+  model:
+    repo: nvidia/Qwen3.8-Flash-Next-NVFP4
+  container:
+    image: lmsysorg/sglang:qwen38-fn-vr200-e4ecc50@sha256:cf4daa7f7dba9e478bc04a4a54ae07c47667927c4cb4149b0ba73df52723953a
+resources:
+  gpu_type: vr200
+  gpus_per_node: 4
+dynamo:
+  install: false
+frontend:
+  type: dynamo
+  enable_multiple_frontends: false
+  args:
+    router-mode: kv
+    router-session-affinity-ttl-secs: '3600'
+observability:
+  enabled: false
+  tachometer:
+    enabled: false
+engine: sglang
+health_check:
+  max_attempts: 1440
+  interval_seconds: 10
+sbatch_directives:
+  exclusive: ''
+  mem: '0'
+srun_options:
+  mem: '0'
+  container-remap-root: ''
+  container-workdir: /infmax-workspace
+benchmark:
+  env:
+    AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID: 'true'
+    AIPERF_USE_DYNAMO_CONV_AWARE_ROUTING: '0'
+    AIPERF_REQUIRED_SERVER_METRIC_PREFIX: 'sglang:'
+    KV_OFFLOAD_DRAM_SIZE: 282GB
+    PREFILL_NUM_WORKERS: '1'
+    DECODE_NUM_WORKERS: '0'
+    PREFILL_GPUS_PER_WORKER: '1'
+    DECODE_GPUS_PER_WORKER: '1'
+    RESULT_DIR: /logs/agentic
+    AIPERF_DATASET_MMAP_CACHE_DIR: /aiperf_mmap_cache
+    HF_HUB_CACHE: /hf_hub_cache
+    IS_MULTINODE: 'true'
+    ENABLE_AGENTX_POWER: '1'
+    REQUIRE_POWER: '0'
+    SPEC_ALGORITHM: mtp
+    SPEC_DRAFT_MODEL: native
+    INFERENCEX_WORKER_MEMORY_MIB: '347359'
+  type: custom
+  command: bash /infmax-workspace/benchmarks/srt_agentic.sh
+  stream_output: true
+roles:
+  agg:
+    nodes: 1
+    env:
+      SGLANG_TIMEOUT_KEEP_ALIVE: '1800'
+      SGLANG_NUMA_BIND_V2: '0'
+      SGLANG_RUST_BUILD_MODE: never
+      SGLANG_HICACHE_MAMBA_SIZE_GB: '12'
+      SGLANG_Q38_FP8D: '1'
+      SGLANG_SIMULATE_ACC_LEN: '2.32'
+      SGLANG_SIMULATE_ACC_METHOD: match-expected
+      SGLANG_SIMULATE_ACC_TOKEN_MODE: real-draft-token
+    args:
+      served-model-name: nvidia/Qwen3.8-Flash-Next-NVFP4
+      revision: fc694b54fb0174e0913e6adf86691ef85a4ead47
+      speculative-draft-model-revision: fc694b54fb0174e0913e6adf86691ef85a4ead47
+      trust-remote-code: true
+      quantization: modelopt_mixed
+      context-length: 262144
+      tensor-parallel-size: 1
+      attention-backend: trtllm_mha
+      linear-attn-prefill-backend: flashinfer
+      linear-attn-decode-backend: flashinfer
+      linear-attn-verify-backend: triton
+      mamba-ssm-dtype: bfloat16
+      mamba-radix-cache-strategy: extra_buffer_lazy
+      mamba-track-interval: 262144
+      mamba-max-states-per-path: 1
+      mem-fraction-static: 0.89
+      max-running-requests: 128
+      page-size: 64
+      chunked-prefill-size: 16384
+      schedule-policy: shortest-prefill-first
+      max-prefill-tokens: 16384
+      moe-runner-backend: flashinfer_trtllm
+      disable-shared-experts-fusion: true
+      speculative-algorithm: NEXTN
+      speculative-num-steps: 3
+      speculative-eagle-topk: 1
+      speculative-num-draft-tokens: 4
+      speculative-moe-runner-backend: flashinfer_trtllm
+      enable-gdn-replayssm-ucache: true
+      cuda-graph-backend-prefill: breakable
+      cuda-graph-backend-decode: full
+      cuda-graph-max-bs-decode: 128
+      cuda-graph-bs-decode:
+      - 1
+      - 2
+      - 3
+      - 4
+      - 5
+      - 6
+      - 7
+      - 8
+      - 9
+      - 10
+      - 11
+      - 12
+      - 13
+      - 14
+      - 15
+      - 16
+      - 20
+      - 24
+      - 28
+      - 32
+      - 36
+      - 40
+      - 44
+      - 48
+      - 52
+      - 56
+      - 60
+      - 64
+      - 68
+      - 72
+      - 80
+      - 88
+      - 96
+      - 104
+      - 112
+      - 120
+      - 128
+      kv-cache-dtype: fp8_e4m3
+      speculative-draft-kv-cache-dtype: fp8_e4m3
+      enable-hierarchical-cache: true
+      hicache-size: 48
+      hicache-io-backend: kernel
+      hicache-mem-layout: page_first
+      hicache-write-policy: write_back
+      ple-offload-embedding: true
+      ple-offload-backend: pinned
+      enable-metrics: true
+      enable-cache-report: true
+      reasoning-parser: auto
+      strip-thinking-cache: true
+      stream-interval: 20
+      decode-log-interval: 10
+      watchdog-timeout: 1800
+      max-mamba-cache-size: 320
+      prefill-decode-interval: 15
+      prefill-decode-interval-min-bs: 44
+      qsa-indexer-dtype: fp8_e4m3
+    workers: 1
+    gpus: 1
+    srun_options:
+      mem: 347359M
+post_eval:
+  command:
+  - env
+  - HF_HUB_OFFLINE=0
+  - HF_DATASETS_OFFLINE=0
+  - TRANSFORMERS_OFFLINE=0
+  - MODEL_PATH=/model
+  - bash
+  - '{infmax_workspace}/benchmarks/multi_node/srt_eval.sh'
+  - '{endpoint}'
+  - '{infmax_workspace}'
+  passthrough_env:
+  - AIPERF_DYNAMO_SESSION_TIMEOUT_SECONDS
+  - AIPERF_EXPERIMENTAL_FAST
+  - AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID
+  - AIPERF_USE_DYNAMO_CONV_AWARE_ROUTING
+  - CONC
+  - ENABLE_AGENTX_POWER
+  - EVAL_ARTIFACT_RECIPE
+  - EVAL_CONC
+  - EVAL_ENDPOINT_READY_TIMEOUT_SECONDS
+  - EVAL_FRAMEWORK
+  - EVAL_MODEL_STABILIZATION_SECONDS
+  - EVAL_ONLY
+  - IS_AGENTIC
+  - OPENAI_API_KEY
+  - PREFILL_DWDP_SIZE
+  - REQUIRE_POWER
+  - SCENARIO_TYPE
+  - SGLANG_TORCH_PROFILER_DIR
+  - VLLM_ENGINE_READY_TIMEOUT_S
+  - VLLM_TORCH_PROFILER_DIR
+services:
+- name: etcd
+  type: etcd
+  container: /lustre/fsw/coreai_comparch_inferencex/yangminl/q38fn-rubin-solis/port2040/img/nginx-1.27.4.sqsh
+host_setup:
+  commands:
+  - python3 -I /lustre/fsw/coreai_comparch_inferencex/yangminl/q38fn-rubin-solis/bin/q38jit.py node-prep --img cf4daa7f7dba
+  - python3 -I /lustre/fsw/coreai_comparch_inferencex/yangminl/q38fn-rubin-solis/bin/fiseed.py guard --slot /raid/scratch/yangminl-jitslot/cf4daa7f7dba --sqsh /lustre/fsw/coreai_comparch_inferencex/yangminl/q38fn-solis/img/sglang-f13-rubin-e4ecc50.sqsh
+  nodes: all
+  ignore_failure: true
+  timeout_seconds: 600
+  teardown:
+  - python3 -I /lustre/fsw/coreai_comparch_inferencex/yangminl/q38fn-rubin-solis/bin/fiseed.py publish --slot /raid/scratch/yangminl-jitslot/cf4daa7f7dba --sqsh /lustre/fsw/coreai_comparch_inferencex/yangminl/q38fn-solis/img/sglang-f13-rubin-e4ecc50.sqsh
+  - python3 -I /lustre/fsw/coreai_comparch_inferencex/yangminl/q38fn-rubin-solis/bin/q38jit.py harvest --img cf4daa7f7dba --tag srt
+extra_mount:
+- /raid/scratch/yangminl-jitslot/cf4daa7f7dba:/q38jit
+environment:
+  XDG_CACHE_HOME: /q38jit/xdg
+  TORCH_HOME: /q38jit/torch-home
+  TRITON_CACHE_DIR: /q38jit/triton
+  TORCHINDUCTOR_CACHE_DIR: /q38jit/inductor
+  TORCH_EXTENSIONS_DIR: /q38jit/torch-ext
+  CUDA_CACHE_PATH: /q38jit/nv
+  TILELANG_CACHE_DIR: /q38jit/tilelang
+  FLASHINFER_WORKSPACE_BASE: /q38jit/fi
+  FLASHINFER_CACHE_DIR: /q38jit/fi-cache
+  TVM_FFI_CACHE_DIR: /q38jit/tvm-ffi
+  SGLANG_CACHE_DIR: /q38jit/sglang
+  SGLANG_JIT_CACHE_DIR: /q38jit/sglang-jit
