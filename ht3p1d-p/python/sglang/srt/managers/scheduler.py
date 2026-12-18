@@ -111,7 +111,7 @@ from sglang.srt.distributed.parallel_state import (
 )
 from sglang.srt.dllm.mixin.scheduler import SchedulerDllmMixin
 from sglang.srt.environ import envs
-from sglang.srt.managers import pp_bubble_diag
+from sglang.srt.managers import k31_p_alloc_watch, pp_bubble_diag
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.hardware_backend.mlx.runtime import use_mlx
 from sglang.srt.layers.dp_attention import get_dp_tp_group
@@ -2557,26 +2557,31 @@ class Scheduler(
         def _load(*_):
             n["loads"] += 1
 
-        def stats():
-            d, h = torch.cuda.memory_stats(dev), torch.cuda.host_memory_stats()
-            return d.get("num_device_alloc", 0), d.get("num_device_free", 0), h.get("num_host_alloc", 0)
-
         torch.cuda.Stream.__new__ = staticmethod(_stream_new)
         triton.knobs.runtime.kernel_load_start_hook.add(_load)
-        base, t0 = stats(), time.monotonic()
+        base, t0 = k31_p_alloc_watch.counts(dev), time.monotonic()
+        if base["missing"]:
+            logger.warning("K31 P after READY: allocator stats lack %s; those counts read 0", base["missing"])
+        level = k31_p_alloc_watch.trace_level()
+        trace = k31_p_alloc_watch.AllocTrace(self, dev, level) if level else None
 
         def report():
             i = 0
             while True:
                 i += 1
                 time.sleep(60 if i <= 10 else 600)
-                cur = stats()
+                c = k31_p_alloc_watch.counts(dev)
+                secs = time.monotonic() - t0
                 logger.info(
                     "K31 P after READY %d s: device allocs %d, device frees %d, pinned host allocs %d, "
-                    "new torch.cuda.Stream %d, Triton module loads %d (each should be 0)",
-                    time.monotonic() - t0, cur[0] - base[0], cur[1] - base[1], cur[2] - base[2],
-                    n["streams"], n["loads"],
+                    "pinned host frees %d, alloc retries %d, new torch.cuda.Stream %d, Triton module loads %d "
+                    "(each should be 0); reserved %+d MiB",
+                    secs, *(c[k] - base[k] for k in (
+                        "num_device_alloc", "num_device_free", "num_host_alloc", "num_host_free", "num_alloc_retries")),
+                    n["streams"], n["loads"], (c["reserved"] - base["reserved"]) >> 20,
                 )
+                if trace is not None:
+                    trace.report(secs, final=i == 10)
 
         threading.Thread(target=report, name="k31-p-after-ready", daemon=True).start()
 
