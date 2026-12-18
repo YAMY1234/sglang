@@ -61,6 +61,7 @@ def decode_manager(spec_kv_layout):
     manager.attn_cp_rank = manager.pp_rank = 0
     manager.is_mla_backend = manager.is_hybrid_mla_backend = False
     manager._parallel_info_lookups = {}
+    manager.connection_lock = threading.Lock()
     manager._prefill_recompute_executor = None
     manager._prefill_recompute_executor_lock = threading.Lock()
     return manager
@@ -264,11 +265,10 @@ class TestParallelInfoLookup(CustomTestCase):
             answers.append(prefill_info(None))
             release.set()
             self.assertIsNotNone(second.result(5))
-            # Landed: the queue may ask at once, and the answer is cached.
+            # Landed: cached before anyone asks, and the queue may ask at once.
+            self.assertIn(addr, self.manager.prefill_info_table)
             self.assertTrue(self.manager.has_parallel_info(addr))
             self.assertTrue(self.manager.try_ensure_parallel_info(addr))
-            self.assertIn(addr, self.manager.prefill_info_table)
-            self.assertEqual(self.manager._parallel_info_lookups, {})
             self.assertTrue(self.manager.try_ensure_parallel_info(addr))
         self.assertEqual(http.call_count, 2)
 
@@ -288,6 +288,30 @@ class TestParallelInfoLookup(CustomTestCase):
                     self.assertFalse(self.manager.has_parallel_info(addr))
                 self.clock.now += 1.0
         self.assertEqual(http.call_count, 5)
+
+    def test_a_prefill_that_fails_after_its_answer_landed_is_looked_up_again(self):
+        addr = "prefill:8998"
+        self.manager.connection_pool = {}
+        self.manager.heartbeat_failures = {}
+        self.manager.addr_to_rooms_tracker = {}
+        with (
+            patch(
+                "sglang.srt.disaggregation.common.conn.requests.get",
+                side_effect=[prefill_info(None), prefill_info(None, dp_size=2)],
+            ) as http,
+            self.fake_clock(),
+        ):
+            # The answer lands while no request asks for it, then the prefill fails.
+            self.assertFalse(self.manager.try_ensure_parallel_info(addr))
+            self.lookup(addr).result(5)
+            self.manager._handle_node_failure(addr)
+            self.assertFalse(self.manager.try_ensure_parallel_info(addr))
+            self.assertNotIn(addr, self.manager.prefill_info_table)
+            # The restarted prefill is asked again, and its new answer is used.
+            self.clock.now += 1.0
+            self.assertTrue(ensure_parallel_info(self.manager, addr))
+        self.assertEqual(self.manager.prefill_info_table[addr].dp_size, 2)
+        self.assertEqual(http.call_count, 2)
 
     def test_a_hung_prefill_leaves_a_healthy_one_alone(self):
         hung, healthy = self.hung_prefill(), "healthy:8998"

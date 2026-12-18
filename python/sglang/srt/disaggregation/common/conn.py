@@ -1934,29 +1934,25 @@ class CommonKVManager(BaseKVManager):
         )
 
     def has_parallel_info(self, bootstrap_addr: str) -> bool:
+        if bootstrap_addr in self.prefill_info_table:
+            return True
         lookup, _ = self._parallel_info_lookups.get(bootstrap_addr, (None, 0.0))
-        # A failed lookup reports nothing: its retry waits for the interval.
-        return (
-            lookup is not None
-            and lookup.done()
-            and (lookup.exception() is not None or lookup.result() is not None)
-        )
+        # A fatal mismatch is reported so the next call raises it; a failed
+        # lookup is not, and its retry waits for the interval.
+        return lookup is not None and lookup.done() and lookup.exception() is not None
 
     def try_ensure_parallel_info(self, bootstrap_addr: str) -> bool:
         """Non-blocking: True once the prefill's parallel info is cached. The
-        lookup runs on the executor, so a prefill that accepts the connection
-        but never answers holds a worker, not the scheduler; a later call takes
-        its answer. Lookups start at most once per PARALLEL_INFO_RETRY_S."""
+        lookup runs on the executor and caches the info when it lands, so a
+        prefill that accepts the connection but never answers holds a worker,
+        not the scheduler. Lookups start at most once per PARALLEL_INFO_RETRY_S."""
         if bootstrap_addr in self.prefill_info_table:
             return True
         lookup, started = self._parallel_info_lookups.get(bootstrap_addr, (None, 0.0))
         if lookup is not None and lookup.done():
             # Re-raises a fatal mismatch the lookup found, as the inline fetch did.
-            info = lookup.result()
-            if info is not None:
-                del self._parallel_info_lookups[bootstrap_addr]
-                self.prefill_info_table[bootstrap_addr] = info
-                logger.debug(f"Prefill parallel info for [{bootstrap_addr}]: {info}")
+            lookup.result()
+            if bootstrap_addr in self.prefill_info_table:
                 return True
         if (lookup is None or lookup.done()) and (
             time.monotonic() - started >= PARALLEL_INFO_RETRY_S
@@ -1970,8 +1966,8 @@ class CommonKVManager(BaseKVManager):
         return False
 
     def _lookup_parallel_info(self, bootstrap_addr: str) -> Optional[PrefillServerInfo]:
-        """Fetch and check the prefill's parallel info; None if it cannot be
-        used yet. Runs on the executor and reads only this server's config."""
+        """Fetch, check and cache the prefill's parallel info; None if it cannot
+        be used yet. Runs on the executor."""
         info: PrefillServerInfo = None
         try:
             url = (
@@ -2162,6 +2158,11 @@ class CommonKVManager(BaseKVManager):
                 )
 
         self._resolve_rank_mapping(info)
+        # Cached as it lands, under the lock the heartbeat drops a failed
+        # prefill with, so the heartbeat watches every answer from its arrival.
+        with self.connection_lock:
+            self.prefill_info_table[bootstrap_addr] = info
+        logger.debug(f"Prefill parallel info for [{bootstrap_addr}]: {info}")
         return info
 
     def _resolve_rank_mapping(self, info: PrefillServerInfo) -> None:
