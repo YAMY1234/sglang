@@ -813,6 +813,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         self._xt_first: Dict[int, float] = {}
         # When decode's destinations of a room landed (bootstrap thread).
         self._xt_dst: Dict[int, float] = {}
+        # Per worker thread: [pack s, descriptor build s, post -> done s, descriptors,
+        # bytes] of the chunk being sent; summed per room until its last chunk.
+        self._xt_split = threading.local()
+        self._xt_req: Dict[int, List[float]] = {}
         self._xt_stats = self._new_transfer_time_stats()
         # Checked in every role, so a bad value fails startup rather than a
         # later decode -> prefill role switch.
@@ -2186,15 +2190,21 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         return dict(
             span=[], wait=[], send=[], event=[], workers=defaultdict(int),
             busy=defaultdict(float), ready_at_enqueue=0, since=time.perf_counter(),
-            dst_enq=[], dst_sent=[],
+            dst_enq=[], dst_sent=[], split=[],
         )
 
     def _record_transfer_time(
         self, kv_chunk: TransferKVChunk, deq_t: float, worker_index: int, event_t: float
     ) -> None:
         now = time.perf_counter()
+        split = getattr(self._xt_split, "v", None)
+        self._xt_split.v = None
         with self._xt_lock:
             st = self._xt_stats
+            if split is not None:
+                acc = self._xt_req.setdefault(kv_chunk.room, [0.0] * 5)
+                for i, x in enumerate(split):
+                    acc[i] += x
             st["wait"].append(deq_t - kv_chunk.enqueued_at)
             st["send"].append(now - deq_t)
             # Part of dequeue -> sent spent waiting for the chunk's forward / index events.
@@ -2206,6 +2216,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 first = self._xt_first.pop(kv_chunk.room, None)
                 if first is not None:
                     st["span"].append(now - first)
+                acc = self._xt_req.pop(kv_chunk.room, None)
+                if acc is not None and acc[3]:
+                    st["split"].append(acc)
                 dst = self._xt_dst.pop(kv_chunk.room, None)
                 if dst is not None and first is not None:
                     st["dst_enq"].append(first - dst)
@@ -2217,6 +2230,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             # rooms whose last chunk never came (failed / aborted) age out
             self._xt_first = {r: t for r, t in self._xt_first.items() if now - t < 600}
             self._xt_dst = {r: t for r, t in self._xt_dst.items() if now - t < 600}
+            self._xt_req = {r: v for r, v in self._xt_req.items() if r in self._xt_first}
 
         def q(v: List[float], p: float) -> float:
             return 1e3 * sorted(v)[min(len(v) - 1, int(p * len(v)))] if v else float("nan")
@@ -2224,13 +2238,19 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         def mean(v: List[float]) -> float:
             return 1e3 * sum(v) / len(v) if v else float("nan")
 
+        split = st["split"]
+        cols = [[r[i] for r in split] for i in range(5)]
+
         logger.info(
             "PD transfer time over %.0f s: %d requests, first chunk enqueued -> last chunk sent ms "
             "p50 %.1f p90 %.1f max %.1f; %d chunks, queue wait ms p50 %.1f p90 %.1f, dequeue -> sent ms "
             "p50 %.1f p90 %.1f; chunks per worker %s; event wait ms p50 %.1f p90 %.1f, %d chunks "
             "ready at enqueue, worker busy %% %s; first chunk enqueued -> last chunk sent ms mean %.1f; "
             "%d requests, decode destinations landed -> first chunk enqueued ms p50 %.1f p90 %.1f "
-            "mean %.1f, -> last chunk sent ms p50 %.1f p90 %.1f mean %.1f",
+            "mean %.1f, -> last chunk sent ms p50 %.1f p90 %.1f mean %.1f; "
+            "%d requests sent by DCP chunk pack, per request: pack ms p50 %.1f mean %.1f, "
+            "descriptor build ms p50 %.1f mean %.1f, first post -> last done ms p50 %.1f "
+            "mean %.1f, descriptors p50 %.0f mean %.0f, MB mean %.1f, GB/s while posted %.2f",
             elapsed,
             len(st["span"]),
             q(st["span"], 0.5),
@@ -2254,6 +2274,17 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             q(st["dst_sent"], 0.5),
             q(st["dst_sent"], 0.9),
             mean(st["dst_sent"]),
+            len(split),
+            q(cols[0], 0.5),
+            mean(cols[0]),
+            q(cols[1], 0.5),
+            mean(cols[1]),
+            q(cols[2], 0.5),
+            mean(cols[2]),
+            q(cols[3], 0.5) / 1e3,
+            mean(cols[3]) / 1e3,
+            mean(cols[4]) / 1e9,
+            sum(cols[4]) / max(sum(cols[2]), 1e-9) / 1e9,
         )
 
     def _send_kvcache_dcp_chunk_packed(
@@ -2291,6 +2322,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         """
         from sglang.srt.disaggregation.common.dcp_pack import pack_dcp_row_segments
 
+        split = getattr(self._xt_split, "v", None) if self._xt_interval > 0 else None
+        t0 = time.perf_counter()
         page_size = self.kv_args.page_size
         # A collapsed draft takes the target's rows; a replicated draft goes to
         # every rank from the KV pool, a page run per block, as before.
@@ -2377,6 +2410,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             if pack_cache is not None:
                 pack_cache[key] = chunk_pack
 
+        t1 = time.perf_counter()
         spans, bases = chunk_pack
         start, end = spans[dst_dcp_rank]
         dst_rows = plan.target_dst_token_indices
@@ -2424,6 +2458,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 flat = [block for blocks in jobs for block in blocks]
                 step = -(-len(flat) // num_calls)
                 jobs = [flat[i : i + step] for i in range(0, len(flat), step)]
+            t2 = time.perf_counter()
             futures = [
                 executor.submit(self._transfer_data, mooncake_session_id, blocks)
                 for blocks in jobs
@@ -2433,9 +2468,25 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             finally:
                 # No write may outlive this call: the next rank reuses the pack.
                 concurrent.futures.wait(futures)
-        return self._transfer_data(
-            mooncake_session_id, [block for blocks in jobs for block in blocks]
-        )
+                if split is not None:
+                    self._xt_add_split(split, t0, t1, t2, jobs)
+        t2 = time.perf_counter()
+        try:
+            return self._transfer_data(
+                mooncake_session_id, [block for blocks in jobs for block in blocks]
+            )
+        finally:
+            if split is not None:
+                self._xt_add_split(split, t0, t1, t2, jobs)
+
+    @staticmethod
+    def _xt_add_split(split, t0, t1, t2, jobs) -> None:
+        t3 = time.perf_counter()
+        split[0] += t1 - t0
+        split[1] += t2 - t1
+        split[2] += t3 - t2
+        split[3] += sum(len(blocks) for blocks in jobs)
+        split[4] += sum(b[2] for blocks in jobs for b in blocks)
 
     def send_kvcache_dcp(
         self,
@@ -3705,6 +3756,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 if kv_chunk is None:
                     break
                 deq_t = time.perf_counter() if kv_chunk.enqueued_at else 0.0
+                self._xt_split.v = [0.0, 0.0, 0.0, 0, 0] if kv_chunk.enqueued_at else None
                 if self.enable_trace:
                     kv_chunk.trace_ctx.rebuild_thread_context()
                     kv_chunk.trace_ctx.trace_slice_start(
