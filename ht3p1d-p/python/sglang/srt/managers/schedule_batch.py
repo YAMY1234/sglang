@@ -1051,6 +1051,11 @@ class Req(ReqDllmMixin):
     # SGLANG_ENABLE_EXTERNAL_LOAD_QUARANTINE (prefill.py _wd_*): [start, end) row positions a failed external
     # load may still write, set at its verdict and consumed by release_kv_cache.
     load_quarantine: Optional[Tuple[int, int]] = None
+    # An external store that writes a finished prompt out (Atrium ATRIUM_SGL_P_STORE_DETACH): row position from
+    # which release_kv_cache hands the uninserted KV to kv_detached instead of freeing it; kv_detached is
+    # (start, end, kv indices, state slot or None, swa evicted seqlen, swa dead lo), freed by free_detached_kv.
+    kv_detach_from: Optional[int] = None
+    kv_detached: Optional[Tuple[Any, ...]] = None
     # PP PD prefill void recompute: a load of this round has no PP-wide verdict yet (no tree insert);
     # this stage's KV of the round is void (a load here or upstream failed); this stage sends nothing
     # of the round; the result checkpoint waits for the verdict; this round may not load.
