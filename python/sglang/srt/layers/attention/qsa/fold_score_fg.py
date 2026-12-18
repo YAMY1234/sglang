@@ -97,6 +97,13 @@ def t_mma_ss(dt, adesc, bdesc):
        "r,l,l,r", [I32(dt), I64(adesc), I64(bdesc), I32(IDESC)])
 
 
+def _kcol(j, m, cta, C, g4):
+    """Key of row m in subtile j of CTA cta: 128-key subtiles cta, cta + C, ... or (g4) 4-key groups cta, cta + C, ..."""
+    if g4:
+        return ((j * (BN // 4) + m // 4) * C + cta) * 4 + m % 4
+    return (cta + j * C) * BN + m
+
+
 def _epilogue_kv(tl, col, L, base, outp, o_sr, scale, kvt, u):
     """fold_score._epilogue, and kvt[4 u + r] = the stored logit's bits clamped at 0 (SBI's key; MKS)."""
     R = [relu(v) for v in t_ld16(tl)]
@@ -179,6 +186,9 @@ def _fg_kernel(
     bM = bW + 8
     bK = bW + 16  # keys landed (TSA)
     base = g * 4
+    G4 = MKS > 0  # MKS: keys dealt to CTAs in 4-key groups (group q -> CTA q % C), so each CTA's cut sees an even share
+    # of every hot region (the 128-key subtile deal falls back on ~99 % of real calls, QSA18 mksrig3)
+
     is_c = warp < 4  # compress warps after the wait
     is_q = (warp >= 4) & (warp < 8)  # q_prep warps after the wait
     side = cta == 0
@@ -191,7 +201,7 @@ def _fg_kernel(
     pids = []
     for j in cutlass.range_constexpr(SMAX):
         for i in cutlass.range_constexpr(CPT):
-            col = (cta + j * C) * BN + mk + RSTEP * i
+            col = _kcol(j, mk + RSTEP * i, cta, C, G4)
             pg = cutlass.min(col // 16, max_pages - 1)
             pids.append(ld32(pt + (I64(base + 3) * I64(pt_sr) + I64(pg)) * 4, col < max_pages * 16))
     gi = base + sel(is_c, warp, I32(0))
@@ -210,8 +220,12 @@ def _fg_kernel(
     # ------------------------------------------------ level 2
     glen = L[3]
     fresh = L[0] - 2
-    nsub = (glen + BN - 1) // BN
-    cnt = sel(nsub > cta, (nsub - cta + C - 1) // C, I32(0))  # subtiles cta, cta + C, ... below nsub
+    if cutlass.const_expr(G4):
+        ngr = (glen + 3) // 4
+        cnt = (sel(ngr > cta, (ngr - cta + C - 1) // C, I32(0)) + (BN // 4 - 1)) // (BN // 4)
+    else:
+        nsub = (glen + BN - 1) // BN
+        cnt = sel(nsub > cta, (nsub - cta + C - 1) // C, I32(0))  # subtiles cta, cta + C, ... below nsub
     score_on = (glen > min_scored) & (cnt > 0)
     if score_on | side:
         if score_on:
@@ -236,7 +250,7 @@ def _fg_kernel(
         for j in cutlass.range_constexpr(SMAX):
             if score_on & (cnt > j):
                 for i in cutlass.range_constexpr(CPT):
-                    col = (cta + j * C) * BN + mk + RSTEP * i
+                    col = _kcol(j, mk + RSTEP * i, cta, C, G4)
                     kv = col < glen  # page-table entries past the row's length are not read
                     src = kc + I64(sel(kv, pids[CPT * j + i], I32(0))) * 2048 + I64(col % 16) * 128 + I64(qc * 16)
                     cpa16(bA + j * SUB + i * RSTEP * 128 + swz, src, sel(kv, I32(16), I32(0)))
@@ -246,8 +260,13 @@ def _fg_kernel(
             # only keys at or past fresh can sit in a live write slot: this thread's chunk of key fresh + f, if any
             for f in cutlass.range_constexpr(NF):
                 col = fresh + f
-                sf = col // BN
-                rw = col % BN
+                if cutlass.const_expr(G4):  # sf = this CTA's subtile index, rw = row (CTA-uniform owner test)
+                    gq = col // 4
+                    sf = (gq // C) // (BN // 4) * C + gq % C
+                    rw = ((gq // C) % (BN // 4)) * 4 + col % 4
+                else:
+                    sf = col // BN
+                    rw = col % BN
                 own = score_on & (col >= 0) & (col < glen) & ((sf % C) == cta)  # CTA-uniform
                 fpid.append(ld32(pt + (I64(base + 3) * I64(pt_sr) + I64(col // 16)) * 4, own))
                 fown.append(own)
@@ -258,7 +277,7 @@ def _fg_kernel(
         else:
             for j in cutlass.range_constexpr(SMAX):
                 for i in cutlass.range_constexpr(CPT):
-                    col = (cta + j * C) * BN + mk + RSTEP * i
+                    col = _kcol(j, mk + RSTEP * i, cta, C, G4)
                     on = score_on & (cnt > j) & (col >= fresh) & (col < glen)
                     ph = I64(pids[CPT * j + i]) * 16 + I64(col % 16)
                     pj = I32(-1)
@@ -455,8 +474,8 @@ def _fg_kernel(
                 jj = jr * NG + wg
                 if jj < cnt:
                     if cutlass.const_expr(MKS > 0):
-                        _epilogue_kv(taddr + loff + jj * DSTR, (cta + jj * C) * BN + 32 * (warp % 4) + lane, L, base,
-                                     outp, o_sr, scale, kvt, jr)
+                        _epilogue_kv(taddr + loff + jj * DSTR, _kcol(jj, 32 * (warp % 4) + lane, cta, C, G4), L, base, outp, o_sr,
+                                     scale, kvt, jr)
                     else:
                         _epilogue(taddr + loff + jj * DSTR, (cta + jj * C) * BN + 32 * (warp % 4) + lane, L, base,
                                   outp, o_sr, scale)
@@ -473,7 +492,7 @@ def _fg_kernel(
             if cutlass.const_expr(PDL):
                 cute.arch.griddepcontrol_wait()  # the epoch read is ordered after the previous call's selector
             tagw = MK.ld_rel32(mst)
-        MK.cut_publish(bX, kvt, tidx, warp, lane, mob, cta, base, tagw & 0xFFFF, NKU, NG, MKS, C)
+        MK.cut_publish(bX, kvt, tidx, warp, lane, mob, cta, base, tagw & 0xFFFF, cnt, NKU, NG, MKS, C)
         if cutlass.const_expr(TS):
             if tidx == 0:
                 st64(tsa + 80, gtime(), tidx >= 0)  # slot 10: this CTA's MKS words published
