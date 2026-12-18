@@ -548,7 +548,9 @@ def launch(
         RANK=rank,
         WORLD=world,
         MAXN=_MAXN,
-        BLOCK_N=_MAXN if rs else max(16, triton.next_power_of_2(rows * splits)),
+        # one poll element per thread at most: a word held by two threads is loaded twice, and the tag check and
+        # the key max may then read different copies (a stale key from the slot's previous launch can win)
+        BLOCK_N=_MAXN,
         RMAX=_RMAX,
         LANES=_WARPS * 32,
         SPIN_LIMIT=_SPIN_LIMIT,
