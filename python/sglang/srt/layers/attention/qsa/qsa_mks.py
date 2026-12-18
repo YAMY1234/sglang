@@ -9,9 +9,10 @@ id) or an empty marker. Every word is rewritten every call. The selector (one 8-
 U holds every key at or above the k-th iff |U| >= k and U's threshold bin >= every source's cut bin; otherwise the
 served SBI fallback runs on the logits after griddepcontrol.wait. Same ids, order and -1 padding as SBI for any input.
 
-Epoch (per layer, int32 state[0]): FG reads it after its wait and tags its words with it; the selector reads it at
-entry; the last selector CTA to finish its gather bumps it. A layer's FG and selector run once per call, and the next
-call is a whole step later, so a stale word always carries epoch - 1. Every spin traps after 4M polls."""
+Call counts (per layer, one int32 per FG CTA and per selector CTA, all starting at 1): each CTA reads its own at entry
+and stores it + 1 (no atomics). FG CTAs tag their words with theirs; a selector CTA waits for words tagged with its
+own. A layer's FG and selector run exactly once per call and the next call is a whole step later (every kernel in
+between waits before it exits), so a stale word always carries count - 1. Every spin traps after 4M polls."""
 from __future__ import annotations
 
 import cutlass
@@ -75,10 +76,6 @@ def st_rel64(a, v, p):
 def st_rel32(a, v, p):
     _x("{ .reg .pred q; setp.ne.b32 q, $2, 0; @q st.relaxed.gpu.global.b32 [$0], $1; }", "l,r,r",
        [I64(a), I32(v), b2i(p)])
-
-
-def atom_add_rel(a, v):
-    return _x("atom.relaxed.gpu.global.add.u32 $0, [$1], $2;", "=r,l,r", [I64(a), I32(v)], ("i32",), True)
 
 
 def poll2(a0, a1, p0, p1, tag):
@@ -212,7 +209,7 @@ class MksSel(TK._SbiKernel):
         assert self.E <= 2 and k <= 4096 and width <= 65536, (self.nwr, k, width)
 
     def smem_bytes(self) -> int:
-        return super().smem_bytes() + 16 * 4
+        return super().smem_bytes() + 16 * 4 + 64 * 4
 
     @cute.jit
     def __call__(self, keys_t: cute.Tensor, end_ptr: cute.Pointer, topk_ptr: cute.Pointer, rows: cutlass.Int32,
@@ -221,13 +218,13 @@ class MksSel(TK._SbiKernel):
         mEnd = cute.make_tensor(end_ptr, cute.make_layout((rows,), stride=(1,)))
         mTopk = cute.make_tensor(topk_ptr, cute.make_layout((rows, self.k), stride=(self.k, 1)))
         ld_keys = cute.make_copy_atom(cute.nvgpu.CopyG2ROp(), cutlass.Int32, num_bits_per_copy=32 * TK.KPT)
-        self.kernel(mKeys, mEnd, mTopk, ld_keys, ob, st, dbg, rows * self.C).launch(
+        self.kernel(mKeys, mEnd, mTopk, ld_keys, ob, st, dbg).launch(
             grid=[rows * self.C, 1, 1], block=[self.threads, 1, 1], cluster=[self.C, 1, 1], smem=self.smem_bytes(),
             stream=stream, use_pdl=True)
 
     @cute.kernel
     def kernel(self, mKeys, mEnd, mTopk, ld_keys: cute.CopyAtom, ob: cutlass.Int64, st: cutlass.Int64,
-               dbg: cutlass.Int64, nct: cutlass.Int32):
+               dbg: cutlass.Int64):
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
         warp = cute.arch.warp_idx()
@@ -252,7 +249,7 @@ class MksSel(TK._SbiKernel):
         uh2 = buf(256)
         merged2 = buf(1 << TK._PASSES[2][1])
         bmp = buf(NB)
-        sub = buf(64)
+        sub = buf(128)
         bpre = buf(nt)
         ex = buf(32)
         wsum = buf(32)
@@ -278,7 +275,7 @@ class MksSel(TK._SbiKernel):
                 bmp[tidx + b * nt] = cutlass.Int32(0)
         n = mEnd[row]
         kk = cutlass.min(n, cutlass.Int32(k))
-        epoch = ld_rel32(st)
+        epoch = ld_rel32(st + I64(CS + bidx) * 4)  # this CTA's call count (= the FG CTAs' tags)
         tag = epoch & 0xFFFF
         if tidx == 0:
             stu[0] = cutlass.Int32(0)
@@ -286,6 +283,7 @@ class MksSel(TK._SbiKernel):
             stu[2] = kk
             stu[3] = cutlass.Int32(0)
             stu[4] = cutlass.Int32(cutlass.select_(kk == 0, 1, 0))
+            stu[5] = cutlass.Int32(0)
             stu[8] = cutlass.Int32(0)
             stf[0] = cutlass.Int32(0)
             stf[1] = cutlass.Int32(0)
@@ -327,15 +325,11 @@ class MksSel(TK._SbiKernel):
                         cute.arch.atomic_add(uh1.iterator + (lo >> 19), cutlass.Int32(1), scope="cta")
         cute.arch.sync_threads()
         st64(dbg + 64 + I64(bidx) * 16, gtime(), (dbg != 0) & (tidx == 0))  # rigs only: gather done
-        if tidx == 0:  # gather done in this CTA: the last of the grid's CTAs moves the layer's epoch on
-            old = atom_add_rel(st + 4, 1)
-            if old == nct - 1:
-                st_rel32(st + 4, I32(0), tidx == 0)
-                st_rel32(st, epoch + 1, tidx == 0)
+        st_rel32(st + I64(CS + bidx) * 4, epoch + 1, tidx == 0)  # every thread read it before the gather's sync
         usz = sx[0]
         maxb = sx[1]
         complete = self._mks_select(mTopk, uh1, uh2, bmp, sub, bpre, wsum, stu, tidx, warp, lane, rank, row, kk,
-                                    v, vid, own, usz, maxb)
+                                    v, vid, own, maxb)
         n4 = (n + (TK.KPT - 1)) // TK.KPT
         if complete == 0:
             cute.arch.griddepcontrol_wait()  # the logits are complete only when the FG grid is
@@ -354,65 +348,126 @@ class MksSel(TK._SbiKernel):
 
     @cute.jit
     def _mks_select(self, mTopk, uh1, uh2, bmp, sub, bpre, wsum, stu, tidx, warp, lane, rank, row, kk, v, vid, own,
-                    usz, maxb):
+                    maxb):
         """SBI's steps 5-7 (`_sbi_select`) on up to two U entries a thread; returns complete (CTA-uniform)."""
         nt: cutlass.Constexpr = self.threads
         NB: cutlass.Constexpr = self.nb
         WPT: cutlass.Constexpr = self.wpt
         E: cutlass.Constexpr = self.E
-        self._narrow(uh1, tidx, warp, lane, wsum, stu, 19, 12)
+        # 5. narrow 1 over the 128 bins from the highest cut bin up (a CTA's candidates lie within 127 bins of its
+        # cut bin, so U has no bin above maxb + 127); warp 0 alone. Not found (U short of kk at >= maxb): incomplete.
+        if warp == 0:
+            need = stu[2]
+            hh = cute.make_rmem_tensor(cute.make_layout((4,), stride=(1,)), cutlass.Int32)
+            cw = cutlass.Int32(0)
+            for j in cutlass.range_constexpr(4):
+                b = maxb + (WB - 1) - (lane * 4 + j)
+                hv = cutlass.Int32(0)
+                if b < TK._HIST:
+                    hv = uh1[b]
+                hh[j] = hv
+                cw = cw + hv
+            incl = cw
+            for dd in (1, 2, 4, 8, 16):
+                incl = TK._tk1_scan_add(incl, dd)
+            run = incl - cw
+            if (run < need) & (need <= incl):
+                for j in cutlass.range_constexpr(4):
+                    if (run < need) & (need <= run + hh[j]):
+                        stu[0] = (maxb + (WB - 1) - (lane * 4 + j)) << 19
+                        stu[1] = cutlass.Int32(4095 << 19)
+                        stu[2] = need - run
+                        stu[3] = hh[j]
+                        stu[4] = cutlass.Int32(cutlass.select_(hh[j] == need - run, 1, 0))
+                        stu[5] = cutlass.Int32(1)
+                    run = run + hh[j]
+        cute.arch.sync_threads()
         p1 = stu[0]
         m1 = stu[1]
-        complete = cutlass.Int32(0)
-        if usz >= kk:
-            if (p1 >> 19) >= maxb:
-                complete = cutlass.Int32(1)
+        complete = stu[5]
         vt = p1
         idt = cutlass.Int32(-1)
         if complete == 1:
             if stu[4] == 0:
-                for e in cutlass.range_constexpr(E):
-                    if v[e] >= 0:
-                        if (v[e] & m1) == p1:
-                            cute.arch.atomic_add(uh2.iterator + ((v[e] >> 11) & 255), cutlass.Int32(1), scope="cta")
-                cute.arch.sync_threads()
-                self._narrow(uh2, tidx, warp, lane, wsum, stu, 11, 8)
-                p2 = stu[0]
-                m2 = stu[1]
-                vt = p2
-                if stu[4] == 0:
+                h1 = stu[3]
+                if h1 <= 64:
+                    # 6. the threshold bin's h1 entries ranked in parallel, nt // 64 threads an entry
                     for e in cutlass.range_constexpr(E):
                         if v[e] >= 0:
-                            if (v[e] & m2) == p2:
+                            if (v[e] & m1) == p1:
                                 sl = TK._tk1_atom_add(TK._saddr(stu.iterator + 8), 1)
-                                if sl < 32:
-                                    sub[2 * sl] = v[e]
-                                    sub[2 * sl + 1] = vid[e]
+                                sub[2 * sl] = v[e]
+                                sub[2 * sl + 1] = vid[e]
                     cute.arch.sync_threads()
-                    m = stu[8]
-                    if m > 32:
-                        complete = cutlass.Int32(0)
-                    else:
-                        if warp == 0:
-                            rem2 = stu[2]
-                            xv = cutlass.Int32(-1)
-                            xi = cutlass.Int32(0)
-                            if lane < m:
-                                xv = sub[2 * lane]
-                                xi = sub[2 * lane + 1]
-                            cnt = cutlass.Int32(0)
-                            for jj in cutlass.range(m):
-                                yv = TK._tk1_shfl_idx(xv, jj)
-                                yi = TK._tk1_shfl_idx(xi, jj)
+                    P: cutlass.Constexpr = nt // 64
+                    Q: cutlass.Constexpr = 64 // P
+                    i = tidx // P
+                    part = tidx % P
+                    xv = cutlass.Int32(-1)
+                    xi = cutlass.Int32(0)
+                    c = cutlass.Int32(0)
+                    if i < h1:
+                        xv = sub[2 * i]
+                        xi = sub[2 * i + 1]
+                        for q in cutlass.range_constexpr(Q):
+                            jj = part * Q + q
+                            if jj < h1:
+                                yv = sub[2 * jj]
+                                yi = sub[2 * jj + 1]
                                 if (yv > xv) | ((yv == xv) & (yi > xi)):
-                                    cnt = cnt + 1
-                            if lane < m:
-                                if cnt == rem2 - 1:
-                                    stu[10] = xv
-                                    stu[11] = xi
+                                    c = c + 1
+                    for mm in [P >> (t + 1) for t in range(P.bit_length() - 1)]:
+                        c = c + cute.arch.shuffle_sync_bfly(c, offset=mm)
+                    if (i < h1) & (part == 0):
+                        if c == stu[2] - 1:
+                            stu[10] = xv
+                            stu[11] = xi
+                    cute.arch.sync_threads()
+                    vt = stu[10]
+                    idt = stu[11]
+                else:
+                    for e in cutlass.range_constexpr(E):
+                        if v[e] >= 0:
+                            if (v[e] & m1) == p1:
+                                cute.arch.atomic_add(uh2.iterator + ((v[e] >> 11) & 255), cutlass.Int32(1), scope="cta")
+                    cute.arch.sync_threads()
+                    self._narrow(uh2, tidx, warp, lane, wsum, stu, 11, 8)
+                    p2 = stu[0]
+                    m2 = stu[1]
+                    vt = p2
+                    if stu[4] == 0:
+                        for e in cutlass.range_constexpr(E):
+                            if v[e] >= 0:
+                                if (v[e] & m2) == p2:
+                                    sl = TK._tk1_atom_add(TK._saddr(stu.iterator + 8), 1)
+                                    if sl < 32:
+                                        sub[2 * sl] = v[e]
+                                        sub[2 * sl + 1] = vid[e]
                         cute.arch.sync_threads()
-                        vt = stu[10]
-                        idt = stu[11]
+                        m = stu[8]
+                        if m > 32:
+                            complete = cutlass.Int32(0)
+                        else:
+                            if warp == 0:
+                                rem2 = stu[2]
+                                xv = cutlass.Int32(-1)
+                                xi = cutlass.Int32(0)
+                                if lane < m:
+                                    xv = sub[2 * lane]
+                                    xi = sub[2 * lane + 1]
+                                cnt = cutlass.Int32(0)
+                                for jj in cutlass.range(m):
+                                    yv = TK._tk1_shfl_idx(xv, jj)
+                                    yi = TK._tk1_shfl_idx(xi, jj)
+                                    if (yv > xv) | ((yv == xv) & (yi > xi)):
+                                        cnt = cnt + 1
+                                if lane < m:
+                                    if cnt == rem2 - 1:
+                                        stu[10] = xv
+                                        stu[11] = xi
+                            cute.arch.sync_threads()
+                            vt = stu[10]
+                            idt = stu[11]
         if complete == 1:
             sel1 = cute.make_rmem_tensor(cute.make_layout((2,), stride=(1,)), cutlass.Int32)
             for e in cutlass.range_constexpr(2):
@@ -446,13 +501,13 @@ class MksSel(TK._SbiKernel):
 
 
 class State:
-    """One layer's MKS state: outbox [4][CS][slots] u64 and int32 [4] (epoch starting at 1, the selector's arrive
-    count)."""
+    """One layer's MKS state: outbox [4][CS][slots] u64 and int32 call counts starting at 1, one per FG CTA then one per
+    selector CTA (each CTA reads and moves on only its own; a word's tag is the publishing call's count)."""
 
     def __init__(self, device, slots: int = SLOTS):
         self.slots = int(slots)
         self.ob = torch.zeros(ROWS * CS * self.slots, dtype=torch.int64, device=device)
-        self.st = torch.tensor([1, 0, 0, 0], dtype=torch.int32, device=device)
+        self.st = torch.ones(CS + ROWS * 8, dtype=torch.int32, device=device)
 
 
 _SEL: dict = {}

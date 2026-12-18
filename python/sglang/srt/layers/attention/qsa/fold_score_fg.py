@@ -177,6 +177,7 @@ def _fg_kernel(
         sX = smem.allocate_tensor(cutlass.Int32, cute.make_layout((MK.SX_WORDS,)), byte_alignment=128)
         bX = I32(sX.iterator.toint())
         MK.sx_init(bX, tidx, NT)
+        tagw = MK.ld_rel32(mst + I64(cta) * 4)  # this CTA's call count (its own word: no wait needed)
         for iu in cutlass.range_constexpr(4 * NKU):
             kvt[iu] = I32(-1)
     bA = I32(sA.iterator.toint())
@@ -341,8 +342,6 @@ def _fg_kernel(
                 st64(tsa + 8, gtime(), tidx >= 0)
         if cutlass.const_expr(PDL):
             cute.arch.griddepcontrol_wait()
-        if cutlass.const_expr(MKS > 0):
-            tagw = MK.ld_rel32(mst)  # this call's epoch (the previous call's selector moved it on)
         if cutlass.const_expr(TS):
             if tidx == 0:
                 st64(tsa + 16, gtime(), tidx >= 0)
@@ -490,9 +489,9 @@ def _fg_kernel(
         # Every CTA publishes every word of its 4 rows each call (non-scoring CTAs: header + empty markers).
         if sel(score_on | side, I32(1), I32(0)) == 0:
             if cutlass.const_expr(PDL):
-                cute.arch.griddepcontrol_wait()  # the epoch read is ordered after the previous call's selector
-            tagw = MK.ld_rel32(mst)
+                cute.arch.griddepcontrol_wait()
         MK.cut_publish(bX, kvt, tidx, warp, lane, mob, cta, base, tagw & 0xFFFF, cnt, NKU, NG, MKS, C)
+        MK.st_rel32(mst + I64(cta) * 4, tagw + 1, tidx == 0)  # after cut_publish's barriers: every thread has read it
         if cutlass.const_expr(TS):
             if tidx == 0:
                 st64(tsa + 80, gtime(), tidx >= 0)  # slot 10: this CTA's MKS words published
