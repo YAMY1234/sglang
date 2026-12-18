@@ -1,4 +1,5 @@
 import importlib.util
+from itertools import accumulate
 from typing import Optional, Tuple, Union
 
 import torch
@@ -853,6 +854,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
             forward_batch.mamba_track_indices = self._translate_mamba_indices(
                 forward_batch.mamba_track_indices
             )
+        assert not forward_batch.mamba_fork_rows_cpu, "fork tracks run eager"
         track_rows = None
         if forward_batch.mamba_track_mask is not None:
             assert meta.track, (
@@ -924,6 +926,8 @@ class KDAAttnBackend(MambaAttnBackendBase):
                     self.forward_metadata.mamba_track_mask_indices
                 ]
             )
+            if forward_batch.mamba_fork_rows_cpu:
+                self._add_fork_tracks(forward_batch)
             if (
                 self.kernel_dispatcher.extend_kernel.uses_state_checkpoints
                 and forward_batch.forward_mode.is_extend_without_speculative()
@@ -945,6 +949,67 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 )
         if _K31PF_CONVFE:
             _k31pf_convfe_plan(self, forward_batch)
+
+    def _add_fork_tracks(self, forward_batch: ForwardBatch) -> None:
+        """One more track per fork entry (ScheduleBatch._mamba_fork_entry), into
+        its own slot: a mapped FlashInfer checkpoint inside the row, the final
+        state at its end, and the conv window there. Same kernel call."""
+        assert (
+            self.kernel_dispatcher.extend_kernel.uses_state_checkpoints
+            and self._has_cpu_prefill_track_metadata(forward_batch)
+            and not _K31PF_CONVFE
+        ), "fork tracks need FlashInfer KDA checkpoints and the plain conv snapshot"
+        md, chunk = self.forward_metadata, self.mamba_chunk_size
+        lens = forward_batch.extend_seq_lens_cpu
+        starts = list(accumulate(lens, initial=0))
+        h_offsets = list(accumulate(((n + chunk - 1) // chunk for n in lens), initial=0))
+        # each row's own track checkpoint (build_prefill_track_plan; None: final or none)
+        own = [
+            (t - p) // chunk if m and (t - p) % chunk else None
+            for m, t, p in zip(
+                forward_batch.mamba_prefill_track_mask_cpu,
+                forward_batch.mamba_track_seqlens_cpu,
+                forward_batch.extend_prefix_lens_cpu,
+            )
+        ]
+        rows, rels = forward_batch.mamba_fork_rows_cpu, forward_batch.mamba_fork_lens_cpu
+        conv_len = self.conv_states_shape[-1]
+        conv = [[starts[r] + n - conv_len + k for k in range(conv_len)] for r, n in zip(rows, rels)]
+        h, final, shared = [], [], []
+        for j, (r, n) in enumerate(zip(rows, rels)):
+            (final if n == lens[r] else shared if own[r] == n // chunk else h).append(j)
+        to_device = self._track_indices_to_device
+        dst = self._translate_mamba_indices(forward_batch.mamba_fork_indices)
+        md.track_conv_indices = torch.cat(
+            [md.track_conv_indices, to_device(conv, md.track_conv_indices.dtype)]
+        )
+        md.conv_states_mask_indices = torch.cat([md.conv_states_mask_indices, dst])
+        if h:
+            nrows = md.track_chunk_idx.shape[0]
+            h_src = [h_offsets[rows[j]] + rels[j] // chunk for j in h]
+            md.track_ssm_h_src = torch.cat([md.track_ssm_h_src, to_device(h_src)])
+            md.track_ssm_h_dst = torch.cat(
+                [md.track_ssm_h_dst, dst.index_select(0, to_device(h))]
+            )
+            md.track_ssm_h_batch_src = torch.cat(
+                [md.track_ssm_h_batch_src, to_device(list(range(nrows, nrows + len(h))))]
+            )
+            md.track_fork_h = tuple((rows[j], rels[j]) for j in h)
+        if final or shared:
+            # (a fork at its row's own track checkpoint copies that track's slot,
+            # which the h copy before the final copies has written)
+            src = torch.cat(
+                [
+                    md.mamba_cache_indices.index_select(0, to_device([rows[j] for j in final])),
+                    forward_batch.mamba_track_indices.index_select(
+                        0, to_device([rows[j] for j in shared])
+                    ),
+                ]
+            )
+            md.track_ssm_final_src = torch.cat([md.track_ssm_final_src, src])
+            md.track_ssm_final_dst = torch.cat(
+                [md.track_ssm_final_dst, dst.index_select(0, to_device(final + shared))]
+            )
 
     def forward_decode(
         self,
@@ -1382,8 +1447,15 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 f"--linear-attn-prefill-backend triton or "
                 f"--mamba-radix-cache-strategy no_buffer"
             )
+            assert (
+                not self.forward_metadata.track_fork_h
+                or extend_kernel.uses_state_checkpoints
+            ), f"{type(extend_kernel).__name__} cannot write fork tracks"
             h_track_buf = torch.empty(
-                (track_chunk_idx.shape[0], *ssm_states.shape[1:]),
+                (
+                    track_chunk_idx.shape[0] + len(self.forward_metadata.track_fork_h),
+                    *ssm_states.shape[1:],
+                ),
                 dtype=torch.float32,
                 device=ssm_states.device,
             )

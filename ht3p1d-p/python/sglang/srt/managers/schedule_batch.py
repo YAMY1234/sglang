@@ -1266,6 +1266,9 @@ class Req(ReqDllmMixin):
         # match, it will be the tracked seqlen in the ping pong buffer for the
         # right prefill pass.
         self.mamba_branching_seqlen: Optional[int] = None
+        # A seqlen whose state the prefill also writes into a slot of its own
+        # (ScheduleBatch._mamba_fork_dst), apart from the ping-pong track.
+        self.mamba_fork_seqlen: Optional[int] = None
         # (checkpoint grid, depth) of the prompt's first message boundary; set
         # once by mamba_branch_head_len under SGLANG_MAMBA_BRANCH_HEAD_TOKEN_IDS.
         self.mamba_branch_head: Optional[tuple[int, Optional[int]]] = None
@@ -2652,6 +2655,11 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # TBO rejects Mamba tracking; enabling it must also slice these CPU lists.
     mamba_track_seqlens_cpu: Optional[List[int]] = None
     mamba_prefill_track_mask_cpu: Optional[List[bool]] = None
+    # Extra prefill track entries (Req.mamba_fork_seqlen): batch row, seqlen
+    # relative to the row's extend start, and destination slot each.
+    mamba_fork_rows_cpu: Optional[List[int]] = None
+    mamba_fork_lens_cpu: Optional[List[int]] = None
+    mamba_fork_indices: Optional[torch.Tensor] = None
     mamba_track_mask_cpu: Optional[List[bool]] = None  # shape: [b]
     mamba_track_mask_next_cpu: Optional[List[bool]] = None  # shape: [b]
     mamba_decode_batch_idx_cpu: Optional[List[int]] = None  # shape: [b]
@@ -3013,6 +3021,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         mamba_track_mask_cpu = []
         mamba_track_positions_cpu = []
         mamba_track_seqlens_cpu = []
+        fork_rows, fork_lens, fork_slots = [], [], []
 
         for i, (req, seq_len, pre_len) in enumerate(zip(reqs, seq_lens, prefix_lens)):
             req.extend_batch_idx += 1
@@ -3086,6 +3095,11 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 mamba_track_mask_cpu.append(track_entry.track_mask)
                 mamba_track_positions_cpu.append(track_entry.track_position)
                 mamba_track_seqlens_cpu.append(track_entry.track_seqlen)
+                fork = self._mamba_fork_entry(req, track_entry.track_mask)
+                if fork is not None:
+                    fork_rows.append(i)
+                    fork_lens.append(fork[0])
+                    fork_slots.append(fork[1])
 
             if self.return_logprob:
                 # Find input logprob token ids.
@@ -3191,6 +3205,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         if get_exec().mamba.enable_mamba_extra_buffer:
             self.mamba_prefill_track_mask_cpu = mamba_track_mask_cpu
             self.mamba_track_seqlens_cpu = mamba_track_seqlens_cpu
+            self.mamba_fork_rows_cpu = fork_rows or None
+            self.mamba_fork_lens_cpu = fork_lens or None
+            self.mamba_fork_indices = torch.cat(fork_slots) if fork_slots else None
             # Ping-pong slot ids live on the device; gather them there.
             track_positions = torch.tensor(
                 mamba_track_positions_cpu, dtype=torch.int64, pin_memory=_pin
@@ -3219,6 +3236,32 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             self,
             self.model_config.vocab_size,
         )
+
+    def _mamba_fork_dst(self, req: Req) -> Optional[torch.Tensor]:
+        """The slot (a 1-element device tensor of a Mamba slot id) to write
+        req's state at req.mamba_fork_seqlen into; None: none is written. An
+        external cache manager hooks it and owns the slot."""
+        return None
+
+    def _mamba_fork_entry(self, req: Req, track_mask: bool):
+        """(seqlen relative to this extend, slot) when req.mamba_fork_seqlen is
+        reached by this forward on the state chunk grid; once per request.
+        The input-end state at the same seqlen is the track's own."""
+        f = req.mamba_fork_seqlen
+        if f is None or not track_mask:
+            return None
+        rel = f - req.prefix_len
+        if not 0 < rel <= req.extend_len:
+            return None
+        chunk = getattr(self.model_config.hf_text_config, "mamba_chunk_size", 64)
+        slot = None
+        if rel % chunk == 0 and not (
+            f == req.kv.mamba_last_track_seqlen
+            and req.extend_end >= len(req.origin_input_ids)
+        ):
+            slot = self._mamba_fork_dst(req)
+        req.mamba_fork_seqlen = None
+        return None if slot is None else (rel, slot)
 
     def _mamba_radix_cache_v2_req_prepare_for_extend(
         self,

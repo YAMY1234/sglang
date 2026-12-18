@@ -110,6 +110,12 @@ def build_flashinfer_kda_checkpoint_plan(
             num_tracked_checkpoints
         )
         num_tracked_checkpoints += 1
+    # Fork tracks with a checkpoint of their own (KDAAttnBackend._add_fork_tracks).
+    for row, rel in metadata.track_fork_h:
+        i = checkpoint_starts[row] + rel // chunk_size - 1
+        assert checkpoint_destinations[i] == -1, f"two tracks at row={row} rel={rel}"
+        checkpoint_destinations[i] = num_tracked_checkpoints
+        num_tracked_checkpoints += 1
 
     assert num_tracked_checkpoints == metadata.track_ssm_h_batch_src.numel(), (
         "KDA checkpoint rows disagree with the prefill tracking metadata"

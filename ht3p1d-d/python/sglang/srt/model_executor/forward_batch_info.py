@@ -546,6 +546,11 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     mamba_track_seqlens: Optional[torch.Tensor] = None  # shape: [b], int64
     mamba_prefill_track_mask_cpu: Optional[List[bool]] = None
     mamba_track_seqlens_cpu: Optional[List[int]] = None
+    # Extra prefill track entries: batch row, seqlen relative to the row's
+    # extend start, destination slot (ScheduleBatch._mamba_fork_entry).
+    mamba_fork_rows_cpu: Optional[List[int]] = None
+    mamba_fork_lens_cpu: Optional[List[int]] = None
+    mamba_fork_indices: Optional[torch.Tensor] = None
     # Deferred mamba init ops: COW pairs and clear indices (performed on forward stream)
     mamba_cow_src_indices: Optional[torch.Tensor] = None
     mamba_cow_dst_indices: Optional[torch.Tensor] = None
@@ -1073,6 +1078,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 if batch.mamba_track_seqlens_cpu is not None
                 else None
             ),
+            mamba_fork_rows_cpu=getattr(batch, "mamba_fork_rows_cpu", None),
+            mamba_fork_lens_cpu=getattr(batch, "mamba_fork_lens_cpu", None),
+            mamba_fork_indices=getattr(batch, "mamba_fork_indices", None),
             mamba_cow_src_indices=batch.mamba_cow_src_indices,
             mamba_cow_dst_indices=batch.mamba_cow_dst_indices,
             mamba_clear_indices=batch.mamba_clear_indices,
