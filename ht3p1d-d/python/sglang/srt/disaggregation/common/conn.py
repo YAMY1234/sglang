@@ -40,6 +40,7 @@ from sglang.srt.disaggregation.base.conn import (
 )
 from sglang.srt.disaggregation.common.bootstrap import (
     BootstrapNotification,
+    ClosingRooms,
     DeferredBootstrap,
 )
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
@@ -303,6 +304,8 @@ class CommonKVManager(BaseKVManager):
     transfer_timeout_any_state: bool = False
     deferred_bootstrap: Optional[DeferredBootstrap] = None
     _staging_ctx = None
+    # Prefill -> decode, prefill_complete: this rank closed the room.
+    ROOM_CLOSED_HEADER = b"ROOM_CLOSED"
 
     # Wire layout of the prefill->decode terminal status message. The legacy
     # layout (mooncake, and ascend which inherits it) is three untagged frames
@@ -453,11 +456,14 @@ class CommonKVManager(BaseKVManager):
                     "prefill_complete supports full-attention KV with DSA, Mamba "
                     "and draft-ring state only"
                 )
+            room_timeout = (
+                envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT.get()
+                + envs.SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT.get()
+            )
             if disaggregation_mode == DisaggregationMode.PREFILL:
-                self.deferred_bootstrap = DeferredBootstrap(
-                    envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT.get()
-                    + envs.SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT.get()
-                )
+                self.deferred_bootstrap = DeferredBootstrap(room_timeout)
+            else:
+                self.closing_rooms = ClosingRooms(room_timeout)
 
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
             # When SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER is True, all CP ranks
@@ -845,6 +851,29 @@ class CommonKVManager(BaseKVManager):
                     f"{na.to_host_port_str()}: {e}"
                 )
 
+    def send_room_closed(self, targets: List[Tuple[str, int]], room: int) -> None:
+        parts = [self.ROOM_CLOSED_HEADER, str(room).encode("ascii")]
+        for endpoint, dst_port in targets:
+            na = NetworkAddress(endpoint, dst_port)
+            try:
+                self._send_multipart_locked(na.to_tcp(), parts, is_ipv6=na.is_ipv6)
+            except Exception as e:
+                logger.warning(
+                    f"Failed to send room {room} closed to {na.to_host_port_str()}: {e}"
+                )
+
+    def handle_room_closed(self, msg: List[bytes]) -> bool:
+        if not msg or msg[0] != self.ROOM_CLOSED_HEADER:
+            return False
+        if self.closing_rooms is not None:
+            try:
+                room = int(msg[1].decode("ascii"))
+            except (IndexError, ValueError, UnicodeDecodeError):
+                logger.warning("Dropping malformed ROOM_CLOSED message")
+                return True
+            self.closing_rooms.closed(room)
+        return True
+
     def send_chunk_ready(
         self,
         *,
@@ -932,10 +961,9 @@ class CommonKVManager(BaseKVManager):
         if diag is not None:
             diag.setdefault(bootstrap_room, {}).update(conclude=time.perf_counter(), status=int(status))
         self.update_status(bootstrap_room, status)
-        if status == KVPoll.Success and self.deferred_bootstrap is not None:
-            # Success permits decode to reuse the room after true retraction.
-            # Publish it from sender.clear(), after worker and scheduler cleanup.
-            return status
+        # Success goes out when the KV lands, under either allocation policy.
+        # Under prefill_complete the room stays open until sender.clear(), which
+        # then tells decode it is closed (send_room_closed).
         self.send_kv_status_message(
             targets=targets,
             bootstrap_room=bootstrap_room,
@@ -2593,11 +2621,14 @@ class CommonKVSender(BaseKVSender):
                 if key[0] == self.bootstrap_room:
                     staging_ctx.prefetch_requested.discard(key)
         for endpoint, failed in notification:
+            if not failed:
+                self.kv_mgr.send_room_closed([endpoint], self.bootstrap_room)
+                continue
             self.kv_mgr.send_kv_status_message(
                 targets=[endpoint],
                 bootstrap_room=self.bootstrap_room,
-                status=KVPoll.Failed if failed else KVPoll.Success,
-                failure_reason="Prefill bootstrap failed" if failed else None,
+                status=KVPoll.Failed,
+                failure_reason="Prefill bootstrap failed",
             )
 
     def failure_exception(self):
@@ -2724,6 +2755,7 @@ class CommonKVReceiver(BaseKVReceiver):
             self.kv_mgr.update_status(self.bootstrap_room, KVPoll.WaitingForInput)
             return
         self._prefill_wait_start = time.time()
+        self.kv_mgr.closing_rooms.open(self.bootstrap_room, len(self.bootstrap_infos))
         try:
             for info in self.bootstrap_infos:
                 sock, lock = self._connect_to_bootstrap_server(info)
@@ -3089,6 +3121,12 @@ class CommonKVReceiver(BaseKVReceiver):
             self.conclude_state = (
                 status if status in (KVPoll.Success, KVPoll.Failed) else KVPoll.Failed
             )
+        closing = self.kv_mgr.closing_rooms
+        if closing is not None:
+            if self.conclude_state == KVPoll.Success:
+                closing.landed(self.bootstrap_room)
+            else:
+                closing.drop(self.bootstrap_room)
         self.kv_mgr.request_status.pop(self.bootstrap_room, None)
         self.kv_mgr.required_prefill_response_num_table.pop(self.bootstrap_room, None)
         self.kv_mgr.prefill_response_tracker.pop(self.bootstrap_room, None)
