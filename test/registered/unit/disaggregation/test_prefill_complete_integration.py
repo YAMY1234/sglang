@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, Mock, patch
 
 import numpy as np
 import torch
+import zmq
 
 from sglang.srt.arg_groups.overrides import resolving_view
 from sglang.srt.arg_groups.pd_disaggregation_hook import handle_pd_disaggregation
@@ -369,6 +370,38 @@ class TestAllocationIntegration(CustomTestCase):
         queue.req_to_metadata_buffer_idx_allocator.available_size.assert_called_once()
         queue.req_to_token_pool.available_size.assert_called_once()
         self.assertEqual(queue.queue, [entry])
+
+    def test_decode_headroom_subtracts_readied_backlog_and_resends_until_taken(self):
+        def entry(tokens, ready):
+            req = SimpleNamespace(origin_input_ids=[0] * tokens, output_ids=[])
+            return SimpleNamespace(req=req, waiting_for_input=ready)
+
+        queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
+        queue.queue = [entry(300, True), entry(500, False)]
+        queue.req_to_token_pool = SimpleNamespace(available_size=Mock(return_value=3))
+        queue.req_to_metadata_buffer_idx_allocator = SimpleNamespace(
+            available_size=Mock(return_value=5)
+        )
+        publish = Mock(return_value=True)
+        queue.kv_manager = SimpleNamespace(publish_decode_headroom=publish)
+        # Only readied rooms wait for an allocation; unready ones reserve nothing.
+        queue._publish_headroom(1000)
+        queue._publish_headroom(1000)
+        publish.assert_called_once_with(700)
+        # A dropped report is sent again even though the value did not change.
+        publish.return_value = False
+        queue._publish_headroom(900)
+        publish.return_value = True
+        queue._publish_headroom(900)
+        queue._publish_headroom(900)
+        self.assertEqual([c.args for c in publish.call_args_list[1:]], [(600,), (600,)])
+        # No room for the backlog's rows, or less than the backlog: nothing to offer.
+        queue.req_to_token_pool.available_size.return_value = 1
+        queue._publish_headroom(900)
+        queue.req_to_token_pool.available_size.return_value = 3
+        queue._publish_headroom(200)
+        self.assertEqual(publish.call_args_list[-1].args, (0,))
+        self.assertEqual(publish.call_count, 4)
 
     def test_exhausted_optimistic_attempt_follows_allocation_policy(self):
         override = get_context().override_server_args(
@@ -1107,6 +1140,62 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
         self.assertEqual(self.flush(), [])
         self.assertTrue(all(s._prefill_complete_time is None for s in senders))
 
+    def test_decode_headroom_reaches_each_prefill_first_stage_only(self):
+        mgr = self.ranks[0]
+        mgr.attn_tp_rank = mgr.attn_cp_rank = 0
+        mgr.connection_lock = threading.Lock()
+        mgr.connection_pool = {
+            "p0": [
+                {"rank_ip": "prefill", "rank_port": 10 + stage, "pp_rank": stage}
+                for stage in range(self.STAGES)
+            ],
+            # A second prefill instance seen under two keys, and a dummy rank.
+            "p1": [{"rank_ip": "prefill", "rank_port": 13, "pp_rank": 0}],
+            "p1-dp": [
+                {"rank_ip": "prefill", "rank_port": 13, "pp_rank": 0},
+                {"rank_ip": "prefill", "rank_port": 14, "pp_rank": 0, "is_dummy": True},
+            ],
+        }
+        sent = []
+
+        def connect(info, fail=False):
+            def send_multipart(msg, flags=0):
+                if fail:
+                    raise zmq.Again()
+                sent.append((info["rank_port"], msg, flags))
+
+            return SimpleNamespace(send_multipart=send_multipart), threading.Lock()
+
+        with patch.object(
+            CommonKVReceiver, "_connect_to_bootstrap_server", side_effect=connect
+        ):
+            self.assertTrue(mgr.publish_decode_headroom(1001))
+        # Split over the two prefill instances; the send never waits.
+        self.assertEqual(sorted(port for port, _, _ in sent), [10, 13])
+        self.assertEqual({flags for _, _, flags in sent}, {zmq.NOBLOCK})
+        msg = next(m for port, m, _ in sent if port == 10)
+        self.assertEqual(msg, [b"HEADROOM", b"decode:20", b"500", b"1"])
+        # The first stage keeps the latest report per decode DP.
+        for mgr_stage in self.stages:
+            mgr_stage.decode_headroom = {}
+        self.stages[0]._handle_bootstrap_message(msg)
+        self.stages[0]._handle_bootstrap_message(
+            [b"HEADROOM", b"decode:20", b"40", b"2"]
+        )
+        self.assertEqual(self.stages[0].decode_headroom, {b"decode:20": (2, 40)})
+        # A full socket drops the report, and the caller learns it must resend.
+        with patch.object(
+            CommonKVReceiver,
+            "_connect_to_bootstrap_server",
+            side_effect=lambda info: connect(info, fail=True),
+        ):
+            self.assertFalse(mgr.publish_decode_headroom(1001))
+        # Only each decode DP's first rank reports.
+        mgr.attn_cp_rank = 1
+        with patch.object(CommonKVReceiver, "_connect_to_bootstrap_server") as conn:
+            self.assertTrue(mgr.publish_decode_headroom(1001))
+        conn.assert_not_called()
+
     def landed(self, room=1):
         senders = self.senders(room)
         receivers = [self.receiver(rank, room) for rank in range(self.RANKS)]
@@ -1549,6 +1638,43 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
         ) as poll:
             self.assertEqual(queue.pop_bootstrapped(), [])
         poll.assert_not_called()
+
+    @unittest.skipUnless(
+        hasattr(SchedulerDisaggregationPrefillMixin, "_pp_pd_headroom_snapshot"),
+        "this tree has no decode headroom gate (P overlay)",
+    )
+    def test_decode_headroom_credit_is_relayed_and_spent_alike_on_every_stage(self):
+        first = SchedulerDisaggregationPrefillMixin()
+        headroom = {}
+        first.disagg_prefill_bootstrap_queue = SimpleNamespace(
+            kv_manager=SimpleNamespace(decode_headroom=headroom)
+        )
+        # No report yet: nothing relayed, and admission stays ungated.
+        self.assertEqual(first._pp_pd_headroom_snapshot(), [])
+        headroom[b"decode:20"] = (1, 300)
+        headroom[b"decode:21"] = (4, 0)
+        [snapshot] = first._pp_pd_headroom_snapshot()
+        # The sum: a request that lands on the full DP parks until it frees.
+        self.assertEqual(snapshot.credit, 300)
+        self.assertEqual(first._pp_pd_headroom_snapshot(), [])
+        for _ in range(self.STAGES):
+            stage = SchedulerDisaggregationPrefillMixin()
+            stage.disagg_prefill_bootstrap_queue = SimpleNamespace(admit_unbound=[])
+            self.assertIsNone(stage._decode_credit)
+            stage.handle_decode_headroom(snapshot)
+            reqs = [
+                self._admit_req("a", origin_input_ids=[0] * 100),
+                self._admit_req("b", origin_input_ids=[0] * 50),
+            ]
+            batch = SimpleNamespace(reqs=reqs)
+            stage._pp_pd_note_admitted(batch)
+            # A later chunk of the same requests spends nothing more.
+            stage._pp_pd_note_admitted(batch)
+            self.assertEqual(stage._decode_credit, 150)
+        # A newer report replaces the credit; decode has counted what it allocated.
+        headroom[b"decode:20"] = (2, 120)
+        [snapshot] = first._pp_pd_headroom_snapshot()
+        self.assertEqual(snapshot.credit, 120)
 
     @unittest.skipUnless(
         hasattr(SchedulerDisaggregationPrefillMixin, "_pp_pd_note_admitted"),
