@@ -52,7 +52,7 @@ from sglang.srt.mem_cache.hicache_key_scheme import (
 from sglang.srt.mem_cache.kv.memory.views import MLAKVView
 from sglang.srt.mem_cache.l2_transfer import L2Transfer, L2TransferEngine
 from sglang.srt.mem_cache.utils import get_storage_hash_str
-from sglang.srt.runtime_context import get_memory, get_parallel
+from sglang.srt.runtime_context import get_disagg, get_memory, get_parallel
 from sglang.srt.speculative import post_verify_late_join
 from sglang.srt.utils import get_device_module
 from sglang.srt.utils.common import is_pin_memory_available
@@ -139,6 +139,18 @@ _s11_stats = [0, 0, 0, 0]
 # producer tag) as ready. Prices the upper bound; SGLANG_S11_VERIFY=N checks the first N copies.
 _S11_ORACLE = _env_flag("SGLANG_S11_ORACLE_VALUES_READY")
 _S11_VERIFY = [int(os.environ.get("SGLANG_S11_VERIFY", "0") or 0), 0, 0, 0]  # left, done, idx bad, kv bad
+# Victim-scoped write-back fence: on a PD prefill with the release fence (and the Rust tree core).
+# Each release (note_release) is a mark (tree value epoch then, forward-stream event). A copy waits on
+# the first mark taken after every device value of its victims existed, not on the latest one: the
+# victims' forward writers were enqueued before the insert that made the value, so before that mark.
+# LRU victims' marks have long completed, so the copy stops waiting on the forward in flight. A value
+# made by a load-back is covered by that load's own finish event (load marks, start_loading). A value
+# newer than the latest mark keeps the latest release event. On a server where the post-verify late
+# join never runs (PD), S11 also takes ops with other pools (Mamba) onto the index stream.
+_VICTIM_FENCE = False  # set by the cache controller when the fence engages
+# [copies with no wait, waited on a pending mark older than the latest, fell back to the latest
+#  release event, waited on a pending load-back, S11 ops with other pools]
+_victim_fence_stats = [0, 0, 0, 0, 0]
 
 
 def _note_s11(kind: int) -> None:
@@ -166,7 +178,7 @@ def _note_release_fence(kind: int, pool_transfers=None) -> None:
         logger.info(
             "SGLANG_HICACHE_WRITE_BACK_RELEASE_FENCE: %d write-back copies: %d behind a completed "
             "release event, %d behind a pending one, %d behind the forward stream, %d without the "
-            "post-verify wait; %d releases%s",
+            "post-verify wait; %d releases%s%s",
             copies,
             stats[0],
             stats[1],
@@ -174,6 +186,10 @@ def _note_release_fence(kind: int, pool_transfers=None) -> None:
             stats[4],
             stats[3],
             "" if not pool_transfers else f" (pools {[t.name for t in pool_transfers]})",
+            ""
+            if not _VICTIM_FENCE
+            else "; victim fence: %d no wait, %d waited on an older mark, %d fell back to the "
+            "latest, %d waited on a load-back, %d S11 ops with other pools" % tuple(_victim_fence_stats),
         )
 
 
@@ -599,6 +615,21 @@ class HiCacheController:
         self._s11_epochs = None
         self._s11_marks: deque = deque()
         self._s11_done_epoch = 0
+        # Victim fence (PD prefill, the form the PD points ran): node id -> newest epoch over its
+        # device values (bound with the S11 epochs); release and load marks are (epoch, event).
+        self.victim_fence = (
+            self.release_fence and get_disagg().disaggregation_mode == "prefill"
+        )
+        if self.victim_fence:
+            global _VICTIM_FENCE
+            _VICTIM_FENCE = True
+            self.s11_wants_epochs = True
+        self._epoch_max = None
+        self._release_marks: deque = deque()
+        self._release_done_epoch = 0
+        self._load_marks: deque = deque()
+        self._load_done_epoch = 0
+        self._s11_all_pools: Optional[bool] = None
         self.ack_write_queue: List[HiCacheAck] = []
 
         self.l2_transfer_engine = L2TransferEngine(io_backend)
@@ -1206,6 +1237,74 @@ class HiCacheController:
         event.record(self.write_fence_stream)
         self._release_event = event
         _note_release_fence(3)
+        if self._epoch_max:
+            marks = self._release_marks
+            while marks and marks[0][1].query():
+                self._release_done_epoch = marks.popleft()[0]
+            marks.append((self._s11_epochs[1](), event))
+
+    def _victim_cover(self, ops) -> tuple:
+        """Victim fence: (release event to wait on or None, load event
+        to wait on or None) for a copy of ``ops``' victims. Fallback: (latest release event, None)."""
+        latest = self._release_event
+        if not self._epoch_max or latest is None:
+            _victim_fence_stats[2] += 1
+            return latest, None
+        epoch, any_node = 0, False
+        for op in ops:
+            for node_id in op.node_ids:
+                any_node = True
+                try:
+                    e = self._epoch_max(node_id) if node_id >= 0 else -1
+                except KeyError:  # no longer a live node: its values are unknown
+                    e = -1
+                if e < 0:
+                    _victim_fence_stats[2] += 1
+                    return latest, None
+                epoch = max(epoch, e)
+        if not any_node:
+            _victim_fence_stats[2] += 1
+            return latest, None
+        # A queued load-back's values exist before its copy is enqueued; their nodes stay locked
+        # until the load is acknowledged, so eviction never picks them. No event covers such a
+        # load yet: report it and keep today's fence (which does not cover it either).
+        if self.load_queue:
+            queued = {n for load in self.load_queue for n in load.node_ids if n >= 0}
+            hit = queued.intersection(n for op in ops for n in op.node_ids)
+            if hit:
+                logger.error(
+                    "HICACHE_VICTIM_FENCE: write-back of nodes %s whose "
+                    "load-back is queued but not submitted",
+                    sorted(hit)[:8],
+                )
+                _victim_fence_stats[2] += 1
+                return latest, None
+        load_wait = None
+        marks = self._load_marks
+        while marks and marks[0][1].query():
+            self._load_done_epoch = marks.popleft()[0]
+        if epoch > self._load_done_epoch:
+            for mark_epoch, event in marks:
+                if mark_epoch >= epoch:
+                    load_wait = event
+                    break
+        if load_wait is not None:
+            _victim_fence_stats[3] += 1
+        marks = self._release_marks
+        while marks and marks[0][1].query():
+            self._release_done_epoch = marks.popleft()[0]
+        if epoch <= self._release_done_epoch:
+            _victim_fence_stats[0] += 1
+            return None, load_wait
+        for mark_epoch, event in marks:
+            if mark_epoch >= epoch:
+                if event is latest:
+                    _victim_fence_stats[2] += 1
+                else:
+                    _victim_fence_stats[1] += 1
+                return event, load_wait
+        _victim_fence_stats[2] += 1
+        return latest, load_wait
 
     def start_writing(self) -> None:
         if len(self.write_queue) == 0:
@@ -1223,7 +1322,17 @@ class HiCacheController:
             # writes its last token, and an evicted SWA page can belong to an
             # unfinished checkpoint. Later forwards still overlap with the copy.
             release_event = self._release_event
-            if release_event is not None:
+            if release_event is not None and self.victim_fence:
+                stream = self.l2_transfer_engine.device_to_host_stream
+                cover, load_wait = self._victim_cover([op])
+                if cover is not None:
+                    stream.wait_event(cover)
+                if load_wait is not None:
+                    stream.wait_event(load_wait)
+                _note_release_fence(
+                    0 if cover is None or cover.query() else 1, pool_transfers
+                )
+            elif release_event is not None:
                 self.l2_transfer_engine.device_to_host_stream.wait_event(release_event)
                 _note_release_fence(0 if release_event.query() else 1, pool_transfers)
             else:
@@ -1244,9 +1353,8 @@ class HiCacheController:
                 "hicache_write", stream=self.l2_transfer_engine.device_to_host_stream
             )
 
-        completion = self.l2_transfer_engine.submit_device_to_host(
-            self._l2_transfers(host_indices, device_indices, pool_transfers)
-        )
+        transfers = self._l2_transfers(host_indices, device_indices, pool_transfers)
+        completion = self.l2_transfer_engine.submit_device_to_host(transfers)
         self._enqueue_write_ack(op, completion)
 
     def _s11_static_ok(self) -> bool:
@@ -1278,7 +1386,16 @@ class HiCacheController:
                 "SGLANG_S11_WRITE_BACK_INDEX_STREAM: tree value epochs %s",
                 "bound (Rust tree core)" if self._s11_epochs else "unavailable",
             )
-        if self._s11_epochs:
+            if self.victim_fence:
+                epoch_max = getattr(binding, "device_value_epoch_max", None)
+                self._epoch_max = epoch_max if epoch_max and self._s11_epochs else False
+                logger.info(
+                    "HICACHE_VICTIM_FENCE: %s",
+                    "on (release marks by tree value epoch)"
+                    if self._epoch_max
+                    else "off: the tree core has no device_value_epoch_max (latest release event)",
+                )
+        if self._s11_epochs and _S11_INDEX_STREAM:
             self._s11_mark()
 
     def _s11_mark(self) -> torch.cuda.Event:
@@ -1304,6 +1421,24 @@ class HiCacheController:
                 return event
         return self._s11_mark()
 
+    def _s11_takes_all_pools(self) -> bool:
+        """Victim fence: S11 refuses ops with other pools only because a
+        post-verify late join may still write their state. Where it can never run (it refuses
+        this process, e.g. any PD server), those ops take the index stream too."""
+        if self._s11_all_pools is None:
+            refusal = None
+            if self.victim_fence:
+                refusal = post_verify_late_join.late_join_refusal()
+            self._s11_all_pools = refusal is not None
+            if self.victim_fence:
+                logger.info(
+                    "HICACHE_VICTIM_FENCE: S11 index stream %s",
+                    f"takes every pool (post-verify late join off: {refusal})"
+                    if self._s11_all_pools
+                    else "keeps refusing other pools (the post-verify late join can run here)",
+                )
+        return self._s11_all_pools
+
     def _start_writing_on_index_stream(self) -> bool:
         """SGLANG_S11_WRITE_BACK_INDEX_STREAM: submit the queued write-back with its index
         preparation and start event on the engine's index stream. The index stream waits on the
@@ -1325,20 +1460,26 @@ class HiCacheController:
 
         release_event = self._release_event
         ops = list(self.write_queue)
-        if self.write_fence_stream is None or release_event is None or any(
+        other_pools = any(
             t.name not in _RELEASE_FENCE_TOKEN_POOLS
             for op in ops
             for t in op.pool_transfers or ()
+        )
+        if self.write_fence_stream is None or release_event is None or (
+            other_pools and not (self._epoch_max and self._s11_takes_all_pools())
         ):
             _note_s11(3)
             return False
         waits, inputs = {}, {}
         epochs = self._s11_epochs
+        # With other pools on the index stream, a node's Mamba value (possibly newer than its
+        # Full value) must be covered too: the newest epoch over its device values.
+        node_epoch = self._epoch_max or (epochs[0] if epochs else None)
         for op in ops:
             if epochs:
                 for node_id in op.node_ids:
                     try:
-                        epoch = epochs[0](node_id) if node_id >= 0 else 0
+                        epoch = node_epoch(node_id) if node_id >= 0 else 0
                     except KeyError:  # no longer a live node: producer unknown
                         epoch = 0
                     wait = self._s11_epoch_wait(epoch) if epoch > 0 else False
@@ -1383,12 +1524,21 @@ class HiCacheController:
             op = CacheOperation.merge_ops(ops)
             host_indices, device_indices, pool_transfers = self._move_write_operation(op)
             self.write_queue.clear()
-            engine.device_to_host_stream.wait_event(release_event)
-            _note_release_fence(0 if release_event.query() else 1, pool_transfers)
+            if self.victim_fence:
+                cover, load_wait = self._victim_cover(ops)
+                if cover is not None:
+                    engine.device_to_host_stream.wait_event(cover)
+                if load_wait is not None:
+                    engine.device_to_host_stream.wait_event(load_wait)
+                if other_pools:
+                    _victim_fence_stats[4] += 1
+                _note_release_fence(0 if cover is None or cover.query() else 1, pool_transfers)
+            else:
+                engine.device_to_host_stream.wait_event(release_event)
+                _note_release_fence(0 if release_event.query() else 1, pool_transfers)
             _note_release_fence(4)
-            completion = engine.submit_device_to_host(
-                self._l2_transfers(host_indices, device_indices, pool_transfers)
-            )
+            transfers = self._l2_transfers(host_indices, device_indices, pool_transfers)
+            completion = engine.submit_device_to_host(transfers)
         if waits:
             _s11_stats[1] += 1
         _note_s11(0)
@@ -1625,6 +1775,12 @@ class HiCacheController:
         self.mem_pool_device_allocator.set_hicache_transfer_done_event(
             (id(self), "load"), completion.finish_event
         )
+        if self._epoch_max:
+            # Every value this load makes took its epoch at commit_load_back, before this call.
+            marks = self._load_marks
+            while marks and marks[0][1].query():
+                self._load_done_epoch = marks.popleft()[0]
+            marks.append((self._s11_epochs[1](), completion.finish_event))
 
         self.ack_load_queue.append(
             HiCacheAck(
