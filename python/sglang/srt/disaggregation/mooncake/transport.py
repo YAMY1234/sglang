@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, List, NamedTuple, Sequence, Tuple
 
 import msgspec
 import numpy as np
@@ -32,6 +32,15 @@ class MooncakeRemoteBuffers(RemoteBuffers):
         self.session_id = session_id
         # Mooncake addresses a peer write by its absolute target address.
         self.bases = bases
+
+
+class MooncakeWrite(NamedTuple):
+    """One write_all batch as the engine takes it: absolute addresses."""
+
+    session_id: str
+    src: List[int]
+    dst: List[int]
+    lengths: List[int]
 
 
 class MooncakeHandle(Handle):
@@ -123,17 +132,33 @@ class MooncakeTransport(Transport):
         An empty copy list returns no handles."""
         if not copies:
             return []
+        return self.write_prepared(self.prepare_all(remote, copies))
+
+    def prepare_all(
+        self, remote: MooncakeRemoteBuffers, copies: Sequence[Copy]
+    ) -> MooncakeWrite:
+        """The engine arguments of write_all(remote, copies), built without
+        writing; copies must not be empty."""
         # uint64: XPU pointers can set bit 63.
         src_addrs = [
             np.uint64(self._registrations[c.src][0]) + c.ranges[:, 0] for c in copies
         ]
         dst_addrs = [np.uint64(remote.bases[c.dst]) + c.ranges[:, 1] for c in copies]
         lengths = [c.ranges[:, 2] for c in copies]
-        ret = self._engine.batch_transfer_sync(
+        return MooncakeWrite(
             remote.session_id,
             np.concatenate(src_addrs).tolist(),
             np.concatenate(dst_addrs).tolist(),
             np.concatenate(lengths).tolist(),
+        )
+
+    def write_prepared(self, write: MooncakeWrite) -> List[MooncakeHandle]:
+        """Write one batch from prepare_all, as write_all does."""
+        ret = self._engine.batch_transfer_sync(
+            write.session_id,
+            write.src,
+            write.dst,
+            write.lengths,
             # Decode waits on every PD write, so all of them ride the foreground lane.
             TransferIntent.FOREGROUND,
         )
