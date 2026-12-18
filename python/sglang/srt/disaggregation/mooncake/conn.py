@@ -918,15 +918,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         """Write `copies` to a decode peer through the transport; 0 on success."""
         if not any(len(c.ranges) for c in copies):
             return 0
+        # Built before the cap, so a capped decode's next batch waits with its
+        # lists ready and only the engine submit follows the previous batch.
+        write = self.transport.prepare_all(
+            self._peers[mooncake_session_id].remote, copies
+        )
         with self._hold_slices(
             mooncake_session_id, [c.ranges[:, 2] for c in copies]
         ) as admitted:
             result = (
-                self.transport.status_all(
-                    self.transport.write_all(
-                        self._peers[mooncake_session_id].remote, copies
-                    )
-                )
+                self.transport.status_all(self.transport.write_prepared(write))
                 if admitted
                 else Result(Status.FAILED, reason="session failed while queued")
             )
@@ -945,16 +946,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         # the way the transport does for keyed writes.
         if not transfer_blocks:
             return 0
-        src_addrs, dst_addrs, lengths = zip(*transfer_blocks)
+        src_addrs, dst_addrs, lengths = map(list, zip(*transfer_blocks))
         with self._hold_slices(mooncake_session_id, [lengths]) as admitted:
             if not admitted:
                 return -1
             # The decode side is blocked on this KV, so it rides the foreground lane.
             return self.engine.batch_transfer_sync(
                 mooncake_session_id,
-                list(src_addrs),
-                list(dst_addrs),
-                list(lengths),
+                src_addrs,
+                dst_addrs,
+                lengths,
                 TransferIntent.FOREGROUND,
             )
 

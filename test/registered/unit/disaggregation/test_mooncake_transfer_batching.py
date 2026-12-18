@@ -507,6 +507,36 @@ class TestMooncakeSliceCap(CustomTestCase):
         self.assertEqual((most["d1"], most["d2"], budget.peak_slices), (8, 4, 8))
         self.assertEqual((budget._inflight, budget._waiting, budget.waits), ({}, {}, 3))
 
+    def test_a_waiting_write_has_its_lists_built_before_it_is_admitted(self):
+        """A write builds its engine lists before it waits for its decode
+        rank's cap; only the engine submit follows admission."""
+        release, built = Event(), []
+
+        def write(session, blocks):
+            release.wait(10)
+            return 0
+
+        manager = self._manager(engine_writes(write), max_slices=4)
+        prepare = manager.transport.prepare_all
+        manager.transport.prepare_all = lambda *args: (
+            built.append(args) or prepare(*args)
+        )
+        copy = self._kv_copy(manager, 6, 8)
+        senders = [
+            self._start(MooncakeKVManager._transfer_copies, manager, "d1", [copy])
+            for _ in range(2)
+        ]
+        try:
+            self.wait_until(
+                lambda: len(manager._slice_budget._waiting.get("d1", ())) == 1
+            )
+            self.assertEqual(len(built), 2)
+        finally:
+            release.set()
+            for thread in senders:
+                thread.join(10)
+        self.assertEqual(manager._slice_budget._inflight, {})
+
     def test_a_capped_decode_rank_ties_up_only_its_own_workers(self):
         """A send waits for its decode rank's cap inside a transfer worker that
         holds one of the decode's K slots, so a decode whose sends hang still
