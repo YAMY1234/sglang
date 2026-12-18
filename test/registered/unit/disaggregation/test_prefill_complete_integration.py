@@ -122,6 +122,12 @@ class TestAllocationIntegration(CustomTestCase):
         mgr.addr_to_rooms_tracker = defaultdict(set)
         mgr.defer_decode_allocation = True
         mgr.deferred_bootstrap = DeferredBootstrap(8) if ip == "prefill" else None
+        # as CommonKVManager.__init__: rankbind Success targets, RB3 on with deferred bootstrap
+        mgr._deferred_success_targets = {}
+        mgr.rb3 = mgr.deferred_bootstrap is not None
+        mgr._rb3_lock = threading.Lock()
+        mgr._rb3_armed, mgr._rb3_issued = {}, {}
+        mgr.rb3_counts = [0, 0, 0]
         mgr.enable_trace = False
         mgr.enable_staging = False
         mgr.is_dummy_cp_rank = False
