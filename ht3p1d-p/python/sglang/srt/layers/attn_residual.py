@@ -556,12 +556,16 @@ class AttnResidual:
         hidden_states: torch.Tensor,
         block_num: int,
         block_residual: Optional[torch.Tensor] = None,
+        buffer: Optional[torch.Tensor] = None,
     ) -> None:
         num_tokens, hidden_size = hidden_states.shape
         # Frozen snapshot rows [T, NB, H]; raw tensor for PP transfer and the
-        # legacy kernel path.
-        self.block_residual = hidden_states.new_empty(
-            (num_tokens, block_num, hidden_size)
+        # legacy kernel path. ``buffer``: a contiguous [T, NB, H] slot of the
+        # stage's preallocated send pool (AttnBankPool), used in place of a new one.
+        self.block_residual = (
+            buffer
+            if buffer is not None
+            else hidden_states.new_empty((num_tokens, block_num, hidden_size))
         )
         self.num_valid_blocks = 0
         # Whether a write snapshotted only this rank's slice of the rows, which

@@ -82,6 +82,7 @@ from sglang.srt.layers.layer_boundary.residual.add_norm import (
 from sglang.srt.layers.layer_boundary.residual.attn_bank import (
     AttnBank,
     AttnBankOutputRead,
+    AttnBankPool,
     AttnBankState,
     _bank_rows,
 )
@@ -419,6 +420,19 @@ def _k3_bfa_side_gemm(
 
 def _cdiv(a: int, b: int) -> int:
     return (a + b - 1) // b
+
+
+def _cat_last(tensors, out: Optional[torch.Tensor]) -> torch.Tensor:
+    """torch.cat on the last dim, into ``out`` (a send-pool slot) when it has
+    exactly the result's shape and dtype."""
+    shape = (*tensors[0].shape[:-1], sum(t.shape[-1] for t in tensors))
+    if (
+        out is not None
+        and out.shape == shape
+        and all(t.dtype == out.dtype for t in tensors)
+    ):
+        return torch.cat(tensors, dim=-1, out=out)
+    return torch.cat(tensors, dim=-1)
 
 
 def _uses_modelopt_fp8_pb_wo(
@@ -5468,7 +5482,16 @@ class KimiK3LinearModel(nn.Module):
                 if self.pp_group.is_first_rank
                 else pp_proxy_tensors["attn_res_bank"]
             )
-            self.attn_bank.open(hidden_states, attn_res_block_num, inherited)
+            self.attn_bank.open(
+                hidden_states,
+                attn_res_block_num,
+                inherited,
+                # A captured graph replays into what it captured: no pool slot.
+                pooled=not (
+                    torch.cuda.is_current_stream_capturing()
+                    or is_in_breakable_cuda_graph()
+                ),
+            )
 
         packs_aux = self.packs_aux_hidden_states
         aux_hidden_states: AuxHiddenStateAccumulator = (
@@ -5520,9 +5543,15 @@ class KimiK3LinearModel(nn.Module):
         k3_sp_rs_overlap.check_consumed()
 
         if not self.pp_group.is_last_rank:
+            # A bank in a send-pool slot hands on the slot's head and captures too.
+            views = None if self.attn_bank is None else self.attn_bank.views
             if self.attn_bank is not None:
                 # The wire carries the stream head beside the bank.
-                hidden_states = residual_batch.fold(hidden_states, forward_batch)
+                hidden_states = residual_batch.fold(
+                    hidden_states,
+                    forward_batch,
+                    out=None if views is None else views.head,
+                )
             proxy_tensors = residual_batch.to_pp(hidden_states, forward_batch)
             if self.attn_bank is not None:
                 proxy_tensors.tensors["attn_res_bank"] = (
@@ -5530,8 +5559,8 @@ class KimiK3LinearModel(nn.Module):
                 )
                 self.attn_bank.close()
             if aux_hidden_states:
-                proxy_tensors.tensors["dspark_hidden_states"] = torch.cat(
-                    aux_hidden_states, dim=-1
+                proxy_tensors.tensors["dspark_hidden_states"] = _cat_last(
+                    aux_hidden_states, None if views is None else views.captures
                 )
             return proxy_tensors
 
@@ -5555,18 +5584,46 @@ class KimiK3LinearModel(nn.Module):
             return hidden_states, aux_hidden_states
         return hidden_states
 
-    def pp_proxy_bytes_per_token(self, itemsize: int) -> int:
+    def pp_proxy_bytes_per_token(
+        self, itemsize: int, capture_layers: Optional[list[int]] = None
+    ) -> int:
         """Bytes per token of the proxy this stage sends on: hidden states, the attention-residual bank (every block
-        up to end_layer) or else the residual, and the captures made so far (one hidden width each)."""
+        up to end_layer) or else the residual, and the captures made so far (one hidden width each).
+        ``capture_layers``: the taps to count before they are set on the model (default: those set)."""
         blocks = (
             _cdiv(self.end_layer, self.config.attn_res_block_size)
             if self.attn_bank is not None
             else 1
         )
-        captured = sum(
-            c < self.end_layer - 1 for c in (self.dspark_layers_to_capture or ())
-        )
+        captured = self._pp_captures_sent(capture_layers)
         return (1 + blocks + captured) * self.config.hidden_size * itemsize
+
+    def _pp_captures_sent(self, capture_layers: Optional[list[int]] = None) -> int:
+        layers = (
+            self.dspark_layers_to_capture if capture_layers is None else capture_layers
+        )
+        return sum(c < self.end_layer - 1 for c in (layers or ()))
+
+    def alloc_pp_send_pool(
+        self, *, slots, max_tokens, dtype, device, capture_layers=None
+    ) -> Optional[AttnBankPool]:
+        """Allocate this pipeline stage's attention-residual send pool (see AttnBankPool) for forwards of up to
+        ``max_tokens``; the last stage, which sends none of it, keeps one slot of the bank alone. None without a
+        bank."""
+        if self.attn_bank is None:
+            return None
+        sends = not self.pp_group.is_last_rank
+        self.attn_bank.pool = AttnBankPool(
+            slots=slots if sends else 1,
+            max_tokens=max_tokens,
+            blocks=_cdiv(self.end_layer, self.config.attn_res_block_size),
+            hidden_size=self.config.hidden_size,
+            captures=self._pp_captures_sent(capture_layers),
+            sends=sends,
+            dtype=dtype,
+            device=device,
+        )
+        return self.attn_bank.pool
 
     @property
     def packs_aux_hidden_states(self) -> bool:
@@ -5698,8 +5755,11 @@ class KimiK3LinearForCausalLM(nn.Module):
             return 0
         return len(self.model.dspark_layers_to_capture) * self.config.hidden_size
 
-    def pp_proxy_bytes_per_token(self, itemsize: int) -> int:
-        return self.model.pp_proxy_bytes_per_token(itemsize)
+    def pp_proxy_bytes_per_token(self, itemsize: int, capture_layers=None) -> int:
+        return self.model.pp_proxy_bytes_per_token(itemsize, capture_layers)
+
+    def alloc_pp_send_pool(self, **kwargs) -> Optional[AttnBankPool]:
+        return self.model.alloc_pp_send_pool(**kwargs)
 
     def set_dspark_layers_to_capture(self, layer_ids: list[int]) -> None:
         if layer_ids is None:
@@ -6338,8 +6398,11 @@ class KimiK3ForConditionalGeneration(nn.Module):
             return 0
         return self.language_model.get_aux_hidden_states_width()
 
-    def pp_proxy_bytes_per_token(self, itemsize: int) -> int:
-        return self.language_model.pp_proxy_bytes_per_token(itemsize)
+    def pp_proxy_bytes_per_token(self, itemsize: int, capture_layers=None) -> int:
+        return self.language_model.pp_proxy_bytes_per_token(itemsize, capture_layers)
+
+    def alloc_pp_send_pool(self, **kwargs) -> Optional[AttnBankPool]:
+        return self.language_model.alloc_pp_send_pool(**kwargs)
 
     def preprocess_mm_for_encoder(
         self,

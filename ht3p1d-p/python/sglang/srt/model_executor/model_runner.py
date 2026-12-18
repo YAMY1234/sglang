@@ -334,6 +334,8 @@ class ModelRunner:
     watermark_state: Optional[WatermarkState] = None
     # A DFLASH draft runner's per-request KV ring (DFlashDraftKVRing), if any.
     draft_kv_ring = None
+    # SGLANG_PP_SEND_POOL: the PD prefill stage's send pool (AttnBankPool), allocated before the KV plan.
+    pp_send_pool = None
 
     @property
     def sampling_observer(self) -> Optional[SamplingObserver]:
@@ -1021,6 +1023,7 @@ class ModelRunner:
         if memory_pool_config is not None:
             self.memory_pool_config = memory_pool_config
 
+        self.alloc_pp_send_buffers()
         self.init_kv_cache_configurator(draft_parallel_layout)
         result = self.kv_cache_configurator.configure(
             pre_model_load_memory=self.pre_model_load_memory
@@ -1038,6 +1041,60 @@ class ModelRunner:
         self._unified_memory_pool = result.unified_memory_pool
 
         self._init_post_memory_pool_components()
+
+    def alloc_pp_send_buffers(self) -> None:
+        """PD prefill PP stage (SGLANG_PP_SEND_POOL): allocate what its sends use every forward, the model's send
+        pool and the CE input ring, now, so the KV plan measures free memory without them and counts them."""
+        from sglang.srt.managers import pp_ce_push
+
+        parallel = get_parallel()
+        if (
+            self.is_draft_worker
+            or self.pp_send_pool is not None
+            or not envs.SGLANG_PP_SEND_POOL.get()
+            or not hasattr(self.model, "alloc_pp_send_pool")
+            or not pp_ce_push.decouple_planned(
+                parallel.pp_size, get_disagg().disaggregation_mode, _is_npu
+            )
+        ):
+            return
+        tokens = pp_ce_push.send_token_budget(
+            get_schedule().max_prefill_tokens, get_schedule().chunked_prefill_size
+        )
+        # The taps init_attention_backends sets on the model later.
+        capture_layers = (
+            self.spec_aux_config.dflash_target_layer_ids
+            if self.spec_aux_config.dflash_use_aux_hidden_state
+            else None
+        )
+        _, tensor_bound = pp_ce_push.send_windows(
+            parallel.pp_size + parallel.pp_async_batch_depth
+        )
+        # One slot more than the rounds left un-waited: the round that last used a slot is waited before its reuse.
+        self.pp_send_pool = self.model.alloc_pp_send_pool(
+            slots=tensor_bound + 1,
+            max_tokens=tokens,
+            dtype=self.model_config.dtype,
+            device=self.device,
+            capture_layers=capture_layers,
+        )
+        ring_bytes = 0
+        if pp_ce_push.ring_planned(parallel.attn_tp_size):
+            out_bytes = tokens * self.model.pp_proxy_bytes_per_token(
+                self.model_config.dtype.itemsize, capture_layers
+            )
+            ring_bytes = pp_ce_push.preallocate_ring(
+                pp_group=parallel.pp_group,
+                device_id=torch.cuda.current_device(),
+                slots=pp_ce_push.ring_slots(tensor_bound),
+                slot_mb=pp_ce_push.slot_mb_plan(parallel.pp_group, out_bytes),
+            )
+        logger.info(
+            "PP%d send buffers before the KV plan: send pool %s, CE input ring %d MiB",
+            parallel.pp_rank,
+            None if self.pp_send_pool is None else self.pp_send_pool.stats(),
+            ring_bytes >> 20,
+        )
 
     def _init_post_memory_pool_components(self):
         """Post-pool component wiring, split out of alloc_memory_pool so forks

@@ -152,6 +152,8 @@ class SchedulerPPMixin:
     # last stage finished, counted whenever the credit word exists so a bound switched on later starts aligned.
     _pp_launch_credit: int = 0
     _pp_credit_count: int = 0
+    # SGLANG_PP_SEND_POOL: the stage's send pool (AttnBankPool) the model runner allocated before the KV plan.
+    _pp_send_pool = None
 
     @DynamicGradMode()
     def event_loop_pp(self: Scheduler):
@@ -863,6 +865,16 @@ class SchedulerPPMixin:
             str, deque[Tuple[Dict[str, torch.Tensor], Optional[torch.Event]]]
         ] = defaultdict(deque)
         self.pp_release_sync_work_list: List[P2PWork] = []
+        runner = self.tp_worker.model_runner
+        self._pp_send_pool = runner.pp_send_pool
+        if self._pp_send_pool is not None:
+            logger.info(
+                "PP send pool on PP%d: %s; sends %d bytes/token of the model's %d",
+                get_parallel().pp_rank,
+                self._pp_send_pool.stats(),
+                self._pp_send_pool.send_bytes_per_token,
+                runner.model.pp_proxy_bytes_per_token(runner.model_config.dtype.itemsize),
+            )
 
     def _pp_maybe_init_decouple(self: Scheduler) -> bool:
         """SGLANG_PP_DECOUPLE_HOST (PD prefill): window the sends and receive the
@@ -875,19 +887,17 @@ class SchedulerPPMixin:
             and not _is_npu
         ):
             return False
-        bound = envs.SGLANG_PP_DECOUPLE_SEND_WINDOW.get() or self.pp_loop_size
-        tensor_bound = envs.SGLANG_PP_DECOUPLE_TENSOR_WINDOW.get() or bound
+        bound, tensor_bound = pp_ce_push.send_windows(self.pp_loop_size)
         self.pp_send_windows = PPSendWindows.create(bound, tensor_bound)
         if (
-            envs.SGLANG_PP_CE_PUSH.get()
+            pp_ce_push.ring_planned(self.attn_tp_group.world_size)
             and self.pp_comm_stream is not None
-            and self.attn_tp_group.world_size == 1
         ):
             # Collective over the PP group; must run before the relay receive threads start.
             self._pp_ce = pp_ce_push.setup_ce_push(
                 pp_group=self.pp_group,
                 device_id=self.device_module.current_device(),
-                slots=max(2, tensor_bound),
+                slots=pp_ce_push.ring_slots(tensor_bound),
                 slot_mb=self._pp_ce_slot_mb(),
                 credit_k=self._pp_launch_credit_bound(envs.SGLANG_PP_LAUNCH_CREDIT.get()),
             )
@@ -949,16 +959,10 @@ class SchedulerPPMixin:
     def _pp_ce_slot_mb(self: Scheduler) -> List[int]:
         """SGLANG_PP_CE_PUSH_SLOT_MB, or with "auto" one slot per stage sized for the largest proxy its previous
         stage sends at the prefill token budget (stages all-gather their own size; PP0's entry is unused)."""
-        slot_mb = envs.SGLANG_PP_CE_PUSH_SLOT_MB.get()
-        if slot_mb != ("auto",):
-            return [int(mb) for mb in slot_mb]
         runner = self.tp_worker.model_runner
-        tokens = max(self.max_prefill_tokens, self.chunked_prefill_size or 0)
+        tokens = pp_ce_push.send_token_budget(self.max_prefill_tokens, self.chunked_prefill_size)
         out_bytes = tokens * runner.model.pp_proxy_bytes_per_token(runner.model_config.dtype.itemsize)
-        sizes = [None] * self.pp_group.world_size
-        torch.distributed.all_gather_object(sizes, out_bytes, group=self.pp_group.cpu_group)
-        # +2 MiB: per-tensor 256-byte alignment and the batch-tag entry.
-        return [0] + [(b >> 20) + 2 for b in sizes[:-1]]
+        return pp_ce_push.slot_mb_plan(self.pp_group, out_bytes)
 
     def _pp_decouple_stats(self: Scheduler) -> dict:
         """Per-interval proof the decoupled path runs: peak un-waited send rounds per
@@ -977,9 +981,9 @@ class SchedulerPPMixin:
         stats["mem"] = self._pp_mem_stats()
         return {"decouple": stats}
 
-    def _pp_mem_stats(self: Scheduler) -> Dict[str, int]:
+    def _pp_mem_stats(self: Scheduler) -> dict:
         """Free device memory now, the least since boot (free now less the caching allocator's reserved peak above
-        its current reservation), and the indexer-logits budget that must fit in it."""
+        its current reservation), the indexer-logits budget that must fit in it, and the send pool's counters."""
         from sglang.srt.layers.attention.mqa_logits_utils import (
             mqa_logits_static_budget_bytes,
         )
@@ -987,11 +991,14 @@ class SchedulerPPMixin:
         device = torch.cuda.current_device()
         free, _ = torch.cuda.mem_get_info(device)
         peak_extra = torch.cuda.max_memory_reserved(device) - torch.cuda.memory_reserved(device)
-        return {
+        stats = {
             "free_mib": free >> 20,
             "min_free_mib": (free - peak_extra) >> 20,
             "logits_budget_mib": mqa_logits_static_budget_bytes(device_index=device) >> 20,
         }
+        if self._pp_send_pool is not None:
+            stats["send_pool"] = self._pp_send_pool.stats()
+        return stats
 
     def _pp_handoff_event(self: Scheduler) -> torch.Event:
         """When this iteration's forward is handed on: its copy-engine push into the next stage's ring
@@ -1612,6 +1619,17 @@ class SchedulerPPMixin:
                     msg_type="proxy",
                     ready_event=self.launch_event,
                 )
+        if self._pp_send_pool is not None and "attn_res_bank" in tensors:
+            # The forward that takes this bank's pool slot next orders its stream after the sends that read it
+            # (not the gloo metadata sends, whose second wait never returns).
+            self._pp_send_pool.retire(
+                tensors["attn_res_bank"],
+                [
+                    w.work
+                    for w in self.send_proxy_work
+                    if isinstance(w, pp_ce_push.PushWork) or not w.payload.is_cpu
+                ],
+            )
         self.send_proxy_requires_forward_fence = result.can_run_cuda_graph
         self._pp_ce_release_input(nccl_send_work=None if ce_push else self.send_proxy_work)
 
