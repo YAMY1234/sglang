@@ -554,6 +554,7 @@ class TestAllocationIntegration(CustomTestCase):
             pending_bootstrap=True,
             prefill_attempt_count=1,
             skip_radix_cache_insert=False,
+            wd_pending=False,
         )
         scheduler = self.inflight_scheduler([req])
         scheduler.req_to_token_pool = SimpleNamespace(available_size=lambda: 0)
@@ -1104,6 +1105,7 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
                     disagg_kv_sender=Mock(),
                     pending_bootstrap=True,
                     disagg_aux_placeholder=placeholder,
+                    wd_pending=False,
                 )
                 scheduler = SchedulerDisaggregationPrefillMixin()
                 scheduler.scheduler_stage_metrics = None
