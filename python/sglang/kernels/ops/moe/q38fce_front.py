@@ -407,7 +407,7 @@ TILE = 8                      # the front's tile (trtllm-gen t128x8: one tile pe
 OPTS = ("tmpf", "w2mid", "xu")
 XOPTS = ("pl", "np", "ph", "pq", "ll", "llw", "wu",
          "pub", "tk", "tkb", "tkc", "tq", "tr", "g1", "vp", "vs", "shd", "shw", "sbo", "tkw", "ub", "relp", "pdl",
-         "hs", "sx", "tko", "tqa", "tkp", "tkp2")   # ll: MOEC7 2a-LL hand-off (poll the front's LL words, PDL wait
+         "hs", "sx", "tko", "tqa", "tkp", "tkp2", "rb", "pe")   # ll: MOEC7 2a-LL hand-off (poll the front's LL words, PDL wait
                               # at exit; implies wu); rig probes: llw = ll + the entry PDL wait kept, wu = warp-uniform
                               # role index without ll; pl: pairs after this CTA's FC1 epilogues; np: no shared expert (timing probe);
                               # ph: pairs on the last NPC CTAs; pq: one pair per CTA (0..159), K split over its 4
@@ -462,7 +462,12 @@ class FceFront(fe.FceTep):
         self.aux_off = ((maxt + 1) * TILE + 2 * maxt + 2 + 64) * 4
         self.nq = -(-(M * (H // 16)) // 640)
         assert not self.ll or (M <= 6 and maxt <= LL_QF - LL_TILE and self.nq <= LL_WORDS - LL_QF)
-        self.esh = 7  # LL word: token m's (k + 1) nibble at bit esh + 4 m
+        # MOEC23 rb (port of release c2de1f07 RB): tiles carry global expert ids (9 bits), pub k nibbles at bit 9
+        self.rb = "rb" in self.opts
+        # MOEC23 pe: warp 7 issues its first FC1 job right at the tables barrier (inline, before the tables stamp and the
+        # warp-role branches), not at _e_produce entry: rb1 put tables -> entry 0.3-0.5 us and entry -> issue 0.58 us
+        self.pe = "pe" in self.opts
+        self.esh = 9 if self.rb else 7  # LL word: token m's (k + 1) nibble at bit esh + 4 m
         self.pub = "pub" in self.opts
         if self.pub:  # smem: the LL tile words (k of each row) and the pub table
             assert self.ll and not self.np and M <= RING_MAXR
@@ -484,7 +489,7 @@ class FceFront(fe.FceTep):
         # MOEC17 ub (S2 union-front rig for MOETP1 / RB, bitwise vs tk): the token warps OR every pick into a 512-entry
         # mask array and a 512-bit union bitmap; warp 5 popc-scans the 16 bitmap words, walks every set bit (the whole
         # union, as the TP front must) and keeps the union segment of this rank's id range, so the tables equal tk's
-        self.ub = "ub" in self.opts
+        self.ub = "ub" in self.opts or self.rb   # MOEC23: rb uses ub's pick + bitmap, cut by count (_tables_rb)
         self.ntk = 4 * NLOC if self.ub else NLOC
         if self.tk:  # smem: the raw local-expert masks the four token warps OR their picks into
             assert self.ll and not self.llw and M == 4
@@ -496,6 +501,7 @@ class FceFront(fe.FceTep):
                 self.L.smem = d3._round_up(self.L.tkb + 16 * 4, 16)
             assert self.L.smem <= 232448, self.L.smem
         assert self.tk or not self.ub, "ub needs tk"
+        assert not self.rb or (self.tk and self.pub), "rb needs tk and pub"
         # MOEC14 shd (bitwise vs pq): the 160 gate_up pairs only on CTAs 0 .. SHD - 1 (pairs bidx NPT / SHD ..), with pq's
         # per-pair arithmetic (4-warp K split, _wsum, warp-order sum); their gate / up rows bulk-copied at entry into the
         # routed operand region (a1 .. b2, unused there), x from the pair x copy; routed jobs on CTAs SHD .. G - 1
@@ -732,6 +738,14 @@ class FceFront(fe.FceTep):
         else:
             if cutlass.const_expr(self.tk):
                 self._front_tables_tk(p2t, cte, ctl, ctrl, x, xrow, base, xbar, xbar_a, tsb)
+                if cutlass.const_expr(self.pe):
+                    if warp == PROD_WARP:
+                        bq = self._rb()
+                        if bq < misc[d3._M_NV] * J1E:
+                            self._issue_fc1(bq, tmap13, w13_sf, base, Int32(0))
+                            if cutlass.const_expr(self.ts):
+                                if lane == 0:
+                                    self._ts(tsb, 4)
             elif cutlass.const_expr(self.ll):
                 self._front_tables_ll(p2t, ctrl, x, xrow, base, xbar, xbar_a)
             else:
@@ -969,7 +983,10 @@ class FceFront(fe.FceTep):
                 tkt[5] = _gtimer()
         if cutlass.const_expr(self.ub):
             if warp == STG_WARP:
-                self._tables_ub(tkm, base, lstart)
+                if cutlass.const_expr(self.rb):
+                    self._tables_rb(tkm, base, lstart)
+                else:
+                    self._tables_ub(tkm, base, lstart)
                 if cutlass.const_expr(not self.tq):
                     if lane == 0:
                         misc[d3._M_TAG] = tg + 1
@@ -1003,6 +1020,59 @@ class FceFront(fe.FceTep):
             bar_sync(_QX_BAR, 160)   # warp 0's quant acquire / tag (and warp 5's tables) before any warp 4-7 reads them
         else:
             cute.arch.barrier(barrier_id=_RT_BAR, number_of_threads=128)
+
+    @cute.jit
+    def _e_produce(self, tmap13, w13_sf, tmap2, w2_sf, ctrl, base, nv, tag, tsb):
+        """FceTep._e_produce (q38fce_tep), except that under pe (MOEC23) the first FC1 job was already issued at the
+        tables barrier."""
+        bidx = self._rb()   # MOEC14 shd: routed index
+        j1n = nv * J1E
+        j2n = nv * J2E
+        f2 = self._f2(bidx)
+        if cutlass.const_expr(self.bd1 > 0):
+            self._bspin(self.bd1)
+        if cutlass.const_expr(not self.pe):
+            if bidx < j1n:
+                self._issue_fc1(bidx, tmap13, w13_sf, base, Int32(0))
+                if cutlass.const_expr(self.ts):
+                    if cute.arch.lane_idx() == 0:
+                        self._ts(tsb, 4)
+        if cutlass.const_expr(self.w2l < 0):
+            if f2 < j2n:
+                self._issue_fc2(f2, tmap2, w2_sf, base, Int32(0))
+        j = bidx + self.Gr
+        while j < j1n:
+            self._issue_fc1(j, tmap13, w13_sf, base, Int32(1))
+            j += self.Gr
+        j = f2 + self.Gr
+        while j < j2n:
+            self._issue_fc2(j, tmap2, w2_sf, base, Int32(1))
+            j += self.Gr
+        if cutlass.const_expr(self.ts):
+            if cute.arch.lane_idx() == 0:
+                self._ts(tsb, 11)
+        if cutlass.const_expr(not self.tk):
+            cute.arch.griddepcontrol_launch_dependents()
+        self._exit(ctrl, tag)
+        if cutlass.const_expr(self.w2l >= 0):
+            if f2 < j2n:
+                if bidx < j1n:
+                    self._wait(self._fb(base, fe.BF1 + self.w2l), 0)
+                self._issue_fc2(f2, tmap2, w2_sf, base, Int32(0))
+        i = Int32(1)
+        j = bidx + self.Gr
+        while j < j1n:
+            self._wait(self._fb(base, BAC1 + i - 1), 0)
+            self._issue_fc1(j, tmap13, w13_sf, base, Int32(0))
+            i += 1
+            j += self.Gr
+        i = Int32(1)
+        j = f2 + self.Gr
+        while j < j2n:
+            self._wait(self._fb(base, BAC2 + i - 1), 0)
+            self._issue_fc2(j, tmap2, w2_sf, base, Int32(0))
+            i += 1
+            j += self.Gr
 
     @cute.jit
     def _tables_ub(self, tkm, base, lstart):
@@ -1041,6 +1111,43 @@ class FceFront(fe.FceTep):
                 mask[el] = mw & Int32(0xFF)
                 if cutlass.const_expr(self.pub):
                     kws[s] = el | (((mw >> 8) & Int32(0xFFFFFF)) << 7) | Int32(-(1 << 31))
+            wv = wv & (wv - Int32(1))
+            y = y + Int32(1)
+        if lane == 0:
+            misc[d3._M_NV] = n
+
+    @cute.jit
+    def _tables_rb(self, tkm, base, rk):
+        """MOEC23 rb (release c2de1f07 RB), warp 5: this rank's tables from the 512-bit union bitmap: union positions
+        [rk U / 4, (rk + 1) U / 4), tile s = position - lo, global expert id (lstart slot = rank index)."""
+        L = self.L
+        lane = cute.arch.lane_idx()
+        tk = _smem(tkm, E)
+        bmt = _smem(base + L.tkb, 16)
+        mask = _smem(base + L.mask, E)
+        vinfo = _smem(base + L.vinfo, NLOC)
+        kws = _smem(base + self.kw_off, NLOC)
+        misc = self._misc(base)
+        wv = bmt[lane & Int32(15)]
+        wv = _sel_lt(lane, Int32(16), wv, Int32(0))
+        c = _popc(wv)
+        incl = c
+        for d in cutlass.range_constexpr(5):
+            incl = _scan_add(incl, 1 << d)
+        y = incl - c
+        u = cute.arch.shuffle_sync(incl, Int32(31))
+        r = rk.to(Int32)
+        lo = (r * u) >> 2
+        n = (((r + Int32(1)) * u) >> 2) - lo
+        while wv != Int32(0):
+            b = _lsb(wv)
+            if _sel_lt(y - lo, n, Int32(1), Int32(0)) != Int32(0):
+                s = y - lo
+                el = lane * 32 + b
+                mw = tk[el]
+                vinfo[s] = el
+                mask[el] = mw & Int32(0xFF)
+                kws[s] = el | (((mw >> 8) & Int32(0xFFFF)) << 9) | Int32(-(1 << 31))
             wv = wv & (wv - Int32(1))
             y = y + Int32(1)
         if lane == 0:
@@ -1732,7 +1839,8 @@ class FceFrontRunner:
         expert (they take the cte / ctl argument slots, which tk does not read)."""
         assert x.shape == (self.M, H) and x.stride(1) == 1 and x.stride(0) % 8 == 0
         assert (pub is not None) == self.k.pub and (pub is None or (pub.dtype == torch.int64 and pub.numel() == 5))
-        assert wgu.shape == (2 * IS, H) and wd.shape == (H, IS) and w1.shape[0] == NLOC
+        assert wgu.shape == (2 * IS, H) and wd.shape == (H, IS) and w1.shape[0] == (E if self.k.rb else NLOC)
+        assert a1.numel() == w1.shape[0] and a2.numel() == w1.shape[0]
         assert (stage is not None) == self.k.tk
         t13, t2 = self._tmaps(w1, w2)
         if self.k.sx:   # the re-laid copy takes the wgu slot (only the shared CTAs read it)
