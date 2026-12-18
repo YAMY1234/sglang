@@ -44,6 +44,10 @@ _STAGED_SEQ_LENS = envs.SGLANG_PERFLL_STEP5A_SEQ_LENS.get()
 # TSEL2 S0 (SGLANG_TSEL2_PRESTAGE, Rubin TEP default): a replayable round's staging copy is enqueued before the
 # verify forward on a staging stream, so it runs during the verify instead of between the verify and post-verify graphs
 _PRESTAGE = envs.SGLANG_TSEL2_PRESTAGE.get()
+# ISL1 (measurement only, never in a release recipe): replay the commit graph serially on the main stream instead of the
+# side stream, to price what the side-stream overlap with the draft extend hides.
+_ISL1_CSERIAL = os.environ.get("SGLANG_ISL1_CSERIAL", "0") == "1"
+_ISL1_CSERIAL_LOGGED: list = []
 _H2_WHY: set = set()
 
 
@@ -760,6 +764,12 @@ class _PostVerifyGraphs:
             self._main_done.record()
         elif composed.has_commit:
             # GLUE5 mode 3: the commit graph ran as a branch of the composed graph
+            return slot.outputs[:6]
+        if _ISL1_CSERIAL:
+            if not _ISL1_CSERIAL_LOGGED:
+                _ISL1_CSERIAL_LOGGED.append(1)
+                logger.info("ISL1_CSERIAL_ENGAGED commit graph serial on the main stream")
+            slot.commit_graph.replay()
             return slot.outputs[:6]
         self._side_stream.wait_event(self._main_done)
         with torch.cuda.stream(self._side_stream):
