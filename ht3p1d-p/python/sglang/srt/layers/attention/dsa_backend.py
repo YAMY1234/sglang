@@ -799,6 +799,12 @@ class DeepseekSparseAttnBackend(
                         index_topk=self.dsa_index_topk,
                         max_rows=_k31_pts.k31_warm_max_rows(model_runner),
                     )
+                _k31_pts.k31_p_prebuild(
+                    self._prims_ts,
+                    heads=self.local_num_q_heads,
+                    index_topk=self.dsa_index_topk,
+                    max_rows=_k31_pts.k31_warm_max_rows(model_runner),
+                )
             # K31HT<<<
         self._trtllm_q_pad_graph: Optional[torch.Tensor] = None
         self.flashmla_kv_num_q_heads_prefill = _flashmla_kv_padded_heads(

@@ -162,14 +162,53 @@ class PrimsTSSparseMLA:
         self._plans: dict[tuple[int, int, int, bool], object] = {}
         # packed plans' [0, rows] query offsets, keyed like _plans
         self._qo_indptr: dict[tuple[int, int, int, bool], torch.Tensor] = {}
+        # set only while prebuild() plans: the one workspace those plans share
+        self._workspace: Optional[torch.Tensor] = None
+
+    def _plan_args(self, rows: int, heads: int, width: int):
+        """(key, packed, plan args, plan kwargs) of the plan serving ``rows`` rows."""
+        capacity = _plan_capacity(rows)
+        packed = capacity is not None
+        key = (capacity if packed else rows, heads, width, packed)
+        kwargs = dict(
+            max_topk=width,
+            max_q_len=capacity if packed else 1,
+            packed_query=packed,
+            q_dtype=torch.float8_e4m3fn,
+            qk_rope_head_dim=64,
+            kv_cache_format="native",
+            return_lse=True,
+        )
+        return key, packed, (self.device, 1 if packed else rows, heads), kwargs
+
+    def prebuild(self, shapes) -> dict:
+        """Plan every (rows, heads, width) before serving, on one workspace sized for the
+        largest: a plan's workspace is scratch for its own run, and prefill runs one plan
+        at a time on one stream. Without this each new row count maps its own workspace."""
+        fi = _flashinfer_prims_ts()
+        t0 = time.perf_counter()
+        sizes = [
+            fi.get_prims_ts_sparse_mla_decode_workspace_size(*args, **kwargs)
+            for _, _, args, kwargs in (self._plan_args(*s) for s in shapes)
+        ]
+        self._workspace = torch.empty(max(sizes), dtype=torch.uint8, device=self.device)
+        try:
+            for rows, heads, width in shapes:
+                self._wrapper(rows=rows, heads=heads, width=width)
+        finally:
+            self._workspace = None
+        return dict(
+            plans=len(self._plans),
+            shared_mib=round(max(sizes) / 2**20, 1),
+            separate_mib=round(sum(sizes) / 2**20, 1),
+            seconds=round(time.perf_counter() - t0, 2),
+        )
 
     def _wrapper(self, *, rows: int, heads: int, width: int):
         BatchSparseMLADecodePagedTSWrapper = (
             _flashinfer_prims_ts().BatchSparseMLADecodePagedTSWrapper
         )
-        capacity = _plan_capacity(rows)
-        packed = capacity is not None
-        key = (capacity if packed else rows, heads, width, packed)
+        key, packed, args, kwargs = self._plan_args(rows, heads, width)
         wrapper = self._plans.get(key)
         if wrapper is not None:
             return wrapper, self._qo_indptr.get(key)
@@ -181,19 +220,8 @@ class PrimsTSSparseMLA:
         # K31HT>>> PREFILL_JIT_WARM: time new plans after the warm-up (None when it is off or not done)
         t_plan = time.perf_counter() if _k31_warm_state["done"] else None
         # K31HT<<<
-        wrapper = BatchSparseMLADecodePagedTSWrapper()
-        wrapper.plan(
-            self.device,
-            1 if packed else rows,
-            heads,
-            max_topk=width,
-            max_q_len=capacity if packed else 1,
-            packed_query=packed,
-            q_dtype=torch.float8_e4m3fn,
-            qk_rope_head_dim=64,
-            kv_cache_format="native",
-            return_lse=True,
-        )
+        wrapper = BatchSparseMLADecodePagedTSWrapper(self._workspace)
+        wrapper.plan(*args, **kwargs)
         self._plans[key] = wrapper
         # K31HT>>> PREFILL_JIT_WARM
         if t_plan is not None:
@@ -336,17 +364,22 @@ def _k31_discover_specs(device: torch.device, shapes) -> tuple[list, float]:
     return list(specs), time.perf_counter() - t0
 
 
+def _k31_served_shapes(*, heads: int, index_topk: int, max_rows: int) -> tuple[int, list[tuple[int, int, int]]]:
+    """(max_rows, k31_warm_shapes) with the env overrides applied."""
+    env_rows = os.environ.get(K31_JIT_WARM_MAX_ROWS_ENV, "").strip()
+    if env_rows:
+        max_rows = int(env_rows)
+    return max_rows, k31_warm_shapes(
+        heads=heads, index_topk=index_topk, max_rows=max_rows, widths_env=os.environ.get(K31_JIT_WARM_WIDTHS_ENV, "")
+    )
+
+
 def k31_prefill_jit_warm(*, device: torch.device, heads: int, index_topk: int, max_rows: int) -> dict:
     """Build every prefill compile spec on this rank (once a process); returns the counts and times it logs."""
     if _k31_warm_state["done"]:
         return dict(_k31_warm_state["info"] or {}, repeat=True)
     t0 = time.perf_counter()
-    env_rows = os.environ.get(K31_JIT_WARM_MAX_ROWS_ENV, "").strip()
-    if env_rows:
-        max_rows = int(env_rows)
-    shapes = k31_warm_shapes(
-        heads=heads, index_topk=index_topk, max_rows=max_rows, widths_env=os.environ.get(K31_JIT_WARM_WIDTHS_ENV, "")
-    )
+    max_rows, shapes = _k31_served_shapes(heads=heads, index_topk=index_topk, max_rows=max_rows)
     specs, t_discover = _k31_discover_specs(device, shapes)
     fi_mla = _k31_mla_decode_module()
     failed, t1 = 0, time.perf_counter()
@@ -363,6 +396,16 @@ def k31_prefill_jit_warm(*, device: torch.device, heads: int, index_topk: int, m
     )
     _k31_warm_state.update(done=True, specs=len(specs), info=info)
     logger.info("%s done: %s", _K31_WARM_TAG, info)
+    return info
+
+
+def k31_p_prebuild(prims: PrimsTSSparseMLA, *, heads: int, index_topk: int, max_rows: int) -> Optional[dict]:
+    """K31 P zeroalloc (SGLANG_K31_P_PRIMS_TS_PREBUILD, default on): make every plan a prefill extend
+    can reach before READY (PrimsTSSparseMLA.prebuild), so serving never maps a plan workspace."""
+    if os.environ.get("SGLANG_K31_P_PRIMS_TS_PREBUILD", "1") != "1":
+        return None
+    info = prims.prebuild(_k31_served_shapes(heads=heads, index_topk=index_topk, max_rows=max_rows)[1])
+    logger.info("K31 P prims_ts plans prebuilt: %s", info)
     return info
 
 
