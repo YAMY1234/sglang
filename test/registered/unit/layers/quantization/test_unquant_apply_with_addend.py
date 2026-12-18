@@ -214,7 +214,7 @@ class TestApplyWithAddend(CustomTestCase):
 
 class TestPinnedCublasltDispatch(CustomTestCase):
     """The pinned cuBLASLt table takes bias-free, addend-free GEMMs whose
-    (M rounded up to 16, N, K) it lists; everything else keeps cuBLAS. Runs on CPU."""
+    (M rounded up to 8, N, K) it lists; everything else keeps cuBLAS. Runs on CPU."""
 
     _ALGO = tuple(range(1, 9))
 
@@ -251,8 +251,8 @@ class TestPinnedCublasltDispatch(CustomTestCase):
 
     @torch.inference_mode()
     def test_listed_rows_take_the_pinned_algorithm(self):
-        table = {(80, 32, 16): self._ALGO}
-        for m in (65, 72, 80):
+        table = {(72, 32, 16): self._ALGO, (384, 32, 16): self._ALGO}
+        for m in (65, 72, 377, 384):
             with self.subTest(m=m):
                 x = torch.randn(m, 16, dtype=torch.bfloat16)
                 output, runs, _ = self._dispatch(m, table, x=x)
@@ -261,7 +261,13 @@ class TestPinnedCublasltDispatch(CustomTestCase):
 
     @torch.inference_mode()
     def test_unlisted_rows_and_shapes_keep_cublas(self):
-        for m, key in ((64, (80, 32, 16)), (81, (80, 32, 16)), (80, (80, 64, 16))):
+        for m, key in (
+            (64, (72, 32, 16)),
+            (73, (72, 32, 16)),
+            (72, (72, 64, 16)),
+            (376, (384, 32, 16)),
+            (385, (384, 32, 16)),
+        ):
             with self.subTest(m=m, key=key):
                 x = torch.randn(m, 16, dtype=torch.bfloat16)
                 output, runs, _ = self._dispatch(m, {key: self._ALGO}, x=x)
@@ -304,7 +310,7 @@ class TestPinnedCublasltDispatch(CustomTestCase):
     def test_table_lists_tuned_rows_of_the_decode_shapes(self):
         for (m, n, k), algo in unquant._BF16_SM103_PINNED_CUBLASLT_ALGOS.items():
             with self.subTest(key=(m, n, k)):
-                self.assertTrue(64 < m <= 192 and m % 16 == 0)
+                self.assertTrue(64 < m <= 384 and m % 8 == 0)
                 self.assertIn((n, k), {(18432, 8192), (8192, 8192), (4096, 8192)})
                 self.assertEqual(len(algo), 8)
                 self.assertTrue(all(0 <= word < 1 << 64 for word in algo))
