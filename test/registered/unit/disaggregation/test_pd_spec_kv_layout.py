@@ -44,6 +44,7 @@ def layout(algorithm, *, num_draft_entries=6, num_draft_tokens=5, block_size_fla
 def decode_manager(spec_kv_layout):
     manager = CommonKVManager.__new__(CommonKVManager)
     manager.prefill_info_table = {}
+    manager._dead_prefill_instances = {}
     manager.kv_args = SimpleNamespace(
         page_size=PAGE, engine_rank=0, watermark_policy=None
     )
