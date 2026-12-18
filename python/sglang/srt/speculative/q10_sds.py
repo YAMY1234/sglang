@@ -188,7 +188,10 @@ def _sds_ll_kernel(
     POLLER_LAST: tl.constexpr,
     ACC: tl.constexpr = True,
     EMU: tl.constexpr = False,
+    RS: tl.constexpr = True,
 ):
+    # RS False (launches with rs off): the argmax-only binary, without the per-row mode loads, the q-stat words and
+    # the q-stat reductions that rs = 0 rows skip at run time
     row = tl.program_id(0).to(tl.int64)
     part = tl.program_id(1)
     rows = tl.num_programs(0)
@@ -207,9 +210,11 @@ def _sds_ll_kernel(
         rk = RANK
     tag = (tl.load(epoch_ptr) + 1).to(tl.uint64)
     slot = (tag % 3).to(tl.int64)
-    # rs off: topk / temp are 4-row dummies (rows <= 4)
-    md = _row_mode(rs, tl.load(topk_ptr + row))
-    temp = tl.load(temp_ptr + row * temp_stride)
+    if RS:
+        md = _row_mode(rs, tl.load(topk_ptr + row))
+        temp = tl.load(temp_ptr + row * temp_stride)
+    else:
+        md: tl.constexpr = 0
     lo = part * span
     hi = tl.minimum(lo + span, valid)
     # murmur3 state after (seed lo, seed hi, position), as fast_sample's seeded hash
@@ -273,25 +278,30 @@ def _sds_ll_kernel(
         s1 = tl.sum(tl.where(y > float("-inf"), tl.exp(y - m1), 0.0), axis=0)
     # one lane per word, so no thread repeats a multicast store
     lane = tl.arange(0, LANES)
-    nw = tl.where(md != 0, 5, 2)
-    ku = k1.to(tl.uint64, bitcast=True)
-    pay = tl.where(
-        lane == 0,
-        ku & 0xFFFFFFFF,
-        tl.where(
-            lane == 1,
-            ku >> 32,
+    if RS:
+        nw = tl.where(md != 0, 5, 2)
+        ku = k1.to(tl.uint64, bitcast=True)
+        pay = tl.where(
+            lane == 0,
+            ku & 0xFFFFFFFF,
             tl.where(
-                lane == 2,
-                y1.to(tl.uint32, bitcast=True).to(tl.uint64),
+                lane == 1,
+                ku >> 32,
                 tl.where(
-                    lane == 3,
-                    m1.to(tl.uint32, bitcast=True).to(tl.uint64),
-                    s1.to(tl.uint32, bitcast=True).to(tl.uint64),
+                    lane == 2,
+                    y1.to(tl.uint32, bitcast=True).to(tl.uint64),
+                    tl.where(
+                        lane == 3,
+                        m1.to(tl.uint32, bitcast=True).to(tl.uint64),
+                        s1.to(tl.uint32, bitcast=True).to(tl.uint64),
+                    ),
                 ),
             ),
-        ),
-    )
+        )
+    else:
+        nw = 2
+        ku = k1.to(tl.uint64, bitcast=True)
+        pay = tl.where(lane == 0, ku & 0xFFFFFFFF, ku >> 32)
     widx = ((slot * WORLD + rk) * MAXN + row * parts + part) * 5 + lane
     _st_words(mc_addr, uc_addr, widx, pay | (tag << 32), lane < nw, IO)
     if POLLER_LAST:
@@ -299,7 +309,40 @@ def _sds_ll_kernel(
     else:
         poller = (row == 0) & (part == 0)
     if POLL:
-        if poller:
+        if not RS:
+            if poller:
+                # the key words only, as _g3_key_ll3: max over ranks, then over each row's parts
+                n = tl.arange(0, BLOCK_N)
+                nmask = n < rows * parts
+                s = tl.arange(0, WORLD)
+                m2 = nmask[None, :] & (s[:, None] < WORLD)
+                words = ((slot * WORLD + s[:, None]) * MAXN + n[None, :]) * 5
+                tl.debug_barrier()
+                w0 = _ld_words(uc_addr, words, m2, IO)
+                w1 = _ld_words(uc_addr, words + 1, m2, IO)
+                ok = (((w0 >> 32) == tag) & ((w1 >> 32) == tag)) | (~m2)
+                pending = tl.sum(1 - ok.to(tl.int32))
+                spins = 0
+                while pending > 0:
+                    tl.debug_barrier()
+                    w0 = _ld_words(uc_addr, words, m2, IO)
+                    w1 = _ld_words(uc_addr, words + 1, m2, IO)
+                    ok = (((w0 >> 32) == tag) & ((w1 >> 32) == tag)) | (~m2)
+                    pending = tl.sum(1 - ok.to(tl.int32))
+                    spins += 1
+                    if spins > SPIN_LIMIT:
+                        _ll_trap()
+                kk = (((w1 & 0xFFFFFFFF) << 32) | (w0 & 0xFFFFFFFF)).to(tl.int64, bitcast=True)
+                kn = tl.max(tl.where(m2, kk, KEY_FLOOR), axis=0)
+                rown = n // parts
+                one = tl.arange(0, 1)
+                for r in range(0, rows):
+                    kmax = tl.max(tl.where(nmask & (rown == r), kn, KEY_FLOOR), axis=0)
+                    tl.store(tokens_ptr + r + one, tl.zeros([1], tl.int64) + (4294967295 - (kmax & 4294967295)))
+                    tl.store(qx_ptr + r + one, tl.zeros([1], tl.float32) + 1.0)
+                    tl.store(logz_ptr + r + one, tl.zeros([1], tl.float32))
+                tl.store(epoch_ptr, tag.to(tl.int32))
+        elif poller:
             n = tl.arange(0, BLOCK_N)
             nmask = n < rows * parts
             rown = n // parts
@@ -505,6 +548,8 @@ def launch(
         RANK=rank,
         WORLD=world,
         MAXN=_MAXN,
+        # one poll element per thread at most: a word held by two threads is loaded twice, and the tag check and
+        # the key max may then read different copies (a stale key from the slot's previous launch can win)
         BLOCK_N=_MAXN,
         RMAX=_RMAX,
         LANES=_WARPS * 32,
@@ -517,6 +562,7 @@ def launch(
         POLLER_LAST=poller_last,
         ACC=io != 2,
         EMU=emu > 0,
+        RS=rs != 0,
         num_warps=_WARPS,
     )
     return tokens, qx, logz
