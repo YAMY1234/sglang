@@ -370,6 +370,10 @@ class TestAllocationIntegration(CustomTestCase):
         queue.req_to_metadata_buffer_idx_allocator.available_size.assert_called_once()
         queue.req_to_token_pool.available_size.assert_called_once()
         self.assertEqual(queue.queue, [entry])
+        # The readied request waited on a request row, not on KV tokens.
+        self.assertEqual(
+            (queue._prealloc_blocked_slot, queue._prealloc_blocked_tokens), (1, 0)
+        )
 
     def test_decode_headroom_subtracts_readied_backlog_and_resends_until_taken(self):
         def entry(tokens, ready):
@@ -384,24 +388,34 @@ class TestAllocationIntegration(CustomTestCase):
         )
         publish = Mock(return_value=True)
         queue.kv_manager = SimpleNamespace(publish_decode_headroom=publish)
-        # Only readied rooms wait for an allocation; unready ones reserve nothing.
+        # Only readied rooms wait for an allocation, in tokens and in request slots.
         queue._publish_headroom(1000)
         queue._publish_headroom(1000)
-        publish.assert_called_once_with(700)
+        publish.assert_called_once_with(700, 2)
         # A dropped report is sent again even though the value did not change.
         publish.return_value = False
         queue._publish_headroom(900)
         publish.return_value = True
         queue._publish_headroom(900)
         queue._publish_headroom(900)
-        self.assertEqual([c.args for c in publish.call_args_list[1:]], [(600,), (600,)])
-        # No room for the backlog's rows, or less than the backlog: nothing to offer.
+        # No free request row, or less KV than the backlog: that part offers nothing.
         queue.req_to_token_pool.available_size.return_value = 1
         queue._publish_headroom(900)
         queue.req_to_token_pool.available_size.return_value = 3
         queue._publish_headroom(200)
-        self.assertEqual(publish.call_args_list[-1].args, (0,))
-        self.assertEqual(publish.call_count, 4)
+        self.assertEqual(
+            [c.args for c in publish.call_args_list[1:]],
+            [(600, 2), (600, 2), (600, 0), (0, 2)],
+        )
+        # A hybrid pool also needs a mamba state plus its tracking slots per request.
+        pool = HybridReqToTokenPool.__new__(HybridReqToTokenPool)
+        pool.available_size = Mock(return_value=8)
+        pool.mamba_initial_tracking_slots = 1
+        pool.mamba_allocator = SimpleNamespace(
+            schedulable_available_size=Mock(return_value=5)
+        )
+        queue.req_to_token_pool = pool
+        self.assertEqual(queue._free_request_slots(), 2)
 
     def test_exhausted_optimistic_attempt_follows_allocation_policy(self):
         override = get_context().override_server_args(
@@ -1169,31 +1183,31 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
         with patch.object(
             CommonKVReceiver, "_connect_to_bootstrap_server", side_effect=connect
         ):
-            self.assertTrue(mgr.publish_decode_headroom(1001))
-        # Split over the two prefill instances; the send never waits.
+            self.assertTrue(mgr.publish_decode_headroom(1001, 5))
+        # Split over the two prefill instances (slots rounded up); the send never waits.
         self.assertEqual(sorted(port for port, _, _ in sent), [10, 13])
         self.assertEqual({flags for _, _, flags in sent}, {zmq.NOBLOCK})
         msg = next(m for port, m, _ in sent if port == 10)
-        self.assertEqual(msg, [b"HEADROOM", b"decode:20", b"500", b"1"])
+        self.assertEqual(msg, [b"HEADROOM", b"decode:20", b"500", b"1", b"3"])
         # The first stage keeps the latest report per decode DP.
         for mgr_stage in self.stages:
             mgr_stage.decode_headroom = {}
         self.stages[0]._handle_bootstrap_message(msg)
         self.stages[0]._handle_bootstrap_message(
-            [b"HEADROOM", b"decode:20", b"40", b"2"]
+            [b"HEADROOM", b"decode:20", b"40", b"2", b"0"]
         )
-        self.assertEqual(self.stages[0].decode_headroom, {b"decode:20": (2, 40)})
+        self.assertEqual(self.stages[0].decode_headroom, {b"decode:20": (2, 40, 0)})
         # A full socket drops the report, and the caller learns it must resend.
         with patch.object(
             CommonKVReceiver,
             "_connect_to_bootstrap_server",
             side_effect=lambda info: connect(info, fail=True),
         ):
-            self.assertFalse(mgr.publish_decode_headroom(1001))
+            self.assertFalse(mgr.publish_decode_headroom(1001, 5))
         # Only each decode DP's first rank reports.
         mgr.attn_cp_rank = 1
         with patch.object(CommonKVReceiver, "_connect_to_bootstrap_server") as conn:
-            self.assertTrue(mgr.publish_decode_headroom(1001))
+            self.assertTrue(mgr.publish_decode_headroom(1001, 5))
         conn.assert_not_called()
 
     def landed(self, room=1):
@@ -1651,11 +1665,11 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
         )
         # No report yet: nothing relayed, and admission stays ungated.
         self.assertEqual(first._pp_pd_headroom_snapshot(), [])
-        headroom[b"decode:20"] = (1, 300)
-        headroom[b"decode:21"] = (4, 0)
+        headroom[b"decode:20"] = (1, 300, 2)
+        headroom[b"decode:21"] = (4, 0, 0)
         [snapshot] = first._pp_pd_headroom_snapshot()
         # The sum: a request that lands on the full DP parks until it frees.
-        self.assertEqual(snapshot.credit, 300)
+        self.assertEqual((snapshot.credit, snapshot.slots), (300, 2))
         self.assertEqual(first._pp_pd_headroom_snapshot(), [])
         for _ in range(self.STAGES):
             stage = SchedulerDisaggregationPrefillMixin()
@@ -1670,11 +1684,11 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
             stage._pp_pd_note_admitted(batch)
             # A later chunk of the same requests spends nothing more.
             stage._pp_pd_note_admitted(batch)
-            self.assertEqual(stage._decode_credit, 150)
+            self.assertEqual((stage._decode_credit, stage._decode_slot_credit), (150, 0))
         # A newer report replaces the credit; decode has counted what it allocated.
-        headroom[b"decode:20"] = (2, 120)
+        headroom[b"decode:20"] = (2, 120, 1)
         [snapshot] = first._pp_pd_headroom_snapshot()
-        self.assertEqual(snapshot.credit, 120)
+        self.assertEqual((snapshot.credit, snapshot.slots), (120, 1))
 
     @unittest.skipUnless(
         hasattr(SchedulerDisaggregationPrefillMixin, "_pp_pd_note_admitted"),

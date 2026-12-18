@@ -329,8 +329,9 @@ class CommonKVManager(BaseKVManager):
     deferred_bootstrap: Optional[DeferredBootstrap] = None
     # PP0 sends readiness at admission (SGLANG_PP_PD_READY_AT_ADMIT; the prefill loop confirms).
     ready_at_admit: bool = False
-    # Prefill: decode DP -> (sequence, tokens it can still allocate) (SGLANG_PD_DECODE_HEADROOM).
-    decode_headroom: Optional[Dict[bytes, Tuple[int, int]]] = None
+    # Prefill: decode DP -> (sequence, KV tokens, request slots it can still allocate)
+    # (SGLANG_PD_DECODE_HEADROOM).
+    decode_headroom: Optional[Dict[bytes, Tuple[int, int, int]]] = None
     _headroom_seq: int = 0
     HEADROOM_HEADER = b"HEADROOM"
     _staging_ctx = None
@@ -771,10 +772,11 @@ class CommonKVManager(BaseKVManager):
                 failure_reason="Prefill bootstrap failed" if failed else None,
             )
 
-    def publish_decode_headroom(self, tokens: int) -> bool:
-        """Decode, each DP's first rank: the tokens this DP can still allocate, split
-        evenly over the prefill instances it knows, to each one's first stage. Never
-        waits; returns False when a full socket dropped a report, so the caller resends."""
+    def publish_decode_headroom(self, tokens: int, slots: int) -> bool:
+        """Decode, each DP's first rank: the KV tokens and request slots this DP can still
+        allocate, split over the prefill instances it knows (slots rounded up), to each
+        one's first stage. Never waits; returns False when a full socket dropped a report,
+        so the caller resends."""
         if self.attn_tp_rank != 0 or self.attn_cp_rank != 0:
             return True
         with self.connection_lock:
@@ -790,8 +792,9 @@ class CommonKVManager(BaseKVManager):
         msg = [
             self.HEADROOM_HEADER,
             f"{self.local_ip}:{self.rank_port}".encode("ascii"),
-            str(max(0, tokens) // len(infos)).encode("ascii"),
+            str(tokens // len(infos)).encode("ascii"),
             str(self._headroom_seq).encode("ascii"),
+            str(-(-slots // len(infos))).encode("ascii"),
         ]
         sent = True
         for info in infos.values():
@@ -808,7 +811,7 @@ class CommonKVManager(BaseKVManager):
             return False
         if msg[0] == self.HEADROOM_HEADER:
             try:
-                self.decode_headroom[msg[1]] = (int(msg[3]), int(msg[2]))
+                self.decode_headroom[msg[1]] = (int(msg[3]), int(msg[2]), int(msg[4]))
             except (IndexError, ValueError):
                 logger.warning("Dropping malformed decode headroom message")
             return True
