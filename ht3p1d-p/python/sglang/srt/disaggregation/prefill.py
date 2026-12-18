@@ -1359,7 +1359,12 @@ class SchedulerDisaggregationPrefillMixin:
                     undone_reqs.append(req)
                     continue
 
-            if req.pending_bootstrap:
+            if req.pending_bootstrap or (
+                # Sent here before the consensus took it: fails as on a stage that
+                # has not sent, with no insert and the same frees on every stage.
+                poll == KVPoll.Failed
+                and getattr(req, "disagg_publish_due", False)
+            ):
                 # Parked: prefill finished before bootstrap completed.
                 if self.handle_pending_bootstrap(req, poll):
                     self.send_kv_chunk(req, last_chunk=True)
