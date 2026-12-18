@@ -1,0 +1,10 @@
+c638d1a15c8583afc16258df9664d8d28f639cf6  python/sglang/kernels/ops/q38_engaged.py
+4686786ba10c26c55363768b97aa4766423b9b11  python/sglang/srt/managers/scheduler_components/metrics_reporter.py
+dca6093fb464333ea63b58f3f7e659e1df38cb90  python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
+34f0b778e55e96439e9c88e670c8e655a1285441  python/sglang/srt/model_executor/runner/shape_key.py
+760132f00af6ab2080b2a3481594add5be22423e  python/sglang/srt/model_executor/runner_backend/full_cuda_graph_backend.py
+24c47913e3b73b1740dbdc1b119b64a5e599bf6a  python/sglang/srt/model_executor/runner_backend/q38_ab.py
+071904e3fe8c9401ae17b98659736ffb279f0a2b  python/sglang/kernels/ops/moe/q38fce_front.py
+2173a10cff3090162d882e7d2c58d568f5b70083  python/sglang/srt/layers/moe/moe_runner/q38_fce.py
+133bd919d7d7b76083f188d34eae10414ec5ef33  python/sglang/srt/layers/moe/moe_runner/q38_rb.py
+c1ba6dcd7d7f38516ef1b2a59f161bf8d508323a  python/sglang/srt/model_executor/model_runner.py
