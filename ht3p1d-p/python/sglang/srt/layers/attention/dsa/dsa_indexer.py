@@ -306,6 +306,9 @@ def _fused_topk_precompile() -> bool:
 
 _FUSED_TOPK_STATS = None
 _FUSED_TOPK_SCRATCH: Dict[int, Any] = {}
+_K31_P_TOPK_SCRATCH_DEFAULT_POOL = (
+    os.environ.get("SGLANG_K31_P_TOPK_SCRATCH_DEFAULT_POOL", "1") == "1"
+)
 
 
 class _FusedTopkScratch:
@@ -314,7 +317,11 @@ class _FusedTopkScratch:
     the caching allocator next to the KV pool."""
 
     def __init__(self, device: torch.device, budget: int):
-        self.workspace = torch.empty(budget, device=device, dtype=torch.uint8)
+        # Created inside a forward but kept for the process: take it from the default stream's
+        # pool, so it does not sit mid-segment in the forward stream's per-batch pool.
+        stream = torch.cuda.default_stream(device) if _K31_P_TOPK_SCRATCH_DEFAULT_POOL else None
+        with torch.cuda.stream(stream):
+            self.workspace = torch.empty(budget, device=device, dtype=torch.uint8)
         logger.info(
             "SGLANG_DSA_FUSED_INDEXER_TOPK: %.0f MiB workspace on %s", budget / 2**20, device
         )
