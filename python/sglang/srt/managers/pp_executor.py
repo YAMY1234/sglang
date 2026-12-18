@@ -35,6 +35,10 @@ program order on sender and receiver; only the interleaving between channels
 changes. Tensor dicts stay typed (proxy/output) and are demultiplexed by
 _pp_recv_typed_dict, which posts NCCL recvs in the sender's order.
 
+SGLANG_PP_CE_HANDOFF (pp_ce_handoff.py): step 3 takes the proxy as views of
+a receive slot that stage k-1 fills by copy engine, and step 5 moves to right
+after the launch (stage k copies into stage k+1's slot on its own stream).
+
 Flag off: maybe_run_pp_executor_loop returns False and the stock loop runs.
 Unsupported configs (not shortest-prefill-first, load scaling, prefill
 delayer, dllm, attention DP, pp_size 1) log a warning and run the stock loop.
@@ -129,6 +133,9 @@ def maybe_run_pp_executor_loop(sched: "Scheduler") -> bool:
     sched._pp_replay = PPScheduleReplay(
         sched, replay=True, timing=_env_on("SGLANG_PP_SCHED_TIMING"), ex=True
     )
+    from sglang.srt.managers.pp_ce_handoff import maybe_install_pp_ce_handoff
+
+    sched._pp_ce = maybe_install_pp_ce_handoff(sched)
     logger.info(
         "PP executor mode on: pp_rank=%d loop slots=%d (pp %d + depth %d); stage 0 "
         "schedules, stages 1..%d replay; launch first, host work after",
@@ -279,6 +286,11 @@ def _event_loop_pp_disagg_prefill_ex(self: "Scheduler") -> None:
     st = _PhaseStats(pp.pp_rank)
     L = self.pp_loop_size
     pending_proxy = None  # (result) of the previous launch, sent next iteration
+    # SGLANG_PP_CE_HANDOFF: proxies go by copy engine right after the launch.
+    ce = self._pp_ce
+    from sglang.srt.managers.pp_ce_handoff import make_proxy_dump
+
+    dump = make_proxy_dump(pp.pp_rank)
     _install_pre_subs(self, tr)
 
     while True:
@@ -335,6 +347,11 @@ def _event_loop_pp_disagg_prefill_ex(self: "Scheduler") -> None:
             if cur_batch:
                 server_is_idle = False
                 pp_proxy_tensors = self._pp_recv_proxy_tensors()
+                if pp_proxy_tensors is not None:
+                    if ce is not None:
+                        ce.materialize(self, pp_proxy_tensors)
+                    if dump is not None:
+                        dump(self, pp_proxy_tensors)
             if tr is not None:
                 tr.mark("prx")
             st.lap("recv_proxy")
@@ -351,7 +368,12 @@ def _event_loop_pp_disagg_prefill_ex(self: "Scheduler") -> None:
                     self.mb_metadata,
                     self.last_rank_comm_queue,
                 )
-                if not is_last:
+                if ce is not None:
+                    if pp_proxy_tensors is not None:
+                        ce.consumed(self)
+                    if not is_last:
+                        ce.send(self, result)
+                elif not is_last:
                     pending_proxy = result
             if tr is not None:
                 tr.mark("lau")
