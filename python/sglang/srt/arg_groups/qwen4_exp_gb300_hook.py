@@ -455,8 +455,6 @@ _RUBIN_TP_DEFAULTS = {
     "SGLANG_TRTLLM_MOE_SM107_PDL_EP": "1",
     # Fused verify sampling K1 on a 4-row tile with the gathered keys kept in registers (same bits as the served K1).
     "SGLANG_TSEL4_K1SLIM": "NGLA",
-    # Post-verify graph inputs staged during the verify forward (same copies, earlier; undone if the key changes).
-    "SGLANG_TSEL2_PRESTAGE": "1",
     # FS and K1 slim launched programmatic (PDL) behind the bucket pass; same bits.
     "SGLANG_TSEL5_PDL": "1",
     # HC up' gate tail: fast-form store first, served redo only in a warp with an out-of-range sigmoid (same bits).
