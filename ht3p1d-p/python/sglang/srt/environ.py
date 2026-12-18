@@ -927,6 +927,10 @@ class Envs:
     # Under SGLANG_PP_DECOUPLE_HOST: un-waited rounds for the proxy and output device-tensor
     # sends, which keep their tensors alive until waited (0 = SGLANG_PP_DECOUPLE_SEND_WINDOW's).
     SGLANG_PP_DECOUPLE_TENSOR_WINDOW = EnvInt(2)
+    # Under SGLANG_PP_DECOUPLE_HOST: a stage's per-forward send tensors (the K3 attention-residual bank, the stream
+    # head and the captures) live in window + 1 fixed slots allocated before the KV plan, which counts them, and the
+    # CE input ring is allocated then too; off: fresh tensors every forward and the ring at loop start.
+    SGLANG_PP_SEND_POOL = EnvBool(True)
     # Under SGLANG_PP_DECOUPLE_HOST: post a stage's NCCL tensor receive only after its previous
     # forward ends. A receive kernel waits on the GPU for its sender, and resident there it
     # blocks the forward's cooperative kernels (MoE routing).

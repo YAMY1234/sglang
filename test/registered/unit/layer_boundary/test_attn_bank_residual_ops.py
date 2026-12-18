@@ -27,6 +27,7 @@ from sglang.srt.layers.layer_boundary.residual.add_norm import REPLACE_AT_EXIT
 from sglang.srt.layers.layer_boundary.residual.attn_bank import (
     AttnBank,
     AttnBankOutputRead,
+    AttnBankPool,
     AttnBankState,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -133,13 +134,21 @@ def _reference(hidden, layers, bank_rows=None, *, final=True):
 
 
 def _staged(
-    hidden, layers, bank_rows=None, *, read_after_write, writes_stream=(), final=True
+    hidden,
+    layers,
+    bank_rows=None,
+    *,
+    read_after_write,
+    writes_stream=(),
+    final=True,
+    holder=None,
 ):
     """The stage boundaries' order: each layer's output and the residual stay
     apart, and the next read folds the add into its aggregation. A layer in
     ``writes_stream`` adds the residual into its own output instead (a latent
-    MoE's tail add) and hands on the written stream."""
-    holder = AttnBank()
+    MoE's tail add) and hands on the written stream. ``holder``: a bank holder
+    to open (one with a send pool), else a fresh one."""
+    holder = AttnBank() if holder is None else holder
     holder.open(hidden, -(-(layers.stop) // BLOCK), bank_rows)
     # A stack's first stage, or a pipeline rank handed the whole head: the
     # stream is written and the read takes it alone.
@@ -274,6 +283,404 @@ class TestAttnBankResidualOps(CustomTestCase):
         for readout in (ops.attn_readout, ops.ffn_readout):
             self.assertFalse(readout.is_plain_norm)
             self.assertTrue(readout.reads_before_dp_gather)
+
+
+class _Stream:
+    """A CUDA stream stand-in: its name and the streams it was ordered after."""
+
+    def __init__(self, name, log):
+        self.name, self.log = name, log
+
+    def wait_stream(self, other):
+        self.log.append(("wait_stream", self.name, other.name))
+
+
+class _Fence:
+    """A send that read a pool slot: wait() orders the current stream after it."""
+
+    def __init__(self, name, log, current):
+        self.name, self.log, self.current = name, log, current
+
+    def wait(self):
+        self.log.append(("fence", self.name, self.current().name))
+
+
+class TestAttnBankSendPool(CustomTestCase):
+    """SGLANG_PP_SEND_POOL: a pipeline stage's bank, and the head and captures it
+    hands on beside it, live in fixed slots allocated once before the KV plan.
+    Forwards take the slots in turn, each only after the sends that read it last,
+    and read exactly what a fresh bank gives."""
+
+    BLOCKS = -(-LAYERS // BLOCK)
+
+    def setUp(self):
+        patcher = patch.object(attn_residual, "_mix_fused", _mix)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.hidden = torch.randn(
+            TOKENS, HIDDEN, generator=torch.Generator().manual_seed(7)
+        )
+        self.log = []
+        self.stream = _Stream("forward", self.log)
+
+    def _pool(self, slots, *, max_tokens=TOKENS, blocks=BLOCKS, captures=0, sends=True):
+        pool = AttnBankPool(
+            slots=slots,
+            max_tokens=max_tokens,
+            blocks=blocks,
+            hidden_size=HIDDEN,
+            captures=captures,
+            sends=sends,
+            dtype=torch.float32,
+            device="cpu",
+            current_stream=lambda: self.stream,
+        )
+        # Stale contents, as uninitialized memory from new_empty may hold.
+        for group in (pool.banks, pool.heads, pool.captures):
+            for t in group or ():
+                t.fill_(float("nan"))
+        return pool
+
+    def _fence(self, name):
+        return _Fence(name, self.log, lambda: self.stream)
+
+    def assert_identical(self, got, want):
+        torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+    def test_sizes_and_bytes_are_what_a_forward_hands_on(self):
+        pool = self._pool(3, max_tokens=8, captures=2)
+        self.assertEqual(len(pool.banks), 3)
+        self.assertEqual(pool.banks[0].shape, (8, self.BLOCKS, HIDDEN))
+        self.assertEqual(pool.heads[0].shape, (8, HIDDEN))
+        self.assertEqual(pool.captures[0].shape, (8, 2 * HIDDEN))
+        self.assertEqual(pool.send_bytes_per_token, (1 + self.BLOCKS + 2) * HIDDEN * 4)
+        self.assertEqual(pool.nbytes, 3 * 8 * pool.send_bytes_per_token)
+        # The last stage keeps its bank alone, and hands nothing on.
+        last = self._pool(1, max_tokens=8, captures=2, sends=False)
+        self.assertIsNone(last.heads)
+        self.assertIsNone(last.captures)
+        self.assertEqual(last.send_bytes_per_token, 0)
+        self.assertEqual(last.nbytes, 8 * self.BLOCKS * HIDDEN * 4)
+
+    def test_each_forward_takes_the_next_slot_and_allocates_no_bank(self):
+        pool = self._pool(3)
+        holder = AttnBank()
+        holder.pool = pool
+        want = _reference(self.hidden, slice(0, LAYERS))
+        new_empty = torch.Tensor.new_empty
+        fresh = []
+
+        def counted(tensor, size, *args, **kwargs):
+            fresh.append(tuple(size))
+            return new_empty(tensor, size, *args, **kwargs)
+
+        with patch.object(torch.Tensor, "new_empty", counted):
+            for k in range(7):
+                got = _staged(
+                    self.hidden, slice(0, LAYERS), read_after_write=False, holder=holder
+                )
+                bank = holder.require().block_residual
+                self.assertEqual(bank.data_ptr(), pool.banks[k % 3].data_ptr())
+                self.assertIs(holder.views.bank, bank)
+                self.assert_identical(got, want)
+                holder.close()
+        self.assertNotIn((TOKENS, self.BLOCKS, HIDDEN), fresh)
+        self.assertEqual(pool.stats()["acquired"], 7)
+        self.assertEqual(pool.stats()["fallbacks"], 0)
+
+    def test_a_forward_over_the_budget_takes_a_fresh_bank_and_is_counted(self):
+        pool = self._pool(2, max_tokens=TOKENS - 1)
+        holder = AttnBank()
+        holder.pool = pool
+        got = _staged(
+            self.hidden, slice(0, LAYERS), read_after_write=False, holder=holder
+        )
+        self.assertIsNone(holder.views)
+        self.assertNotIn(
+            holder.require().block_residual.data_ptr(),
+            [b.data_ptr() for b in pool.banks],
+        )
+        self.assert_identical(got, _reference(self.hidden, slice(0, LAYERS)))
+        self.assertEqual(pool.stats()["fallbacks"], 1)
+        # So does a bank of another block count than the pool's.
+        holder.open(self.hidden[:1], self.BLOCKS - 1)
+        self.assertIsNone(holder.views)
+        self.assertEqual(pool.stats()["fallbacks"], 2)
+        # A forward inside a graph capture keeps its own bank too.
+        holder.open(self.hidden[:1], self.BLOCKS, pooled=False)
+        self.assertIsNone(holder.views)
+        self.assertEqual(pool.stats()["acquired"], 0)
+
+    def test_a_pooled_pipeline_rank_continues_bitwise_from_a_pooled_one(self):
+        """Stale slots (NaN, or the previous forward's rows) read exactly as a
+        fresh bank: the inherited rows are copied in and every later row is
+        written before it is read."""
+        want = _reference(self.hidden, slice(0, LAYERS))
+        # A first rank that ends after layer 2 or 3 keeps one or two blocks.
+        firsts = {split: AttnBank() for split in (2, 3)}
+        for split, first in firsts.items():
+            first.pool = self._pool(2, blocks=-(-split // BLOCK))
+        second = AttnBank()
+        second.pool = self._pool(2)
+        for split in (2, 3, 2, 3):
+            first = firsts[split]
+            with self.subTest(split=split):
+                head, bank_rows = _staged(
+                    self.hidden,
+                    slice(0, split),
+                    read_after_write=False,
+                    final=False,
+                    holder=first,
+                )
+                want_head, want_rows = _reference(
+                    self.hidden, slice(0, split), final=False
+                )
+                self.assert_identical(head, want_head)
+                self.assert_identical(bank_rows, want_rows)
+                got = _staged(
+                    head,
+                    slice(split, LAYERS),
+                    bank_rows,
+                    read_after_write=False,
+                    holder=second,
+                )
+                self.assertIsNotNone(first.views)
+                self.assertIsNotNone(second.views)
+                self.assert_identical(got, want)
+
+    def test_a_slot_is_taken_again_only_after_the_sends_that_read_it(self):
+        pool = self._pool(3)
+        views = []
+        for k in range(3):
+            views.append(pool.acquire(TOKENS))
+            self.assertTrue(pool.retire(views[-1].bank, [self._fence(f"send{k}")]))
+        self.assertEqual(self.log, [])
+        # The fourth forward takes slot 0: it waits only for the send of the first.
+        again = pool.acquire(TOKENS)
+        self.assertEqual(again.bank.data_ptr(), views[0].bank.data_ptr())
+        self.assertEqual(self.log, [("fence", "send0", "forward")])
+        # Waited once: taking the slot again waits for nothing more.
+        self.log.clear()
+        pool.acquire(TOKENS)
+        pool.acquire(TOKENS)
+        self.assertEqual(
+            self.log,
+            [("fence", "send1", "forward"), ("fence", "send2", "forward")],
+        )
+        self.log.clear()
+        pool.acquire(TOKENS)
+        self.assertEqual(self.log, [])
+        # A slot whose last forward ran on another stream: that stream first.
+        self.stream = _Stream("side", self.log)
+        pool.acquire(TOKENS)
+        self.assertEqual(self.log, [("wait_stream", "side", "forward")])
+        # A bank that is not a slot retires nothing.
+        self.assertFalse(pool.retire(torch.empty(TOKENS, self.BLOCKS, HIDDEN), []))
+
+    def test_the_head_and_the_captures_are_written_into_the_slot(self):
+        from sglang.srt.layers.layer_boundary import PLAIN_ADD
+        from sglang.srt.layers.layer_boundary.residual import batch
+        from sglang.srt.models.kimi_k3 import _cat_last
+
+        pool = self._pool(2, captures=2)
+        views = pool.acquire(TOKENS)
+        fb = SimpleNamespace(residual_stream=None)
+        batch.start(fb)
+        stream = batch.stream_of(fb)
+        residual = torch.randn(TOKENS, HIDDEN)
+        output = torch.randn(TOKENS, HIDDEN)
+        stream.write(residual)
+        folded = batch.fold(stream.record(output, PLAIN_ADD), fb, out=views.head)
+        self.assertEqual(folded.data_ptr(), views.head.data_ptr())
+        self.assert_identical(folded, output + residual)
+        proxy = batch.to_pp(folded, fb)
+        self.assertIs(proxy["hidden_states"], folded)
+        self.assertNotIn("residual", proxy.tensors)
+
+        taps = [torch.randn(TOKENS, HIDDEN), torch.randn(TOKENS, HIDDEN)]
+        cat = _cat_last(taps, views.captures)
+        self.assertEqual(cat.data_ptr(), views.captures.data_ptr())
+        self.assert_identical(cat, torch.cat(taps, dim=-1))
+        # Another width (taps the pool was not sized for) gets a fresh tensor.
+        other = _cat_last(taps[:1], views.captures)
+        self.assertNotEqual(other.data_ptr(), views.captures.data_ptr())
+        self.assert_identical(other, taps[0])
+
+    def test_the_k31_stages_size_their_pool_from_their_layers_and_taps(self):
+        """K3.1 prefill (12,12,12,12,12,12,12,9 layers, 12-layer blocks, H 7168,
+        bf16, 32768 tokens, window 2): the head, every block so far and every
+        tap before the stage's last layer, in three slots; the last stage one
+        bank. The proxy bytes are those its CE ring slots were logged at
+        (1346 ... 5378 MiB less 2) with taps that give 1,1,2,2,3,4,4."""
+        from sglang.srt.models.kimi_k3 import KimiK3LinearModel
+
+        taps = [2, 30, 50, 65]
+        ends = [12, 24, 36, 48, 60, 72, 84, 93]
+        rings = [1346, 1794, 2690, 3138, 4034, 4930, 5378]
+        for rank, end in enumerate(ends):
+            last = rank == len(ends) - 1
+            model = SimpleNamespace(
+                attn_bank=AttnBank(),
+                pp_group=SimpleNamespace(is_last_rank=last),
+                end_layer=end,
+                config=SimpleNamespace(attn_res_block_size=12, hidden_size=7168),
+                dspark_layers_to_capture=None,
+            )
+            model._pp_captures_sent = lambda layers=None, m=model: (
+                KimiK3LinearModel._pp_captures_sent(m, layers)
+            )
+            pool = KimiK3LinearModel.alloc_pp_send_pool(
+                model,
+                slots=3,
+                max_tokens=32768,
+                dtype=torch.bfloat16,
+                device="meta",
+                capture_layers=taps,
+            )
+            self.assertIs(model.attn_bank.pool, pool)
+            proxy = KimiK3LinearModel.pp_proxy_bytes_per_token(model, 2, taps)
+            with self.subTest(rank=rank):
+                if last:
+                    self.assertEqual(pool.slots, 1)
+                    self.assertEqual(pool.send_bytes_per_token, 0)
+                    self.assertEqual(pool.nbytes >> 20, 8 * 448)
+                    continue
+                self.assertEqual((32768 * proxy >> 20) + 2, rings[rank])
+                self.assertEqual(pool.slots, 3)
+                self.assertEqual(pool.send_bytes_per_token, proxy)
+                self.assertEqual(pool.nbytes, 3 * 32768 * proxy)
+        # Without taps set or planned, the proxy carries the head and the blocks.
+        model.end_layer, model.pp_group.is_last_rank = 72, False
+        self.assertEqual(
+            KimiK3LinearModel.pp_proxy_bytes_per_token(model, 2), 7 * 7168 * 2
+        )
+
+
+class _CudaNorm(torch.nn.Module):
+    def __init__(self, hidden, generator):
+        super().__init__()
+        self.weight = torch.nn.Parameter(
+            (torch.rand(hidden, generator=generator, device="cuda") + 0.5).bfloat16()
+        )
+        self.variance_epsilon = 1e-6
+
+    def forward(self, x):
+        x32 = x.float()
+        x32 = x32 * torch.rsqrt(x32.pow(2).mean(-1, keepdim=True) + 1e-6)
+        return (x32 * self.weight.float()).to(x.dtype)
+
+
+class _CudaProj(torch.nn.Module):
+    def __init__(self, hidden, generator):
+        super().__init__()
+        self.weight = torch.nn.Parameter(
+            (torch.randn(1, hidden, generator=generator, device="cuda") * 0.05).bfloat16()
+        )
+
+    def forward(self, x):
+        return x @ self.weight.t(), None
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "the bank's CUDA kernels (run on a GPU claim)")
+class TestAttnBankSendPoolCuda(CustomTestCase):
+    """GPU: a stage run in a pool slot, stale or reused, gives the bytes a fresh
+    bank gives with the bank's own kernels (the TMA kernel at H 7168 on SM100+,
+    else the triton pipeline); and a slot is rewritten only after the slow send
+    that reads it."""
+
+    H, BLOCK, LAYERS, SPLIT = 7168, 3, 8, 5
+
+    def setUp(self):
+        g = torch.Generator(device="cuda").manual_seed(5)
+        self.layers = [
+            SimpleNamespace(
+                attn_proj=_CudaProj(self.H, g),
+                attn_norm=_CudaNorm(self.H, g),
+                ffn_proj=_CudaProj(self.H, g),
+                ffn_norm=_CudaNorm(self.H, g),
+                input_norm=_CudaNorm(self.H, g),
+                post_norm=_CudaNorm(self.H, g),
+                attn_weight=0.3 + 0.1 * i,
+                mlp_weight=-0.2 + 0.05 * i,
+            )
+            for i in range(self.LAYERS)
+        ]
+
+    def _stage(self, hidden, layers, inherited, buffer):
+        blocks = -(-layers.stop // self.BLOCK)
+        bank = attn_residual.AttnResidual(hidden, blocks, inherited, buffer=buffer)
+        for idx in range(layers.start, layers.stop):
+            layer, writes = self.layers[idx], idx % self.BLOCK == 0
+            hidden, prefix = bank.forward(
+                hidden, None, layer.attn_proj, layer.attn_norm, layer.input_norm, write=writes
+            )
+            if writes:
+                prefix = None
+            attn_out = torch.tanh(hidden) * layer.attn_weight
+            hidden, prefix = bank.forward(
+                attn_out, prefix, layer.ffn_proj, layer.ffn_norm, layer.post_norm
+            )
+            hidden = torch.sin(hidden) * layer.mlp_weight + prefix
+        return hidden, bank.block_residual
+
+    def _pipeline(self, hidden, slots=(None, None)):
+        head, rows = self._stage(hidden, slice(0, self.SPLIT), None, slots[0])
+        out, _ = self._stage(head, slice(self.SPLIT, self.LAYERS), rows, slots[1])
+        return head, rows.clone(), out
+
+    def test_a_stale_or_reused_slot_reads_as_a_fresh_bank_bitwise(self):
+        for tokens in (37, 4099):
+            with self.subTest(tokens=tokens):
+                g = torch.Generator(device="cuda").manual_seed(tokens)
+                hidden = torch.randn(tokens, self.H, generator=g, device="cuda").bfloat16()
+                want = self._pipeline(hidden)
+                again = self._pipeline(hidden)
+                for w, a in zip(want, again):
+                    self.assertTrue(torch.equal(w, a), "the kernels are not deterministic")
+                pools = [
+                    AttnBankPool(
+                        slots=1, max_tokens=4100, blocks=-(-end // self.BLOCK),
+                        hidden_size=self.H, captures=0, sends=False,
+                        dtype=torch.bfloat16, device="cuda",
+                    )
+                    for end in (self.SPLIT, self.LAYERS)
+                ]
+                for stale in ("nan", "garbage", "reused"):
+                    for pool in pools:
+                        for bank in pool.banks:
+                            if stale == "nan":
+                                bank.fill_(float("nan"))
+                            elif stale == "garbage":
+                                bank.normal_(0, 30, generator=g)
+                    if stale == "reused":
+                        self._pipeline(torch.randn_like(hidden), [p.acquire(tokens).bank for p in pools])
+                    got = self._pipeline(hidden, [p.acquire(tokens).bank for p in pools])
+                    for w, x in zip(want, got):
+                        self.assertTrue(torch.equal(w, x), stale)
+
+    def test_a_slot_is_rewritten_only_after_the_send_that_reads_it(self):
+        from sglang.srt.managers.pp_ce_push import _EventWork
+
+        pool = AttnBankPool(
+            slots=1, max_tokens=4096, blocks=2, hidden_size=self.H, captures=0,
+            sends=True, dtype=torch.bfloat16, device="cuda",
+        )
+        views = pool.acquire(4096)
+        views.bank.fill_(1.0)
+        push = torch.cuda.Stream()
+        push.wait_stream(torch.cuda.current_stream())
+        landed = torch.empty_like(views.bank)
+        with torch.cuda.stream(push):
+            torch.cuda._sleep(200_000_000)  # a send held up ~0.1 s
+            landed.copy_(views.bank)
+            done = torch.cuda.Event()
+            done.record(push)
+        self.assertTrue(pool.retire(views.bank, [_EventWork(done)]))
+        again = pool.acquire(4096)
+        again.bank.fill_(2.0)
+        torch.cuda.synchronize()
+        self.assertTrue(torch.equal(landed, torch.ones_like(landed)))
+        self.assertTrue(torch.equal(again.bank, torch.full_like(again.bank, 2.0)))
 
 
 class TestAttnBankFastInherit(CustomTestCase):

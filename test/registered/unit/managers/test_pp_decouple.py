@@ -510,6 +510,321 @@ class TestPPCEPush(CustomTestCase):
         self.assertEqual([w.waits for w in host], [1, 1])
 
 
+class _Fence:
+    """A send work: wait() records which waiter waited it, and when."""
+
+    def __init__(self, name, log):
+        self.name, self.log = name, log
+
+    def wait(self):
+        self.log.append(self.name)
+
+
+class TestPPSendPool(CustomTestCase):
+    """SGLANG_PP_SEND_POOL (PD prefill, decoupled stages): the model runner allocates a stage's send pool and its CE
+    input ring before the KV plan, which then counts them; the scheduler retires each sent bank's slot behind the
+    sends that read it, and a window of W un-waited rounds with W + 1 slots never makes a forward wait on the host."""
+
+    def _pool(self, slots, log=None, blocks=2, tokens=4):
+        from sglang.srt.layers.layer_boundary.residual.attn_bank import AttnBankPool
+
+        stream = SimpleNamespace(name="forward", wait_stream=lambda other: None)
+        return AttnBankPool(
+            slots=slots,
+            max_tokens=tokens,
+            blocks=blocks,
+            hidden_size=8,
+            captures=1,
+            sends=True,
+            dtype=torch.float32,
+            device="cpu",
+            current_stream=lambda: stream,
+        )
+
+    def _sender(self, pool, ce_push):
+        from sglang.srt.managers import pp_ce_push
+
+        log, gloo = [], []
+        scheduler = SchedulerPPMixin()
+        scheduler.scheduler_stage_metrics = None
+        scheduler.pp_comm_stream_ctx = nullcontext()
+        scheduler.launch_event = "forward-end"
+        scheduler.pp_group = SimpleNamespace(
+            rank_in_group=2,
+            world_size=8,
+            send_object=lambda meta, dst, async_send: [
+                parallel_state.P2PWork(_CountedWork(), torch.zeros(1))
+            ],
+        )
+        scheduler._pp_ce_release_input = lambda nccl_send_work=None: None
+        scheduler._pp_send_pool = pool
+        if ce_push:
+            scheduler._pp_ce = SimpleNamespace(
+                fits=lambda tensors: True,
+                push=lambda tensors, ready_event: (
+                    [],
+                    pp_ce_push.PushWork(_Fence(f"push{len(log)}", log), list(tensors.values())),
+                ),
+            )
+        else:
+            scheduler._pp_ce = None
+            scheduler._pp_send_dict_to_next_stage = lambda tensors, **kw: [
+                parallel_state.P2PWork(_CountedWork(), torch.zeros(1)),
+                _FakeP2PWork(f"nccl{len(log)}", log),
+            ]
+        return scheduler, log
+
+    def _send(self, scheduler, views):
+        from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+
+        proxy = PPProxyTensors(
+            {
+                "hidden_states": views.head,
+                "attn_res_bank": views.bank,
+                "dspark_hidden_states": views.captures,
+            }
+        )
+        scheduler._pp_send_proxy_to_next_stage(
+            SimpleNamespace(pp_hidden_states_proxy_tensors=proxy, can_run_cuda_graph=False)
+        )
+
+    def test_a_sent_bank_retires_its_slot_behind_its_device_sends_only(self):
+        """The push (or the NCCL tensor sends of a fallback) are the slot's fences; the gloo metadata sends are not
+        (their second wait never returns), and the send window waits them as before."""
+        for ce_push in (True, False):
+            with self.subTest(ce_push=ce_push):
+                pool = self._pool(1)
+                scheduler, log = self._sender(pool, ce_push)
+                self._send(scheduler, pool.acquire(4))
+                gloo = [w.work for w in scheduler.send_proxy_work if w.payload is not None and getattr(w.payload, "is_cpu", False)]
+                self.assertEqual(log, [])
+                pool.acquire(4)
+                self.assertEqual(log, ["push0" if ce_push else "nccl0"])
+                self.assertTrue(gloo)
+                self.assertEqual([w.waits for w in gloo], [0] * len(gloo))
+                # A bank that is no pool slot (a graph's, or one over the budget) retires nothing.
+                views = pool.acquire(4)
+                from sglang.srt.layers.layer_boundary.residual.attn_bank import PPSendViews
+
+                self._send(scheduler, PPSendViews(torch.zeros(4, 2, 8), views.head, views.captures))
+                log.clear()
+                pool.acquire(4)
+                self.assertEqual(log, [])
+
+    def test_a_window_of_w_rounds_and_w_plus_1_slots_waits_every_fence_first_in_the_window(self):
+        """The PD prefill loop's order: commit the previous round's sends into the window (waiting the rounds beyond
+        W), run the forward (it takes a slot), send. With W + 1 slots a forward only waits sends the window has waited
+        already: a gated push is enqueued by then, so its wait is a stream wait, never a host wait."""
+        for window_size in (1, 2, 3):
+            with self.subTest(window=window_size):
+                log = []
+                pool = self._pool(window_size + 1)
+                window = PPSendWindow(window_size)
+                pending = []
+                for seq in range(12):
+                    window.push(pending)
+                    waited_by_window = set(log)
+                    log.clear()
+                    views = pool.acquire(4)
+                    fences = list(log)
+                    log.clear()
+                    self.assertTrue(set(fences) <= waited_by_window, (seq, fences, waited_by_window))
+                    if seq > window_size:
+                        self.assertEqual(fences, [f"send{seq - window_size - 1}"])
+                    fence = _Fence(f"send{seq}", log)
+                    pool.retire(views.bank, [fence])
+                    pending = [SimpleNamespace(work=fence)]
+
+    def test_the_runner_allocates_the_pool_and_ring_before_the_kv_plan(self):
+        from unittest.mock import patch
+
+        from sglang.srt.environ import envs
+        from sglang.srt.managers import pp_ce_push
+        from sglang.srt.model_executor import model_runner as mr
+
+        order = []
+        runner = SimpleNamespace(
+            alloc_pp_send_buffers=lambda: order.append("send buffers"),
+            init_kv_cache_configurator=lambda layout: order.append("configurator"),
+            kv_cache_configurator=SimpleNamespace(
+                configure=lambda pre_model_load_memory: order.append("plan")
+                or SimpleNamespace(
+                    max_total_num_tokens=1,
+                    max_running_requests=1,
+                    req_to_token_pool=None,
+                    token_to_kv_pool=None,
+                    token_to_kv_pool_allocator=None,
+                    memory_pool_config=None,
+                    unified_memory_pool=None,
+                )
+            ),
+            pre_model_load_memory=276.2,
+            is_hybrid_swa=False,
+            _init_post_memory_pool_components=lambda: None,
+        )
+        mr.ModelRunner.alloc_memory_pool(runner)
+        self.assertEqual(order, ["send buffers", "configurator", "plan"])
+
+        # K3.1 PP6 of 8: window 2 -> 3 slots of the token budget, the DFLASH taps before init_attention_backends sets
+        # them, and a 2-slot ring sized like the scheduler's ("auto": the previous stage's proxy, all-gathered).
+        calls, alloc = [], []
+        proxy_units = [3, 4, 6, 7, 9, 11, 12, 8]
+        model = SimpleNamespace(
+            alloc_pp_send_pool=lambda **kw: calls.append(kw) or SimpleNamespace(stats=lambda: {"mib": 1}),
+            pp_proxy_bytes_per_token=lambda itemsize, capture_layers=None: proxy_units[6] * 7168 * itemsize,
+        )
+
+        def runner_for(**overrides):
+            fields = dict(
+                is_draft_worker=False,
+                pp_send_pool=None,
+                model=model,
+                spec_aux_config=SimpleNamespace(dflash_use_aux_hidden_state=True, dflash_target_layer_ids=[2, 30]),
+                model_config=SimpleNamespace(dtype=torch.bfloat16),
+                device="cpu",
+            )
+            fields.update(overrides)
+            return SimpleNamespace(**fields)
+
+        def gather(out, value, group):
+            out[:] = [u * 7168 * 2 * 32768 for u in proxy_units]
+
+        group = SimpleNamespace(rank_in_group=6, world_size=8, cpu_group=None)
+        parallel = SimpleNamespace(pp_size=8, pp_async_batch_depth=0, attn_tp_size=1, pp_group=group, pp_rank=6)
+        schedule = SimpleNamespace(max_prefill_tokens=32768, chunked_prefill_size=32768)
+        disagg = SimpleNamespace(disaggregation_mode="prefill")
+        with patch.object(mr, "get_parallel", lambda: parallel), patch.object(
+            mr, "get_schedule", lambda: schedule
+        ), patch.object(mr, "get_disagg", lambda: disagg), patch.object(
+            torch.cuda, "is_available", lambda: True
+        ), patch.object(torch.cuda, "current_device", lambda: 0), patch.object(
+            torch.distributed, "all_gather_object", gather
+        ), patch.object(
+            pp_ce_push, "_alloc_exported", lambda device_id, nbytes: alloc.append(nbytes) or (1 << 40, nbytes, b"fab")
+        ), envs.SGLANG_PP_DECOUPLE_HOST.override(True), envs.SGLANG_PP_CE_PUSH.override(
+            True
+        ), envs.SGLANG_PP_COMM_OVERLAP.override(True), envs.SGLANG_PP_CE_PUSH_SLOT_MB.override("auto"):
+            mr.ModelRunner.alloc_pp_send_buffers(runner := runner_for())
+            self.assertEqual(
+                calls,
+                [dict(slots=3, max_tokens=32768, dtype=torch.bfloat16, device="cpu", capture_layers=[2, 30])],
+            )
+            self.assertEqual(alloc, [2 * 4930 << 20])
+            self.assertEqual(pp_ce_push._preallocated_rings.pop(0), (1 << 40, 2 * 4930 << 20, b"fab"))
+            # Once only; and not for a draft runner, a non-PD or non-decoupled stage, or with the switch off.
+            mr.ModelRunner.alloc_pp_send_buffers(runner)
+            for skipped, context in (
+                (runner_for(is_draft_worker=True), nullcontext()),
+                (runner_for(), patch.object(disagg, "disaggregation_mode", "null")),
+                (runner_for(), envs.SGLANG_PP_DECOUPLE_HOST.override(False)),
+                (runner_for(), envs.SGLANG_PP_SEND_POOL.override(False)),
+            ):
+                with context:
+                    mr.ModelRunner.alloc_pp_send_buffers(skipped)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(len(alloc), 1)
+
+    def test_setup_takes_the_preallocated_ring_when_it_holds_the_slots(self):
+        from unittest.mock import patch
+
+        from sglang.srt.managers import pp_ce_push
+        from sglang.srt.managers.pp_ce_push import PPCEPush
+
+        def stage(ring_bytes):
+            ce = PPCEPush.__new__(PPCEPush)
+            ce.rank, ce.device_id, ce.slots, ce.ring_bytes = 6, 0, 2, ring_bytes
+            ce.has_prev, ce.has_next, ce.credit_k = True, False, 0
+            ce.full_va = ce.free_va = None
+            ce._exports = {}
+            return ce
+
+        alloc = []
+        with patch.object(
+            pp_ce_push, "_alloc_exported", lambda device_id, nbytes: alloc.append(nbytes) or (len(alloc) << 40, nbytes, b"new")
+        ), patch.object(PPCEPush, "_zero", lambda self, va, nbytes: None), patch.object(
+            torch.cuda, "synchronize", lambda device=None: None
+        ):
+            pp_ce_push._preallocated_rings[0] = (7 << 40, 4096, b"early")
+            ce = stage(4096)
+            exports = ce.allocate()
+            self.assertEqual((ce.ring_va, exports["ring"]), (7 << 40, (b"early", 4096)))
+            self.assertEqual(alloc, [8])  # only the full flags
+            # A ring planned smaller than the slots now asked for is not used.
+            pp_ce_push._preallocated_rings[0] = (7 << 40, 2048, b"early")
+            alloc.clear()
+            with self.assertLogs("sglang.srt.managers.pp_ce_push", "WARNING"):
+                ce = stage(4096)
+                ce.allocate()
+            self.assertEqual(alloc, [4096, 8])
+            self.assertNotIn(0, pp_ce_push._preallocated_rings)
+
+    def _configurator(self, device):
+        from sglang.srt.mem_cache import kv_cache_configurator as kc
+
+        conf = kc.KVCacheConfigurator.__new__(kc.KVCacheConfigurator)
+        conf.device, conf.gpu_id, conf.mambaish_config = device, 0, None
+        conf.model_config = SimpleNamespace(is_multimodal=False)
+        return kc, conf
+
+    def _planner_context(self, kc, free_gb=None):
+        from contextlib import ExitStack
+        from unittest.mock import patch
+
+        prefill = SimpleNamespace(full_prefill_max_req=None, backend=None)
+        stack = ExitStack()
+        for name, value in (
+            ("get_parallel", SimpleNamespace(launch_world_size=1, world_group=SimpleNamespace(cpu_group=None))),
+            ("get_schedule", SimpleNamespace(mem_fraction_static=0.8345, prefill_max_requests=None, max_mamba_cache_size=None)),
+            ("get_exec", SimpleNamespace(graph=SimpleNamespace(cuda_graph_config=SimpleNamespace(prefill=prefill)))),
+            ("get_disagg", SimpleNamespace(disaggregation_mode="prefill")),
+            ("get_mm", SimpleNamespace(mm_feature_transport=None)),
+        ):
+            stack.enter_context(patch.object(kc, name, lambda value=value: value))
+        if free_gb is not None:
+            stack.enter_context(patch.object(kc, "get_available_gpu_memory", lambda *a, **k: free_gb()))
+        return stack
+
+    def test_the_kv_plan_has_exactly_the_preallocated_bytes_less(self):
+        """The plan's budget is free memory less the runtime slack: buffers allocated before it come off it byte for
+        byte (K3.1 PP6: a 3-slot pool of 12 x 448 MiB and a 2 x 4930 MiB ring, 25,988 MiB)."""
+        kc, conf = self._configurator("cuda")
+        device_free = [81.73 * (1 << 30)]
+        with self._planner_context(kc, lambda: device_free[0] / (1 << 30)):
+            before = conf._profile_available_bytes(276.2)
+            pool = 3 * 12 * 448 << 20
+            ring = 2 * 4930 << 20
+            device_free[0] -= pool + ring
+            after = conf._profile_available_bytes(276.2)
+        self.assertLessEqual(abs(before - after - (pool + ring)), 1)  # int() of a float in GiB
+        self.assertEqual((pool + ring) >> 20, 25988)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "device free memory (run on a GPU claim)")
+    def test_on_a_gpu_the_plan_drops_by_the_pool_and_ring_it_measures(self):
+        from sglang.srt.layers.layer_boundary.residual.attn_bank import AttnBankPool
+        from sglang.srt.managers import pp_ce_push
+
+        kc, conf = self._configurator("cuda")
+        conf.gpu_id = torch.cuda.current_device()
+        with self._planner_context(kc):
+            before = conf._profile_available_bytes(276.2)
+            pool = AttnBankPool(
+                slots=3, max_tokens=4096, blocks=6, hidden_size=7168, captures=4, sends=True,
+                dtype=torch.bfloat16, device="cuda",
+            )
+            after_pool = conf._profile_available_bytes(276.2)
+            group = SimpleNamespace(rank_in_group=1, world_size=2)
+            ring = pp_ce_push.preallocate_ring(
+                pp_group=group, device_id=conf.gpu_id, slots=2, slot_mb=[0, 2 + (4096 * 11 * 7168 * 2 >> 20)]
+            )
+            after_ring = conf._profile_available_bytes(276.2)
+        pp_ce_push._preallocated_rings.pop(conf.gpu_id, None)
+        self.assertEqual(pool.nbytes, 3 * 4096 * 11 * 7168 * 2)
+        # Allocations here are 2 MiB multiples: the allocator and the driver round nothing.
+        self.assertLessEqual(abs(before - after_pool - pool.nbytes), 1, (before, after_pool, pool.nbytes))
+        if ring:
+            self.assertLessEqual(abs(after_pool - after_ring - ring), 1, (after_pool, after_ring, ring))
+
+
 class TestPPDebugFileFastInherit(CustomTestCase):
     def test_a_fifth_field_switches_the_fast_bank_inherit(self):
         import tempfile

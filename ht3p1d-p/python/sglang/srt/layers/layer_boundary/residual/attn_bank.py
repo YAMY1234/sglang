@@ -13,8 +13,9 @@
 # ==============================================================================
 """A residual read that aggregates a bank of snapshots of itself."""
 
+import time
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import Callable, NamedTuple, Optional, Sequence, Tuple
 
 import torch
 
@@ -37,22 +38,160 @@ class AttnBank:
     open the stack inherits the rows the previous rank banked.
     """
 
-    __slots__ = ("current",)
+    __slots__ = ("current", "pool", "views")
 
     def __init__(self):
         self.current = None
+        # A pipeline stage's preallocated send buffers (AttnBankPool), set once
+        # before the KV plan; and the slot of it the open bank lives in.
+        self.pool: Optional["AttnBankPool"] = None
+        self.views: Optional["PPSendViews"] = None
 
-    def open(self, hidden_states, block_num, inherited=None) -> AttnResidual:
-        self.current = AttnResidual(hidden_states, block_num, inherited)
+    def open(
+        self, hidden_states, block_num, inherited=None, pooled=True
+    ) -> AttnResidual:
+        """``pooled``: take the bank from the pool (never inside a CUDA graph
+        capture, whose replays would keep writing the slot it captured)."""
+        self.views = (
+            self.pool.acquire(hidden_states.shape[0], block_num)
+            if pooled and self.pool is not None
+            else None
+        )
+        self.current = AttnResidual(
+            hidden_states,
+            block_num,
+            inherited,
+            buffer=None if self.views is None else self.views.bank,
+        )
         return self.current
 
     def close(self) -> None:
         self.current = None
+        self.views = None
 
     def require(self) -> AttnResidual:
         if self.current is None:
             raise RuntimeError("open the attention-residual bank before a stage")
         return self.current
+
+
+class PPSendViews(NamedTuple):
+    """One forward's rows of a pool slot: the bank [T, NB, H], and on a stage
+    that hands on, the stream head [T, H] and the captures [T, C * H] it sends
+    beside the bank (None on the last stage; captures None without taps)."""
+
+    bank: torch.Tensor
+    head: Optional[torch.Tensor]
+    captures: Optional[torch.Tensor]
+
+
+class AttnBankPool:
+    """The fixed send buffers of one pipeline stage: ``slots`` copies of what a
+    forward hands on (bank, stream head, captures), sized for ``max_tokens``.
+
+    Allocated once, before the KV plan measures free memory, so the plan counts
+    them; each forward takes the next slot in turn instead of new tensors, with
+    the same layout. The sends that read a slot (the copy-engine push or NCCL
+    send of its tensors) are its fences: the forward that takes the slot again
+    orders its stream after them. A stage that keeps W proxy rounds un-waited
+    holds W + 1 slots, so the send window has already waited (on the host) the
+    round that last used the slot and the fence costs one stream wait.
+    """
+
+    def __init__(
+        self,
+        *,
+        slots: int,
+        max_tokens: int,
+        blocks: int,
+        hidden_size: int,
+        captures: int,
+        sends: bool,
+        dtype: torch.dtype,
+        device,
+        current_stream: Optional[Callable[[], object]] = None,
+    ) -> None:
+        def make(*shape):
+            return [
+                torch.empty((max_tokens, *shape), dtype=dtype, device=device)
+                for _ in range(slots)
+            ]
+
+        self.slots, self.max_tokens, self.blocks = slots, max_tokens, blocks
+        self.banks = make(blocks, hidden_size)
+        self.heads = make(hidden_size) if sends else None
+        self.captures = make(captures * hidden_size) if sends and captures else None
+        itemsize = torch.empty((), dtype=dtype).element_size()
+        # What one token of a forward hands on: head, every block, the captures.
+        self.send_bytes_per_token = (
+            (1 + blocks + captures) * hidden_size * itemsize if sends else 0
+        )
+        self.nbytes = sum(
+            t.numel() * itemsize
+            for group in (self.banks, self.heads, self.captures)
+            for t in group or ()
+        )
+        self._fences: list = [() for _ in range(slots)]
+        self._streams: list = [None] * slots
+        self._next = 0
+        self._current_stream = current_stream or torch.cuda.current_stream
+        # Since boot: slots taken, forwards that took a fresh bank (over
+        # max_tokens, or another block count), and the longest host time a
+        # slot's fences took.
+        self.acquired = self.fallbacks = 0
+        self.fence_wait_ms_max = 0.0
+
+    def acquire(
+        self, num_tokens: int, blocks: Optional[int] = None
+    ) -> Optional[PPSendViews]:
+        """The next slot's rows for a forward of ``num_tokens`` on the current
+        stream, once that stream is ordered after the slot's last user and its
+        sends; None (a fresh bank) above max_tokens or for a bank of other than
+        the pool's ``blocks``."""
+        if num_tokens > self.max_tokens or blocks not in (None, self.blocks):
+            self.fallbacks += 1
+            return None
+        i = self._next
+        self._next = (i + 1) % self.slots
+        stream = self._current_stream()
+        if self._streams[i] is not None and self._streams[i] != stream:
+            stream.wait_stream(self._streams[i])
+        fences, self._fences[i] = self._fences[i], ()
+        if fences:
+            t0 = time.perf_counter()
+            for fence in fences:
+                fence.wait()
+            self.fence_wait_ms_max = max(
+                self.fence_wait_ms_max, (time.perf_counter() - t0) * 1e3
+            )
+        self._streams[i] = stream
+        self.acquired += 1
+        rows = slice(0, num_tokens)
+        return PPSendViews(
+            bank=self.banks[i][rows],
+            head=None if self.heads is None else self.heads[i][rows],
+            captures=None if self.captures is None else self.captures[i][rows],
+        )
+
+    def retire(self, bank: torch.Tensor, fences: Sequence) -> bool:
+        """Record the sends that read the slot holding ``bank`` (objects whose
+        wait() orders the current stream after the send); the next forward that
+        takes the slot waits on them. False when ``bank`` is not a pool slot."""
+        ptr = bank.data_ptr()
+        for i, slot in enumerate(self.banks):
+            if slot.data_ptr() == ptr:
+                self._fences[i] = tuple(fences)
+                return True
+        return False
+
+    def stats(self) -> dict:
+        return {
+            "mib": self.nbytes >> 20,
+            "slots": self.slots,
+            "acquired": self.acquired,
+            "fallbacks": self.fallbacks,
+            "fence_wait_ms_max": round(self.fence_wait_ms_max, 3),
+        }
 
 
 def _bank_rows(bank: AttnResidual, hidden_states) -> Optional[slice]:

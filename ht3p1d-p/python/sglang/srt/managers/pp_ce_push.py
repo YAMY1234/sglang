@@ -60,6 +60,81 @@ def slot_of(seq: int, slots: int) -> int:
     return seq % slots
 
 
+# ---- the plan, shared by the model runner (before the KV plan) and the scheduler (at loop start) ----
+
+
+def decouple_planned(pp_size: int, disaggregation_mode: str, npu: bool = False) -> bool:
+    """Whether the PP PD prefill loop will decouple its stages (SGLANG_PP_DECOUPLE_HOST)."""
+    return (
+        envs.SGLANG_PP_DECOUPLE_HOST.get()
+        and pp_size > 1
+        and disaggregation_mode == "prefill"
+        and not npu
+    )
+
+
+def ring_planned(attn_tp_size: int) -> bool:
+    """Whether a decoupled stage will push over CE rings (the scheduler also needs its PP comm stream)."""
+    return (
+        envs.SGLANG_PP_CE_PUSH.get()
+        and envs.SGLANG_PP_COMM_OVERLAP.get()
+        and torch.cuda.is_available()
+        and attn_tp_size == 1
+    )
+
+
+def send_windows(pp_loop_size: int) -> Tuple[int, int]:
+    """(rounds left un-waited per send channel, the same for the proxy and output tensor sends)."""
+    bound = envs.SGLANG_PP_DECOUPLE_SEND_WINDOW.get() or pp_loop_size
+    return bound, envs.SGLANG_PP_DECOUPLE_TENSOR_WINDOW.get() or bound
+
+
+def ring_slots(tensor_bound: int) -> int:
+    return max(2, tensor_bound)
+
+
+def send_token_budget(max_prefill_tokens: Optional[int], chunked_prefill_size: Optional[int]) -> int:
+    """The prefill token budget a stage's sends are sized for: its ring slots ("auto") and its send pool."""
+    return max(max_prefill_tokens or 0, chunked_prefill_size or 0)
+
+
+def slot_mb_plan(pp_group, out_bytes: int) -> List[int]:
+    """SGLANG_PP_CE_PUSH_SLOT_MB, or with "auto" one slot per stage sized for the largest proxy its previous stage
+    sends (out_bytes: this stage's, at the token budget; stages all-gather them; PP0's entry is unused)."""
+    slot_mb = envs.SGLANG_PP_CE_PUSH_SLOT_MB.get()
+    if slot_mb != ("auto",):
+        return [int(mb) for mb in slot_mb]
+    sizes = [None] * pp_group.world_size
+    torch.distributed.all_gather_object(sizes, out_bytes, group=pp_group.cpu_group)
+    # +2 MiB: per-tensor 256-byte alignment and the batch-tag entry.
+    return [0] + [(b >> 20) + 2 for b in sizes[:-1]]
+
+
+def _expand_slot_mb(slot_mb: Sequence[int], size: int) -> List[int]:
+    slot_mb = list(slot_mb) * size if len(slot_mb) == 1 else list(slot_mb)
+    assert len(slot_mb) == size, (slot_mb, size)
+    return slot_mb
+
+
+# Input rings allocated before the KV plan, by device: (va, size, FABRIC handle), for setup_ce_push to take.
+_preallocated_rings: Dict[int, Tuple[int, int, bytes]] = {}
+
+
+def preallocate_ring(*, pp_group, device_id: int, slots: int, slot_mb: Sequence[int]) -> int:
+    """Allocate this stage's input ring now (stages after the first), before the KV plan measures free memory, so
+    the plan counts it; setup_ce_push takes it later. Returns its bytes."""
+    rank, size = pp_group.rank_in_group, pp_group.world_size
+    if rank == 0:
+        return 0
+    nbytes = slots * (_expand_slot_mb(slot_mb, size)[rank] << 20)
+    try:
+        _preallocated_rings[device_id] = _alloc_exported(device_id, nbytes)
+    except Exception as exc:  # setup_ce_push meets it again and every stage falls back to NCCL together.
+        logger.warning("PP CE push: ring preallocation failed on PP%d: %s", rank, exc)
+        return 0
+    return _preallocated_rings[device_id][1]
+
+
 def free_target(seq: int, slots: int) -> int:
     """The free-flag value the producer waits for before writing `seq`: the slot's previous user, seq - slots,
     must have been released (it writes its own seq + 1)."""
@@ -329,7 +404,14 @@ class PPCEPush:
     def allocate(self) -> Dict[str, Tuple[bytes, int]]:
         """Allocate and export this stage's memory; returns {name: (fabric handle, size)} for the neighbours."""
         if self.has_prev:
-            self.ring_va, size, fab = _alloc_exported(self.device_id, self.ring_bytes)
+            ring = _preallocated_rings.pop(self.device_id, None)
+            if ring is not None and ring[1] < self.ring_bytes:
+                logger.warning(
+                    "PP CE push: PP%d ring preallocated at %d bytes, %d needed; allocating another after the KV plan",
+                    self.rank, ring[1], self.ring_bytes,
+                )
+                ring = None
+            self.ring_va, size, fab = ring or _alloc_exported(self.device_id, self.ring_bytes)
             self._exports["ring"] = (fab, size)
             self.full_va, size, fab = _alloc_exported(self.device_id, 4 * self.slots)
             self._exports["full"] = (fab, size)
@@ -709,8 +791,7 @@ def setup_ce_push(
     from sglang.srt.utils.cuda_vmm_utils import all_ranks_ok
 
     rank, size = pp_group.rank_in_group, pp_group.world_size
-    slot_mb = list(slot_mb) * size if len(slot_mb) == 1 else list(slot_mb)
-    assert len(slot_mb) == size, (slot_mb, size)
+    slot_mb = _expand_slot_mb(slot_mb, size)
     ce = PPCEPush(
         rank=rank,
         device_id=device_id,
