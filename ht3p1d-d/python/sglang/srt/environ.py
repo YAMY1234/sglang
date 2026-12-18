@@ -993,6 +993,10 @@ class Envs:
     # worker only once its forward completed, as the last stage does, instead of at launch with the forward's
     # event; a transfer worker blocked on that event holds up every ready chunk queued behind it.
     SGLANG_PP_PD_EARLY_SEND_WHEN_READY = EnvBool(False)
+    # prefill_complete under PP (P only): PP0 tells decode to allocate when it admits a
+    # request, not when the last stage finishes it, so decode's destinations reach each
+    # stage before that stage's forward ends; each stage sends at its forward end.
+    SGLANG_PP_PD_READY_AT_ADMIT = EnvBool(False)
 
     # ===================================================================
     # Distributed and model-parallel runtime

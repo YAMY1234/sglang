@@ -327,6 +327,8 @@ class CommonKVManager(BaseKVManager):
     transfer_timeout_any_state: bool = False
     mamba_state_last: bool = False
     deferred_bootstrap: Optional[DeferredBootstrap] = None
+    # PP0 sends readiness at admission (SGLANG_PP_PD_READY_AT_ADMIT; the prefill loop confirms).
+    ready_at_admit: bool = False
     _staging_ctx = None
     # Prefill -> decode, prefill_complete: this rank closed the room.
     ROOM_CLOSED_HEADER = b"ROOM_CLOSED"
@@ -2374,6 +2376,11 @@ class CommonKVSender(BaseKVSender):
             f"CommonKVSender init with num_kv_indices: {num_kv_indices} and aux_index: {aux_index}"
         )
 
+    def mark_admitted(self) -> None:
+        """SGLANG_PP_PD_READY_AT_ADMIT: readiness when prefill admits the request."""
+        if self.kv_mgr.ready_at_admit:
+            self.mark_prefill_complete()
+
     def mark_prefill_complete(self) -> None:
         if self.kv_mgr.deferred_bootstrap is None:
             return
@@ -2381,9 +2388,11 @@ class CommonKVSender(BaseKVSender):
         if self._prefill_complete_time is None:
             self._prefill_complete_time = time.time()
             # Readiness only lets decode allocate. The last stage sends one notice
-            # per decode rank once every stage's KV exists; each stage sends its
-            # KV when decode's destinations reach it.
-            if self.kv_mgr.pp_rank != self.kv_mgr.pp_size - 1:
+            # per decode rank once every stage's KV exists (PP0 at admission under
+            # ready_at_admit); each stage sends its KV when decode's destinations
+            # reach it.
+            notify_rank = 0 if self.kv_mgr.ready_at_admit else self.kv_mgr.pp_size - 1
+            if self.kv_mgr.pp_rank != notify_rank:
                 return
             self.kv_mgr._notify_bootstrap(
                 self.bootstrap_room,
