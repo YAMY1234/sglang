@@ -64,6 +64,7 @@ from sglang.srt.kernel_plugins.nvidia.binding import megakernel_enabled
 from sglang.srt.layers.dcp.comm import all_gather_kv_cache_for_dcp
 from sglang.srt.runtime_context import get_parallel, get_platform
 from sglang.srt.utils import print_info_once
+from sglang.srt.utils.common import async_h2d
 
 _ZEROS: dict[torch.device, torch.Tensor] = {}
 _SIDE_STREAMS: dict[torch.device, torch.cuda.Stream] = {}
@@ -991,11 +992,11 @@ class DcpRowGatherPlan:
         self.rows_per_rank = p_starts[-1]
         self.num_local = l_starts[-1]
         self.total = s_starts[-1]
-        table = torch.tensor(
+        table = async_h2d(
             [padded, local, p_starts[:-1], l_starts[:-1], s_starts[:-1], seq_lens],
             dtype=torch.int64,
-            pin_memory=device.type == "cuda",
-        ).to(device, non_blocking=True)
+            device=device,
+        )
         padded_t, local_t, p_t, l_t, s_t, lens_t = table.unbind(0)
         reqs = torch.arange(len(seq_lens), device=device)
 

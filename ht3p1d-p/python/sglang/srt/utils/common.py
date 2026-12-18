@@ -50,7 +50,7 @@ import types
 import uuid
 import warnings
 from array import array
-from collections import OrderedDict, defaultdict
+from collections import OrderedDict, defaultdict, deque
 from contextlib import contextmanager
 from ctypes import byref
 from dataclasses import dataclass
@@ -592,10 +592,117 @@ def is_pin_memory_available(device=None) -> bool:
     return current_platform.is_pin_memory_available(device)
 
 
+class PinnedStagingPool:
+    """Pinned host slots for one thread's per-batch H2D / D2H staging, all
+    allocated at boot: staging through it never calls cudaHostAlloc or
+    cudaFreeHost while serving (either can stall behind a stream parked on host
+    progress; a free blocks until it is released, zeroalloc/hazard).
+
+    A slot is handed out again only when no tensor still views its storage and
+    the copy fenced on it has completed. take() never waits: with no free slot it
+    returns None and the caller stages through torch's pinned cache (counted).
+    The last fence of a slot must follow all of its copies (same stream, or a
+    stream that waited on them). A slot taken with fence_later that comes back
+    unfenced may have been copied without a fence, so it is retired (counted)."""
+
+    SCAN = 16
+
+    def __init__(self, classes: List[Tuple[int, int]]):
+        self.tid = threading.get_ident()
+        self.classes = []  # (slot bytes, deque of slots)
+        self.by_ptr = {}  # also keeps retired slots alive: the pool never frees
+        for nbytes, count in sorted(classes):
+            slots = deque()
+            for _ in range(count):
+                buf = torch.empty(nbytes, dtype=torch.uint8, pin_memory=True)
+                event = torch.cuda.Event()
+                event.record()  # creates the CUDA event before serving
+                slot = [buf, event, self._uses(buf), False]  # base use count, awaiting fence
+                slots.append(slot)
+                self.by_ptr[buf.data_ptr()] = slot
+            self.classes.append((nbytes, slots))
+        self.bytes = sum(n * len(s) for n, s in self.classes)
+        self.counts = dict(staged=0, too_big=0, full=0, other_thread=0, unfenced_drops=0)
+
+    @staticmethod
+    def _uses(t: torch.Tensor) -> int:
+        return torch._C._storage_Use_Count(t.untyped_storage()._cdata)
+
+    def take(self, shape, dtype: torch.dtype, fence_later: bool = False):
+        """A pinned CPU tensor of ``shape``/``dtype`` from a free slot, or None."""
+        if threading.get_ident() != self.tid:
+            self.counts["other_thread"] += 1
+            return None
+        nbytes = math.prod(shape) * dtype.itemsize
+        fits = False
+        for size, slots in self.classes:
+            if nbytes > size:
+                continue
+            fits = True
+            for _ in range(min(self.SCAN, len(slots))):
+                slot = slots.popleft()
+                buf, event, base, awaiting = slot
+                if self._uses(buf) != base or not event.query():
+                    slots.append(slot)
+                    continue
+                if awaiting:
+                    self.counts["unfenced_drops"] += 1
+                    continue
+                slot[3] = fence_later
+                slots.append(slot)
+                self.counts["staged"] += 1
+                return buf[:nbytes].view(dtype).view(shape)
+        self.counts["full" if fits else "too_big"] += 1
+        return None
+
+    def fence(self, t: torch.Tensor) -> None:
+        """Record, on the current stream, the copy just enqueued from/to ``t``."""
+        slot = self.by_ptr.get(t.untyped_storage().data_ptr())
+        if slot is not None:
+            slot[1].record()
+            slot[3] = False
+
+
+_pinned_staging: Optional[PinnedStagingPool] = None
+
+
+def init_pinned_staging(classes: List[Tuple[int, int]]) -> PinnedStagingPool:
+    """Allocate the calling thread's staging pool (before serving starts)."""
+    global _pinned_staging
+    _pinned_staging = PinnedStagingPool(classes)
+    return _pinned_staging
+
+
+def pinned_staging() -> Optional[PinnedStagingPool]:
+    return _pinned_staging
+
+
+def pinned_fence(t: Optional[torch.Tensor]) -> None:
+    """Call right after enqueuing the copy of a tensor staged with fence_later."""
+    if t is not None and _pinned_staging is not None:
+        _pinned_staging.fence(t)
+
+
+def staged_h2d(src: torch.Tensor, device) -> torch.Tensor:
+    """A CPU tensor on ``device``, staged through a pool slot so the copy is
+    enqueued on the current stream; the slot never leaves this call."""
+    host = None
+    if _pinned_staging is not None and is_pin_memory_available(device):
+        host = _pinned_staging.take(tuple(src.shape), src.dtype)
+    if host is None:
+        return src.pin_memory().to(device, non_blocking=True)
+    host.copy_(src)
+    out = host.to(device, non_blocking=True)
+    _pinned_staging.fence(host)
+    return out
+
+
 def async_h2d(args: List, *, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
     """A host list on ``device``; staged in pinned memory so the copy is enqueued
     on the current stream instead of synchronizing like a pageable copy."""
     pin = is_pin_memory_available(device)
+    if pin and _pinned_staging is not None:
+        return staged_h2d(torch.tensor(args, dtype=dtype), device)
     return torch.tensor(args, dtype=dtype, pin_memory=pin).to(device, non_blocking=pin)
 
 
@@ -607,10 +714,15 @@ def async_h2d_stack(
     if not tensors[0].is_cpu:
         return torch.stack(tensors).to(device)
     pin = is_pin_memory_available(device)
-    out = torch.empty(
-        (len(tensors), *tensors[0].shape), dtype=tensors[0].dtype, pin_memory=pin
-    )
-    return torch.stack(tensors, out=out).to(device, non_blocking=pin)
+    shape = (len(tensors), *tensors[0].shape)
+    out = None
+    if pin and _pinned_staging is not None:
+        out = _pinned_staging.take(shape, tensors[0].dtype)
+    if out is None:
+        out = torch.empty(shape, dtype=tensors[0].dtype, pin_memory=pin)
+    dev = torch.stack(tensors, out=out).to(device, non_blocking=pin)
+    pinned_fence(out)
+    return dev
 
 
 def async_d2h(tensor: torch.Tensor) -> torch.Tensor:
@@ -619,8 +731,13 @@ def async_d2h(tensor: torch.Tensor) -> torch.Tensor:
         return tensor
     if not is_pin_memory_available(tensor.device):
         return tensor.to("cpu")
-    host = torch.empty(tensor.shape, dtype=tensor.dtype, pin_memory=True)
+    host = None
+    if _pinned_staging is not None:
+        host = _pinned_staging.take(tuple(tensor.shape), tensor.dtype)
+    if host is None:
+        host = torch.empty(tensor.shape, dtype=tensor.dtype, pin_memory=True)
     host.copy_(tensor, non_blocking=True)
+    pinned_fence(host)
     tensor.record_stream(torch.get_device_module(tensor.device).current_stream())
     return host
 
@@ -1399,8 +1516,15 @@ def flatten_arrays_to_pinned_cpu(parts: List[array[int]], pin: bool) -> torch.Te
     """Flatten array.array('q') buffers into one int64 CPU tensor.
 
     NumPy memcpy instead of a per-element PyLong-to-int64 walk. Stays on
-    (optionally pinned) CPU; H2D is the caller's job.
+    (optionally pinned) CPU; H2D is the caller's job, followed by pinned_fence().
     """
+    if pin and _pinned_staging is not None:
+        n = sum(len(p) for p in parts)
+        cpu_t = _pinned_staging.take((n,), torch.int64, fence_later=True)
+        if cpu_t is not None:
+            if n:
+                np.concatenate([np.frombuffer(p, dtype=np.int64) for p in parts], out=cpu_t.numpy())
+            return cpu_t
     combined = np.concatenate([np.frombuffer(p, dtype=np.int64) for p in parts])
     cpu_t = torch.from_numpy(combined)
     if pin:
@@ -1412,7 +1536,10 @@ def flatten_arrays_to_int64_tensor(
     parts: List[array[int]], device, pin: bool
 ) -> torch.Tensor:
     """Flatten a list of array.array('q') buffers into one int64 tensor on `device`."""
-    return flatten_arrays_to_pinned_cpu(parts, pin).to(device, non_blocking=True)
+    cpu_t = flatten_arrays_to_pinned_cpu(parts, pin)
+    out = cpu_t.to(device, non_blocking=True)
+    pinned_fence(cpu_t)
+    return out
 
 
 # explicitly use pure text format, with a newline at the end

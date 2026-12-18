@@ -52,6 +52,7 @@ from sglang.srt.utils.common import suppress_noisy_warnings  # isort: skip
 
 suppress_noisy_warnings()
 
+import numpy as np
 import psutil  # isort: skip
 import setproctitle
 import torch
@@ -342,6 +343,7 @@ from sglang.srt.platforms import current_platform
 from sglang.srt.plugins import load_plugins
 from sglang.srt.rust_server.server import RustServer
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.session.session_controller import SessionController
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
@@ -378,8 +380,10 @@ from sglang.srt.utils import (
 )
 from sglang.srt.utils.common import (
     BatchCountGCFreezer,
+    init_pinned_staging,
     is_confidential_compute,
     is_npu,
+    pinned_staging,
     print_info_once,
 )
 from sglang.srt.utils.hf_transformers_utils import (
@@ -599,6 +603,8 @@ class Scheduler(
     kv_shard_widening: int = 1
     # K3.1 P: True from the Triton preload until the first real request.
     _k31_p_armed: bool = False
+    # K3.1 P: worst-case warm-up state until it has run (None when off or done).
+    _k31_zw: Optional[dict] = None
 
     # Class-level default so on_idle's stall gate works even if a fork
     # overrides init_load_publisher (which would otherwise not set it).
@@ -2545,6 +2551,8 @@ class Scheduler(
 
         self._k31_p_armed = False
         triton_load_watch.mark_serving_started()
+        if self._k31_zw is not None and self._k31_zw["phase"]:
+            logger.warning("K31 P READY before the worst-case warm-up finished; its allocations count after READY")
         dev = self.req_to_token_pool.req_to_token.device
         n = {"streams": 0, "loads": 0}
         stream_new = torch.cuda.Stream.__new__
@@ -2562,6 +2570,8 @@ class Scheduler(
         base, t0 = k31_p_alloc_watch.counts(dev), time.monotonic()
         if base["missing"]:
             logger.warning("K31 P after READY: allocator stats lack %s; those counts read 0", base["missing"])
+        pool = pinned_staging()
+        pool_base = dict(pool.counts) if pool is not None else None
         level = k31_p_alloc_watch.trace_level()
         trace = k31_p_alloc_watch.AllocTrace(self, dev, level) if level else None
 
@@ -2580,10 +2590,141 @@ class Scheduler(
                         "num_device_alloc", "num_device_free", "num_host_alloc", "num_host_free", "num_alloc_retries")),
                     n["streams"], n["loads"], (c["reserved"] - base["reserved"]) >> 20,
                 )
+                if pool is not None:
+                    logger.info(
+                        "K31 P pinned staging pool after READY %d s: %s", secs,
+                        {k: v - pool_base[k] for k, v in pool.counts.items()},
+                    )
                 if trace is not None:
                     trace.report(secs, final=i == 10)
 
         threading.Thread(target=report, name="k31-p-after-ready", daemon=True).start()
+
+    _K31_ZW_RID = "k31-zeroalloc-warm-"
+
+    def _k31_p_zeroalloc_arm(self) -> None:
+        """P, before READY: allocate the pinned staging pool, and run the worst-case
+        serving shapes as fake-bootstrap requests while dynamo's own warm-up request is
+        held. Phase 1: one full chunk over a micro-batch's most requests, and the
+        prefixes for phase 2. Phase 2: a full chunk over the most requests, each behind
+        a long cached prefix (the largest key total a batch can carry), then full
+        chunks up to the longest admitted prefix. The CUDA caching allocator thus reaches
+        its high-water mark before READY: serving neither grows it nor, failing to
+        grow, releases cached blocks to retry; a shape that does not fit fails the boot."""
+        spec = os.environ.get("SGLANG_K31_P_PINNED_STAGING", "4096x1024,65536x256,1048576x48")
+        if spec != "0":
+            pool = init_pinned_staging(
+                [tuple(int(v) for v in c.split("x")) for c in spec.split(",")]
+            )
+            logger.info("K31 P pinned staging pool: %d MiB (%s)", pool.bytes >> 20, spec)
+        # The first stage injects; later stages run what it relays and send no output.
+        if os.environ.get("SGLANG_K31_P_WORST_WARMUP", "1") == "0" or get_parallel().pp_rank != 0:
+            return
+        self._k31_zw = {"phase": 0, "reqs": [], "done": set(), "held": [], "ingests": 0, "since": 0}
+
+    def _k31_zw_requests(self, phase: int) -> List[TokenizedGenerateReqInput]:
+        zw = self._k31_zw
+        chunk = get_schedule().chunked_prefill_size
+        n_mb = min(get_parallel().pp_max_micro_batch_size or self.max_running_requests, self.max_running_requests)
+        ext = chunk // n_mb
+        longest = min(self.max_req_input_len, self.disagg_prefill_bootstrap_queue.max_input_len) - 16
+        rng = np.random.default_rng(phase)
+        vocab = self.model_config.vocab_size
+        if phase == 1:
+            # Phase-2 prefixes: as long as a request may be, as many as the KV pool holds.
+            n_pre = min(longest - ext, self.max_total_num_tokens // n_mb - 2 * ext)
+            zw["prefixes"] = [rng.integers(1000, vocab - 1000, n_pre, dtype=np.int64) for _ in range(n_mb)]
+            prompts = [rng.integers(1000, vocab - 1000, ext, dtype=np.int64) for _ in range(n_mb)]
+            prompts += zw["prefixes"]
+        else:
+            # The longest request runs after the cached-prefix batch, so it cannot evict those prefixes first.
+            prompts = [np.concatenate([p, rng.integers(1000, vocab - 1000, ext, dtype=np.int64)]) for p in zw.pop("prefixes")]
+            prompts.append(rng.integers(1000, vocab - 1000, longest, dtype=np.int64))
+        reqs = []
+        for i, ids in enumerate(prompts):
+            sp = SamplingParams(temperature=0.0, max_new_tokens=8, ignore_eos=True)
+            sp.normalize(None)
+            sp.verify(vocab)
+            reqs.append(
+                TokenizedGenerateReqInput(
+                    rid=f"{self._K31_ZW_RID}{phase}-{i}",
+                    input_text=None,
+                    input_ids=array("q", ids.tobytes()),
+                    input_embeds=None,
+                    mm_inputs=None,
+                    token_type_ids=None,
+                    sampling_params=sp,
+                    return_logprob=False,
+                    logprob_start_len=-1,
+                    top_logprobs_num=0,
+                    token_ids_logprob=None,
+                    stream=False,
+                    bootstrap_host=FAKE_BOOTSTRAP_HOST,
+                    bootstrap_room=(1 << 62) + phase * 4096 + i,
+                )
+            )
+        logger.info(
+            "K31 P worst-case warm-up phase %d: %d fake requests, prompt lengths %s (chunk %d, micro-batch %d)",
+            phase, len(reqs), [len(p) for p in prompts], chunk, n_mb,
+        )
+        return reqs
+
+    def _k31_zw_finish_phase(self) -> None:
+        zw, c = self._k31_zw, k31_p_alloc_watch.counts(self.device)
+        if zw["phase"]:
+            reqs = zw["reqs"]
+            logger.info(
+                "K31 P worst-case warm-up phase %d done in %.1f s: %d requests (%d aborted, %d cached prompt "
+                "tokens); device allocs +%d, reserved %+d MiB to %d MiB, pinned host allocs +%d",
+                zw["phase"], time.monotonic() - zw["t0"], len(reqs),
+                sum(isinstance(r.finished_reason, FINISH_ABORT) for r in reqs), sum(r.cached_tokens for r in reqs),
+                c["num_device_alloc"] - zw["base"]["num_device_alloc"],
+                (c["reserved"] - zw["base"]["reserved"]) >> 20, c["reserved"] >> 20,
+                c["num_host_alloc"] - zw["base"]["num_host_alloc"],
+            )
+        zw["t0"], zw["base"] = time.monotonic(), c
+
+    def _k31_zw_gate(self, recv_reqs: List) -> List:
+        """First stage, every ingest while armed: start a phase once the previous one's
+        requests are released (transfer done or aborted), and hold every other
+        fake-bootstrap request until the last phase is released. The warm-up requests
+        ride the same broadcast and stage relay as tokenizer input."""
+        zw = self._k31_zw
+        zw["ingests"] += 1
+        # Requests rejected before queueing are never tracked: wait one pass for tracking.
+        if zw["ingests"] > zw["since"] and all(
+            r.rid in zw["done"] or isinstance(r.finished_reason, FINISH_ABORT) for r in zw["reqs"]
+        ):
+            self._k31_zw_finish_phase()
+            if zw["phase"] == 2:
+                self._k31_zw = None
+                self.output_streamer.defer_outputs = bool(self._deferred_responses)
+                logger.info("K31 P worst-case warm-up done; releasing %d held request(s)", len(zw["held"]))
+                return zw["held"] + recv_reqs
+            zw["phase"] += 1
+            zw["reqs"], zw["since"] = [], zw["ingests"]
+            recv_reqs = self._k31_zw_requests(zw["phase"]) + recv_reqs
+
+        def fake(r):
+            return r.bootstrap_host == FAKE_BOOTSTRAP_HOST and not (r.rid or "").startswith(self._K31_ZW_RID)
+
+        keep = []
+        for r in recv_reqs:
+            held = (isinstance(r, TokenizedGenerateReqInput) and fake(r)) or (
+                isinstance(r, BatchTokenizedGenerateReqInput) and all(fake(x) for x in r.batch)
+            )
+            (zw["held"] if held else keep).append(r)
+        return keep
+
+    def _k31_zw_track(self, req: Req) -> None:
+        """First stage: warm-up requests produce no output; the gate waits on them."""
+        if req.rid.startswith(self._K31_ZW_RID):
+            req.defer_output = True
+            self.output_streamer.defer_outputs = True
+            self._k31_zw["reqs"].append(req)
+
+    def _k31_zw_note_done(self, done_reqs: List[Req]) -> None:
+        self._k31_zw["done"].update(r.rid for r in done_reqs if r.rid.startswith(self._K31_ZW_RID))
 
     def _k31_p_triton_keys(self) -> dict:
         """Safety net under _k31_p_preload_triton. Replays, before READY, every key
@@ -2688,7 +2829,9 @@ class Scheduler(
         triton_load_watch.install()
         # On P, READY waits for the first real request (_k31_p_mark_ready).
         self._k31_p_armed = self._k31_p_preload_triton()
-        if not self._k31_p_armed:
+        if self._k31_p_armed:
+            self._k31_p_zeroalloc_arm()
+        else:
             triton_load_watch.mark_serving_started()
 
         if use_mlx():
@@ -2967,6 +3110,9 @@ class Scheduler(
                     break
         recv_reqs = self._deferred_input_requests[:num_requests_to_process]
         del self._deferred_input_requests[:num_requests_to_process]
+        if self._k31_zw is not None:
+            # Every first-stage rank adds the same requests on the same pass.
+            recv_reqs = self._k31_zw_gate(recv_reqs)
 
         if recv_reqs:
             # Count successful receive/broadcast time as active; empty polls stay idle.
@@ -4951,6 +5097,8 @@ class Scheduler(
             req.time_stats.set_wait_queue_entry_time()
             req.arrival_processed_tokens = self.processed_tokens_counter
         elif self.disaggregation_mode == DisaggregationMode.PREFILL:
+            if self._k31_zw is not None:
+                self._k31_zw_track(req)
             self._prefetch_kvcache(req)
             self.disagg_prefill_bootstrap_queue.add(
                 req, self.model_config.num_key_value_heads

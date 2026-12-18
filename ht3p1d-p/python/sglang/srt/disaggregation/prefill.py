@@ -1423,6 +1423,8 @@ class SchedulerDisaggregationPrefillMixin:
                 if "speed_gb_s" in metrics:
                     self.metrics_reporter.kv_transfer_speed_gb_s = metrics["speed_gb_s"]
 
+        if self._k31_zw is not None:
+            self._k31_zw_note_done(done_reqs)
         # Stream requests which have finished transfer
         self.output_streamer.stream_output(
             done_reqs,

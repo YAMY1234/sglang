@@ -2959,13 +2959,11 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         # Stay on pinned CPU; H2D is deferred to forward stream via
         # resolve_forward_inputs.
         pinned_input_ids = flatten_arrays_to_pinned_cpu(input_ids, _pin)
-        seq_lens_tensor = torch.tensor(seq_lens, dtype=torch.int64, pin_memory=_pin).to(
-            self.device, non_blocking=True
-        )
+        seq_lens_tensor = async_h2d(seq_lens, dtype=torch.int64, device=self.device)
         seq_lens_cpu = torch.tensor(seq_lens, dtype=torch.int64)
-        orig_seq_lens_tensor = torch.tensor(
-            orig_seq_lens, dtype=torch.int32, pin_memory=_pin
-        ).to(self.device, non_blocking=True)
+        orig_seq_lens_tensor = async_h2d(
+            orig_seq_lens, dtype=torch.int32, device=self.device
+        )
 
         # Set batch fields needed by alloc_for_extend
         self.prefix_lens = prefix_lens
@@ -3192,20 +3190,20 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             self.mamba_prefill_track_mask_cpu = mamba_track_mask_cpu
             self.mamba_track_seqlens_cpu = mamba_track_seqlens_cpu
             # Ping-pong slot ids live on the device; gather them there.
-            track_positions = torch.tensor(
-                mamba_track_positions_cpu, dtype=torch.int64, pin_memory=_pin
-            ).to(self.device, non_blocking=True)
+            track_positions = async_h2d(
+                mamba_track_positions_cpu, dtype=torch.int64, device=self.device
+            )
             self.mamba_track_indices = _gather_mamba_track_indices(
                 self.req_to_token_pool.req_index_to_mamba_ping_pong_track_buffer_mapping,
                 self.req_pool_indices,
                 track_positions,
             )
-            self.mamba_track_mask = torch.tensor(
-                mamba_track_mask_cpu, dtype=torch.bool, pin_memory=_pin
-            ).to(self.device, non_blocking=True)
-            self.mamba_track_seqlens = torch.tensor(
-                mamba_track_seqlens_cpu, dtype=torch.int64, pin_memory=_pin
-            ).to(self.device, non_blocking=True)
+            self.mamba_track_mask = async_h2d(
+                mamba_track_mask_cpu, dtype=torch.bool, device=self.device
+            )
+            self.mamba_track_seqlens = async_h2d(
+                mamba_track_seqlens_cpu, dtype=torch.int64, device=self.device
+            )
 
         # Collect mamba init info for deferred ops on forward stream
         if any(req.kv.holds_mamba for req in reqs):
@@ -3826,13 +3824,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             for req in self.reqs
         ]
         # Non-blocking H2D so this per-step copy doesn't sync behind the forward.
-        # pin_memory (matching the prefill-path tensors) keeps the copy async;
-        # is_pin_memory_available falls back to pageable on unsupported devices.
-        latest_output_ids = torch.tensor(
-            last_tokens,
-            dtype=torch.int64,
-            pin_memory=is_pin_memory_available(self.device),
-        ).to(self.device, non_blocking=True)
+        latest_output_ids = async_h2d(last_tokens, dtype=torch.int64, device=self.device)
         self.sampling_info.penalizer_orchestrator.cumulate_output_tokens(
             latest_output_ids
         )
@@ -3964,11 +3956,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             # No need to filter
             return
 
-        keep_indices_device = torch.tensor(
-            keep_indices,
-            dtype=torch.int64,
-            pin_memory=is_pin_memory_available(self.device),
-        ).to(self.device, non_blocking=True)
+        keep_indices_device = async_h2d(
+            keep_indices, dtype=torch.int64, device=self.device
+        )
 
         if self.model_config.is_encoder_decoder:
             self.encoder_lens = self.encoder_lens[keep_indices_device]
