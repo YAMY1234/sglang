@@ -1,6 +1,7 @@
 """Exercise the allocation policy through production transport and queue methods."""
 
 import threading
+import time
 import unittest
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
@@ -1515,6 +1516,19 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
         self.assertFalse(req.pending_bootstrap)
         sender.pop_decode_prefix_len.assert_called_once()
         sender.init.assert_called_once_with(3, 7)
+        # A parked request records its wait for the destinations once.
+        queue.park_waits, queue.park_wait_sum = [0] * 6, 0.0
+        parked = SimpleNamespace(
+            pending_bootstrap=True,
+            disagg_kv_sender=sender,
+            metadata_buffer_index=8,
+            time_stats=Mock(),
+            disagg_parked_at=time.perf_counter() - 2,
+        )
+        self.assertTrue(queue.bind_destinations(parked))
+        self.assertTrue(queue.bind_destinations(parked))
+        self.assertEqual(queue.park_waits, [0, 0, 0, 1, 0, 0])
+        self.assertGreaterEqual(queue.park_wait_sum, 2)
 
     def test_relayed_consensus_sends_parked_request_without_placeholder_aux(self):
         for placeholder in (True, False):
@@ -1569,13 +1583,18 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
         base.update(fields)
         return SimpleNamespace(**base)
 
+    def _admit_queue(self):
+        return SimpleNamespace(
+            admit_unbound=[], admit_inflight=[], park_waits=[0] * 6, park_wait_sum=0.0
+        )
+
     @unittest.skipUnless(
         hasattr(SchedulerDisaggregationPrefillMixin, "_pp_pd_note_admitted"),
         "this tree has no ready-at-admit (P overlay)",
     )
     def test_admission_is_noted_once_for_the_relayed_binding(self):
         scheduler = SchedulerDisaggregationPrefillMixin()
-        queue = SimpleNamespace(admit_unbound=[])
+        queue = self._admit_queue()
         scheduler.disagg_prefill_bootstrap_queue = queue
         new, bound = self._admit_req("new"), self._admit_req("bound")
         bound.pending_bootstrap = False
@@ -1661,18 +1680,26 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
         self.assertEqual(first._pp_pd_headroom_snapshot(), [])
         for _ in range(self.STAGES):
             stage = SchedulerDisaggregationPrefillMixin()
-            stage.disagg_prefill_bootstrap_queue = SimpleNamespace(admit_unbound=[])
+            stage._pp_headroom_gate = True
+            stage.disagg_prefill_bootstrap_queue = self._admit_queue()
             self.assertIsNone(stage._decode_credit)
             stage.handle_decode_headroom(snapshot)
-            reqs = [
-                self._admit_req("a", origin_input_ids=[0] * 100),
-                self._admit_req("b", origin_input_ids=[0] * 50),
-            ]
-            batch = SimpleNamespace(reqs=reqs)
+            a = self._admit_req("a", origin_input_ids=[0] * 100)
+            b = self._admit_req("b", origin_input_ids=[0] * 50)
+            batch = SimpleNamespace(reqs=[a, b])
             stage._pp_pd_note_admitted(batch)
-            # A later chunk of the same requests spends nothing more.
+            # A later chunk of the same requests is not admitted again.
             stage._pp_pd_note_admitted(batch)
-            self.assertEqual((stage._decode_credit, stage._decode_slot_credit), (150, 0))
+            # Admission spends the report less what decode has no destinations for yet:
+            # a report sent before decode saw a and b does not count them.
+            self.assertEqual((stage._decode_credit, stage._decode_slot_credit), (300, 2))
+            self.assertEqual(stage._pp_pd_decode_inflight(), (150, 2))
+            # The relayed binding and an abort leave the set (decode's report counts a
+            # bound request; an aborted one frees its room).
+            a.pending_bootstrap = False
+            self.assertEqual(stage._pp_pd_decode_inflight(), (50, 1))
+            b.to_finish = FINISH_ABORT()
+            self.assertEqual(stage._pp_pd_decode_inflight(), (0, 0))
         # A newer report replaces the credit; decode has counted what it allocated.
         headroom[b"decode:20"] = (2, 120, 1)
         [snapshot] = first._pp_pd_headroom_snapshot()
