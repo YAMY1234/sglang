@@ -1957,7 +1957,9 @@ class Qwen4ExpPLELayer(nn.Module):
 _D1_FEED_SEEN: set = set()
 
 
-def _d1_feed_helper(hidden_states: Optional[torch.Tensor], forward_batch: ForwardBatch) -> torch.Tensor:
+def _d1_feed_helper(
+    hidden_states: Optional[torch.Tensor], forward_batch: ForwardBatch, streams: Optional[torch.Tensor] = None
+) -> Tuple[torch.Tensor, Optional[Tuple[tuple, str]]]:
     """D1 correctness stand-in until the helper-slot kernels (d1/IFACE.md, HP / HR-F / HR-P) land: main m (attn_cp
     rank 0) hands helper m + 4 (attn_cp rank 1) the folded hidden state its lm_head slice reads. The shape record
     goes over gloo at eager and capture time (a replay runs no host code); the rows go by one broadcast, which a
@@ -1965,11 +1967,16 @@ def _d1_feed_helper(hidden_states: Optional[torch.Tensor], forward_batch: Forwar
     group = get_parallel().attn_cp_group
     main = hidden_states is not None
     record = (
-        (tuple(hidden_states.shape), str(hidden_states.dtype).split(".")[-1], bool(getattr(forward_batch, "_k14_pruned", False)))
+        (
+            tuple(hidden_states.shape),
+            str(hidden_states.dtype).split(".")[-1],
+            bool(getattr(forward_batch, "_k14_pruned", False)),
+            None if streams is None else (tuple(streams.shape), str(streams.dtype).split(".")[-1]),
+        )
         if main
         else None
     )
-    shape, dtype, pruned = group.broadcast_object(record, src=0)
+    shape, dtype, pruned, streams_meta = group.broadcast_object(record, src=0)
     if main:
         out = hidden_states if hidden_states.is_contiguous() else hidden_states.contiguous()
     else:
@@ -1983,7 +1990,7 @@ def _d1_feed_helper(hidden_states: Optional[torch.Tensor], forward_batch: Forwar
         logger.info("D1_HELPER_ENGAGED role=%s rank=%d mode=%s shape=%s pruned=%d capture=%d form=stand-in-bcast",
                     "main" if main else "helper", get_parallel().tp_rank, forward_batch.forward_mode.name,
                     shape, int(pruned), int(key[3]))
-    return out
+    return out, streams_meta
 
 
 class _MixStreams:
@@ -3693,7 +3700,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
             _MixStreams(self.hyper_connection_mixer, normalized_input),
         )
         if is_d1():
-            _d1_feed_helper(hidden_states, forward_batch)
+            _d1_feed_helper(hidden_states, forward_batch, hc_hidden_states)
         if shards_rows:
             hidden_states = cp_gather_after_forward(hidden_states, forward_batch)
             # Only hidden-state capture reads the streams; gather them for it.
@@ -3712,11 +3719,11 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
 
     def _d1_helper_forward(self, forward_batch: ForwardBatch):
         """D1 helper: no embedding, no decoder layer. The terminal read comes from main m (see _d1_feed_helper); the
-        widened streams are zeros of their shape (a helper's draft runs no layer either)."""
-        hidden_states = _d1_feed_helper(None, forward_batch)
+        widened streams are zeros of the main's shape (a helper's draft runs no layer either)."""
+        hidden_states, streams = _d1_feed_helper(None, forward_batch)
         if forward_batch.forward_mode.is_idle():
             return hidden_states
-        return hidden_states, hidden_states.new_zeros((hidden_states.shape[0], self.hc_count * self.hidden_size))
+        return hidden_states, hidden_states.new_zeros(streams[0], dtype=getattr(torch, streams[1]))
 
 
 class Qwen4ExpVLModel(Qwen4ExpModel):
