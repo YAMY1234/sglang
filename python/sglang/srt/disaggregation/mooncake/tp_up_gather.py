@@ -11,7 +11,8 @@ from __future__ import annotations
 import enum
 import logging
 import threading
-from typing import Callable, Dict, List, Sequence, Tuple
+from functools import partial
+from typing import Callable, Dict, List, Sequence, Set, Tuple
 
 import numpy as np
 import torch
@@ -110,17 +111,23 @@ def state_total_heads(
 
 
 class GatherScratchPool:
-    """Per-thread GPU scratch the TP-up gathers write into, registered with the
-    engine directly. The caching allocator can place a larger scratch inside a
-    freed, still registered range, which the engine refuses to register; so a
-    scratch is deregistered before it is freed, and each registration is checked.
+    """GPU scratch the TP-up gathers write into, registered with the engine
+    directly: one per thread, or with `lend` lent to one write until its send
+    ticket drains, since a thread no longer waits for its writes. The caching
+    allocator can place a larger scratch inside a freed, still registered
+    range, which the engine refuses to register; so a scratch is deregistered
+    before it is freed, and each registration is checked.
     """
 
-    def __init__(self, *, engine, gpu_id: int):
+    def __init__(self, *, engine, gpu_id: int, lend: bool = False):
         self._engine = engine
         self._gpu_id = gpu_id
+        self._lend = lend
         self._lock = threading.Lock()
         self._by_thread: Dict[int, object] = {}
+        # With lend: scratches no write reads, and those a write may still read.
+        self._idle: List[object] = []
+        self._lent: Set[object] = set()
         self._abandoned = False
 
     def get(self, nbytes: int):
@@ -128,6 +135,8 @@ class GatherScratchPool:
             _get_custom_mem_pool,
         )
 
+        if self._lend:
+            return self._lend_one(nbytes)
         tid = threading.get_ident()
         scratch = self._by_thread.get(tid)
         if scratch is not None and scratch.get_size() >= nbytes:
@@ -149,21 +158,67 @@ class GatherScratchPool:
         )
         return scratch
 
-    def close(self) -> None:
-        """Deregister the cached scratches; call once the transfer workers stop."""
+    def _lend_one(self, nbytes: int):
+        from sglang.srt.disaggregation.common.staging_handler import (
+            _get_custom_mem_pool,
+        )
+
+        device = f"cuda:{self._gpu_id}"
+        mem_pool, _ = _get_custom_mem_pool(device)
         with self._lock:
-            scratches = list(self._by_thread.values())
+            if self._abandoned:
+                raise RuntimeError("TP-up gather scratch pool was torn down")
+            scratch = next((s for s in self._idle if s.get_size() >= nbytes), None)
+            if scratch is None:
+                # The new scratch replaces the idle ones too small for this send.
+                for small in [s for s in self._idle if s.get_size() < nbytes]:
+                    self._idle.remove(small)
+                    self._free(small)
+                scratch = self._allocate(
+                    max(nbytes, STATE_SCRATCH_MIN_BYTES), device, mem_pool
+                )
+                logger.info(
+                    "TP-up gather scratch %.0f MB on %s (%d lent)",
+                    scratch.get_size() / 2**20,
+                    device,
+                    len(self._lent),
+                )
+            else:
+                self._idle.remove(scratch)
+            self._lent.add(scratch)
+        return scratch
+
+    def _give_back(self, scratch) -> None:
+        with self._lock:
+            self._lent.discard(scratch)
+            if not self._abandoned:
+                self._idle.append(scratch)
+                return
+        _pin(scratch, "a transfer worker outlived teardown")
+
+    def close(self) -> None:
+        """Deregister the idle scratches and pin the lent ones, whose writes
+        never drained; call once the transfer workers stop."""
+        with self._lock:
+            scratches = list(self._by_thread.values()) + self._idle
+            lent = list(self._lent)
             self._by_thread.clear()
+            self._idle.clear()
+            self._lent.clear()
             for scratch in scratches:
                 self._free(scratch)
+        for scratch in lent:
+            _pin(scratch, "a send out of it never drained")
 
     def abandon(self) -> None:
         """Pin the cached scratches for the process lifetime; for a teardown that
         a transfer worker outlives, since it may still read them."""
         with self._lock:
             self._abandoned = True
-            scratches = list(self._by_thread.values())
+            scratches = list(self._by_thread.values()) + self._idle + list(self._lent)
             self._by_thread.clear()
+            self._idle.clear()
+            self._lent.clear()
         for scratch in scratches:
             _pin(scratch, "a transfer worker outlived teardown")
 
@@ -195,8 +250,13 @@ class GatherScratchPool:
         write: Callable[[str, List[Tuple[int, int, int]]], int],
     ) -> int:
         # A failed write can return on its timeout while the batch still reads
-        # the scratch, so that scratch is never reused or freed.
+        # the scratch, so that scratch is never reused or freed. A lent one
+        # comes back once its ticket drained.
         try:
+            if self._lend:
+                return write(
+                    session_id, blocks, give_back=partial(self._give_back, scratch)
+                )
             ret = write(session_id, blocks)
         except Exception as exc:
             self._retire(scratch)
@@ -213,6 +273,7 @@ class GatherScratchPool:
             tid = threading.get_ident()
             if self._by_thread.get(tid) is scratch:
                 del self._by_thread[tid]
+            self._lent.discard(scratch)
         _pin(scratch, "a send out of it failed")
 
 

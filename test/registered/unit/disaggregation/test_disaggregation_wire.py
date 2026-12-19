@@ -2837,6 +2837,45 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
                     [s.get_ptr() for s in pinned], [0x2000, 0x3000, 0x4000]
                 )
 
+    def test_a_lent_scratch_is_reused_only_once_its_write_drained(self):
+        """With send tickets a scratch is lent to one write: a second gather
+        gets another scratch, and the first comes back for reuse only when its
+        write's ticket drained; a write still reading it at teardown pins it."""
+        memory = np.zeros(0x10000, dtype=np.uint8)
+        engine = SimpleNamespace(
+            batch_deregister=Mock(return_value=0), try_register=Mock(return_value=True)
+        )
+        pool = tp_up_gather.GatherScratchPool(engine=engine, gpu_id=0, lend=True)
+        pinned, give_backs = [], []
+
+        def write(session_id, blocks, *, give_back):
+            give_backs.append(give_back)
+            return 0
+
+        with (
+            patch(
+                "sglang.srt.disaggregation.common.staging_handler._get_custom_mem_pool",
+                return_value=(None, None),
+            ),
+            self._allocations(memory, [0x1000, 0x2000, 0x3000], 64),
+            patch.object(tp_up_gather, "STATE_SCRATCH_MIN_BYTES", 64),
+            patch.object(tp_up_gather, "_PINNED_SCRATCH", pinned),
+        ):
+            first = pool.get(64)
+            self.assertEqual(pool.send("decode", first, [(1, 2, 3)], write), 0)
+            second = pool.get(64)
+            self.assertNotEqual(second.get_ptr(), first.get_ptr())
+            pool.send("decode", second, [(1, 2, 3)], write)
+            give_backs[0]()
+            self.assertIs(pool.get(64), first)
+            pool.close()
+        self.assertEqual(
+            [c.args[0] for c in engine.batch_deregister.call_args_list], []
+        )
+        self.assertEqual(
+            sorted(s.get_ptr() for s in pinned), [first.get_ptr(), second.get_ptr()]
+        )
+
     def test_decode_ranks_receive_their_heads_of_the_window(self):
         for backend, send, topologies in (
             (MooncakeKVManager, self._send_mooncake, self.MOONCAKE_TOPOLOGIES),
