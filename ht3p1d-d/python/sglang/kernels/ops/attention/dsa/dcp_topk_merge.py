@@ -302,3 +302,69 @@ def dcp_topk_merge_pushed(
         rank,
         span,
     )
+
+
+@cache_once
+def _jit_dcp_topk_fused_module(num_ranks: int, topk: int, threads: int, trace: bool = False) -> Module:
+    args = make_cpp_args(num_ranks, topk, threads, is_arch_support_pdl())
+    return load_jit(
+        "dcp_topk_fused" + ("_tr" if trace else ""),
+        *args,
+        cuda_files=["dsa/dcp_topk_fused.cuh"],
+        extra_cuda_cflags=["-DSGL_DCP_FUSED_TRACE=1"] if trace else [],
+        cuda_wrappers=[("dcp_topk_fused", f"DcpTopKFusedKernel<{args}>::run")],
+    )
+
+
+def dcp_topk_fused(
+    logits: torch.Tensor,
+    local_lens: torch.Tensor,
+    global_lens: torch.Tensor,
+    page_table: torch.Tensor,
+    *,
+    buffer: torch.Tensor,
+    multicast_ptr: int,
+    counters: torch.Tensor,
+    out_slots: torch.Tensor,
+    out_local: torch.Tensor,
+    out_lengths: torch.Tensor,
+    out_fallback: torch.Tensor,
+    queue: torch.Tensor,
+    rank: int,
+    span: int,
+    slot: int,
+    num_ranks: int,
+    stats: Optional[torch.Tensor] = None,
+    threads: int = 512,
+    grid: int = 0,
+    trace: Optional[torch.Tensor] = None,
+) -> None:
+    """The DCP decode top-k and merge in one kernel (``jit/csrc/dsa/dcp_topk_fused.cuh``; SGLANG_K31_DCP_TOPK_FUSED):
+    the ranks exchange per-row histograms instead of candidates. Same outputs as the push plus
+    ``dcp_topk_merge_pushed`` (value-exact; which ties at t* are taken is not fixed), BF16 logits and token interleave
+    only. Every rank calls it with the same rows; ``buffer`` / ``counters`` as the pushed merge's (``slot`` int64
+    entries per row slot), ``queue``: int32 [1], zero before the first call (each call leaves it zero). ``grid`` > 0
+    (tests only): at most that many blocks. ``trace`` (bench only): int64 [>= rows, 8] per-row phase stamps."""
+    if logits.dtype != torch.bfloat16:
+        raise ValueError("dcp_topk_fused needs BF16 logits")
+    module = _jit_dcp_topk_fused_module(num_ranks, out_slots.shape[1], threads, trace is not None)
+    module.dcp_topk_fused(
+        logits,
+        local_lens,
+        global_lens,
+        page_table,
+        buffer,
+        multicast_ptr,
+        counters,
+        out_slots,
+        out_local,
+        out_lengths,
+        out_fallback,
+        _stats_or_scratch(stats, out_slots.device),
+        queue,
+        rank,
+        span,
+        slot,
+        grid,
+        trace,
+    )
