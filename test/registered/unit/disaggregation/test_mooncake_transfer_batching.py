@@ -1699,6 +1699,29 @@ class TestMooncakeSendTicket(CustomTestCase):
         b3.ticket.finish(0)
         self.wait_until(lambda: not sender.has_undrained())
 
+    def test_a_rank_revived_before_its_sends_are_failed_stays_revived(self):
+        """A revive (here a new registration) between a rank's blacklisting and
+        its fail_session wins: the late fail_session fails nothing, the room in
+        flight succeeds and the next room is sent."""
+        engine = TicketEngine(lambda session: None)
+        manager = self._manager(engine, {1: ["d1"], 2: ["d1"]})
+        self._send(manager, 1)
+        fail_session = manager._ticket_sender.fail_session
+
+        def revived_first(session_id, reason):
+            with manager.session_lock:
+                manager._unblacklist_session(session_id)
+            fail_session(session_id, reason)
+
+        manager._ticket_sender.fail_session = revived_first
+        manager._mark_session_dead("d1", signal="a probe failed")
+        engine.tickets("d1")[0].finish(0)
+        self.wait_until(lambda: manager.request_status[1] == KVPoll.Success)
+        engine.outcome = lambda session: 0
+        self._send(manager, 2)
+        self.wait_until(lambda: manager.request_status[2] == KVPoll.Success)
+        self.assertFalse(manager.failed_sessions)
+
     def test_a_write_from_before_a_rank_failed_fails_only_its_room_after_revival(
         self,
     ):

@@ -308,11 +308,13 @@ class TicketSender:
 
     def fail_session(self, session_id: str, reason: str) -> None:
         """The session is dead (ASYNC-DESIGN 2.2 step 5): fail its groups, drop
-        its pending writes and park its tickets now, without waiting for them."""
+        its pending writes and park its tickets now, without waiting for them.
+        Nothing, if it was revived since it was blacklisted: a revive lifts
+        the blacklist before it takes this lock."""
         fx = _Effects()
         with self._lock:
             session = self._sessions.get(session_id)
-            if session is not None:
+            if session is not None and self._session_failed(session_id):
                 self._fail_session(session, reason, fx)
         self._apply(fx)
 
