@@ -5495,6 +5495,42 @@ class Scheduler(
 
         return NextBatchPlan(batch_to_run=ret, running_batch=running_batch)
 
+    def _admit_full_reason(
+        self,
+        num_admitted: int,
+        running_bs: int,
+        beam_width: Optional[int],
+        running_batch: ScheduleBatch,
+        num_held_rows: int = 0,
+    ) -> str:
+        """pp_bubble_diag: what filled the batch. full_seq: the pp_max_micro_batch_size
+        cap is the smaller budget (ties included); full_rows: the req_to_token rows are;
+        full_flag: the batch was marked full before this count."""
+        num = self.get_num_allocatable_reqs(
+            running_bs,
+            beam_width,
+            running_batch=running_batch,
+            num_held_rows=num_held_rows,
+        )
+        if num_admitted < num:
+            return "full_flag"
+        if get_parallel().pp_max_micro_batch_size - running_bs <= num:
+            return "full_seq"
+        return "full_rows"
+
+    def _admit_add_reason(self, res: AddReqResult, added: bool, adder) -> str:
+        """pp_bubble_diag: the add_one_req verdict that ended the loop. added: the
+        candidate went in, and the verdict is the budget left after it."""
+        if res == AddReqResult.NO_TOKEN:
+            return "kv_after" if added else "kv"
+        if added:
+            return "budget"
+        if adder.new_chunked_req is not None:
+            return "chunk_second"
+        if self.chunked_req is not None:
+            return "chunk_one"
+        return "other"
+
     def get_num_allocatable_reqs(
         self,
         running_bs: int,
@@ -5552,6 +5588,7 @@ class Scheduler(
         prefill_delayer_single_pass: Optional[PrefillDelayerSinglePassExecutor],
         running_batch: ScheduleBatch,
     ) -> Tuple[Optional[ScheduleBatch], ScheduleBatch]:
+        diag = pp_bubble_diag.get()
         # Check if the grammar is ready in the grammar queue
         if self.grammar_manager.has_waiting_grammars():
             ready_grammar_requests = self.grammar_manager.get_ready_grammar_requests()
@@ -5569,6 +5606,10 @@ class Scheduler(
         if (
             running_batch.batch_is_full or len(self.waiting_queue) == 0
         ) and self.chunked_req is None:
+            if diag is not None:
+                diag.note_admit_stop(
+                    "pre_full" if running_batch.batch_is_full else "pre_empty", 0
+                )
             return None, running_batch
 
         running_bs = len(running_batch.reqs)
@@ -5583,6 +5624,8 @@ class Scheduler(
                 ),
             )
         ):
+            if diag is not None:
+                diag.note_admit_stop("pre_delay", 0)
             return None, running_batch
 
         # A chunked request skips this check: it keeps its req_to_token row across
@@ -5594,6 +5637,14 @@ class Scheduler(
             and not self.enable_priority_preemption
         ):
             running_batch.batch_is_full = True
+            if diag is not None:
+                # Rows never go below 0, so a spent seq cap is the smaller budget.
+                diag.note_admit_stop(
+                    "pre_full_seq"
+                    if get_parallel().pp_max_micro_batch_size <= running_bs
+                    else "pre_full_rows",
+                    0,
+                )
             return None, running_batch
 
         # Get priority queue
@@ -5712,6 +5763,12 @@ class Scheduler(
             # A spent pass budget admits no one, even before the first
             # candidate: the resumed chunk or mixed decode rows can spend it.
             if chunk_parked or adder.budget_state() == AddReqResult.OTHER:
+                if diag is not None:
+                    # The stop's queue position, read only with the diag on.
+                    diag.note_admit_stop(
+                        "parked" if chunk_parked else "budget",
+                        self.waiting_queue.index(req) + 1,
+                    )
                 break
             decode_room = None
             if (
@@ -5723,8 +5780,12 @@ class Scheduler(
                 # it is admitted; one that does not fit waits here, holding nothing.
                 decode_room = self._pp_pd_decode_room(req, decode_left)
                 if decode_room is None:
+                    if diag is not None:
+                        diag.admit_skip["headroom"] += 1
                     continue
             if self.enable_lora and not self.can_schedule_lora_req(req, running_loras):
+                if diag is not None:
+                    diag.admit_skip["lora"] += 1
                 continue
 
             # A forward batch runs one pooling mode, so setwise readout requests
@@ -5734,6 +5795,8 @@ class Scheduler(
                 (req.token_indices_to_pool is not None)
                 != (adder.can_run_list[0].token_indices_to_pool is not None)
             ):
+                if diag is not None:
+                    diag.admit_skip["pool_mode"] += 1
                 continue
 
             running_bs = len(running_batch.reqs)
@@ -5753,6 +5816,17 @@ class Scheduler(
                 if not self.enable_priority_preemption or not adder.preempt_to_schedule(
                     req
                 ):
+                    if diag is not None:
+                        diag.note_admit_stop(
+                            self._admit_full_reason(
+                                len(adder.can_run_list),
+                                running_bs,
+                                candidate_beam_width,
+                                running_batch,
+                                num_held_rows,
+                            ),
+                            self.waiting_queue.index(req) + 1,
+                        )
                     break
 
             # An external cache linker (a plugin's) answers here too: a request
@@ -5770,13 +5844,14 @@ class Scheduler(
                 if not prefetch_done:
                     if spf_held_now is not None:
                         spf_held_now.add(req.rid)
-                    diag = pp_bubble_diag.get()
-                    if diag is not None and self.enable_hicache_storage:
-                        diag.note_skip(
-                            self.tree_cache.prefetch_skip_reason(
-                                req.cache_request_handle
+                    if diag is not None:
+                        diag.admit_skip["prefetch"] += 1
+                        if self.enable_hicache_storage:
+                            diag.note_skip(
+                                self.tree_cache.prefetch_skip_reason(
+                                    req.cache_request_handle
+                                )
                             )
-                        )
                     # skip staging requests that are ongoing prefetch
                     continue
                 # Pop the L3-loaded span. Unified cache exposes its absolute
@@ -5805,12 +5880,16 @@ class Scheduler(
                     reissued = self._prefetch_after_device_hit_loss(req)
                 if reissued:
                     self._revert_unadmitted_mamba(req)
+                    if diag is not None:
+                        diag.admit_skip["reissue"] += 1
                     continue
             if self.enable_hicache_storage and buffer_pipeline is not None:
                 staging_ready = buffer_pipeline.prepare_staged_prefetch(req)
                 req.time_stats.observe_storage_staging_ready(staging_ready)
                 if not staging_ready:
                     self._revert_unadmitted_mamba(req)
+                    if diag is not None:
+                        diag.admit_skip["staging"] += 1
                     continue
             with pp_bubble_diag.admit_sub("admit_add"):
                 res = adder.add_one_req(
@@ -5838,7 +5917,16 @@ class Scheduler(
                 added = len(adder.can_run_list) > 0 and req is adder.can_run_list[-1]
                 if not added:
                     self._revert_unadmitted_mamba(req)
+                if diag is not None:
+                    diag.note_admit_stop(
+                        self._admit_add_reason(res, added, adder),
+                        self.waiting_queue.index(req) + 1,
+                    )
                 break
+        else:
+            # The queue ran out.
+            if diag is not None:
+                diag.note_admit_stop("exhausted", len(self.waiting_queue))
 
         if mamba_allocator is not None:
             mamba_allocator.alloc_group_end()
@@ -5848,6 +5936,8 @@ class Scheduler(
         # Update waiting queue
         can_run_list: List[Req] = adder.can_run_list
         if len(can_run_list) == 0:
+            if diag is not None:
+                diag.admit_nobatch["empty"] += 1
             # Preemption already released these requests; requeue them even
             # though the request they made room for was not admitted.
             for req in adder.preempt_list:
@@ -5861,6 +5951,8 @@ class Scheduler(
                     adder, prior_chunked_req, prior_chunk_end
                 )
         if kv_shortfall > 0:
+            if diag is not None:
+                diag.admit_nobatch["kv_shortfall"] += 1
             return None, running_batch
 
         can_run_set = set(can_run_list)

@@ -4,7 +4,8 @@ On every PP rank, partitions the scheduler thread's wall time into host work per
 loop phase and blocking waits per primitive (exclusive: nested waits pause their
 parent), times each forward and the stream gap before it with CUDA events (no
 synchronization), and counts admission passes: queue length, prefetch-readiness
-skips by reason, and passes that left budget unused while requests waited.
+skips by reason, passes that left budget unused while requests waited, and per
+reason the requests the admission loop skipped and how each pass ended.
 One ``PP bubble diag: {json}`` line is logged per rank per interval; with
 SGLANG_PP_BUBBLE_DIAG_FWD_DIR set, each forward is also appended to a per-rank CSV.
 """
@@ -373,6 +374,13 @@ class PPBubbleDiag:
         self.skip_passes = 0
         self.under_budget_queued = 0
         self.lost_tokens_skip_passes = 0
+        # Admission loop outcomes (scheduler._get_new_batch_prefill_raw): queued requests it
+        # reached, requests it skipped per reason, how each pass ended, and passes that then
+        # returned no batch.
+        self.admit_scanned = 0
+        self.admit_skip: dict[str, int] = defaultdict(int)
+        self.admit_stop: dict[str, int] = defaultdict(int)
+        self.admit_nobatch: dict[str, int] = defaultdict(int)
         self.admitted_tokens = 0
         self.fwd_n = 0
         self.fwd_ms = 0.0
@@ -583,6 +591,11 @@ class PPBubbleDiag:
         self.skips[reason] += 1
         self._pass_skips += 1
 
+    def note_admit_stop(self, reason: str, scanned: int) -> None:
+        """How one admission pass ended, and how many queued requests its loop reached."""
+        self.admit_stop[reason] += 1
+        self.admit_scanned += scanned
+
     def end_pass(self, admitted_tokens: int) -> None:
         q = self._pass_queue
         self.passes += 1
@@ -722,6 +735,10 @@ class PPBubbleDiag:
             "skip_passes": self.skip_passes,
             "under_budget_queued": self.under_budget_queued,
             "lost_tokens_skip_passes": self.lost_tokens_skip_passes,
+            "admit_scanned": self.admit_scanned,
+            "admit_skip": dict(self.admit_skip),
+            "admit_stop": dict(self.admit_stop),
+            "admit_nobatch": dict(self.admit_nobatch),
             "admitted_tokens": self.admitted_tokens,
             "queue_bins": list(QUEUE_BINS),
             "bin_passes": self.bin_passes,

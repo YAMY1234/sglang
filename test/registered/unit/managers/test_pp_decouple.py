@@ -1301,5 +1301,191 @@ class TestHiCacheLoadRing(CustomTestCase):
         self.assertEqual(len(counter.events), 9)
         self.assertEqual([counter.update_producer() for _ in range(10)], list(range(9)) + [0])
 
+
+class TestPPAdmitCounters(CustomTestCase):
+    """pp_bubble_diag: the prefill admission loop counts the requests it reached, each skip by
+    reason, how each pass ended, and the passes that then return no batch; nothing with the diag off."""
+
+    def test_counters_are_in_the_interval_line_and_reset(self):
+        from sglang.srt.managers.pp_bubble_diag import PPBubbleDiag
+
+        diag = PPBubbleDiag(pp_rank=0, chunk_budget=1000)
+        diag.admit_skip["headroom"] += 3
+        diag.note_admit_stop("full_seq", 9)
+        diag.note_admit_stop("exhausted", 4)
+        diag.admit_nobatch["empty"] += 1
+        stats = diag.snapshot(1.0)
+        self.assertEqual(stats["admit_scanned"], 13)
+        self.assertEqual(stats["admit_skip"], {"headroom": 3})
+        self.assertEqual(stats["admit_stop"], {"full_seq": 1, "exhausted": 1})
+        self.assertEqual(stats["admit_nobatch"], {"empty": 1})
+        diag._reset()
+        stats = diag.snapshot(1.0)
+        self.assertEqual(
+            (stats["admit_scanned"], stats["admit_skip"], stats["admit_stop"], stats["admit_nobatch"]),
+            (0, {}, {}, {}),
+        )
+
+    def _run(self, queue, *, cap=8, rows=100, hicache=False, diag_on=True, shortfall=1):
+        """One real _get_new_batch_prefill_raw pass over fakes. Each request's `v` is its add_one_req
+        verdict: ok (admitted, CONTINUE), spend (admitted, then the chunk budget is spent), nokv
+        (refused, NO_TOKEN); flags: noroom (no decode headroom), wait (prefetch not done), pool
+        (other pooling mode), reissue, nostage."""
+        import inspect
+        from unittest.mock import patch
+
+        from sglang.srt.managers import pp_bubble_diag, scheduler as scheduler_mod
+        from sglang.srt.managers.pp_bubble_diag import PPBubbleDiag
+        from sglang.srt.managers.schedule_policy import AddReqResult
+        from sglang.srt.managers.scheduler import Scheduler
+
+        class Adder:
+            def __init__(self, *args, **kwargs):
+                self.can_run_list, self.preempt_list = [], []
+                self.new_chunked_req, self.spent = None, False
+
+            def budget_state(self):
+                return AddReqResult.OTHER if self.spent else AddReqResult.CONTINUE
+
+            def add_one_req(self, req, has_chunked_req, truncation_align_size):
+                if req.v == "nokv":
+                    return AddReqResult.NO_TOKEN
+                self.can_run_list.append(req)
+                self.spent = req.v == "spend"
+                return AddReqResult.CONTINUE
+
+        def fake_req(i, v="ok", *flags):
+            return SimpleNamespace(
+                rid=i, v=v, flags=flags, pending_bootstrap=True, disagg_admit_noted=False,
+                token_indices_to_pool=[0] if "pool" in flags else None, beam_group=None,
+                kv=SimpleNamespace(holds_kv=False), cache_request_handle=i, origin_input_ids=[0] * 4,
+                time_stats=SimpleNamespace(
+                    observe_storage_prefetch_ready=lambda d: None,
+                    observe_storage_staging_ready=lambda d: None,
+                ),
+                init_next_round_input=lambda tree_cache: None,
+            )
+
+        reqs = [fake_req(i, *q) if isinstance(q, tuple) else fake_req(i, q) for i, q in enumerate(queue)]
+        tree_cache = SimpleNamespace(
+            buffer_pipeline=(
+                SimpleNamespace(prepare_staged_prefetch=lambda r: "nostage" not in r.flags)
+                if hicache
+                else None
+            ),
+            check_prefetch_progress=lambda h: "wait" not in reqs[h].flags,
+            prefetch_skip_reason=lambda h: "prefetch_running",
+            pop_prefetch_loaded_span=lambda h: (0, 0),
+        )
+        running_batch = SimpleNamespace(batch_is_full=False, reqs=[], is_empty=lambda: True)
+        sched = SimpleNamespace(
+            grammar_manager=SimpleNamespace(has_waiting_grammars=lambda: False),
+            enable_priority_preemption=False, is_hybrid_swa=False, waiting_queue=reqs, chunked_req=None,
+            min_free_slots_delayer=None, policy=SimpleNamespace(calc_priority=lambda *a, **k: None),
+            disagg_prefill_bootstrap_queue=None, processed_tokens_counter=None, chunked_prefill_size=1000,
+            dynamic_chunk_sizer=None, pp_min_chunked_prefill_size=None,
+            tp_worker=SimpleNamespace(model_runner=SimpleNamespace(attn_backend=SimpleNamespace())),
+            get_prefill_adder_class=lambda: Adder, page_size=64, tree_cache=tree_cache,
+            token_to_kv_pool_allocator=None, new_token_ratio_tracker=SimpleNamespace(current=0.5),
+            max_prefill_tokens=1000, is_mixed_chunk=False, priority_scheduling_preemption_threshold=0,
+            max_prefill_bs=64, max_running_requests=64, dllm_config=None, enable_lora=False,
+            req_to_token_pool=SimpleNamespace(available_size=lambda: rows),
+            beam_coordinator=SimpleNamespace(pending_member_rows=lambda b: 0),
+            enable_hicache_storage=hicache, enable_lmcache=False, enable_unified_cache_external_linker=True,
+            _decode_credits=object(), _pp_pd_decode_left=lambda: {},
+            _pp_pd_decode_room=lambda r, left: None if "noroom" in r.flags else [1 << 30, 1 << 30],
+            _prefetch_after_device_hit_loss=lambda r: "reissue" in r.flags,
+            _revert_unadmitted_mamba=lambda r: None, truncation_align_size=None,
+            _prefill_kv_shortfall=lambda can_run, prior: shortfall,
+            _defer_unallocatable_prefill=lambda *a: None, _add_request_to_queue=lambda r: None,
+        )
+        for name in ("get_num_allocatable_reqs", "_admit_full_reason", "_admit_add_reason"):
+            setattr(sched, name, getattr(Scheduler, name).__get__(sched))
+        diag = PPBubbleDiag(pp_rank=0) if diag_on else None
+        with patch.object(pp_bubble_diag, "_diag", diag), patch.object(
+            scheduler_mod, "get_parallel", lambda: SimpleNamespace(pp_max_micro_batch_size=cap)
+        ), patch.object(
+            scheduler_mod, "get_schedule", lambda: SimpleNamespace(prefill_max_requests=None)
+        ), patch.object(scheduler_mod, "park_chunked_prefill_enabled", lambda: False):
+            batch, _ = Scheduler._get_new_batch_prefill_raw(
+                sched, prefill_delayer_single_pass=None, running_batch=running_batch
+            )
+        self.assertIsNone(batch)
+        headroom = "_pp_pd_decode_room" in inspect.getsource(Scheduler._get_new_batch_prefill_raw)
+        if diag is None:
+            return None, headroom
+        s = diag.snapshot(1.0)
+        return (s["admit_scanned"], s["admit_skip"], s["admit_stop"], s["admit_nobatch"]), headroom
+
+    def test_each_skip_and_stop_is_counted(self):
+        got, headroom = self._run(
+            [("ok", "noroom"), ("ok", "wait"), "ok", ("ok", "pool"), "nokv", "ok"]
+        )
+        skips = {"prefetch": 1, "pool_mode": 1}
+        if headroom:  # SGLANG_PD_DECODE_HEADROOM trees only
+            skips["headroom"] = 1
+        self.assertEqual(got, (5, skips, {"kv": 1}, {"kv_shortfall": 1}))
+
+    def test_the_cap_that_filled_the_batch(self):
+        self.assertEqual(self._run(["ok"] * 4, cap=2)[0], (3, {}, {"full_seq": 1}, {"kv_shortfall": 1}))
+        self.assertEqual(self._run(["ok"] * 4, rows=2)[0], (3, {}, {"full_rows": 1}, {"kv_shortfall": 1}))
+        # Equal budgets count as the seq cap.
+        self.assertEqual(self._run(["ok"] * 4, cap=2, rows=2)[0][2], {"full_seq": 1})
+        self.assertEqual(self._run(["ok"], rows=0)[0], (0, {}, {"pre_full_rows": 1}, {}))
+        self.assertEqual(self._run(["ok"], cap=0)[0], (0, {}, {"pre_full_seq": 1}, {}))
+
+    def test_budget_exhausted_and_empty_passes(self):
+        # The candidate spent the budget (it went in), or the next one found it spent at the loop top.
+        self.assertEqual(self._run(["ok", "spend", "ok"])[0][:3], (3, {}, {"budget": 1}))
+        self.assertEqual(self._run([("ok", "wait")] * 3)[0], (3, {"prefetch": 3}, {"exhausted": 1}, {"empty": 1}))
+        self.assertEqual(self._run(["ok", "ok"])[0][2], {"exhausted": 1})
+        self.assertEqual(self._run([])[0], (0, {}, {"pre_empty": 1}, {}))
+        self.assertEqual(self._run(["nokv"])[0], (1, {}, {"kv": 1}, {"empty": 1}))
+
+    def test_hicache_skips(self):
+        got, _ = self._run([("ok", "wait"), ("ok", "reissue"), ("ok", "nostage"), "ok"], hicache=True)
+        self.assertEqual(got[:2], (4, {"prefetch": 1, "reissue": 1, "staging": 1}))
+
+    def test_add_verdict_names(self):
+        from sglang.srt.managers.schedule_policy import AddReqResult
+        from sglang.srt.managers.scheduler import Scheduler
+
+        verdict = Scheduler._admit_add_reason
+        plain = SimpleNamespace(chunked_req=None)
+        adder = SimpleNamespace(new_chunked_req=None)
+        self.assertEqual(verdict(plain, AddReqResult.NO_TOKEN, False, adder), "kv")
+        self.assertEqual(verdict(plain, AddReqResult.NO_TOKEN, True, adder), "kv_after")
+        self.assertEqual(verdict(plain, AddReqResult.OTHER, True, adder), "budget")
+        self.assertEqual(verdict(plain, AddReqResult.OTHER, False, adder), "other")
+        chunked = SimpleNamespace(chunked_req=object())
+        self.assertEqual(verdict(chunked, AddReqResult.OTHER, False, adder), "chunk_one")
+        second = SimpleNamespace(new_chunked_req=object())
+        self.assertEqual(verdict(plain, AddReqResult.OTHER, False, second), "chunk_second")
+
+    def test_full_flag_set_before_the_count(self):
+        from unittest.mock import patch
+
+        from sglang.srt.managers import scheduler as scheduler_mod
+        from sglang.srt.managers.scheduler import Scheduler
+
+        sched = SimpleNamespace(
+            req_to_token_pool=SimpleNamespace(available_size=lambda: 50),
+            beam_coordinator=SimpleNamespace(pending_member_rows=lambda b: 0),
+            running_batch=None,
+        )
+        sched.get_num_allocatable_reqs = Scheduler.get_num_allocatable_reqs.__get__(sched)
+        with patch.object(
+            scheduler_mod, "get_parallel", lambda: SimpleNamespace(pp_max_micro_batch_size=8)
+        ):
+            self.assertEqual(Scheduler._admit_full_reason(sched, 1, 0, None, None), "full_flag")
+            self.assertEqual(Scheduler._admit_full_reason(sched, 8, 0, None, None), "full_seq")
+            # Running requests take micro-batch slots first.
+            self.assertEqual(Scheduler._admit_full_reason(sched, 3, 5, None, None), "full_seq")
+
+    def test_diag_off_counts_nothing(self):
+        got, _ = self._run([("ok", "noroom"), ("ok", "wait"), "nokv"], diag_on=False)
+        self.assertIsNone(got)
+
+
 if __name__ == "__main__":
     unittest.main()
