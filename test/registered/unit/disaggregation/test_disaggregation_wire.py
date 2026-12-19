@@ -2719,6 +2719,52 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
             with self.subTest(exc=str(exc)):
                 self.assertEqual(tp_up_gather.is_cuda_fatal(exc), fatal)
 
+    def test_a_lent_scratch_comes_back_when_its_gather_raises(self):
+        """A scratch lent to one write is taken back when the gather raises
+        before the write, and retired when that was a CUDA fault."""
+        for exc, kept in (
+            (RuntimeError("Triton Error [CUDA]: invalid argument"), True),
+            (
+                RuntimeError("CUDA error: an illegal memory access was encountered"),
+                False,
+            ),
+        ):
+            with self.subTest(exc=str(exc)):
+                pool = tp_up_gather.GatherScratchPool(
+                    engine=Mock(), gpu_id=0, lend=True
+                )
+                scratch = self._MemoryScratch(np.zeros(64, dtype=np.uint8), 0, 64)
+                pool._idle.append(scratch)
+                write = Mock()
+                with (
+                    patch.object(tp_up_gather, "_gather", side_effect=exc),
+                    patch(
+                        "sglang.srt.disaggregation.common.staging_handler._get_custom_mem_pool",
+                        return_value=(None, None),
+                    ),
+                    patch.object(tp_up_gather, "_PINNED_SCRATCH", []) as pinned,
+                ):
+                    with self.assertRaises(RuntimeError):
+                        tp_up_gather.send_head_slices(
+                            pool,
+                            write,
+                            "decode",
+                            src_ptrs=[0],
+                            dst_ptrs=[0x100],
+                            src_items=np.array([0]),
+                            dst_items=np.array([0]),
+                            tokens_per_item=1,
+                            src_heads=1,
+                            head_bytes=8,
+                            src_head_start=0,
+                            num_heads=1,
+                            dst_item=8,
+                        )
+                write.assert_not_called()
+                self.assertFalse(pool._lent)
+                self.assertEqual(pool._idle, [scratch] if kept else [])
+                self.assertEqual(pinned, [] if kept else [scratch])
+
     def test_a_real_tp_up_gather_send_failure_blacklists_and_retires_scratch(self):
         for outcome in (RuntimeError("open peer segment failed"), -1):
             with self.subTest(outcome=outcome):

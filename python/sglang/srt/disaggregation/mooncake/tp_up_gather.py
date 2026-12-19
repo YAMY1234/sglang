@@ -188,6 +188,16 @@ class GatherScratchPool:
             self._lent.add(scratch)
         return scratch
 
+    def unsent(self, scratch, exc: Exception) -> None:
+        """Take back a scratch whose gather raised before any write read it. Its
+        own stream orders the next gather into it; a fatal CUDA error retires it."""
+        if not self._lend:
+            return
+        if is_cuda_fatal(exc):
+            self._retire(scratch)
+        else:
+            self._give_back(scratch)
+
     def _give_back(self, scratch) -> None:
         with self._lock:
             self._lent.discard(scratch)
@@ -400,16 +410,20 @@ def send_head_slices(
     if len(src_items) == 0:
         return 0
     scratch = pool.get(len(src_items) * dst_item * len(src_ptrs))
-    per_entry = _gather(
-        scratch,
-        src_ptrs=src_ptrs,
-        src_items=src_items,
-        tokens_per_item=tokens_per_item,
-        src_token_bytes=src_heads * head_bytes,
-        head_offset_bytes=src_head_start * head_bytes,
-        token_bytes=token_bytes,
-    )
-    blocks = _scratch_blocks(
-        scratch.get_ptr(), per_entry, dst_ptrs, dst_items, dst_item
-    )
+    try:
+        per_entry = _gather(
+            scratch,
+            src_ptrs=src_ptrs,
+            src_items=src_items,
+            tokens_per_item=tokens_per_item,
+            src_token_bytes=src_heads * head_bytes,
+            head_offset_bytes=src_head_start * head_bytes,
+            token_bytes=token_bytes,
+        )
+        blocks = _scratch_blocks(
+            scratch.get_ptr(), per_entry, dst_ptrs, dst_items, dst_item
+        )
+    except Exception as exc:
+        pool.unsent(scratch, exc)
+        raise
     return pool.send(session_id, scratch, blocks, write)
