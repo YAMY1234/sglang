@@ -126,6 +126,7 @@ class MooncakeTransferEngine(KVTransferEngine):
     # Stock Mooncake (0.3.14) has no fence_peer; subclasses with their own
     # engine keep this default.
     _has_fence_peer = False
+    _has_scatter_arrays = False
 
     def __init__(
         self,
@@ -147,6 +148,7 @@ class MooncakeTransferEngine(KVTransferEngine):
             self.engine, "batch_transfer_sync_write_arrays"
         )
         self._has_fence_peer = hasattr(self.engine, "fence_peer")
+        self._has_scatter_arrays = hasattr(self.engine, "submit_scatter_write_arrays")
         self.hostname = hostname
         self.gpu_id = gpu_id if gpu_id is not None else 0
         # MC_FORCE_TCP=1 makes mooncake install TcpTransport instead of RDMA,
@@ -374,6 +376,10 @@ class MooncakeTransferEngine(KVTransferEngine):
             and not any(_mooncake_flag(name) for name in ("MC_USE_TENT", "MC_USE_TEV1"))
         )
 
+    @property
+    def supports_scatter_write_arrays(self) -> bool:
+        return self._has_scatter_arrays
+
     def open_segment(self, session_id: str) -> bool:
         """Fetch a peer's segment metadata into the engine's cache, which a
         later submit_scatter_write to it reads; False if that failed."""
@@ -404,6 +410,19 @@ class MooncakeTransferEngine(KVTransferEngine):
             local_offsets,
             remote_offsets,
             lengths,
+        )
+
+    def submit_scatter_write_arrays(
+        self,
+        session_id: str,
+        local_addrs: np.ndarray,
+        remote_addrs: np.ndarray,
+        lengths: np.ndarray,
+    ):
+        """submit_scatter_write of fragments by absolute address, as 1-D
+        C-contiguous uint64 arrays of equal length; the same ticket."""
+        return self.engine.submit_scatter_write_arrays(
+            session_id, local_addrs, remote_addrs, lengths
         )
 
     def get_session_id(self):

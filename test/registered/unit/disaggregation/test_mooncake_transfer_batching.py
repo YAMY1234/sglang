@@ -29,6 +29,7 @@ from sglang.srt.disaggregation.mooncake.buffers import (
     PEER_STAGING_KEY,
     BufferKind,
     MooncakeBufferKey,
+    copy_ranges,
     group_units,
 )
 from sglang.srt.disaggregation.mooncake.conn import (
@@ -66,6 +67,7 @@ from sglang.test.mooncake_utils import (
     attach_mooncake_transport,
     attach_ticket_sender,
     engine_writes,
+    scatter_triples,
 )
 from sglang.test.test_utils import CustomTestCase
 
@@ -955,6 +957,7 @@ class TestMooncakeSendTicket(CustomTestCase):
             with self.subTest(asked=asked, supported=supported):
                 engine = SimpleNamespace(
                     supports_scatter_write=supported,
+                    supports_scatter_write_arrays=False,
                     batch_register=lambda ptrs, lengths: 0,
                     batch_transfer_sync_arrays=MagicMock(return_value=0),
                     submit_scatter_write=MagicMock(return_value=FakeTicket(0)),
@@ -1705,6 +1708,92 @@ class TestMooncakeSendTicket(CustomTestCase):
         self.assertFalse(sender.has_parked(2))
         self.assertEqual(sum("raised;" in line for line in logs.output), 3)
         self.assertIn("Gave up on a ticket of decode session A", logs.output[-1])
+
+    def test_array_and_list_scatter_writes_send_the_same_fragments(self):
+        """With the engine's array form a scatter write carries prepare_all's
+        uint64 arrays, and the same (local, remote, length) fragments as the
+        list form: for page rows, a staging ring, a DCP pack buffer and a TP-up
+        gather scratch. A room sends through it end to end."""
+
+        def page_rows(peer, keys):
+            return [
+                Copy(
+                    src=keys.kv[layer],
+                    dst=peer.keys.kv[layer],
+                    ranges=copy_ranges(
+                        (src * width, dst * width, pages * width)
+                        for src, dst, pages in ((3, 0, 3), (9, 3, 2), (20, 8, 4))
+                    ),
+                )
+                for layer, width in ((0, 64), (1, 32))
+            ] + [Copy(src=keys.kv[1], dst=peer.keys.kv[1], ranges=copy_ranges([]))]
+
+        def staging(peer, staging_keys):
+            return [
+                Copy(
+                    src=staging_keys[0x9000],
+                    dst=PEER_STAGING_KEY,
+                    ranges=copy_ranges([(0, 0x40, 4096), (4096, 0x2040, 512)]),
+                )
+            ]
+
+        def dcp(peer, staging_keys):
+            return [
+                Copy(
+                    src=staging_keys[0xA000],
+                    dst=peer.keys.kv[0],
+                    ranges=copy_ranges((i * 8, (2 * i + 1) * 8, 8) for i in range(6)),
+                )
+            ]
+
+        blocks = [(0x2010, 0x9000, 8), (0x2000, 0xA000, 4)]
+        fragments = {}
+        for arrays in (False, True):
+            engine = TicketEngine(arrays=arrays)
+            stub = SimpleNamespace(failed_sessions=set())
+            attach_mooncake_transport(
+                stub,
+                engine,
+                kv=(0x10000, 0x20000),
+                staging=(0x9000, 0xA000),
+                peer_kv=(0x100000, 0x200000),
+                peer_staging=0x300000,
+                sessions=("d1",),
+            )
+            attach_ticket_sender(stub)
+            transport, peer = stub.transport, stub._peers["d1"]
+            writes = {
+                "page rows": transport.prepare_scatter(
+                    remote=peer.remote, copies=page_rows(peer, stub._local_keys)
+                ),
+                "staging": transport.prepare_scatter(
+                    remote=peer.remote, copies=staging(peer, stub._staging_keys)
+                ),
+                "dcp": transport.prepare_scatter(
+                    remote=peer.remote, copies=dcp(peer, stub._staging_keys)
+                ),
+                "tp-up": transport.prepare_raw(session_id="d1", blocks=blocks),
+            }
+            for write in writes.values():
+                transport.submit(write)
+            self.assertEqual(
+                ["local_addrs" in ranges for _, _, ranges in engine.writes],
+                [arrays] * len(writes),
+            )
+            fragments[arrays] = {
+                path: scatter_triples(ranges)
+                for path, (_, _, ranges) in zip(writes, engine.writes)
+            }
+        self.assertEqual(fragments[True], fragments[False])
+        self.assertEqual(fragments[True]["tp-up"], blocks)
+        self.assertEqual(len(fragments[True]["page rows"]), 6)
+
+        engine = TicketEngine(arrays=True)
+        manager = self._manager(engine, {1: ["d1"]})
+        self._send(manager, 1)
+        self.wait_until(lambda: manager.request_status[1] == KVPoll.Success)
+        [(_, _, ranges)] = engine.writes
+        self.assertEqual(scatter_triples(ranges), [(1000, 5000, 8)])
 
     def test_a_raw_write_gives_its_source_back_once_drained(self):
         """A write of absolute addresses (a TP-up gather scratch) submits one
@@ -2807,7 +2896,7 @@ class TestMooncakeDcpPackWindows(CustomTestCase):
             manager._ticket_sender.submit(
                 send_context.group,
                 session,
-                MooncakeTransport.prepare_raw(
+                manager.transport.prepare_raw(
                     session_id=session, blocks=[(0x1000, 0x2000, 8)]
                 ),
                 slices=0,

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Dict, List, NamedTuple, Sequence, Tuple
+from typing import Dict, List, NamedTuple, Sequence, Tuple, Union
 
 import msgspec
 import numpy as np
@@ -87,6 +87,9 @@ class MooncakeTransport(Transport):
         # Shared with HiCache, the encoder and elastic EP: close() never destroys it.
         self._engine = engine
         self.send_ticket = send_ticket and engine.supports_scatter_write
+        # Scatter writes as prepare_all's arrays, which the engine takes without
+        # converting each element; else as per-range lists.
+        self._scatter_arrays = self.send_ticket and engine.supports_scatter_write_arrays
         # (ptr, length) each key is registered with. Keys sharing a region share
         # one engine registration: double registration fails in the engine.
         self._registrations: Dict[BufferKey, Tuple[int, int]] = {}
@@ -168,17 +171,18 @@ class MooncakeTransport(Transport):
     ) -> MooncakeWrite:
         """The engine arguments of write_all(remote, copies), built without
         writing; copies must not be empty."""
+        ranges = np.concatenate([c.ranges for c in copies])
+        counts = [len(c.ranges) for c in copies]
         # uint64: XPU pointers can set bit 63.
-        src_addrs = [
-            np.uint64(self._registrations[c.src][0]) + c.ranges[:, 0] for c in copies
-        ]
-        dst_addrs = [np.uint64(remote.bases[c.dst]) + c.ranges[:, 1] for c in copies]
-        lengths = [c.ranges[:, 2] for c in copies]
+        src_bases = np.array(
+            [self._registrations[c.src][0] for c in copies], dtype=np.uint64
+        )
+        dst_bases = np.array([remote.bases[c.dst] for c in copies], dtype=np.uint64)
         return MooncakeWrite(
             remote.session_id,
-            np.concatenate(src_addrs),
-            np.concatenate(dst_addrs),
-            np.concatenate(lengths),
+            ranges[:, 0] + np.repeat(src_bases, counts),
+            ranges[:, 1] + np.repeat(dst_bases, counts),
+            np.ascontiguousarray(ranges[:, 2]),
         )
 
     def write_prepared(self, write: MooncakeWrite) -> List[MooncakeHandle]:
@@ -202,8 +206,11 @@ class MooncakeTransport(Transport):
 
     def prepare_scatter(
         self, remote: MooncakeRemoteBuffers, copies: Sequence[Copy]
-    ) -> MooncakeScatter:
-        """The submit() arguments of one scatter write, one range per copy."""
+    ) -> Union[MooncakeWrite, MooncakeScatter]:
+        """The submit() arguments of one scatter write: prepare_all's arrays,
+        or one range per copy for an engine without the array form."""
+        if self._scatter_arrays:
+            return self.prepare_all(remote, copies)
         copies = [c for c in copies if len(c.ranges)]
         return MooncakeScatter(
             remote.session_id,
@@ -220,13 +227,14 @@ class MooncakeTransport(Transport):
             lengths=[c.ranges[:, 2].tolist() for c in copies],
         )
 
-    @staticmethod
     def prepare_raw(
-        session_id: str, blocks: Sequence[Tuple[int, int, int]]
-    ) -> MooncakeScatter:
+        self, session_id: str, blocks: Sequence[Tuple[int, int, int]]
+    ) -> Union[MooncakeWrite, MooncakeScatter]:
         """One scatter write of (src, dst, length) blocks by absolute address,
         all inside one region registered with the engine directly."""
         src, dst, lengths = (np.array(col, dtype=np.uint64) for col in zip(*blocks))
+        if self._scatter_arrays:
+            return MooncakeWrite(session_id, src, dst, lengths)
         base = int(src.min())
         return MooncakeScatter(
             session_id,
@@ -240,7 +248,12 @@ class MooncakeTransport(Transport):
             lengths=[lengths.tolist()],
         )
 
-    def submit(self, write: MooncakeScatter) -> MooncakeHandle:
+    def submit(self, write: Union[MooncakeWrite, MooncakeScatter]) -> MooncakeHandle:
+        if isinstance(write, MooncakeWrite):
+            ticket = self._engine.submit_scatter_write_arrays(
+                write.session_id, write.src, write.dst, write.lengths
+            )
+            return MooncakeHandle(Result(Status.PENDING), ticket=ticket)
         ticket = self._engine.submit_scatter_write(
             write.session_id,
             local_bases=write.local_bases,

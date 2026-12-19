@@ -14,13 +14,14 @@ import logging
 import threading
 import time
 from collections import deque
-from typing import Callable, Deque, Dict, List, Optional, Set, Tuple
+from typing import Callable, Deque, Dict, List, Optional, Set, Tuple, Union
 
 from sglang.srt.disaggregation.common.utils import PeerSliceBudget
 from sglang.srt.disaggregation.mooncake.transport import (
     MooncakeHandle,
     MooncakeScatter,
     MooncakeTransport,
+    MooncakeWrite,
 )
 from sglang.srt.disaggregation.transport.base import Result, Status
 
@@ -122,7 +123,7 @@ class _Write:
     def __init__(self, group, session_id, scatter, slices, give_back):
         self.group: SendGroup = group
         self.session_id: str = session_id
-        self.scatter: MooncakeScatter = scatter
+        self.scatter: Union[MooncakeWrite, MooncakeScatter] = scatter
         self.slices: int = slices
         # Returned once the ticket drained: the engine may read it until then.
         self.give_back: Optional[Callable[[], None]] = give_back
@@ -245,7 +246,7 @@ class TicketSender:
         self,
         group: SendGroup,
         session_id: str,
-        scatter: MooncakeScatter,
+        scatter: Union[MooncakeWrite, MooncakeScatter],
         *,
         slices: int,
         give_back: Optional[Callable[[], None]] = None,

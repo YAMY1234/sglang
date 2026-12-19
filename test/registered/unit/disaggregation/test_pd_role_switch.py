@@ -439,7 +439,7 @@ class TestMooncakeTeardownNoThreadLeak(unittest.TestCase):
                 sender.submit(
                     group,
                     "session",
-                    MooncakeTransport.prepare_raw(
+                    m.transport.prepare_raw(
                         session_id="session", blocks=[(0x1000, 0x2000, 8)]
                     ),
                     slices=0,

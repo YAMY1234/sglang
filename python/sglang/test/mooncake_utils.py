@@ -9,6 +9,7 @@ from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import requests
 
 from sglang.srt.disaggregation.mooncake.buffers import (
@@ -307,13 +308,17 @@ class FakeTicket:
 class TicketEngine:
     """A Mooncake engine stand-in whose scatter writes return FakeTickets:
     outcome(session_id) is a new ticket's status, or None for one that waits
-    for finish(). probe(session_id) is send_probe's return code."""
+    for finish(). probe(session_id) is send_probe's return code. With arrays it
+    also has the array form of submit_scatter_write."""
 
     supports_scatter_write = True
 
-    def __init__(self, outcome=lambda session_id: 0, probe=lambda session_id: 0):
+    def __init__(
+        self, outcome=lambda session_id: 0, probe=lambda session_id: 0, arrays=False
+    ):
         self.outcome = outcome
         self.probe = probe
+        self.supports_scatter_write_arrays = arrays
         # (session_id, ticket, the submit's range arguments), in submit order.
         self.writes = []
         # Sessions passed to fence_peer, in call order.
@@ -339,15 +344,56 @@ class TicketEngine:
             self.writes.append((session_id, ticket, ranges))
         return ticket
 
+    def submit_scatter_write_arrays(
+        self, session_id, local_addrs, remote_addrs, lengths
+    ):
+        assert self.supports_scatter_write_arrays
+        for array in (local_addrs, remote_addrs, lengths):
+            assert array.dtype == np.uint64 and array.ndim == 1
+            assert array.flags.c_contiguous and len(array) == len(lengths)
+        return self.submit_scatter_write(
+            session_id,
+            local_addrs=local_addrs,
+            remote_addrs=remote_addrs,
+            lengths=lengths,
+        )
+
     def tickets(self, session_id):
         with self._lock:
             return [t for s, t, _ in self.writes if s == session_id]
+
+
+def scatter_triples(ranges):
+    """(local, remote, length) of each fragment of a TicketEngine write, in
+    either form."""
+    if "local_addrs" in ranges:
+        return list(
+            zip(
+                ranges["local_addrs"].tolist(),
+                ranges["remote_addrs"].tolist(),
+                ranges["lengths"].tolist(),
+            )
+        )
+    return [
+        (local_base + local, remote_base + remote, length)
+        for local_base, remote_base, locals_, remotes, lengths in zip(
+            ranges["local_bases"],
+            ranges["remote_bases"],
+            ranges["local_offsets"],
+            ranges["remote_offsets"],
+            ranges["lengths"],
+        )
+        for local, remote, length in zip(locals_, remotes, lengths)
+    ]
 
 
 def attach_ticket_sender(manager, *, slice_budget=None):
     """Send `manager`'s writes with tickets over its transport, as a prefill
     whose engine has submit_scatter_write does; its waiters skip binding a GPU."""
     manager.transport.send_ticket = manager.send_ticket = True
+    manager.transport._scatter_arrays = (
+        manager.transport._engine.supports_scatter_write_arrays
+    )
     manager._slice_budget = slice_budget
     manager._ticket_sender = TicketSender(
         transport=manager.transport,
