@@ -1681,6 +1681,46 @@ class TestMooncakeSendTicket(CustomTestCase):
         self.assertFalse(outboxes._outboxes)
         self.assertFalse(manager.failed_sessions)
 
+    def test_a_decode_registering_while_its_endpoint_is_cleared_keeps_its_messages(
+        self,
+    ):
+        """The socket to an endpoint with no decode registered drops, and a
+        decode registers there while the drop is handled: what was queued
+        before is dropped, what is queued for the new decode is kept."""
+        engine = TicketEngine(lambda session: 0)
+        manager = self._manager(engine, {1: ["d1"]})
+        sock = MagicMock()
+        sock.poll.side_effect = lambda timeout, flags: time.sleep(timeout / 1000)
+        sock.send_multipart.side_effect = zmq.Again()
+        outboxes = manager._decode_outboxes = DecodeOutboxes(
+            connect=lambda endpoint, is_ipv6: sock
+        )
+        self.addCleanup(outboxes.close)
+        endpoint = "tcp://127.0.0.1:9999"
+        outboxes.put(endpoint, [b"old"], is_ipv6=False)
+
+        def register():
+            with manager.session_lock:
+                manager.decode_kv_args_table["d2"] = SimpleNamespace(
+                    endpoint="127.0.0.1", dst_port=9999
+                )
+            outboxes.put(endpoint, [b"new"], is_ipv6=False)
+
+        registrar, remove = Thread(target=register), outboxes.remove
+
+        def remove_after_a_registration(endpoint, *, reason):
+            registrar.start()
+            registrar.join(0.3)
+            remove(endpoint, reason=reason)
+
+        outboxes.remove = remove_after_a_registration
+        manager._confirm_decode_dead(endpoint, time.monotonic())
+        registrar.join(5)
+
+        self.assertEqual(
+            [parts for parts, _ in outboxes._outboxes[endpoint].messages], [[b"new"]]
+        )
+
     class _Scatter:
         """A write whose submit waits for `gate`, when given."""
 

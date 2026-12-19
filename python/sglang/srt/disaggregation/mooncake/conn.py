@@ -5036,11 +5036,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 for session_id in registered
                 if session_id not in self._dead_sessions
             ]
-        if not registered and self._decode_outboxes is not None:
-            # No session there to probe: the dropped socket is all there is.
-            self._decode_outboxes.remove(
-                endpoint, reason="its socket dropped and no decode registered there"
-            )
+            if not registered and self._decode_outboxes is not None:
+                # No session there to probe: the dropped socket is all there is.
+                # Under the lock, so a decode registering there now keeps its messages.
+                self._decode_outboxes.remove(
+                    endpoint, reason="its socket dropped and no decode registered there"
+                )
         for session_id in sessions:
             rc = self._send_probe(session_id)
             if rc == 0:
