@@ -45,8 +45,12 @@ class DraftHeadPacker:
         page_size: int,
         window_pages: int,
         register: Callable[[List[int], List[int]], None],
+        lend: bool = False,
     ):
         self._tensors = tensors
+        # With lend, a buffer follows its write until it drains, and a send
+        # finding none idle writes unpacked instead of waiting.
+        self._lend = lend
         self._page_size = page_size
         self._device = tensors[0].device
         # A windowed draft sends at most window_pages per request, so a larger
@@ -84,7 +88,7 @@ class DraftHeadPacker:
         give_back once they no longer read the buffer."""
         for start in range(0, len(src_page_indices), self._pages_per_batch):
             try:
-                buffer = self._free.get_nowait()
+                buffer = self._free.get(block=not self._lend)
             except queue.Empty:
                 # Every buffer may be lent to a write to a dead decode.
                 return self._send_unpacked(

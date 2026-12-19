@@ -1747,7 +1747,11 @@ class TestDraftHeadPacker(unittest.TestCase):
         tensor = torch.randint(-(2**15), 2**15, (8, 4, 2)).to(torch.int16)
         packer = object.__new__(DraftHeadPacker)
         vars(packer).update(
-            _tensors=[tensor], _page_size=page_size, _pages_per_batch=1, _free=Queue()
+            _tensors=[tensor],
+            _page_size=page_size,
+            _pages_per_batch=1,
+            _free=Queue(),
+            _lend=True,
         )
         src_pages, dst_pages = np.array([3, 1]), np.array([0, 2])
         writes = []
