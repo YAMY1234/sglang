@@ -54,6 +54,8 @@ class TransferKVChunk:
     # The room's send record this chunk was counted in when queued (a
     # `SendRecord`); the worker reports the chunk finished to it only.
     send_record: Optional[object] = None
+    # Where a chunk handed back half sent continues (Mooncake send tickets).
+    resume: Optional[object] = None
 
 
 def bind_thread_to_device(gpu_id: int) -> None:
@@ -302,12 +304,30 @@ class PeerSliceBudget:
         try:
             yield True
         finally:
-            with self._lock:
-                inflight = self._inflight.pop(peer) - slices
-                if inflight:
-                    self._inflight[peer] = inflight
-                if peer in self._waiting:
-                    self._waiting[peer][0].notify()
+            self.release(peer, slices)
+
+    def try_acquire(self, peer: Hashable, slices: int) -> bool:
+        """Count ``slices`` against ``peer`` if they fit now, without waiting;
+        the caller queues the write otherwise and retries after a release."""
+        with self._lock:
+            if peer in self._waiting or not self._fits(peer, slices):
+                return False
+            self._add(peer, slices)
+            return True
+
+    def release(self, peer: Hashable, slices: int) -> None:
+        with self._lock:
+            inflight = self._inflight.pop(peer) - slices
+            if inflight:
+                self._inflight[peer] = inflight
+            if peer in self._waiting:
+                self._waiting[peer][0].notify()
+
+    def note_wait(self, seconds: float) -> None:
+        """Count a write queued outside this budget until its slices fit."""
+        with self._lock:
+            self.waits += 1
+            self.wait_seconds += seconds
 
     def _fits(self, peer: Hashable, slices: int) -> bool:
         inflight = self._inflight.get(peer, 0)
@@ -339,9 +359,12 @@ class PeerSliceBudget:
                 self.waits += 1
                 self.wait_seconds += time.perf_counter() - start
             if admitted:
-                inflight = self._inflight[peer] = self._inflight.get(peer, 0) + slices
-                self.peak_slices = max(self.peak_slices, inflight)
+                self._add(peer, slices)
             return admitted
+
+    def _add(self, peer: Hashable, slices: int) -> None:
+        inflight = self._inflight[peer] = self._inflight.get(peer, 0) + slices
+        self.peak_slices = max(self.peak_slices, inflight)
 
 
 class AuxDataCodec:

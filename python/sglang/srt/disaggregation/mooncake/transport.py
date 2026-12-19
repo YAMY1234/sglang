@@ -52,6 +52,20 @@ class MooncakeWrite(NamedTuple):
     lengths: np.ndarray
 
 
+class MooncakeScatter(NamedTuple):
+    """One submit_scatter_write as the engine takes it: per range a local
+    region, a remote base, and its fragments' offsets and lengths."""
+
+    session_id: str
+    local_bases: List[int]
+    local_capacities: List[int]
+    remote_bases: List[int]
+    remote_capacities: List[int]
+    local_offsets: List[List[int]]
+    remote_offsets: List[List[int]]
+    lengths: List[List[int]]
+
+
 class MooncakeHandle(Handle):
     def __init__(self, result: Result, ticket=None, deadline: float = 0.0):
         self.result = result
