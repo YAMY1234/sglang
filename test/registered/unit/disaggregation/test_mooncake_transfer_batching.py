@@ -6,6 +6,7 @@ import time
 import unittest
 from collections import defaultdict
 from functools import partial
+from queue import Queue
 from threading import Event, Lock, Thread
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -32,6 +33,10 @@ from sglang.srt.disaggregation.mooncake.buffers import (
 from sglang.srt.disaggregation.mooncake.conn import (
     MooncakeKVManager,
     MooncakeKVSender,
+)
+from sglang.srt.disaggregation.mooncake.draft_head_packer import (
+    DraftEntryJob,
+    DraftHeadPacker,
 )
 from sglang.srt.disaggregation.mooncake.peer_info import TransferInfo
 from sglang.srt.disaggregation.mooncake.send_tickets import (
@@ -1595,6 +1600,52 @@ class TestMiniMaxStateTransfer(CustomTestCase):
             )
         for layer in dst_layers:
             np.testing.assert_array_equal(layer, [-1, -1])
+
+
+class TestDraftHeadPacker(unittest.TestCase):
+    def test_writes_unpacked_when_every_buffer_is_lent(self):
+        """With every pack buffer lent, maybe to writes to dead decodes, the
+        packer writes the pages straight from the draft KV, the same bytes at
+        the same decode pages as packing, instead of waiting for a buffer."""
+        page_size, dst_base = 2, 0x50000
+        # [slot, head, head_dim]: 4 heads of 4 bytes.
+        tensor = torch.randint(-(2**15), 2**15, (8, 4, 2)).to(torch.int16)
+        packer = object.__new__(DraftHeadPacker)
+        vars(packer).update(
+            _tensors=[tensor], _page_size=page_size, _pages_per_batch=1, _free=Queue()
+        )
+        src_pages, dst_pages = np.array([3, 1]), np.array([0, 2])
+        writes = []
+
+        ret = packer.send(
+            src_page_indices=src_pages,
+            dst_page_indices=dst_pages,
+            jobs=[
+                DraftEntryJob(entry=0, dst_base_ptr=dst_base, head_start=1, num_heads=2)
+            ],
+            transfer=lambda src, dst, lengths: (
+                writes.extend(zip(src, dst, lengths)) or 0
+            ),
+        )
+
+        self.assertEqual(ret, 0)
+        memory = tensor.view(torch.uint8).numpy().tobytes()
+        sent = bytearray(64)
+        for src, dst, length in writes:
+            src -= tensor.data_ptr()
+            sent[dst - dst_base : dst - dst_base + length] = memory[src : src + length]
+        # What packing lays out per decode page: [token, the job's heads, head bytes].
+        picked = (
+            tensor.view(torch.uint8)
+            .view(-1, page_size, 4, 4)[:, :, 1:3]
+            .index_select(0, torch.from_numpy(src_pages))
+        )
+        packed = bytearray(64)
+        page_bytes = picked[0].numel()
+        for page, dst_page in zip(picked, dst_pages):
+            start = dst_page * page_bytes
+            packed[start : start + page_bytes] = page.numpy().tobytes()
+        self.assertEqual(sent, packed)
 
 
 class TestDcpDraftHeadTransfer(unittest.TestCase):

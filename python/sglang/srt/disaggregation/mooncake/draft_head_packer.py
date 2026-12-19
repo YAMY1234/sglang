@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import queue
+from functools import partial
 from typing import Callable, List, Tuple
 
 import msgspec
@@ -77,29 +78,72 @@ class DraftHeadPacker:
         src_page_indices: npt.NDArray,
         dst_page_indices: npt.NDArray,
         jobs: List[DraftEntryJob],
-        transfer: Callable[[List[int], List[int], List[int]], int],
+        transfer: Callable[..., int],
     ) -> int:
-        buffer = self._free.get()
-        try:
-            for start in range(0, len(src_page_indices), self._pages_per_batch):
-                end = start + self._pages_per_batch
+        """`transfer(src, dst, lengths, give_back=)` writes the blocks and calls
+        give_back once they no longer read the buffer."""
+        for start in range(0, len(src_page_indices), self._pages_per_batch):
+            try:
+                buffer = self._free.get_nowait()
+            except queue.Empty:
+                # Every buffer may be lent to a write to a dead decode.
+                return self._send_unpacked(
+                    src_pages=src_page_indices[start:],
+                    dst_pages=dst_page_indices[start:],
+                    jobs=jobs,
+                    transfer=transfer,
+                )
+            end = start + self._pages_per_batch
+            try:
                 src, dst, lengths = self._pack(
                     buffer=buffer,
                     src_pages=src_page_indices[start:end],
                     dst_pages=dst_page_indices[start:end],
                     jobs=jobs,
                 )
-                ret = transfer(src, dst, lengths)
-                if ret != 0:
-                    return ret
-            return 0
-        except torch.OutOfMemoryError as e:
-            # Runs on the transfer executor: a raise would stop the transfer
-            # worker, so fail only this request.
-            logger.error(f"packing draft KV heads ran out of GPU memory: {e}")
-            return -1
-        finally:
-            self._free.put(buffer)
+            except BaseException as e:
+                self._free.put(buffer)
+                if not isinstance(e, torch.OutOfMemoryError):
+                    raise
+                # Runs on the transfer executor: a raise would stop the transfer
+                # worker, so fail only this request.
+                logger.error(f"packing draft KV heads ran out of GPU memory: {e}")
+                return -1
+            ret = transfer(src, dst, lengths, give_back=partial(self._free.put, buffer))
+            if ret != 0:
+                return ret
+        return 0
+
+    def _send_unpacked(
+        self,
+        *,
+        src_pages: npt.NDArray,
+        dst_pages: npt.NDArray,
+        jobs: List[DraftEntryJob],
+        transfer: Callable[..., int],
+    ) -> int:
+        """Writes what `_pack` would, straight from the draft KV: one run per token."""
+        for job in jobs:
+            tensor = self._tensors[job.entry]
+            run = job.num_heads * tensor[0, 0].nbytes
+            tokens = np.arange(self._page_size, dtype=np.int64)
+            src_slots = src_pages.astype(np.int64)[:, None] * self._page_size + tokens
+            src = (
+                tensor.data_ptr()
+                + src_slots * tensor[0].nbytes
+                + job.head_start * tensor[0, 0].nbytes
+            )
+            dst = (
+                job.dst_base_ptr
+                + dst_pages.astype(np.int64)[:, None] * (self._page_size * run)
+                + tokens * run
+            )
+            ret = transfer(
+                src.reshape(-1).tolist(), dst.reshape(-1).tolist(), [run] * src.size
+            )
+            if ret != 0:
+                return ret
+        return 0
 
     def _pack(
         self,

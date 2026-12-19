@@ -343,12 +343,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         )
         super().__init__(args, disaggregation_mode, server_args, is_mla_backend)
         self.init_engine()
-        # The MSA-v1 page-row send calls the engine directly, and a custom
-        # memory pool (NVLink, BAREX) gets one engine task per fragment.
+        # A custom memory pool (NVLink, BAREX) gets one engine task per fragment.
         self.transport = MooncakeTransport(
             engine=self.engine,
             send_ticket=envs.SGLANG_MOONCAKE_SEND_TICKET.get()
-            and not self.kv_args.main_kv_page_row
             and not enable_custom_mem_pool,
         )
         self.send_ticket = self.transport.send_ticket
@@ -2647,15 +2645,25 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             logger.error(f"[{mooncake_session_id}] head-sliced KV send: {e}")
             return -1
 
-        def transfer(src, dst, lengths) -> int:
-            if not src:
-                return 0
-            with self._hold_slices(mooncake_session_id, [lengths]) as admitted:
-                if not admitted:
-                    return -1
-                return self.engine.batch_transfer_sync(
-                    mooncake_session_id, src, dst, lengths
+        def transfer(src, dst, lengths, give_back=None) -> int:
+            if self.send_ticket:
+                return self._send_raw_blocks(
+                    mooncake_session_id,
+                    list(zip(src, dst, lengths)),
+                    give_back=give_back,
                 )
+            try:
+                if not src:
+                    return 0
+                with self._hold_slices(mooncake_session_id, [lengths]) as admitted:
+                    if not admitted:
+                        return -1
+                    return self.engine.batch_transfer_sync(
+                        mooncake_session_id, src, dst, lengths
+                    )
+            finally:
+                if give_back is not None:
+                    give_back()
 
         def transfer_segments(job, src_pages, dst_pages) -> int:
             return transfer(
