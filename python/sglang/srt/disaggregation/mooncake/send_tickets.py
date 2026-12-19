@@ -28,6 +28,8 @@ logger = logging.getLogger(__name__)
 
 # How often a waiter checks whether its decode failed or teardown began.
 _DRAIN_SLICE_S = 0.01
+# Arbitrary: a ticket whose waiter raised this many times in a row is given up.
+_MAX_WAITER_RAISES = 3
 # Arbitrary: a waiter with nothing in flight exits after this long.
 _WAITER_IDLE_S = 5.0
 # A session with writes in flight and none done for this long is probed. Far
@@ -114,6 +116,7 @@ class _Write:
         "state",
         "handle",
         "queued_at",
+        "generation",
     )
 
     def __init__(self, group, session_id, scatter, slices, give_back):
@@ -126,6 +129,8 @@ class _Write:
         self.state = _WriteState.PENDING
         self.handle: Optional[MooncakeHandle] = None
         self.queued_at = 0.0
+        # Its session's generation when admitted.
+        self.generation = 0
 
 
 class _Session:
@@ -135,11 +140,14 @@ class _Session:
         "submitting",
         "pending",
         "failed",
+        "generation",
         "failed_at",
         "orphans",
         "orphan_count",
         "progress_at",
         "probing",
+        "raised_on",
+        "raises",
         "waiter",
         "wake",
     )
@@ -155,6 +163,8 @@ class _Session:
         # Why the session failed. Set under the sender lock in the step that
         # fails it, which also drops its pending writes.
         self.failed: Optional[str] = None
+        # Counts revivals: a write admitted before one fails only its own group.
+        self.generation = 0
         self.failed_at = 0.0
         # The writes in flight when it failed, until each drained.
         self.orphans: Set[_Write] = set()
@@ -162,6 +172,9 @@ class _Session:
         # When a write last drained, or was posted with none in flight.
         self.progress_at = 0.0
         self.probing = False
+        # The head write the waiter last raised on, and how many times in a row.
+        self.raised_on: Optional[_Write] = None
+        self.raises = 0
         self.waiter: Optional[threading.Thread] = None
         self.wake = threading.Condition(lock)
 
@@ -300,8 +313,9 @@ class TicketSender:
         """The session answers again: later writes to it are sent."""
         with self._lock:
             session = self._sessions.get(session_id)
-            if session is not None:
+            if session is not None and session.failed is not None:
                 session.failed = None
+                session.generation += 1
 
     def has_parked(self, room: int) -> bool:
         with self._lock:
@@ -369,6 +383,7 @@ class TicketSender:
         ):
             return False
         write.state = _WriteState.SUBMITTING
+        write.generation = session.generation
         session.submitting.add(write)
         return True
 
@@ -404,18 +419,14 @@ class TicketSender:
             return
         group.concluded = True
         fx.groups.append(group)
-        dropped_from = {}
+        # A session's writes behind a dropped one are admitted by its own
+        # waiter: no thread submits to a decode other than its own.
         for write in group.writes:
             if write.state is _WriteState.PENDING:
-                session = self._sessions[write.session_id]
-                session.pending.remove(write)
+                self._sessions[write.session_id].pending.remove(write)
                 self._drop(write, fx)
-                dropped_from[write.session_id] = session
             elif write.state is not _WriteState.SETTLED:
                 self._parked[group.room] = self._parked.get(group.room, 0) + 1
-        # A dropped head may have kept smaller writes behind it waiting.
-        for session in dropped_from.values():
-            self._admit_pending(session, fx)
 
     def _unpark(self, room: int) -> bool:
         """True when this was the room's last parked write."""
@@ -430,11 +441,9 @@ class TicketSender:
         for writes in (session.inflight, session.submitting, session.pending):
             for write in writes:
                 groups[id(write.group)] = write.group
-        # All failed first, so that no conclusion admits a write of another.
         for group in groups.values():
             if group.failure is None:
                 group.failure = reason
-        for group in groups.values():
             self._try_conclude(group, fx)
         return len({group.room for group in groups.values()})
 
@@ -524,6 +533,7 @@ class TicketSender:
                 self._fail_groups(
                     session, f"waiter of decode session {session.session_id} raised", fx
                 )
+                self._give_up_on_raising_head(session)
             self._apply(fx)
             # Bounds the restarts if the error persists.
             time.sleep(_DRAIN_SLICE_S)
@@ -538,6 +548,25 @@ class TicketSender:
                     and self._sessions.get(session.session_id) is session
                 ):
                     del self._sessions[session.session_id]
+
+    def _give_up_on_raising_head(self, session: _Session) -> None:
+        """Caller holds the lock. A head ticket the waiter raised on too often
+        leaves the queue; its group stays failed and parked, its slices held."""
+        head = session.inflight[0] if session.inflight else None
+        session.raises = session.raises + 1 if head is session.raised_on else 1
+        session.raised_on = head
+        if head is None or session.raises < _MAX_WAITER_RAISES:
+            return
+        session.inflight.popleft()
+        # Dropping an undrained ticket waits for its DMA with the GIL held.
+        UNDRAINED_AT_TEARDOWN.append(head.handle)
+        logger.error(
+            "Gave up on a ticket of decode session %s after %d raises; its room "
+            "%d stays parked",
+            session.session_id,
+            session.raises,
+            head.group.room,
+        )
 
     def _drain(self, session: _Session) -> None:
         while True:
@@ -556,7 +585,8 @@ class TicketSender:
             if result.status is Status.PENDING:
                 fx = _Effects()
                 with self._lock:
-                    self._failure(session.session_id, fx)
+                    if self._failure(session.session_id, fx) is None:
+                        self._admit_pending(session, fx)
                     stalled_s = self._stall_to_probe(session)
                 self._apply(fx)
                 if stalled_s is not None:
@@ -593,6 +623,8 @@ class TicketSender:
         reason = f"write to decode session {session.session_id} failed: {result.reason}"
         fx = _Effects()
         with self._lock:
+            # Admitted before its session failed and came back: fails its group only.
+            stale = write.generation != session.generation
             session.inflight.popleft()
             session.progress_at = time.monotonic()
             write.state = _WriteState.SETTLED
@@ -618,7 +650,7 @@ class TicketSender:
                 self._try_conclude(group, fx)
             elif self._unpark(group.room) and not self._closing:
                 fx.drained_rooms.append(group.room)
-            if failed and session.failed is None:
+            if failed and not stale and session.failed is None:
                 # A failed write fails its session, as a synchronous one does.
                 self._fail_session(session, reason, fx)
                 fx.failed_writes.append((session.session_id, reason))

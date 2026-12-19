@@ -1494,12 +1494,14 @@ class TestMooncakeSendTicket(CustomTestCase):
 
         def __init__(self):
             self.posted = []
+            self.submitted_by = {}
 
         def submit(self, scatter):
             scatter.submitting.set()
             if scatter.gate is not None:
                 scatter.gate.wait(10)
             self.posted.append(scatter.name)
+            self.submitted_by[scatter.name] = current_thread().name
             return MooncakeHandle(Result(Status.PENDING), ticket=scatter.ticket)
 
     def _sender(self, *, failed=frozenset(), on_write_failed=None):
@@ -1622,6 +1624,87 @@ class TestMooncakeSendTicket(CustomTestCase):
             self.wait_until(lambda: len(conclusions) == 2)
             self.assertIsNone(g2.failure)
             self.wait_until(lambda: not sender._sessions)
+
+    def test_only_a_ranks_own_waiter_submits_to_it(self):
+        """A failed chunk drops its write queued for rank B; the write queued
+        behind it, which now fits, is submitted by B's own waiter, not by the
+        waiter of rank A that concluded the chunk."""
+        sender, transport, _ = self._sender()
+        g1, g2, g3 = SendGroup(1), SendGroup(2), SendGroup(3)
+        b1, a1, b2, b3 = (self._Scatter(name) for name in ("B1", "A1", "B2", "B3"))
+        sender.submit(g1, "B", b1, slices=5)
+        sender.submit(g2, "A", a1, slices=1)
+        sender.submit(g2, "B", b2, slices=10)  # over the cap: queued
+        sender.submit(g3, "B", b3, slices=1)  # queued behind B2
+        for group in (g1, g2, g3):
+            sender.seal(group, lambda group: None)
+
+        a1.ticket.finish(-1)
+
+        self.wait_until(lambda: "B3" in transport.posted)
+        self.assertEqual(transport.submitted_by["B3"], "MooncakeTicketWaiter-B")
+        self.assertNotIn("B2", transport.posted)
+        b1.ticket.finish(0)
+        b3.ticket.finish(0)
+        self.wait_until(lambda: not sender.has_undrained())
+
+    def test_a_write_from_before_a_rank_failed_fails_only_its_room_after_revival(
+        self,
+    ):
+        """A write posted before its rank failed fails after the rank was
+        revived: it fails its own room only, not a room started after the
+        revival, and does not fail the rank again."""
+        failed, conclusions = set(), []
+        on_write_failed = MagicMock()
+        sender, _, _ = self._sender(failed=failed, on_write_failed=on_write_failed)
+        old, new = self._Scatter("D1"), self._Scatter("D2")
+        g21, g23 = SendGroup(21), SendGroup(23)
+        sender.submit(g21, "D", old, slices=1)
+        sender.seal(g21, conclusions.append)
+        failed.add("D")
+        self.wait_until(lambda: conclusions == [g21])
+        failed.clear()
+        sender.revive("D")
+        new.ticket.finish(0)
+        sender.submit(g23, "D", new, slices=1)
+        sender.seal(g23, conclusions.append)
+
+        old.ticket.finish(-1)
+
+        self.wait_until(lambda: len(conclusions) == 2)
+        self.assertIsNone(g23.failure)
+        on_write_failed.assert_not_called()
+        self.wait_until(lambda: not sender.has_undrained())
+        self.assertFalse(sender.has_parked(21))
+
+    def test_a_ticket_its_waiter_keeps_raising_on_is_given_up(self):
+        """A waiter that raises on the same ticket again and again gives that
+        ticket up after a few tries: its room stays failed and parked, and the
+        rank's later tickets drain."""
+        sender, transport, _ = self._sender()
+        a1, a2, conclusions = self._Scatter("A1"), self._Scatter("A2"), []
+        wait = transport.wait
+
+        def wait_raising_on_a1(handle, *, timeout_s):
+            if handle.ticket is a1.ticket:
+                raise RuntimeError("drain broke")
+            return wait(handle, timeout_s=timeout_s)
+
+        transport.wait = wait_raising_on_a1
+        a2.ticket.finish(0)
+        g1, g2 = SendGroup(1), SendGroup(2)
+        with self.assertLogs(send_tickets.logger, "ERROR") as logs:
+            sender.submit(g1, "A", a1, slices=1)
+            sender.submit(g2, "A", a2, slices=1)
+            for group in (g1, g2):
+                sender.seal(group, conclusions.append)
+            self.wait_until(
+                lambda: len(conclusions) == 2 and not sender.has_undrained()
+            )
+        self.assertTrue(sender.has_parked(1))
+        self.assertFalse(sender.has_parked(2))
+        self.assertEqual(sum("raised;" in line for line in logs.output), 3)
+        self.assertIn("Gave up on a ticket of decode session A", logs.output[-1])
 
     def test_a_raw_write_gives_its_source_back_once_drained(self):
         """A write of absolute addresses (a TP-up gather scratch) submits one
