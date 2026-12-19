@@ -38,6 +38,7 @@ def _manager(probe_rc: int = -1, idle_timeout: float = 600.0) -> MooncakeKVManag
     manager.failed_session_idle_timeout = idle_timeout
     manager._dead_sessions = set()
     manager._reprobing = {}
+    manager._trial_reprobe_s = {}
     manager._stopped = False
     manager.transport = SimpleNamespace(
         send_probe=Mock(return_value=probe_rc), fence_peer=Mock(return_value=1)

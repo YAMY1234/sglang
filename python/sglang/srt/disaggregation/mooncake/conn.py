@@ -340,6 +340,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     # Prefill with the failed-session probe on: failed session -> token of the
     # thread probing it again.
     _reprobing: Optional[Dict[str, object]] = None
+    # Likewise: session a probe revived, with no write to it completed since ->
+    # the wait before its next failure's first probe.
+    _trial_reprobe_s: Optional[Dict[str, float]] = None
 
     def __init__(
         self,
@@ -452,6 +455,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             self._dead_sessions: Set[str] = set()
             if self.enable_failed_session_probe:
                 self._reprobing = {}
+                self._trial_reprobe_s = {}
             # Set before any thread here can call _connect, so it owns every monitor.
             self._disconnect_watcher = PeerDisconnectWatcher(
                 on_disconnect=self._on_decode_disconnected
@@ -4332,6 +4336,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 # The aux write targets decode's metadata
                                 # slot, which the deferred release also frees.
                                 self._poison_unsettled_send(req.room)
+                            elif self._trial_reprobe_s:
+                                self._after_writes(
+                                    partial(self._end_trial, req.mooncake_session_id)
+                                )
                             polls.append(True if ret == 0 else False)
                             dst_ranks_infos.append((req.endpoint, req.dst_port))
 
@@ -4828,8 +4836,18 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         self._dead_sessions.discard(session_id)
         if self._reprobing is not None:
             self._reprobing.pop(session_id, None)
+            self._trial_reprobe_s.pop(session_id, None)
         if self._ticket_sender is not None:
             self._ticket_sender.revive(session_id)
+
+    def _end_trial(self, session_id: str) -> None:
+        """A write to the session completed: its next failure is probed again
+        after _FIRST_REPROBE_S."""
+        with self.session_lock:
+            if self._trial_reprobe_s.pop(session_id, None) is not None:
+                logger.info(
+                    "Session %s completed a write since its revival", session_id
+                )
 
     def _send_probe(self, session_id: str) -> int:
         try:
@@ -4882,19 +4900,23 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         token = self._reprobing[session_id] = object()
         threading.Thread(
             target=self._reprobe_failed_session,
-            args=(session_id, token, time.monotonic()),
+            args=(
+                session_id,
+                token,
+                time.monotonic(),
+                self._trial_reprobe_s.get(session_id, _FIRST_REPROBE_S),
+            ),
             name=f"MooncakeReprobe-{session_id}",
             daemon=True,
         ).start()
 
     def _reprobe_failed_session(
-        self, session_id: str, token: object, failed_at: float
+        self, session_id: str, token: object, failed_at: float, delay: float
     ) -> None:
-        """Probe a failed session after 1 s, then twice as long each time up
-        to 30 s, and un-blacklist it at its first answer. The token ends this
-        thread once the session leaves the blacklist by any path; the failure
-        count keeps a probe out across a new failure from lifting it."""
-        delay = _FIRST_REPROBE_S
+        """Probe a failed session after `delay`, then twice as long each time
+        up to 30 s, and un-blacklist it at its first answer. The token ends
+        this thread once the session leaves the blacklist by any path; the
+        failure count keeps a probe out across a new failure from lifting it."""
         while True:
             time.sleep(delay)
             with self.session_lock:
@@ -4909,8 +4931,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     return
                 if self.session_failures[session_id] == failures:
                     self._unblacklist_session(session_id)
+                    # An answer does not prove the RDMA path: until a write to
+                    # the session completes, its next failure waits longer.
+                    self._trial_reprobe_s[session_id] = min(2 * delay, _MAX_REPROBE_S)
                     break
-            delay = _FIRST_REPROBE_S
+                delay = self._trial_reprobe_s.get(session_id, _FIRST_REPROBE_S)
         logger.info(
             "Session %s recovered via probe %.1f s after it failed; un-blacklisted",
             session_id,

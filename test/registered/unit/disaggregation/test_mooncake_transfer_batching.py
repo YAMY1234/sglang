@@ -1151,6 +1151,7 @@ class TestMooncakeSendTicket(CustomTestCase):
             session_failures=defaultdict(int),
             failed_session_probes={},
             _reprobing={},
+            _trial_reprobe_s={},
             failed_session_probe_interval=30.0,
             failed_session_probe_max_interval=300.0,
             failed_session_idle_timeout=600.0,
@@ -1489,6 +1490,41 @@ class TestMooncakeSendTicket(CustomTestCase):
 
         self.assertLess(time.monotonic() - found_dead, 1.5)
         self.assertFalse(manager._dead_sessions or manager._reprobing)
+
+    @patch.object(send_tickets, "_STALL_PROBE_S", 10.0)
+    @patch("sglang.srt.disaggregation.mooncake.conn._FIRST_REPROBE_S", 0.1)
+    @patch("sglang.srt.disaggregation.mooncake.conn._MAX_REPROBE_S", 0.4)
+    def test_a_rank_that_answers_probes_but_fails_writes_is_retried_less_often(self):
+        """A decode rank whose probe answers while its writes fail (TCP up,
+        RDMA down) is revived at each answer, but until a write to it
+        completes, each new failure waits twice as long before its first
+        probe, up to the cap. A completed write resets the wait."""
+        probed_at, waits = [], []
+        engine = TicketEngine(
+            lambda session: None,
+            probe=lambda session: probed_at.append(time.monotonic()) or 0,
+        )
+        manager = self._manager(engine, {room: ["d1"] for room in range(1, 7)})
+
+        def send(room, rc):
+            self._send(manager, room)
+            finished_at = time.monotonic()
+            engine.writes[-1][1].finish(rc)
+            if rc == 0:
+                self.wait_until(lambda: manager.request_status[room] == KVPoll.Success)
+                self.wait_until(lambda: "d1" not in manager._trial_reprobe_s)
+                return
+            self.wait_until(lambda: manager.request_status[room] == KVPoll.Failed)
+            self.wait_until(lambda: "d1" not in manager.failed_sessions)
+            waits.append(probed_at[-1] - finished_at)
+
+        for room, rc in ((1, -1), (2, -1), (3, -1), (4, -1), (5, 0), (6, -1)):
+            send(room, rc)
+
+        self.assertEqual(len(probed_at), 5)
+        for wait, expected in zip(waits, (0.1, 0.2, 0.4, 0.4, 0.1)):
+            self.assertGreaterEqual(wait, expected)
+            self.assertLess(wait, expected + 0.2)
 
     def test_send_counts_are_logged_only_when_they_change(self):
         engine = TicketEngine(lambda session: None)
@@ -2892,6 +2928,7 @@ class TestMooncakeEarlySend(CustomTestCase):
             send_ticket=False,
             _dcp_pack_leases=None,
             _reprobing=None,
+            _trial_reprobe_s=None,
         )
         manager.check_status = lambda room: manager.request_status[room]
         for name in (
