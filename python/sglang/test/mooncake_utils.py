@@ -321,6 +321,8 @@ class TicketEngine:
         self.supports_scatter_write_arrays = arrays
         # (session_id, ticket, the submit's range arguments), in submit order.
         self.writes = []
+        # The expected_instance of each write, in the same order.
+        self.instances = []
         # Sessions passed to fence_peer, in call order.
         self.fenced = []
         self._lock = threading.Lock()
@@ -338,14 +340,15 @@ class TicketEngine:
     def batch_deregister(self, ptrs):
         return 0
 
-    def submit_scatter_write(self, session_id, **ranges):
+    def submit_scatter_write(self, session_id, expected_instance="", **ranges):
         ticket = FakeTicket(self.outcome(session_id))
         with self._lock:
             self.writes.append((session_id, ticket, ranges))
+            self.instances.append(expected_instance)
         return ticket
 
     def submit_scatter_write_arrays(
-        self, session_id, local_addrs, remote_addrs, lengths
+        self, session_id, local_addrs, remote_addrs, lengths, expected_instance=""
     ):
         assert self.supports_scatter_write_arrays
         for array in (local_addrs, remote_addrs, lengths):
@@ -353,6 +356,7 @@ class TicketEngine:
             assert array.flags.c_contiguous and len(array) == len(lengths)
         return self.submit_scatter_write(
             session_id,
+            expected_instance,
             local_addrs=local_addrs,
             remote_addrs=remote_addrs,
             lengths=lengths,

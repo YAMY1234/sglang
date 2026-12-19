@@ -29,6 +29,9 @@ class TransferInfo(msgspec.Struct):
     is_dummy: bool
     decode_prefix_len: Optional[int] = None
     dst_device_kv_indices: Optional[npt.NDArray[np.int32]] = None
+    # Set by the prefill on receipt: the Mooncake engine instance its sender
+    # registered as then. A ticket write for the room reaches only that process.
+    mooncake_instance_id: str = ""
     # Note: always put the optional staging field at the final (it will be set through 'STAGING_RSP' pkg when needed)
     staging: Optional[StagingTransferInfo] = None
 
@@ -69,3 +72,6 @@ class KVArgsRegisterInfo:
     # The same on every rank of one decode launch and new on each launch; None
     # from a decode that predates it or speaks legacy frames or tv1.
     decode_instance_id: Optional[str] = None
+    # This rank's Mooncake engine instance (get_instance_id), new in each
+    # process; "" from an older engine or decode, or below tv3.
+    mooncake_instance_id: str = ""

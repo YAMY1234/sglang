@@ -26,14 +26,17 @@ from sglang.srt.disaggregation.mooncake.peer_info import (
 )
 from sglang.srt.disaggregation.mooncake.wire.legacy import AuxData
 
-# tv2 adds the decode instance id to the REGISTER export; every message body
-# and the tv1 export stay byte-compatible with tv1.
+# tv2 adds the decode instance id to the REGISTER export, tv3 the decode
+# rank's Mooncake engine instance; every message body and the tv1 export stay
+# byte-compatible with tv1.
 TRANSPORT_VER = 1
 BODIES = {
     **common_v1.shared_bodies(TRANSPORT_VER),
     (MsgType.AUX_DATA, TRANSPORT_VER): WireAuxData,
     **common_v1.shared_bodies(2),
     (MsgType.AUX_DATA, 2): WireAuxData,
+    **common_v1.shared_bodies(3),
+    (MsgType.AUX_DATA, 3): WireAuxData,
 }
 
 
@@ -56,9 +59,16 @@ class MooncakeExportV2(MooncakeExport):
     decode_instance_id: Optional[str] = None
 
 
+class MooncakeExportV3(MooncakeExportV2):
+    mooncake_instance_id: str = ""
+
+
 _export_encoder = msgspec.msgpack.Encoder()
-_export_decoder = msgspec.msgpack.Decoder(MooncakeExport)
-_export_v2_decoder = msgspec.msgpack.Decoder(MooncakeExportV2)
+_export_decoders = {
+    1: msgspec.msgpack.Decoder(MooncakeExport),
+    2: msgspec.msgpack.Decoder(MooncakeExportV2),
+    3: msgspec.msgpack.Decoder(MooncakeExportV3),
+}
 
 
 def encode_export(export: MooncakeExport) -> bytes:
@@ -67,8 +77,7 @@ def encode_export(export: MooncakeExport) -> bytes:
 
 def decode_export(buf: bytes, transport_ver: int = 1) -> MooncakeExport:
     try:
-        decoder = _export_v2_decoder if transport_ver == 2 else _export_decoder
-        return decoder.decode(buf)
+        return _export_decoders[transport_ver].decode(buf)
     except ValueError as e:
         raise WireError(f"REGISTER export does not decode: {e}") from e
 
@@ -86,7 +95,14 @@ def encode_register(
         bases.extend(ptrs)
     if has_staging:
         bases.append(info.staging_base_ptr)
-    if transport_ver == 2:
+    if transport_ver == 3:
+        export = MooncakeExportV3(
+            session_id=info.mooncake_session_id,
+            bases=bases,
+            decode_instance_id=info.decode_instance_id,
+            mooncake_instance_id=info.mooncake_instance_id,
+        )
+    elif transport_ver == 2:
         export = MooncakeExportV2(
             session_id=info.mooncake_session_id,
             bases=bases,
@@ -166,6 +182,9 @@ def parse_register(inbound: Inbound) -> KVArgsRegisterInfo:
         staging=staging,
         decode_instance_id=(
             export.decode_instance_id if isinstance(export, MooncakeExportV2) else None
+        ),
+        mooncake_instance_id=(
+            export.mooncake_instance_id if isinstance(export, MooncakeExportV3) else ""
         ),
     )
 

@@ -127,6 +127,7 @@ class MooncakeTransferEngine(KVTransferEngine):
     # engine keep this default.
     _has_fence_peer = False
     _has_scatter_arrays = False
+    _has_instance_pin = False
 
     def __init__(
         self,
@@ -149,6 +150,8 @@ class MooncakeTransferEngine(KVTransferEngine):
         )
         self._has_fence_peer = hasattr(self.engine, "fence_peer")
         self._has_scatter_arrays = hasattr(self.engine, "submit_scatter_write_arrays")
+        # With it, a scatter write takes expected_instance (Mooncake pst10).
+        self._has_instance_pin = hasattr(self.engine, "get_instance_id")
         self.hostname = hostname
         self.gpu_id = gpu_id if gpu_id is not None else 0
         # MC_FORCE_TCP=1 makes mooncake install TcpTransport instead of RDMA,
@@ -395,12 +398,14 @@ class MooncakeTransferEngine(KVTransferEngine):
         local_offsets: List[List[int]],
         remote_offsets: List[List[int]],
         lengths: List[List[int]],
+        expected_instance: str = "",
     ):
         """Start writing, for each range i, the fragments local_bases[i] +
         local_offsets[i] to remote_bases[i] + remote_offsets[i]; return the
         ScatterTransferTicket. Drop a ticket only after drain() reported it
         COMPLETED or FAILED_DRAINED: its destructor waits for the DMA with the
-        GIL held."""
+        GIL held. With expected_instance (the target's get_instance_id()) it
+        fails unless that process holds the segment; an older engine ignores it."""
         return self.engine.submit_scatter_write(
             session_id,
             local_bases,
@@ -410,6 +415,7 @@ class MooncakeTransferEngine(KVTransferEngine):
             local_offsets,
             remote_offsets,
             lengths,
+            **self._instance_pin(expected_instance),
         )
 
     def submit_scatter_write_arrays(
@@ -418,15 +424,28 @@ class MooncakeTransferEngine(KVTransferEngine):
         local_addrs: np.ndarray,
         remote_addrs: np.ndarray,
         lengths: np.ndarray,
+        expected_instance: str = "",
     ):
         """submit_scatter_write of fragments by absolute address, as 1-D
         C-contiguous uint64 arrays of equal length; the same ticket."""
         return self.engine.submit_scatter_write_arrays(
-            session_id, local_addrs, remote_addrs, lengths
+            session_id,
+            local_addrs,
+            remote_addrs,
+            lengths,
+            **self._instance_pin(expected_instance),
         )
+
+    def _instance_pin(self, expected_instance: str) -> Dict[str, str]:
+        if expected_instance and self._has_instance_pin:
+            return {"expected_instance": expected_instance}
+        return {}
 
     def get_session_id(self):
         return self.session_id
+
+    def get_instance_id(self) -> str:
+        return self.engine.get_instance_id() if self._has_instance_pin else ""
 
     def send_probe(self, peer_session_id: str) -> int:
         return self.engine.send_probe(peer_session_id)

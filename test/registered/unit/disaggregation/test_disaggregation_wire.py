@@ -78,6 +78,7 @@ from sglang.srt.disaggregation.mooncake.wire import legacy as mooncake_legacy
 from sglang.srt.disaggregation.mooncake.wire.v1 import (
     MooncakeExport,
     MooncakeExportV2,
+    MooncakeExportV3,
 )
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 from sglang.srt.disaggregation.nixl.peer_info import (
@@ -3649,6 +3650,8 @@ class TestMooncakeWireHv1Tv1(CustomTestCase):
 
     HV1_TV1 = WireVersion(header_ver=1, transport_ver=1)
     HV1_TV2 = WireVersion(header_ver=1, transport_ver=2)
+    HV1_TV3 = WireVersion(header_ver=1, transport_ver=3)
+    MOONCAKE_INSTANCE = "0123456789abcdef0123456789ABCDEF"
 
     def _manager(self, staging: bool = False):
         manager = object.__new__(MooncakeKVManager)
@@ -3682,6 +3685,7 @@ class TestMooncakeWireHv1Tv1(CustomTestCase):
         manager.local_ip = "10.0.0.2"
         manager.rank_port = 7000
         manager.get_session_id = lambda: "10.0.0.2:16000"
+        manager.mooncake_instance_id = self.MOONCAKE_INSTANCE
         manager._peer_sessions = {}
         manager.wire_codec = WireCodec(
             transport=TransportId.MOONCAKE,
@@ -3965,7 +3969,7 @@ class TestMooncakeWireHv1Tv1(CustomTestCase):
                 negotiate_versions(local=decode, remote=prefill)
                 for decode, prefill in ((new, old), (old, new), (new, new))
             ],
-            [self.HV1_TV1, self.HV1_TV1, self.HV1_TV2],
+            [self.HV1_TV1, self.HV1_TV1, self.HV1_TV3],
         )
         manager = self._manager()
         old_prefill_codec = WireCodec(
@@ -4006,6 +4010,51 @@ class TestMooncakeWireHv1Tv1(CustomTestCase):
             [
                 *_describe_wire_struct(MooncakeExport),
                 "decode_instance_id: Optional[str] = None",
+            ],
+        )
+
+    def test_only_tv3_carries_the_mooncake_engine_instance(self):
+        """A decode rank's Mooncake engine instance, which a prefill's ticket
+        writes name, reaches the prefill only over tv3, one trailing export
+        field after tv2's. Below tv3 it parses as "", so the prefill pins no
+        write to that decode; tv2 keeps its decode instance id."""
+        tv2 = {0: (0, 0), 1: (1, 2)}
+        new = MooncakeKVManager.supported_versions
+        self.assertEqual(
+            [
+                negotiate_versions(local=decode, remote=prefill)
+                for decode, prefill in ((new, tv2), (tv2, new))
+            ],
+            [self.HV1_TV2, self.HV1_TV2],
+        )
+        manager = self._manager()
+        for version, decode_instance, mooncake_instance in (
+            (LEGACY_WIRE, None, ""),
+            (self.HV1_TV1, None, ""),
+            (self.HV1_TV2, "5f1c0e9a2b7d", ""),
+            (self.HV1_TV3, "5f1c0e9a2b7d", self.MOONCAKE_INSTANCE),
+        ):
+            with self.subTest(version=version):
+                info = manager._parse_prefill_inbound(
+                    manager.build_registration_frames(version=version)
+                )
+                self.assertEqual(info.decode_instance_id, decode_instance)
+                self.assertEqual(info.mooncake_instance_id, mooncake_instance)
+        manager.mooncake_instance_id = ""
+        info = manager._parse_prefill_inbound(
+            manager.build_registration_frames(version=self.HV1_TV3)
+        )
+        self.assertEqual(info.mooncake_instance_id, "")
+
+        self.assertEqual(
+            {t: body for (t, v), body in manager.wire_bodies.items() if v == 3},
+            {t: body for (t, v), body in manager.wire_bodies.items() if v == 1},
+        )
+        self.assertEqual(
+            _describe_wire_struct(MooncakeExportV3),
+            [
+                *_describe_wire_struct(MooncakeExportV2),
+                "mooncake_instance_id: str = ''",
             ],
         )
 

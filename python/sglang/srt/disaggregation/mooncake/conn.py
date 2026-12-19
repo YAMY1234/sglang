@@ -317,7 +317,7 @@ def _uses_flat_entry_layout(
 
 class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     sender_trace_module = "mooncake"
-    supported_versions = {0: (0, 0), 1: (1, 2)}
+    supported_versions = {0: (0, 0), 1: (1, 3)}
     wire_bodies = mooncake_v1.BODIES
 
     # Prefill only, and None when SGLANG_MOONCAKE_MAX_SLICES_PER_PEER is 0.
@@ -329,6 +329,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     supports_deferred_decode_kv_release = True
     # Set in __init__: sends submit scatter tickets that waiter threads drain.
     send_ticket = False
+    # Decode only, set in __init__: this rank's Mooncake engine instance, which
+    # REGISTER carries; "" when the engine has none.
+    mooncake_instance_id = ""
     # Prefill with send_ticket only.
     _ticket_sender: Optional[TicketSender] = None
     _decode_outboxes: Optional[DecodeOutboxes] = None
@@ -559,6 +562,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 t.start()
                 self._worker_threads.append(t)
         elif self.disaggregation_mode == DisaggregationMode.DECODE:
+            # Registered with the KV buffers: a prefill's ticket writes then
+            # reach this process only, never one restarted at its address.
+            self.mooncake_instance_id = self.engine.get_instance_id()
             self._staging_ctx = DecodeStagingContext() if self.enable_staging else None
             if self.enable_staging:
                 self._init_staging_allocator()
@@ -1182,10 +1188,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         slices = (
             self._slice_budget.slices(lengths) if self._slice_budget is not None else 0
         )
+        group = send_context.group
         self._ticket_sender.submit(
-            send_context.group,
+            group,
             mooncake_session_id,
-            scatter,
+            # Only the decode process the room came from may take it; a failure
+            # means that process is gone, and the room fails without a retry.
+            scatter._replace(expected_instance=group.instances[mooncake_session_id]),
             slices=slices,
             give_back=give_back,
         )
@@ -1383,6 +1392,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         )
         with self.session_lock:
             self._forget_replaced_decode(mooncake_session_id, decode_kv_args)
+            if self._ticket_sender is not None:
+                # Before the revive: a write for the replaced process that fails
+                # from now on fails only its room.
+                self._ticket_sender.note_registration(
+                    mooncake_session_id, decode_kv_args.mooncake_instance_id
+                )
             self._unblacklist_session(mooncake_session_id)
             self.state_layout_rejections.pop(mooncake_session_id, None)
             self.state_strides_validated.discard(mooncake_session_id)
@@ -3987,12 +4002,18 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     and staging_buffer is not None
                 ):
                     staging_strategy = self._try_create_staging_strategy(staging_buffer)
-                if self.send_ticket:
-                    group = send_context.group = SendGroup(kv_chunk.room)
                 resumed, kv_chunk.resume = kv_chunk.resume, None
                 reqs_to_be_processed = list(
                     self.transfer_infos.get(kv_chunk.room, {}).values()
                 )
+                if self.send_ticket:
+                    group = send_context.group = SendGroup(
+                        kv_chunk.room,
+                        instances={
+                            req.mooncake_session_id: req.mooncake_instance_id
+                            for req in reqs_to_be_processed
+                        },
+                    )
                 polls = list(resumed.polls) if resumed else []
                 dst_ranks_infos = list(resumed.dst_ranks_infos) if resumed else []
                 for req_index, req in enumerate(reqs_to_be_processed):
@@ -4586,6 +4607,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             )
         if room not in self.transfer_infos:
             self.transfer_infos[room] = {}
+        registration = self.decode_kv_args_table.get(mooncake_session_id)
+        if registration is not None:
+            # A later registration at this address is another process: the
+            # room's ticket writes still name this one.
+            info.mooncake_instance_id = registration.mooncake_instance_id
 
         self.transfer_infos[room][mooncake_session_id] = info
         # NOTE: after bootstrapping we can mark the req as waiting for input
@@ -5057,6 +5083,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             num_draft_entries=self.kv_args.num_draft_entries,
             dst_needs_full_draft_kv=self.decode_enable_radix_cache,
             decode_instance_id=self.kv_args.instance_id,
+            mooncake_instance_id=self.mooncake_instance_id,
             staging_base_ptr=staging_base_ptr,
             staging_total_size=staging_total_size,
             staging=StagingRegisterInfo(

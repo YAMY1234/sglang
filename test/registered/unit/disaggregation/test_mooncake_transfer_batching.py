@@ -8,7 +8,7 @@ from collections import defaultdict
 from functools import partial
 from queue import Queue
 from threading import Event, Lock, Thread, current_thread
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -994,6 +994,7 @@ class TestMooncakeSendTicket(CustomTestCase):
                     local_offsets=[[0, 16], [4]],
                     remote_offsets=[[8, 0], [2]],
                     lengths=[[4, 8], [6]],
+                    expected_instance="",
                 )
 
     def test_tickets_by_default_only_with_the_engines_array_form(self):
@@ -1039,6 +1040,95 @@ class TestMooncakeSendTicket(CustomTestCase):
         engine.engine = SimpleNamespace()
         self.assertFalse(engine.supports_scatter_write)
 
+    def test_only_an_engine_with_instance_ids_pins_a_write(self):
+        """A process's instance id, and a write's expected_instance, come
+        from the engine only when it has get_instance_id (Mooncake pst10): an
+        older engine gives "" and gets no expected_instance, and no engine
+        gets an empty one."""
+        pin = "d" * 32
+        for pinned in (False, True):
+            with self.subTest(pinned=pinned):
+                inner = SimpleNamespace(
+                    get_rpc_port=lambda: 16000,
+                    submit_scatter_write=MagicMock(),
+                    submit_scatter_write_arrays=MagicMock(),
+                )
+                if pinned:
+                    inner.get_instance_id = lambda: "c" * 32
+                mooncake = SimpleNamespace(TransferEngine=lambda: inner)
+                with (
+                    patch.dict(
+                        sys.modules,
+                        {
+                            "mooncake": ModuleType("mooncake"),
+                            "mooncake.engine": mooncake,
+                        },
+                    ),
+                    patch.dict(os.environ, {"MC_FORCE_TCP": "1"}),
+                    patch.object(MooncakeTransferEngine, "initialize"),
+                ):
+                    engine = MooncakeTransferEngine("127.0.0.1")
+                self.assertEqual(engine.get_instance_id(), "c" * 32 if pinned else "")
+                arrays = [np.zeros(1, dtype=np.uint64)] * 3
+                lists = [[0], [8], [0], [8], [[0]], [[0]], [[8]]]
+                for instance in ("", pin):
+                    engine.submit_scatter_write_arrays(
+                        "s", *arrays, expected_instance=instance
+                    )
+                    engine.submit_scatter_write("s", *lists, expected_instance=instance)
+                expected = [{}, {"expected_instance": pin} if pinned else {}]
+                for submit in (
+                    inner.submit_scatter_write_arrays,
+                    inner.submit_scatter_write,
+                ):
+                    self.assertEqual(
+                        [call.kwargs for call in submit.call_args_list], expected
+                    )
+
+    def test_a_rooms_ticket_writes_name_the_decode_process_it_came_from(self):
+        """Each ticket write of a room names the Mooncake instance its decode
+        rank had registered as when the room arrived. Another process that
+        registers at that address later is a new decode: the old room's writes
+        still name the old process, and their failure fails that room only,
+        not the new decode's session or rooms. A failed write of the new
+        process fails its session."""
+        old, new = "a" * 32, "b" * 32
+        for arrays in (False, True):
+            with self.subTest(arrays=arrays):
+                engine = TicketEngine(lambda session: None, arrays=arrays)
+                manager = self._manager(engine, {1: ["d1"], 2: ["d1"], 3: ["d1"]})
+                registration = vars(manager.decode_kv_args_table["d1"])
+                arrived, manager.transfer_infos = manager.transfer_infos, {}
+                manager.__dict__.update(
+                    _kv_layout_mismatch=lambda info: None,
+                    _validate_peer_state_layout=lambda info: (True, None),
+                    check_peer_aux_buffer_count=MagicMock(),
+                    _import_peer=lambda session, info: manager._peers[session],
+                    state_strides_validated=set(),
+                    _on_transfer_info_ready=MagicMock(),
+                )
+                for room, instance in ((1, old), (2, new), (3, new)):
+                    MooncakeKVManager._publish_peer_registration(
+                        manager,
+                        "d1",
+                        SimpleNamespace(
+                            **{**registration, "mooncake_instance_id": instance}
+                        ),
+                    )
+                    MooncakeKVManager._on_transfer(manager, arrived[room]["d1"])
+
+                self._send(manager, 1, 2, 3)
+
+                self.assertEqual(engine.instances, [old, new, new])
+                engine.writes[0][1].finish(-1)
+                self.wait_until(lambda: manager.request_status[1] == KVPoll.Failed)
+                engine.writes[1][1].finish(0)
+                self.wait_until(lambda: manager.request_status[2] == KVPoll.Success)
+                self.assertFalse(manager.failed_sessions)
+                engine.writes[2][1].finish(-1)
+                self.wait_until(lambda: "d1" in manager.failed_sessions)
+                self.assertEqual(manager.request_status[3], KVPoll.Failed)
+
     @staticmethod
     def _manager(engine, rooms, *, slice_budget=None, kv=(1000,), staging=()):
         """A prefill sending one 8-byte KV range per chunk to each decode
@@ -1083,6 +1173,7 @@ class TestMooncakeSendTicket(CustomTestCase):
                     dst_aux_ptrs=[],
                     dst_aux_item_lens=None,
                     num_draft_entries=None,
+                    mooncake_instance_id="",
                 )
                 for i, session in enumerate(sessions)
             },
@@ -1557,6 +1648,8 @@ class TestMooncakeSendTicket(CustomTestCase):
     class _Scatter:
         """A write whose submit waits for `gate`, when given."""
 
+        expected_instance = ""
+
         def __init__(self, name, gate=None):
             self.name, self.gate, self.ticket = name, gate, FakeTicket()
             self.submitting = Event()
@@ -1911,7 +2004,7 @@ class TestMooncakeSendTicket(CustomTestCase):
         offsets from 0, and returns the scratch only once its ticket drained."""
         engine = TicketEngine(lambda session: None)
         manager = self._manager(engine, {1: ["d1"]})
-        group = send_context.group = SendGroup(1)
+        group = send_context.group = SendGroup(1, instances={"d1": ""})
         give_back = MagicMock()
         try:
             MooncakeKVManager._send_raw_blocks(
@@ -2754,6 +2847,7 @@ class TestMooncakeEarlySend(CustomTestCase):
             endpoint="127.0.0.1",
             dst_port=80,
             mooncake_session_id="peer",
+            mooncake_instance_id="",
             dst_device_kv_indices=None,
             dst_kv_indices=[10],
         )
@@ -3073,6 +3167,7 @@ class TestMooncakeStagingSendFailure(CustomTestCase):
                     endpoint="127.0.0.1",
                     dst_port=room,
                     mooncake_session_id=session,
+                    mooncake_instance_id="",
                     dst_device_kv_indices=None,
                     dst_kv_indices=[10],
                     staging=SimpleNamespace(offsets=[0], rounds=[0], ends=[64]),

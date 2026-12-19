@@ -46,6 +46,8 @@ class MooncakeWrite(NamedTuple):
     src: np.ndarray
     dst: np.ndarray
     lengths: np.ndarray
+    # Ticket writes only: the decode process the write must reach, or "".
+    expected_instance: str = ""
 
 
 class MooncakeScatter(NamedTuple):
@@ -60,6 +62,7 @@ class MooncakeScatter(NamedTuple):
     local_offsets: List[List[int]]
     remote_offsets: List[List[int]]
     lengths: List[List[int]]
+    expected_instance: str = ""
 
 
 class MooncakeHandle(Handle):
@@ -269,7 +272,11 @@ class MooncakeTransport(Transport):
     def submit(self, write: Union[MooncakeWrite, MooncakeScatter]) -> MooncakeHandle:
         if isinstance(write, MooncakeWrite):
             ticket = self._engine.submit_scatter_write_arrays(
-                write.session_id, write.src, write.dst, write.lengths
+                write.session_id,
+                write.src,
+                write.dst,
+                write.lengths,
+                expected_instance=write.expected_instance,
             )
             return MooncakeHandle(Result(Status.PENDING), ticket=ticket)
         ticket = self._engine.submit_scatter_write(
@@ -281,6 +288,7 @@ class MooncakeTransport(Transport):
             local_offsets=write.local_offsets,
             remote_offsets=write.remote_offsets,
             lengths=write.lengths,
+            expected_instance=write.expected_instance,
         )
         return MooncakeHandle(Result(Status.PENDING), ticket=ticket)
 

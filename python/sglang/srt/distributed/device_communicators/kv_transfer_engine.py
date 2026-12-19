@@ -110,5 +110,10 @@ class KVTransferEngine(ABC):
     def get_session_id(self) -> str:
         return self.session_id
 
+    def get_instance_id(self) -> str:
+        """This process's engine instance, which a write can require its
+        target to be; "" when the engine has none."""
+        return ""
+
     def get_ib_device(self) -> Optional[str]:
         return self.ib_device

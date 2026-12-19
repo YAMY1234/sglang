@@ -128,6 +128,7 @@ class TestAllocationIntegration(CustomTestCase):
         mgr.bootstrap_timeout = 3
         mgr.req_to_decode_prefix_len = {}
         mgr.transfer_infos = {}
+        mgr.decode_kv_args_table = {}
         mgr._deferred_ack_targets = {}
         mgr._deferred_ack_poisoned_rooms = set()
         mgr.required_prefill_response_num_table = {}

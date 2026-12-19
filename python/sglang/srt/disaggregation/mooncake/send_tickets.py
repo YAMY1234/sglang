@@ -85,6 +85,7 @@ class SendGroup:
 
     __slots__ = (
         "room",
+        "instances",
         "writes",
         "unsettled",
         "after_writes",
@@ -95,8 +96,11 @@ class SendGroup:
         "conclude",
     )
 
-    def __init__(self, room: int):
+    def __init__(self, room: int, instances: Optional[Dict[str, str]] = None):
         self.room = room
+        # Per decode session, the Mooncake instance its writes must reach: the
+        # one it registered as when the room arrived.
+        self.instances: Dict[str, str] = instances or {}
         self.writes: List[_Write] = []
         self.unsettled = 0
         # Run in order by the conclusion when every write is done.
@@ -246,6 +250,8 @@ class TicketSender:
         self._sessions: Dict[str, _Session] = {}
         # Per room, the writes of its concluded groups submitting or posted.
         self._parked: Dict[int, int] = {}
+        # Per session, the Mooncake instance its current registration names.
+        self._instances: Dict[str, str] = {}
         self._closing = False
 
     def submit(
@@ -325,6 +331,12 @@ class TicketSender:
             if session is not None and session.failed is not None:
                 session.failed = None
                 session.generation += 1
+
+    def note_registration(self, session_id: str, instance: str) -> None:
+        """The session registered as this Mooncake instance: a failed write
+        meant for another one fails only its own group."""
+        with self._lock:
+            self._instances[session_id] = instance
 
     def has_parked(self, room: int) -> bool:
         with self._lock:
@@ -659,8 +671,12 @@ class TicketSender:
         reason = f"write to decode session {session.session_id} failed: {result.reason}"
         fx = _Effects()
         with self._lock:
-            # Admitted before its session failed and came back: fails its group only.
-            stale = write.generation != session.generation
+            # Admitted before its session failed and came back, or meant for a
+            # decode process since replaced at its address: fails its group only.
+            expected = write.scatter.expected_instance
+            stale = write.generation != session.generation or (
+                self._instances.get(session.session_id, expected) != expected
+            )
             if write in session.given_up:
                 session.given_up.remove(write)
             else:
