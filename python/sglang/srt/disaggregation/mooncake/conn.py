@@ -433,10 +433,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             self.state_strides_validated: Set[str] = set()
             self.session_lock = threading.Lock()
             if self.send_ticket:
-                # A lost decode host drops its socket within ~4 s, idle or not,
-                # for the watcher below (ASYNC-DESIGN 2.10 item 3).
+                # An idle socket to a lost decode host drops within ~4 s, for
+                # the watcher below; with writes in flight the stall probe finds it.
                 self._peer_keepalive = (1, 1, 3)
-                self._peer_max_rt_ms = 3000
             # Sessions found dead and fenced; a recovered one leaves.
             self._dead_sessions: Set[str] = set()
             if self.enable_failed_session_probe:

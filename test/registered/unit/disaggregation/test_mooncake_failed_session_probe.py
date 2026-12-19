@@ -344,11 +344,11 @@ class TestMooncakeDecodeDisconnect(CustomTestCase):
         self.manager.transport.fence_peer.assert_not_called()
         self.assertIsNot(self.manager._connect(endpoint), sock)
 
-    def test_a_ticket_prefills_sockets_find_a_lost_host_within_seconds(self):
+    def test_a_ticket_prefills_idle_sockets_find_a_lost_host_within_seconds(self):
         """With tickets a prefill's sockets to decodes probe an idle connection
-        after 1 s and drop one whose data goes unacknowledged for 3 s."""
+        after 1 s, and leave a busy one to TCP: a timeout on unacknowledged
+        data would reset a stalled live decode's socket and lose what it took."""
         self.manager._peer_keepalive = (1, 1, 3)
-        self.manager._peer_max_rt_ms = 3000
         sock = self.manager._socket_cache[self._start_decode(SESSION)]
         self.assertEqual(
             [
@@ -361,7 +361,7 @@ class TestMooncakeDecodeDisconnect(CustomTestCase):
                     zmq.TCP_MAXRT,
                 )
             ],
-            [1, 1, 1, 3, 3000],
+            [1, 1, 1, 3, 0],
         )
 
 
