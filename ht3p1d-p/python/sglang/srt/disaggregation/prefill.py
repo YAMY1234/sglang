@@ -2661,7 +2661,9 @@ class SchedulerDisaggregationPrefillMixin:
         req.hidden_states_tensor = None
         req.output_dsa_topk_indices = None
         req.output_topk_p = req.output_topk_index = None
-        req.disagg_kv_sender.reset_round()
+        sender = req.disagg_kv_sender
+        if hasattr(sender, "reset_round"):
+            sender.reset_round()
         req.time_stats.reset_prefill_retry_time()
         req.advance_cache_request_handle()
         req.storage_prefetch_retry_attempts = 0
@@ -2872,7 +2874,7 @@ class SchedulerDisaggregationPrefillMixin:
         first token (see _pp_pd_early_send_last_chunks).
         """
         if req.wd_hold_sends:
-            if last_chunk:
+            if last_chunk and hasattr(req.disagg_kv_sender, "hold_last_chunk"):
                 # Unsent, it still starts this round's transfer timeout here.
                 req.disagg_kv_sender.hold_last_chunk()
             return  # This stage's KV of the round is void, or decode has it (_wd_*).

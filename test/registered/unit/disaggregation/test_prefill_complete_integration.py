@@ -1595,6 +1595,31 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
         self.assertFalse(reqs[0].wd_pending or reqs[0].wd_void or reqs[0].wd_hold_sends)
         self.assertEqual(scheduler._wd_stats["void_unloaded"], 0)
 
+    def _void_round_stage(self, sender, posted):
+        req = SimpleNamespace(
+            rid=f"r{sender.bootstrap_room}",
+            wd_posted=posted,
+            wd_hold_sends=not posted,
+            grammar=None,
+            output_ids=[],
+            return_logprob=False,
+            disagg_kv_sender=sender,
+            time_stats=MagicMock(),
+            reset_for_retract=Mock(),
+            advance_cache_request_handle=Mock(),
+            cache_request_handle=None,
+        )
+        scheduler = SchedulerDisaggregationPrefillMixin()
+        scheduler.tree_cache = MagicMock()
+        scheduler.waiting_queue = []
+        scheduler.processed_tokens_counter = 0
+        scheduler.disagg_prefill_early_sent_rids = set()
+        scheduler.disagg_prefill_pending_chunk_rids = set()
+        scheduler._wd_stats = {"requeued": 0}
+        scheduler._wait_local_send_ended = Mock()
+        scheduler._apply_deferred_frees = Mock()
+        return scheduler, req
+
     @unittest.skipUnless(
         hasattr(SchedulerDisaggregationPrefillMixin, "_wd_requeue"),
         "this tree has no external load verdict (WDPL)",
@@ -1612,28 +1637,7 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
             with self.subTest(posted=posted):
                 sender = MooncakeKVSender(mgr, "prefill:8998", room)
                 sender.init(num_kv_indices=2)
-                req = SimpleNamespace(
-                    rid=f"r{room}",
-                    wd_posted=posted,
-                    wd_hold_sends=not posted,
-                    grammar=None,
-                    output_ids=[],
-                    return_logprob=False,
-                    disagg_kv_sender=sender,
-                    time_stats=MagicMock(),
-                    reset_for_retract=Mock(),
-                    advance_cache_request_handle=Mock(),
-                    cache_request_handle=None,
-                )
-                scheduler = SchedulerDisaggregationPrefillMixin()
-                scheduler.tree_cache = MagicMock()
-                scheduler.waiting_queue = []
-                scheduler.processed_tokens_counter = 0
-                scheduler.disagg_prefill_early_sent_rids = set()
-                scheduler.disagg_prefill_pending_chunk_rids = set()
-                scheduler._wd_stats = {"requeued": 0}
-                scheduler._wait_local_send_ended = Mock()
-                scheduler._apply_deferred_frees = Mock()
+                scheduler, req = self._void_round_stage(sender, posted)
                 with patch(clock, return_value=0.0):
                     if posted:
                         sender.send(np.arange(2, dtype=np.int32))
@@ -1662,6 +1666,24 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
                             KVPoll.Failed,
                         )
                     fail.assert_called_once()
+
+    @unittest.skipUnless(
+        hasattr(SchedulerDisaggregationPrefillMixin, "_wd_requeue"),
+        "this tree has no external load verdict (WDPL)",
+    )
+    def test_void_round_of_a_fake_sender_request_requeues_and_holds(self):
+        # A fake-bootstrap request pairs FakeKVSender (no round clock) with the
+        # backend's manager; its void round and held last chunk must not raise.
+        mgr = self.stages[0]
+        mgr.mamba_state_last = False
+        sender = FakeKVSender(mgr, "fake", 3)
+        scheduler, req = self._void_round_stage(sender, posted=True)
+        with patch("sglang.srt.disaggregation.prefill.release_kv_cache"):
+            scheduler._wd_requeue(req)
+        scheduler._send_kv_chunk(req, last_chunk=True)
+        self.assertEqual(scheduler.waiting_queue, [req])
+        self.assertTrue(req.wd_hold_sends)
+        self.assertFalse(sender.has_sent)
 
     def test_destinations_bind_once_and_bootstrap_concludes_at_finalize(self):
         from sglang.srt.disaggregation.prefill import PrefillBootstrapQueue
