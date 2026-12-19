@@ -53,6 +53,7 @@ from sglang.srt.disaggregation.mooncake.transport import (
     MooncakeTransport,
     Registration,
     choose_send_ticket,
+    choose_slice_cap,
 )
 from sglang.srt.disaggregation.transport.base import Copy, Result, Status
 from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
@@ -1017,6 +1018,22 @@ class TestMooncakeSendTicket(CustomTestCase):
                 )
                 chosen, reason = choose_send_ticket(engine, requested)
                 self.assertEqual(chosen, tickets)
+                self.assertIn(why, reason)
+
+    def test_slice_cap_by_default_only_without_the_engines_array_form(self):
+        """Unset, SGLANG_MOONCAKE_MAX_SLICES_PER_PEER caps a decode rank's slices
+        at 4096 only on an engine without arrays; set, it decides (0 = no cap)."""
+        self.assertIsNone(envs.SGLANG_MOONCAKE_MAX_SLICES_PER_PEER.default)
+        for requested, arrays, cap, why in (
+            (None, True, 0, "the engine has submit_scatter_write_arrays"),
+            (None, False, 4096, "no submit_scatter_write_arrays"),
+            (8192, True, 8192, "SGLANG_MOONCAKE_MAX_SLICES_PER_PEER=8192"),
+            (0, False, 0, "SGLANG_MOONCAKE_MAX_SLICES_PER_PEER=0"),
+        ):
+            with self.subTest(requested=requested, arrays=arrays):
+                engine = SimpleNamespace(supports_scatter_write_arrays=arrays)
+                chosen, reason = choose_slice_cap(engine, requested)
+                self.assertEqual(chosen, cap)
                 self.assertIn(why, reason)
 
     def test_tickets_only_on_the_classic_engine_over_rdma(self):

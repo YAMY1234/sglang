@@ -115,6 +115,7 @@ from sglang.srt.disaggregation.mooncake.transport import (
     MooncakeTransport,
     Registration,
     choose_send_ticket,
+    choose_slice_cap,
 )
 from sglang.srt.disaggregation.mooncake.utils import (
     _validate_efa_allocator_compatibility,
@@ -320,7 +321,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     supported_versions = {0: (0, 0), 1: (1, 3)}
     wire_bodies = mooncake_v1.BODIES
 
-    # Prefill only, and None when SGLANG_MOONCAKE_MAX_SLICES_PER_PEER is 0.
+    # Prefill only, and None without a slice cap (choose_slice_cap).
     _slice_budget: Optional[PeerSliceBudget] = None
 
     # Implements teardown() below, so runtime PD role switching is supported.
@@ -479,7 +480,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 max_inflight_per_target=max_inflight_per_decode,
                 target_of=self._transfer_target,
             )
-            max_slices_per_peer = envs.SGLANG_MOONCAKE_MAX_SLICES_PER_PEER.get()
+            max_slices_per_peer, why = choose_slice_cap(
+                self.engine, envs.SGLANG_MOONCAKE_MAX_SLICES_PER_PEER.get()
+            )
+            logger.info(
+                "Mooncake slices in flight per decode rank: %s (%s)",
+                max_slices_per_peer or "no cap",
+                why,
+            )
             if max_slices_per_peer > 0:
                 # A send waits in a worker that holds its decode's slot, so a
                 # capped decode rank delays no other decode's rooms.

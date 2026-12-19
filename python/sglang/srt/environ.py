@@ -1064,11 +1064,12 @@ class Envs:
     # larger transfers; 0 preserves the legacy single-batch behavior.
     SGLANG_MOONCAKE_MAX_TRANSFER_BATCH_INDICES = EnvInt(0)
     # Prefill: most Mooncake slices (a block, or each MC_SLICE_SIZE piece of a
-    # longer one) in flight to one decode rank; 0 = no cap. Mooncake 0.3.14
+    # longer one) in flight to one decode rank; 0 = no cap. Unset: no cap when
+    # the engine has submit_scatter_write_arrays, else 4096. Mooncake 0.3.14
     # slows each write by every slice queued on its posting thread, which decode
     # ranks can share; 4096 (one head-sliced layer of a 4096-token chunk) never
-    # hit the slow regime on GB300 TP2 -> TP1. Raise it on a newer engine.
-    SGLANG_MOONCAKE_MAX_SLICES_PER_PEER = EnvInt(4096)
+    # hit the slow regime on GB300 TP2 -> TP1.
+    SGLANG_MOONCAKE_MAX_SLICES_PER_PEER = EnvInt(None)
     ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE = EnvBool(False)
     ASCEND_NPU_PHY_ID = EnvInt(-1)
     SGLANG_MOONCAKE_SEND_AUX_TCP = EnvBool(False)

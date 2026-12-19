@@ -90,6 +90,20 @@ def choose_send_ticket(engine, requested: Optional[bool]) -> Tuple[bool, str]:
     )
 
 
+def choose_slice_cap(engine, requested: Optional[int]) -> Tuple[int, str]:
+    """Most Mooncake slices in flight to one decode rank (0 = no cap), and why.
+    Unless set, a cap only on an engine whose posting thread pays per queued
+    slice: the release with submit_scatter_write_arrays fixed that cost."""
+    if requested is not None:
+        return requested, f"SGLANG_MOONCAKE_MAX_SLICES_PER_PEER={requested}"
+    if engine.supports_scatter_write_arrays:
+        return 0, "the engine has submit_scatter_write_arrays"
+    return 4096, (
+        "the engine has no submit_scatter_write_arrays, and its posting thread "
+        "slows each write by every slice queued on it"
+    )
+
+
 class MooncakeTransport(Transport):
     """Transport over the process-wide Mooncake engine (or its Ascend subclass).
 
