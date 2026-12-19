@@ -29,8 +29,10 @@ logger = logging.getLogger(__name__)
 
 # How often a waiter checks whether its decode failed or teardown began.
 _DRAIN_SLICE_S = 0.01
-# Arbitrary: a ticket whose waiter raised this many times in a row is given up.
+# Arbitrary: a ticket whose waiter raised this many times in a row is set
+# aside, and tried again this often until it drains.
 _MAX_WAITER_RAISES = 3
+_GIVEN_UP_RETRY_S = 1.0
 # Arbitrary: a waiter with nothing in flight exits after this long.
 _WAITER_IDLE_S = 5.0
 # A session with writes in flight and none done for this long is probed. Far
@@ -149,6 +151,7 @@ class _Session:
         "probing",
         "raised_on",
         "raises",
+        "given_up",
         "waiter",
         "wake",
     )
@@ -176,6 +179,9 @@ class _Session:
         # The head write the waiter last raised on, and how many times in a row.
         self.raised_on: Optional[_Write] = None
         self.raises = 0
+        # Posted writes taken off inflight after too many raises: drained on
+        # the side, holding their slices and parking their rooms until then.
+        self.given_up: List[_Write] = []
         self.waiter: Optional[threading.Thread] = None
         self.wake = threading.Condition(lock)
 
@@ -324,7 +330,10 @@ class TicketSender:
 
     def has_undrained(self) -> bool:
         with self._lock:
-            return any(s.inflight or s.submitting for s in self._sessions.values())
+            return any(
+                s.inflight or s.submitting or s.given_up
+                for s in self._sessions.values()
+            )
 
     def stats(self) -> Tuple[int, int, int, int, int, int, int]:
         """Waiters; writes posted, submitting and pending; writes parked and
@@ -333,7 +342,7 @@ class TicketSender:
             sessions = self._sessions.values()
             return (
                 sum(s.waiter is not None for s in sessions),
-                sum(len(s.inflight) for s in sessions),
+                sum(len(s.inflight) + len(s.given_up) for s in sessions),
                 sum(len(s.submitting) for s in sessions),
                 sum(len(s.pending) for s in sessions),
                 sum(self._parked.values()),
@@ -358,7 +367,11 @@ class TicketSender:
         for waiter in waiters:
             waiter.join(max(0.0, deadline - time.monotonic()))
         with self._lock:
-            undrained = [w.handle for s in self._sessions.values() for w in s.inflight]
+            undrained = [
+                w.handle
+                for s in self._sessions.values()
+                for w in (*s.inflight, *s.given_up)
+            ]
         UNDRAINED_AT_TEARDOWN.extend(undrained)
         return len(undrained)
 
@@ -455,7 +468,7 @@ class TicketSender:
             return
         session.failed = reason
         session.failed_at = time.monotonic()
-        session.orphans = set(session.inflight) | session.submitting
+        session.orphans = {*session.inflight, *session.submitting, *session.given_up}
         session.orphan_count = len(session.orphans)
         dropped = len(session.pending)
         rooms = self._fail_groups(session, reason, fx)
@@ -541,45 +554,65 @@ class TicketSender:
         finally:
             with self._lock:
                 session.waiter = None
-                if session.inflight:
+                if session.inflight or (session.given_up and not self._closing):
                     self._spawn_waiter(session)
                 elif (
                     not session.submitting
                     and not session.pending
+                    and not session.given_up
                     and self._sessions.get(session.session_id) is session
                 ):
                     del self._sessions[session.session_id]
 
     def _give_up_on_raising_head(self, session: _Session) -> None:
         """Caller holds the lock. A head ticket the waiter raised on too often
-        leaves the queue; its group stays failed and parked, its slices held."""
+        is set aside, so the later ones drain; its group stays failed, and its
+        room parked and its slices held until it drains on the side."""
         head = session.inflight[0] if session.inflight else None
         session.raises = session.raises + 1 if head is session.raised_on else 1
         session.raised_on = head
         if head is None or session.raises < _MAX_WAITER_RAISES:
             return
-        session.inflight.popleft()
-        # Dropping an undrained ticket waits for its DMA with the GIL held.
-        UNDRAINED_AT_TEARDOWN.append(head.handle)
+        session.given_up.append(session.inflight.popleft())
         logger.error(
             "Gave up on a ticket of decode session %s after %d raises; its room "
-            "%d stays parked",
+            "%d stays parked until it drains",
             session.session_id,
             session.raises,
             head.group.room,
         )
 
+    def _retry_given_up(self, session: _Session, writes: List[_Write]) -> None:
+        for write in writes:
+            try:
+                result = self._transport.wait(write.handle, timeout_s=0)
+            except Exception:
+                logger.debug("Set-aside ticket raised again", exc_info=True)
+                continue
+            if result.status is not Status.PENDING:
+                self._settle(session, write, result)
+
     def _drain(self, session: _Session) -> None:
+        retry_at = time.monotonic() + _GIVEN_UP_RETRY_S
         while True:
             with self._lock:
                 if not session.inflight:
                     session.wake.wait_for(
                         lambda: session.inflight or self._closing,
-                        timeout=_WAITER_IDLE_S,
+                        timeout=(
+                            _GIVEN_UP_RETRY_S if session.given_up else _WAITER_IDLE_S
+                        ),
                     )
-                if not session.inflight:
+                if not session.inflight and (self._closing or not session.given_up):
                     return
-                write = session.inflight[0]
+                retry = []
+                if session.given_up and time.monotonic() >= retry_at:
+                    retry = list(session.given_up)
+                    retry_at = time.monotonic() + _GIVEN_UP_RETRY_S
+                write = session.inflight[0] if session.inflight else None
+            self._retry_given_up(session, retry)
+            if write is None:
+                continue
             # Outside the lock: drain() releases the GIL while it waits, and
             # this thread is the only one draining this session's tickets.
             result = self._transport.wait(write.handle, timeout_s=_DRAIN_SLICE_S)
@@ -626,7 +659,10 @@ class TicketSender:
         with self._lock:
             # Admitted before its session failed and came back: fails its group only.
             stale = write.generation != session.generation
-            session.inflight.popleft()
+            if write in session.given_up:
+                session.given_up.remove(write)
+            else:
+                session.inflight.popleft()
             session.progress_at = time.monotonic()
             write.state = _WriteState.SETTLED
             if self._budget is not None:

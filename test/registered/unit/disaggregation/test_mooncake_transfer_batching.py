@@ -1728,34 +1728,49 @@ class TestMooncakeSendTicket(CustomTestCase):
         self.wait_until(lambda: not sender.has_undrained())
         self.assertFalse(sender.has_parked(21))
 
-    def test_a_ticket_its_waiter_keeps_raising_on_is_given_up(self):
-        """A waiter that raises on the same ticket again and again gives that
-        ticket up after a few tries: its room stays failed and parked, and the
-        rank's later tickets drain."""
-        sender, transport, _ = self._sender()
-        a1, a2, conclusions = self._Scatter("A1"), self._Scatter("A2"), []
-        wait = transport.wait
+    @patch.object(send_tickets, "_GIVEN_UP_RETRY_S", 0.01)
+    def test_a_ticket_its_waiter_keeps_raising_on_is_set_aside_until_it_drains(
+        self,
+    ):
+        """A waiter that raises on the same ticket again and again sets that
+        ticket aside after a few tries, and the rank's later tickets drain. The
+        set-aside one keeps its room parked and its slices held until it drains
+        on the side; a write waiting for those slices then goes."""
+        sender, transport, drained = self._sender()
+        a1, a2, a3 = self._Scatter("A1"), self._Scatter("A2"), self._Scatter("A3")
+        wait, raising, conclusions = transport.wait, Event(), []
+        raising.set()
 
         def wait_raising_on_a1(handle, *, timeout_s):
-            if handle.ticket is a1.ticket:
+            if raising.is_set() and handle.ticket is a1.ticket:
                 raise RuntimeError("drain broke")
             return wait(handle, timeout_s=timeout_s)
 
         transport.wait = wait_raising_on_a1
         a2.ticket.finish(0)
-        g1, g2 = SendGroup(1), SendGroup(2)
+        g1, g2, g3 = SendGroup(1), SendGroup(2), SendGroup(3)
         with self.assertLogs(send_tickets.logger, "ERROR") as logs:
-            sender.submit(g1, "A", a1, slices=1)
+            sender.submit(g1, "A", a1, slices=8)
             sender.submit(g2, "A", a2, slices=1)
             for group in (g1, g2):
                 sender.seal(group, conclusions.append)
-            self.wait_until(
-                lambda: len(conclusions) == 2 and not sender.has_undrained()
-            )
+            self.wait_until(lambda: len(conclusions) == 2 and drained == [2])
         self.assertTrue(sender.has_parked(1))
-        self.assertFalse(sender.has_parked(2))
         self.assertEqual(sum("raised;" in line for line in logs.output), 3)
         self.assertIn("Gave up on a ticket of decode session A", logs.output[-1])
+
+        sender.submit(g3, "A", a3, slices=9)  # 8 of the cap's 10 still held
+        sender.seal(g3, conclusions.append)
+        time.sleep(0.1)
+        self.assertNotIn("A3", transport.posted)
+        raising.clear()
+        a1.ticket.finish(0)
+        self.wait_until(lambda: "A3" in transport.posted)
+        self.assertEqual(drained, [2, 1])
+        a3.ticket.finish(0)
+        self.wait_until(lambda: len(conclusions) == 3)
+        self.assertIsNone(g3.failure)
+        self.assertFalse(sender.has_undrained())
 
     def test_array_and_list_scatter_writes_send_the_same_fragments(self):
         """With the engine's array form a scatter write carries prepare_all's
