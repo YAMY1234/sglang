@@ -2422,6 +2422,18 @@ class CommonKVSender(BaseKVSender):
             f"CommonKVSender init with num_kv_indices: {num_kv_indices} and aux_index: {aux_index}"
         )
 
+    def reset_round(self) -> None:
+        """A void prefill round computes again (prefill.py _wd_requeue): the next round's
+        send and transfer timeout start fresh. curr_idx stays, as req.start_send_idx does."""
+        self._last_chunk_time = self._inflight_since = None
+        self._transfer_start_time = self._early_send_wait_event = None
+
+    def hold_last_chunk(self) -> None:
+        """A round's last chunk whose send is held (prefill.py _wd_*): the transfer
+        timeout counts from here, as from a sent last chunk."""
+        if self._last_chunk_time is None:
+            self._last_chunk_time = time.perf_counter()
+
     def mark_admitted(self) -> None:
         """SGLANG_PP_PD_READY_AT_ADMIT: readiness when prefill admits the request."""
         if self.kv_mgr.ready_at_admit:

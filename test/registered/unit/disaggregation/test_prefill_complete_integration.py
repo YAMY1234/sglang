@@ -45,6 +45,10 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 )
 from sglang.srt.mem_cache.kv_cache_configurator import decode_mamba_state_last_extra
 from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool, ReqToTokenPool
+from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
+    UnifiedCacheLinkerWrapper,
+)
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.runtime_context import get_context, publish, reset_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs
@@ -1526,6 +1530,138 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
         scheduler._wd_checkpoint(req)
         scheduler.checkpoint_disagg_prefill.assert_called_once_with(req)
         scheduler.tree_cache.defer_device_frees.assert_not_called()
+
+    @unittest.skipUnless(
+        hasattr(SchedulerDisaggregationPrefillMixin, "_wd_apply"),
+        "this tree has no external load verdict (WDPL)",
+    )
+    def test_load_verdict_voids_only_the_request_whose_kv_did_not_land(self):
+        # A post-read check fails one of a batch's two loads on rank 0; rank 1's both
+        # landed. Both ranks void only that request; the other one is kept (it was
+        # voided too, and its room failed at the 300 s transfer timeout).
+        def finish(landed, peer):
+            def all_reduce(tensor, op):
+                tensor.copy_(torch.minimum(tensor, peer.pop(0)))
+
+            cache_linker = SimpleNamespace(
+                finish_layer_wise_loading=Mock(return_value=landed),
+                failed_load_rids=Mock(return_value=set() if landed else {"b"}),
+            )
+            linker = UnifiedCacheLinkerWrapper.__new__(UnifiedCacheLinkerWrapper)
+            linker.cache = SimpleNamespace(_all_reduce_attn_groups=all_reduce)
+            linker.cache_linker = cache_linker
+            linker.inflight_load_rids, linker.inflight_load_index = ["a", "b"], 3
+            linker.private_load_indices = {}
+            tree_cache = SimpleNamespace(
+                linker=linker, load_void_recompute=True, _held_failed_loads=0
+            )
+            reqs = [
+                SimpleNamespace(
+                    rid=rid,
+                    kv=SimpleNamespace(holds_kv=True),
+                    wd_void=False,
+                    wd_taint=False,
+                    wd_hold_sends=False,
+                    wd_checkpoint_due=False,
+                )
+                for rid in "ab"
+            ]
+            failed = UnifiedRadixCache.finish_external_linker_loads(tree_cache, reqs)
+            self.assertEqual([req.rid for req in failed], ["b"])
+            calls = cache_linker.failed_load_rids.call_args_list
+            self.assertEqual(calls, [] if landed else [((3,),)])
+            return tree_cache, reqs, failed
+
+        finish(True, [torch.tensor([0]), torch.tensor([1, 0])])
+        tree_cache, reqs, failed = finish(
+            False, [torch.tensor([1]), torch.tensor([1, 1])]
+        )
+
+        class Store(dict):
+            def collect(self, key):
+                return [self.get(key)]
+
+        scheduler = SchedulerDisaggregationPrefillMixin()
+        scheduler.tree_cache = tree_cache
+        scheduler._wd_first = scheduler._wd_last = True
+        scheduler._wd_store = Store()
+        scheduler._wd_upstream_taint = ()
+        scheduler._wd_batches, scheduler._wd_seq, scheduler._wd_voided = deque(), 0, []
+        scheduler._wd_stats = dict.fromkeys(("batches", "voided", "void_unloaded"), 0)
+        scheduler._wd_on_verdict(SimpleNamespace(reqs=reqs), failed, None)
+        scheduler._wd_apply(*scheduler._wd_relay_word())
+        self.assertEqual(scheduler._wd_voided, [reqs[1]])
+        self.assertTrue(reqs[1].wd_void and reqs[1].wd_hold_sends)
+        self.assertFalse(reqs[0].wd_pending or reqs[0].wd_void or reqs[0].wd_hold_sends)
+        self.assertEqual(scheduler._wd_stats["void_unloaded"], 0)
+
+    @unittest.skipUnless(
+        hasattr(SchedulerDisaggregationPrefillMixin, "_wd_requeue"),
+        "this tree has no external load verdict (WDPL)",
+    )
+    def test_void_round_transfer_timeout_counts_from_the_new_round(self):
+        # Round 1's last chunk is at t=0 and the recompute ends at t=370. A stage that
+        # posted its KV holds the new round's last chunk, a voided one sends it; on
+        # both the 300 s timeout counts from t=370 (round 1's failed it at 375.3 s).
+        mgr = self.stages[0]
+        mgr.transfer_timeout, mgr.mamba_state_last = 300, False
+        mgr.enable_all_cp_ranks_for_transfer = False
+        mgr.add_transfer_request = Mock()
+        clock = "sglang.srt.disaggregation.common.conn.time.perf_counter"
+        for room, posted in ((1, True), (2, False)):
+            with self.subTest(posted=posted):
+                sender = MooncakeKVSender(mgr, "prefill:8998", room)
+                sender.init(num_kv_indices=2)
+                req = SimpleNamespace(
+                    rid=f"r{room}",
+                    wd_posted=posted,
+                    wd_hold_sends=not posted,
+                    grammar=None,
+                    output_ids=[],
+                    return_logprob=False,
+                    disagg_kv_sender=sender,
+                    time_stats=MagicMock(),
+                    reset_for_retract=Mock(),
+                    advance_cache_request_handle=Mock(),
+                    cache_request_handle=None,
+                )
+                scheduler = SchedulerDisaggregationPrefillMixin()
+                scheduler.tree_cache = MagicMock()
+                scheduler.waiting_queue = []
+                scheduler.processed_tokens_counter = 0
+                scheduler.disagg_prefill_early_sent_rids = set()
+                scheduler.disagg_prefill_pending_chunk_rids = set()
+                scheduler._wd_stats = {"requeued": 0}
+                scheduler._wait_local_send_ended = Mock()
+                scheduler._apply_deferred_frees = Mock()
+                with patch(clock, return_value=0.0):
+                    if posted:
+                        sender.send(np.arange(2, dtype=np.int32))
+                    else:
+                        scheduler._send_kv_chunk(req, last_chunk=True)
+                with patch("sglang.srt.disaggregation.prefill.release_kv_cache"):
+                    scheduler._wd_requeue(req)
+                with patch(clock, return_value=370.0):
+                    if posted:
+                        scheduler._send_kv_chunk(req, last_chunk=True)
+                    else:
+                        sender.send(np.arange(2, dtype=np.int32))
+                with patch.object(mgr, "fail_room_on_timeout") as fail:
+                    with patch(clock, return_value=375.3):
+                        self.assertIsNone(
+                            sender._check_transfer_timeout(
+                                KVPoll.WaitingForInput, mgr.check_status
+                            )
+                        )
+                    fail.assert_not_called()
+                    with patch(clock, return_value=670.5):
+                        self.assertEqual(
+                            sender._check_transfer_timeout(
+                                KVPoll.WaitingForInput, mgr.check_status
+                            ),
+                            KVPoll.Failed,
+                        )
+                    fail.assert_called_once()
 
     def test_destinations_bind_once_and_bootstrap_concludes_at_finalize(self):
         from sglang.srt.disaggregation.prefill import PrefillBootstrapQueue
