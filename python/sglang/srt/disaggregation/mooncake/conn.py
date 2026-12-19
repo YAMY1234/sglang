@@ -198,6 +198,10 @@ class FailedSessionProbe:
 
 # The ticket send counts are logged at most this often, and only on change.
 _SEND_STATS_INTERVAL_S = 1.0
+# A failed decode session is probed again after 1 s, then twice as long each
+# time up to 30 s, so that a live one taken for dead is sent to again soon.
+_FIRST_REPROBE_S = 1.0
+_MAX_REPROBE_S = 30.0
 
 
 class _ChunkResume(msgspec.Struct, frozen=True):
@@ -329,6 +333,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     _decode_outboxes: Optional[DecodeOutboxes] = None
     _staging_leases: Optional[LeasePool] = None
     _dcp_pack_leases: Optional[LeasePool] = None
+    # Prefill with the failed-session probe on: failed session -> token of the
+    # thread probing it again.
+    _reprobing: Optional[Dict[str, object]] = None
 
     def __init__(
         self,
@@ -432,6 +439,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 self._peer_max_rt_ms = 3000
             # Sessions found dead and fenced; a recovered one leaves.
             self._dead_sessions: Set[str] = set()
+            if self.enable_failed_session_probe:
+                self._reprobing = {}
             # Set before any thread here can call _connect, so it owns every monitor.
             self._disconnect_watcher = PeerDisconnectWatcher(
                 on_disconnect=self._on_decode_disconnected
@@ -1206,8 +1215,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     def _fail_session(self, session_id: str, reason: str) -> None:
         # One failed write fails the session, as in transfer_worker.
         with self.session_lock:
-            self.session_failures[session_id] += 1
-            self.failed_sessions.add(session_id)
+            self._blacklist_session(session_id)
         logger.error("Session %s failed: %s", session_id, reason)
 
     def _on_room_drained(self, room: int) -> None:
@@ -4196,13 +4204,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             )
                         if ret != 0:
                             with self.session_lock:
-                                self.session_failures[req.mooncake_session_id] += 1
                                 # Failures should never happen if the session is not dead, if the session fails once, mark it as failed
-                                if self.session_failures[req.mooncake_session_id] >= 1:
-                                    self.failed_sessions.add(req.mooncake_session_id)
-                                    logger.error(
-                                        f"Session {req.mooncake_session_id} failed."
-                                    )
+                                self._blacklist_session(req.mooncake_session_id)
+                                logger.error(
+                                    f"Session {req.mooncake_session_id} failed."
+                                )
                             self._poison_unsettled_send(kv_chunk.room)
                             self._fail_chunk(
                                 room=kv_chunk.room,
@@ -4246,10 +4252,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                     # A request-local failure never reached the session.
                                     if state_rc is not StateSendFailure.REQUEST_LOCAL:
                                         with self.session_lock:
-                                            self.session_failures[
-                                                req.mooncake_session_id
-                                            ] += 1
-                                            self.failed_sessions.add(
+                                            self._blacklist_session(
                                                 req.mooncake_session_id
                                             )
                                     self._fail_chunk(
@@ -4281,8 +4284,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             )
                             if ret != 0:
                                 with self.session_lock:
-                                    self.session_failures[req.mooncake_session_id] += 1
-                                    self.failed_sessions.add(req.mooncake_session_id)
+                                    self._blacklist_session(req.mooncake_session_id)
                                     logger.error(
                                         f"Session {req.mooncake_session_id} failed."
                                     )
@@ -4778,6 +4780,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         self.session_failures.pop(session_id, None)
         self.failed_session_probes.pop(session_id, None)
         self._dead_sessions.discard(session_id)
+        if self._reprobing is not None:
+            self._reprobing.pop(session_id, None)
         if self._ticket_sender is not None:
             self._ticket_sender.revive(session_id)
 
@@ -4802,8 +4806,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             if session_id in self._dead_sessions:
                 return
             self._dead_sessions.add(session_id)
-            self.session_failures[session_id] += 1
-            self.failed_sessions.add(session_id)
+            self._blacklist_session(session_id)
         logger.warning("Decode session %s is dead: %s", session_id, signal)
         if self._ticket_sender is not None:
             self._ticket_sender.fail_session(
@@ -4822,6 +4825,52 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             signal=f"no write done for {stalled_s * 1000:.0f} ms, then a probe "
             f"failed (rc={rc})",
         )
+
+    def _blacklist_session(self, session_id: str) -> None:
+        """Caller holds session_lock. Sends to the session fail until a probe
+        of it answers or it registers again."""
+        self.session_failures[session_id] += 1
+        self.failed_sessions.add(session_id)
+        if self._reprobing is None or session_id in self._reprobing:
+            return
+        token = self._reprobing[session_id] = object()
+        threading.Thread(
+            target=self._reprobe_failed_session,
+            args=(session_id, token, time.monotonic()),
+            name=f"MooncakeReprobe-{session_id}",
+            daemon=True,
+        ).start()
+
+    def _reprobe_failed_session(
+        self, session_id: str, token: object, failed_at: float
+    ) -> None:
+        """Probe a failed session after 1 s, then twice as long each time up
+        to 30 s, and un-blacklist it at its first answer. The token ends this
+        thread once the session leaves the blacklist by any path; the failure
+        count keeps a probe out across a new failure from lifting it."""
+        delay = _FIRST_REPROBE_S
+        while True:
+            time.sleep(delay)
+            with self.session_lock:
+                if self._stopped or self._reprobing.get(session_id) is not token:
+                    return
+                failures = self.session_failures[session_id]
+            if self._send_probe(session_id) != 0:
+                delay = min(2 * delay, _MAX_REPROBE_S)
+                continue
+            with self.session_lock:
+                if self._reprobing.get(session_id) is not token:
+                    return
+                if self.session_failures[session_id] == failures:
+                    self._unblacklist_session(session_id)
+                    break
+            delay = _FIRST_REPROBE_S
+        logger.info(
+            "Session %s recovered via probe %.1f s after it failed; un-blacklisted",
+            session_id,
+            time.monotonic() - failed_at,
+        )
+        FAILED_SESSION_RECOVERIES.inc()
 
     def _log_send_stats(self) -> None:
         """At most once a second, and only on change: transfer workers busy,
@@ -4846,7 +4895,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         """Probe due sessions with per-session exponential backoff, and drop
         sessions no request has targeted within the idle timeout: a restarted
         decode comes back under a new session id, so its old one never
-        re-registers."""
+        re-registers. A session with its own prober (_blacklist_session) is
+        only dropped here."""
         now = time.monotonic()
         due = []
         with self.session_lock:
@@ -4869,7 +4919,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         session_id,
                         now - probe.last_requested,
                     )
-                elif now >= probe.next_probe_at:
+                elif now >= probe.next_probe_at and session_id not in self._reprobing:
                     due.append(session_id)
         for session_id in due:
             rc = self._send_probe(session_id)

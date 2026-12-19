@@ -1036,6 +1036,7 @@ class TestMooncakeSendTicket(CustomTestCase):
             session_lock=Lock(),
             session_failures=defaultdict(int),
             failed_session_probes={},
+            _reprobing={},
             failed_session_probe_interval=30.0,
             failed_session_probe_max_interval=300.0,
             failed_session_idle_timeout=600.0,
@@ -1354,8 +1355,8 @@ class TestMooncakeSendTicket(CustomTestCase):
     @patch.object(send_tickets, "_STALL_PROBE_S", 0.05)
     def test_a_rank_wrongly_found_dead_sends_again_once_it_answers(self):
         """A live rank whose writes stall and whose probe fails once is taken
-        for dead; once the failed-session probe loop finds it answering, its
-        next room is sent and succeeds."""
+        for dead; it is probed again a second later, answers, and its next room
+        is sent and succeeds."""
         probes = iter([-1])
         engine = TicketEngine(
             lambda session: None, probe=lambda session: next(probes, 0)
@@ -1363,16 +1364,16 @@ class TestMooncakeSendTicket(CustomTestCase):
         manager = self._manager(engine, {1: ["d1"], 2: ["d1"]})
         self._send(manager, 1)
         self.wait_until(lambda: manager.request_status[1] == KVPoll.Failed)
+        found_dead = time.monotonic()
         engine.tickets("d1")[0].finish(-1)
-        self.wait_until(lambda: not manager._ticket_sender.has_undrained())
-        self.assertIn("d1", manager.failed_sessions)
 
-        manager._run_one_probe_pass()
-
-        self.assertFalse(manager.failed_sessions or manager._dead_sessions)
+        self.wait_until(lambda: "d1" not in manager.failed_sessions)
         engine.outcome = lambda session: 0
         self._send(manager, 2)
         self.wait_until(lambda: manager.request_status[2] == KVPoll.Success)
+
+        self.assertLess(time.monotonic() - found_dead, 1.5)
+        self.assertFalse(manager._dead_sessions or manager._reprobing)
 
     def test_send_counts_are_logged_only_when_they_change(self):
         engine = TicketEngine(lambda session: None)
@@ -2687,9 +2688,11 @@ class TestMooncakeEarlySend(CustomTestCase):
             note_send_finished=MagicMock(),
             send_ticket=False,
             _dcp_pack_leases=None,
+            _reprobing=None,
         )
         manager.check_status = lambda room: manager.request_status[room]
         for name in (
+            "_blacklist_session",
             "_add_staging_outstanding",
             "_pop_staging_outstanding",
             "_finish_chunk",

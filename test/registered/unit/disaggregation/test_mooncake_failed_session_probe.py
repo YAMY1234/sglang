@@ -37,6 +37,8 @@ def _manager(probe_rc: int = -1, idle_timeout: float = 600.0) -> MooncakeKVManag
     manager.failed_session_probe_max_interval = 300.0
     manager.failed_session_idle_timeout = idle_timeout
     manager._dead_sessions = set()
+    manager._reprobing = {}
+    manager._stopped = False
     manager.transport = SimpleNamespace(
         send_probe=Mock(return_value=probe_rc), fence_peer=Mock(return_value=1)
     )
@@ -189,6 +191,72 @@ class TestMooncakeFailedSessionProbe(CustomTestCase):
         _send_chunk(manager, now=1)
 
         self.assertEqual(manager.request_status[ROOM], KVPoll.Transferring)
+
+
+class TestMooncakeSessionReprobe(CustomTestCase):
+    def test_a_failed_session_is_probed_again_with_backoff_until_it_answers(self):
+        """A failed session is probed again after the first delay, then twice
+        as long each time up to the cap, and is sent to again at its first
+        answer."""
+        manager = _manager()
+        answers, probed = iter([-1, -1, -1, -1, 0]), []
+        manager.transport.send_probe.side_effect = lambda session_id: (
+            probed.append(time.monotonic()) or next(answers)
+        )
+        with (
+            patch("sglang.srt.disaggregation.mooncake.conn._FIRST_REPROBE_S", 0.05),
+            patch("sglang.srt.disaggregation.mooncake.conn._MAX_REPROBE_S", 0.2),
+        ):
+            with manager.session_lock:
+                start = time.monotonic()
+                manager._blacklist_session(SESSION)
+            deadline = time.monotonic() + 5
+            while SESSION in manager.failed_sessions:
+                self.assertLess(time.monotonic(), deadline, "never revived")
+                time.sleep(0.01)
+
+        gaps = np.diff([start] + probed)
+        for gap, delay in zip(gaps, [0.05, 0.1, 0.2, 0.2, 0.2], strict=True):
+            self.assertGreaterEqual(gap, delay * 0.95)
+            self.assertLess(gap, delay + 0.15)
+        self.assertFalse(manager._reprobing or manager.session_failures)
+
+    @patch("sglang.srt.disaggregation.mooncake.conn._FIRST_REPROBE_S", 0.05)
+    def test_a_probe_out_when_its_session_fails_again_does_not_lift_it(self):
+        """A probe that answers after its session failed again, whether still
+        blacklisted or revived and blacklisted anew, leaves the session
+        failed; the probe loop leaves a session with its own prober alone."""
+        for revived in (False, True):
+            with self.subTest(revived=revived):
+                manager = _manager()
+                in_probe, release = threading.Event(), threading.Event()
+                probers = []
+
+                def probe(session_id):
+                    probers.append(threading.current_thread().name)
+                    if len(probers) == 1:
+                        in_probe.set()
+                        release.wait(5)
+                        return 0
+                    return -1
+
+                manager.transport.send_probe.side_effect = probe
+                with manager.session_lock:
+                    manager._blacklist_session(SESSION)
+                self.assertTrue(in_probe.wait(5))
+                with manager.session_lock:
+                    if revived:
+                        manager._unblacklist_session(SESSION)
+                    manager._blacklist_session(SESSION)
+                manager._run_one_probe_pass()
+                release.set()
+                time.sleep(0.3)
+
+                self.assertIn(SESSION, manager.failed_sessions)
+                self.assertGreater(len(probers), 1)
+                self.assertNotIn(threading.current_thread().name, probers)
+                with manager.session_lock:
+                    manager._unblacklist_session(SESSION)
 
 
 class TestMooncakeDecodeDisconnect(CustomTestCase):
