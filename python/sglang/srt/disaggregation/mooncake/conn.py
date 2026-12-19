@@ -4728,6 +4728,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         self.failed_sessions.discard(session_id)
         self.session_failures.pop(session_id, None)
         self.failed_session_probes.pop(session_id, None)
+        if self._ticket_sender is not None:
+            self._ticket_sender.revive(session_id)
 
     def _send_probe(self, session_id: str) -> int:
         try:

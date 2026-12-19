@@ -317,7 +317,8 @@ class PeerSliceBudget:
 
     def release(self, peer: Hashable, slices: int) -> None:
         with self._lock:
-            inflight = self._inflight.pop(peer) - slices
+            # A write of no slices may find no entry for its peer.
+            inflight = self._inflight.pop(peer, 0) - slices
             if inflight:
                 self._inflight[peer] = inflight
             if peer in self._waiting:

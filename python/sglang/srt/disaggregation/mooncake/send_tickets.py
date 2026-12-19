@@ -14,7 +14,7 @@ import logging
 import threading
 import time
 from collections import deque
-from typing import Callable, Deque, Dict, List, Optional
+from typing import Callable, Deque, Dict, List, Optional, Set, Tuple
 
 from sglang.srt.disaggregation.common.utils import PeerSliceBudget
 from sglang.srt.disaggregation.mooncake.transport import (
@@ -67,9 +67,9 @@ class LeasePool:
 
 
 class _WriteState(enum.Enum):
-    QUEUED = "queued"  # waiting for its session's slice cap
-    SUBMITTING = "submitting"  # admitted; the engine submit is under way
-    INFLIGHT = "inflight"  # submitted, ticket not drained
+    PENDING = "pending"  # queued for its session's slice cap; holds nothing
+    SUBMITTING = "submitting"  # holds its slices; the engine submit is under way
+    POSTED = "posted"  # submitted, ticket not drained
     SETTLED = "settled"  # drained, or dropped before submission
 
 
@@ -122,33 +122,59 @@ class _Write:
         self.slices: int = slices
         # Returned once the ticket drained: the engine may read it until then.
         self.give_back: Optional[Callable[[], None]] = give_back
-        self.state = _WriteState.QUEUED
+        self.state = _WriteState.PENDING
         self.handle: Optional[MooncakeHandle] = None
         self.queued_at = 0.0
 
 
 class _Session:
-    __slots__ = ("session_id", "inflight", "pending", "submitting", "waiter", "wake")
+    __slots__ = (
+        "session_id",
+        "inflight",
+        "submitting",
+        "pending",
+        "failed",
+        "waiter",
+        "wake",
+    )
 
     def __init__(self, session_id: str, lock: threading.Lock):
         self.session_id = session_id
-        # Submitted writes in submission order; the waiter drains the oldest.
+        # Posted writes in submission order; the waiter drains the oldest.
         self.inflight: Deque[_Write] = deque()
-        # Writes over the slice cap, submitted in order as slices free up.
+        self.submitting: Set[_Write] = set()
+        # Writes over the slice cap, admitted in order as slices free up. Never
+        # left without a write submitting or posted ahead of them.
         self.pending: Deque[_Write] = deque()
-        self.submitting = 0
+        # Why the session failed. Set under the sender lock in the step that
+        # fails it, which also drops its pending writes.
+        self.failed: Optional[str] = None
         self.waiter: Optional[threading.Thread] = None
         self.wake = threading.Condition(lock)
+
+
+class _Effects:
+    """What a step under the sender lock leaves to run after the lock is
+    released, in field order."""
+
+    __slots__ = ("give_backs", "failed_writes", "starts", "groups", "drained_rooms")
+
+    def __init__(self):
+        self.give_backs: List[Callable[[], None]] = []
+        self.failed_writes: List[Tuple[str, str]] = []
+        self.starts: List[Tuple[_Session, _Write]] = []
+        self.groups: List[SendGroup] = []
+        self.drained_rooms: List[int] = []
 
 
 class TicketSender:
     """Submits writes without waiting; one waiter thread per decode session
     drains them and concludes their groups.
 
-    A failed group concludes at once; its writes still undrained are parked
-    until their tickets drain, and on_room_drained(room) runs when a room's
-    last one does. Conclusions run outside the lock, on the worker that seals a
-    group or on the waiter that settles its last write.
+    Each write moves pending -> submitting -> posted -> settled under one lock.
+    A failed group concludes at once; its writes past pending stay parked until
+    they drain, and on_room_drained(room) runs when a room's last one does.
+    Conclusions and callbacks run outside the lock.
     """
 
     def __init__(
@@ -163,13 +189,15 @@ class TicketSender:
     ):
         self._transport = transport
         self._budget = slice_budget
+        # Failures found outside the sender; a write that fails here also fails
+        # its session here, before on_write_failed reports it.
         self._session_failed = session_failed
         self._on_write_failed = on_write_failed
         self._on_room_drained = on_room_drained
         self._init_waiter = init_waiter
         self._lock = threading.Lock()
         self._sessions: Dict[str, _Session] = {}
-        # Per room, the writes of its concluded groups not yet drained.
+        # Per room, the writes of its concluded groups submitting or posted.
         self._parked: Dict[int, int] = {}
         self._closing = False
 
@@ -183,34 +211,37 @@ class TicketSender:
         give_back: Optional[Callable[[], None]] = None,
     ) -> None:
         write = _Write(group, session_id, scatter, slices, give_back)
+        fx = _Effects()
         with self._lock:
-            session = self._session(session_id)
+            failure = self._failure(session_id, fx)
+            if failure is not None and group.failure is None:
+                group.failure = failure
             if self._closing or group.failure is not None:
-                admitted = None
-            elif self._session_failed(session_id):
-                group.failure = f"decode session {session_id} failed"
-                admitted = None
+                if give_back is not None:
+                    fx.give_backs.append(give_back)
             else:
+                session = self._sessions.get(session_id)
+                if session is None:
+                    session = self._sessions[session_id] = _Session(
+                        session_id, self._lock
+                    )
                 group.writes.append(write)
                 group.unsettled += 1
-                admitted = not session.pending and self._admit(session, write)
-                if not admitted:
+                if not session.pending and self._admit(session, write):
+                    fx.starts.append((session, write))
+                else:
                     write.queued_at = time.monotonic()
                     session.pending.append(write)
-        if admitted is None:
-            if give_back is not None:
-                give_back()
-        elif admitted:
-            self._start(session, write)
+        self._apply(fx)
 
     def seal(self, group: SendGroup, conclude: Callable[[SendGroup], None]) -> None:
         """No more writes join `group`; conclude(group) runs once it concludes."""
+        fx = _Effects()
         with self._lock:
             group.sealed = True
             group.conclude = conclude
-            ready = self._try_conclude(group)
-        if ready:
-            self._run_conclusion(group)
+            self._try_conclude(group, fx)
+        self._apply(fx)
 
     def fail(self, group: SendGroup, reason: str) -> None:
         """Fail `group` before it is sealed: it concludes as failed at seal."""
@@ -220,13 +251,20 @@ class TicketSender:
 
     def abandon(self, group: SendGroup, reason: str) -> None:
         """Fail `group` without a conclusion; its submitted writes stay parked."""
+        fx = _Effects()
         with self._lock:
             if group.failure is None:
                 group.failure = reason
             group.sealed = True
-            ready = self._try_conclude(group)
-        if ready:
-            self._run_conclusion(group)
+            self._try_conclude(group, fx)
+        self._apply(fx)
+
+    def revive(self, session_id: str) -> None:
+        """The session answers again: later writes to it are sent."""
+        with self._lock:
+            session = self._sessions.get(session_id)
+            if session is not None:
+                session.failed = None
 
     def has_parked(self, room: int) -> bool:
         with self._lock:
@@ -241,15 +279,14 @@ class TicketSender:
         waiters to drain their tickets and exit; keep the undrained tickets
         referenced and return their number. Later conclusions only return leases."""
         deadline = time.monotonic() + timeout_s
-        due: List[SendGroup] = []
+        fx = _Effects()
         with self._lock:
             self._closing = True
             for session in self._sessions.values():
-                due += self._fail_session(session, "Mooncake sender torn down")
+                self._fail_groups(session, "Mooncake sender torn down", fx)
                 session.wake.notify()
             waiters = [s.waiter for s in self._sessions.values() if s.waiter]
-        for group in due:
-            self._run_conclusion(group)
+        self._apply(fx)
         # A waiter may still be concluding a room, which writes to a decode socket.
         for waiter in waiters:
             waiter.join(max(0.0, deadline - time.monotonic()))
@@ -261,11 +298,18 @@ class TicketSender:
     # ------------------------------------------------------------------
     # Caller holds self._lock.
 
-    def _session(self, session_id: str) -> _Session:
+    def _failure(self, session_id: str, fx: _Effects) -> Optional[str]:
+        """Why the session failed, or None. A failure found outside the sender
+        fails the session here too."""
         session = self._sessions.get(session_id)
-        if session is None:
-            session = self._sessions[session_id] = _Session(session_id, self._lock)
-        return session
+        if session is not None and session.failed is not None:
+            return session.failed
+        if not self._session_failed(session_id):
+            return None
+        reason = f"decode session {session_id} failed"
+        if session is not None:
+            self._fail_session(session, reason, fx)
+        return reason
 
     def _admit(self, session: _Session, write: _Write) -> bool:
         if self._budget is not None and not self._budget.try_acquire(
@@ -273,48 +317,53 @@ class TicketSender:
         ):
             return False
         write.state = _WriteState.SUBMITTING
-        session.submitting += 1
+        session.submitting.add(write)
         return True
 
-    def _admit_pending(self, session: _Session) -> List[_Write]:
-        started = []
+    def _admit_pending(self, session: _Session, fx: _Effects) -> None:
+        if self._closing or session.failed is not None:
+            return
         while session.pending:
             write = session.pending[0]
             if write.group.failure is not None:
                 session.pending.popleft()
-                self._drop(write)
+                self._drop(write, fx)
                 continue
             if not self._admit(session, write):
                 break
             session.pending.popleft()
             if self._budget is not None:
                 self._budget.note_wait(time.monotonic() - write.queued_at)
-            started.append(write)
-        return started
+            fx.starts.append((session, write))
 
-    def _drop(self, write: _Write) -> None:
+    def _drop(self, write: _Write, fx: _Effects) -> None:
+        """Settle a write never submitted; the caller took it off pending."""
         write.state = _WriteState.SETTLED
         write.group.unsettled -= 1
         if write.give_back is not None:
-            write.group.give_backs.append(write.give_back)
+            fx.give_backs.append(write.give_back)
 
-    def _try_conclude(self, group: SendGroup) -> bool:
-        """Mark `group` concluded if it is due, parking its undrained writes."""
+    def _try_conclude(self, group: SendGroup, fx: _Effects) -> None:
+        """Conclude `group` if it is due: drop its pending writes and park the
+        ones submitting or posted, which may still land on the decode."""
         if group.concluded or not group.sealed:
-            return False
+            return
         if group.failure is None and group.unsettled:
-            return False
+            return
         group.concluded = True
+        fx.groups.append(group)
+        dropped_from = {}
         for write in group.writes:
-            if write.state is _WriteState.QUEUED:
-                self._sessions[write.session_id].pending.remove(write)
-                self._drop(write)
-            elif write.state is _WriteState.INFLIGHT:
-                self._park(group.room)
-        return True
-
-    def _park(self, room: int) -> None:
-        self._parked[room] = self._parked.get(room, 0) + 1
+            if write.state is _WriteState.PENDING:
+                session = self._sessions[write.session_id]
+                session.pending.remove(write)
+                self._drop(write, fx)
+                dropped_from[write.session_id] = session
+            elif write.state is not _WriteState.SETTLED:
+                self._parked[group.room] = self._parked.get(group.room, 0) + 1
+        # A dropped head may have kept smaller writes behind it waiting.
+        for session in dropped_from.values():
+            self._admit_pending(session, fx)
 
     def _unpark(self, room: int) -> bool:
         """True when this was the room's last parked write."""
@@ -323,17 +372,51 @@ class TicketSender:
             self._parked[room] = count
         return not count
 
-    def _fail_session(self, session: _Session, reason: str) -> List[SendGroup]:
-        """Fail every group with a write to this session; return those now due."""
-        groups = {id(w.group): w.group for w in session.inflight}
-        for write in session.pending:
-            groups[id(write.group)] = write.group
+    def _fail_groups(self, session: _Session, reason: str, fx: _Effects) -> None:
+        """Fail every group with a write to this session."""
+        groups = {}
+        for writes in (session.inflight, session.submitting, session.pending):
+            for write in writes:
+                groups[id(write.group)] = write.group
+        # All failed first, so that no conclusion admits a write of another.
         for group in groups.values():
             if group.failure is None:
                 group.failure = reason
-        return [g for g in groups.values() if self._try_conclude(g)]
+        for group in groups.values():
+            self._try_conclude(group, fx)
+
+    def _fail_session(self, session: _Session, reason: str, fx: _Effects) -> None:
+        """Fail the session, every group with a write to it, and drop its
+        pending writes, in one step."""
+        if session.failed is None:
+            session.failed = reason
+        self._fail_groups(session, reason, fx)
+        # Left by groups not sealed yet, which conclude as failed at seal.
+        while session.pending:
+            self._drop(session.pending.popleft(), fx)
+
+    def _spawn_waiter(self, session: _Session) -> None:
+        session.waiter = threading.Thread(
+            target=self._drain_loop,
+            args=(session,),
+            name=f"MooncakeTicketWaiter-{session.session_id}",
+            daemon=True,
+        )
+        session.waiter.start()
 
     # ------------------------------------------------------------------
+
+    def _apply(self, fx: _Effects) -> None:
+        for give_back in fx.give_backs:
+            _call_logged(give_back)
+        for session_id, reason in fx.failed_writes:
+            _call_logged(self._on_write_failed, session_id, reason)
+        for session, write in fx.starts:
+            self._start(session, write)
+        for group in fx.groups:
+            self._run_conclusion(group)
+        for room in fx.drained_rooms:
+            _call_logged(self._on_room_drained, room)
 
     def _start(self, session: _Session, write: _Write) -> None:
         try:
@@ -346,24 +429,44 @@ class TicketSender:
             )
         with self._lock:
             write.handle = handle
-            write.state = _WriteState.INFLIGHT
-            session.submitting -= 1
+            write.state = _WriteState.POSTED
+            session.submitting.discard(write)
             session.inflight.append(write)
-            if write.group.concluded:
-                self._park(write.group.room)
             if session.waiter is None:
-                session.waiter = threading.Thread(
-                    target=self._drain_loop,
-                    args=(session,),
-                    name=f"MooncakeTicketWaiter-{session.session_id}",
-                    daemon=True,
-                )
-                session.waiter.start()
+                self._spawn_waiter(session)
             else:
                 session.wake.notify()
 
     def _drain_loop(self, session: _Session) -> None:
-        self._init_waiter()
+        try:
+            self._init_waiter()
+            self._drain(session)
+        except Exception:
+            logger.exception(
+                "Waiter of decode session %s raised; failing its sends",
+                session.session_id,
+            )
+            fx = _Effects()
+            with self._lock:
+                self._fail_groups(
+                    session, f"waiter of decode session {session.session_id} raised", fx
+                )
+            self._apply(fx)
+            # Bounds the restarts if the error persists.
+            time.sleep(_DRAIN_SLICE_S)
+        finally:
+            with self._lock:
+                session.waiter = None
+                if session.inflight:
+                    self._spawn_waiter(session)
+                elif (
+                    not session.submitting
+                    and not session.pending
+                    and self._sessions.get(session.session_id) is session
+                ):
+                    del self._sessions[session.session_id]
+
+    def _drain(self, session: _Session) -> None:
         while True:
             with self._lock:
                 if not session.inflight:
@@ -372,73 +475,61 @@ class TicketSender:
                         timeout=_WAITER_IDLE_S,
                     )
                 if not session.inflight:
-                    session.waiter = None
                     return
                 write = session.inflight[0]
             # Outside the lock: drain() releases the GIL while it waits, and
             # this thread is the only one draining this session's tickets.
             result = self._transport.wait(write.handle, timeout_s=_DRAIN_SLICE_S)
             if result.status is Status.PENDING:
-                if self._closing or self._session_failed(session.session_id):
-                    self._on_session_dead(session)
-                continue
-            self._settle(session, write, result)
-
-    def _on_session_dead(self, session: _Session) -> None:
-        reason = (
-            "Mooncake sender torn down"
-            if self._closing
-            else f"decode session {session.session_id} failed"
-        )
-        with self._lock:
-            due = self._fail_session(session, reason)
-        for group in due:
-            self._run_conclusion(group)
+                fx = _Effects()
+                with self._lock:
+                    self._failure(session.session_id, fx)
+                self._apply(fx)
+            else:
+                self._settle(session, write, result)
 
     def _settle(self, session: _Session, write: _Write, result: Result) -> None:
         failed = result.status is Status.FAILED
         reason = f"write to decode session {session.session_id} failed: {result.reason}"
-        started: List[_Write] = []
-        due: List[SendGroup] = []
+        fx = _Effects()
         with self._lock:
             session.inflight.popleft()
             write.state = _WriteState.SETTLED
             if self._budget is not None:
                 self._budget.release(write.session_id, write.slices)
             group = write.group
-            room_drained = group.concluded and self._unpark(group.room)
             if not group.concluded:
                 group.unsettled -= 1
                 if failed and group.failure is None:
                     group.failure = reason
-                if self._try_conclude(group):
-                    due.append(group)
+                self._try_conclude(group, fx)
+            elif self._unpark(group.room) and not self._closing:
+                fx.drained_rooms.append(group.room)
             if failed:
                 # A failed write fails its session, as a synchronous one does.
-                due += self._fail_session(session, reason)
-            elif not self._closing:
-                started = self._admit_pending(session)
-        if write.give_back is not None:
-            write.give_back()
-        if failed:
-            self._on_write_failed(session.session_id, reason)
-        for queued in started:
-            self._start(session, queued)
-        for g in due:
-            self._run_conclusion(g)
-        if room_drained and not self._closing:
-            self._on_room_drained(group.room)
+                self._fail_session(session, reason, fx)
+                fx.failed_writes.append((session.session_id, reason))
+            else:
+                self._admit_pending(session, fx)
+            if write.give_back is not None:
+                fx.give_backs.append(write.give_back)
+        self._apply(fx)
 
     def _run_conclusion(self, group: SendGroup) -> None:
         for give_back in group.give_backs:
-            give_back()
+            _call_logged(give_back)
         if group.conclude is None or self._closing:
             return
         nonblocking, send_context.nonblocking = send_context.nonblocking, True
         try:
-            group.conclude(group)
-        except Exception:
             # A worker or waiter must outlive one room's conclusion.
-            logger.exception("Concluding the sends of room %s raised", group.room)
+            _call_logged(group.conclude, group)
         finally:
             send_context.nonblocking = nonblocking
+
+
+def _call_logged(fn: Callable[..., object], *args) -> None:
+    try:
+        fn(*args)
+    except Exception:
+        logger.exception("%s raised in the Mooncake ticket sender", fn)

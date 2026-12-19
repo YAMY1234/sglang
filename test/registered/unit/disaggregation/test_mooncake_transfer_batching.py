@@ -24,6 +24,7 @@ from sglang.srt.disaggregation.common.utils import (
     group_concurrent_contiguous,
 )
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.disaggregation.mooncake import send_tickets
 from sglang.srt.disaggregation.mooncake.buffers import (
     PEER_STAGING_KEY,
     BufferKind,
@@ -42,9 +43,11 @@ from sglang.srt.disaggregation.mooncake.peer_info import TransferInfo
 from sglang.srt.disaggregation.mooncake.send_tickets import (
     LeasePool,
     SendGroup,
+    TicketSender,
     send_context,
 )
 from sglang.srt.disaggregation.mooncake.transport import (
+    MooncakeHandle,
     MooncakeTransport,
     Registration,
 )
@@ -1304,6 +1307,148 @@ class TestMooncakeSendTicket(CustomTestCase):
             [b"x"], flags=zmq.NOBLOCK
         )
         self.assertFalse(send_context.nonblocking)
+
+    class _Scatter:
+        """A write whose submit waits for `gate`, when given."""
+
+        def __init__(self, name, gate=None):
+            self.name, self.gate, self.ticket = name, gate, FakeTicket()
+            self.submitting = Event()
+
+    class _Transport:
+        """Posts _Scatters, recording their names, and drains their tickets
+        as MooncakeTransport does."""
+
+        wait = MooncakeTransport.wait
+
+        def __init__(self):
+            self.posted = []
+
+        def submit(self, scatter):
+            scatter.submitting.set()
+            if scatter.gate is not None:
+                scatter.gate.wait(10)
+            self.posted.append(scatter.name)
+            return MooncakeHandle(Result(Status.PENDING), ticket=scatter.ticket)
+
+    def _sender(self, *, failed=frozenset(), on_write_failed=None):
+        """A sender with a cap of 10 slices per decode rank; the rooms it
+        reports drained."""
+        transport, drained = self._Transport(), []
+        sender = TicketSender(
+            transport=transport,
+            slice_budget=PeerSliceBudget(10, 1, peer_failed=lambda peer: False),
+            session_failed=failed.__contains__,
+            on_write_failed=on_write_failed or MagicMock(),
+            on_room_drained=drained.append,
+            init_waiter=lambda: None,
+        )
+        return sender, transport, drained
+
+    def test_a_write_still_being_submitted_holds_back_its_rooms_ack(self):
+        """A failed chunk concludes while one of its writes, admitted from its
+        rank's slice-cap queue, is still being submitted: the room counts that
+        write as one that may still land until it drained."""
+        sender, transport, drained = self._sender()
+        group, concluded = SendGroup(7), Event()
+        a1, a2, b1 = (
+            self._Scatter("A1"),
+            self._Scatter("A2", gate=Event()),
+            self._Scatter("B1"),
+        )
+        sender.submit(group, "A", a1, slices=8)
+        sender.submit(group, "A", a2, slices=8)  # over the cap: queued
+        sender.submit(group, "B", b1, slices=1)
+        sender.seal(group, lambda g: concluded.set())
+        a1.ticket.finish(0)
+        self.assertTrue(a2.submitting.wait(10))
+        b1.ticket.finish(-1)
+
+        self.assertTrue(concluded.wait(10))
+        self.assertIsNotNone(group.failure)
+        self.assertTrue(sender.has_parked(7))
+        a2.gate.set()
+        self.wait_until(lambda: "A2" in transport.posted)
+        self.assertTrue(sender.has_parked(7))
+        self.assertEqual(drained, [])
+        a2.ticket.finish(0)
+        self.wait_until(lambda: drained == [7])
+        self.assertFalse(sender.has_parked(7))
+
+    def test_a_write_sent_as_its_rank_fails_is_dropped_not_stranded(self):
+        """A rank's write fails while another worker sends it a chunk, before
+        the failure is reported: that chunk's write is not queued for good,
+        every room with a write to the rank concludes as failed, and the rank
+        takes writes again once revived."""
+        failed, conclusions = set(), []
+        g1, g2, g3 = SendGroup(1), SendGroup(2), SendGroup(3)
+
+        def on_write_failed(session_id, reason):
+            # Another worker sends a chunk to the rank, then G2's worker seals.
+            sender.submit(g3, "A", self._Scatter("A3"), slices=1)
+            sender.seal(g3, conclusions.append)
+            sender.seal(g2, conclusions.append)
+            failed.add(session_id)
+
+        sender, transport, _ = self._sender(
+            failed=failed, on_write_failed=on_write_failed
+        )
+        a1 = self._Scatter("A1")
+        sender.submit(g1, "A", a1, slices=9)
+        sender.seal(g1, conclusions.append)
+        sender.submit(g2, "A", self._Scatter("P1"), slices=9)  # over the cap: queued
+        a1.ticket.finish(-1)
+
+        self.wait_until(lambda: len(conclusions) == 3)
+        self.assertEqual(sorted(g.room for g in conclusions), [1, 2, 3])
+        self.assertTrue(all(g.failure for g in conclusions))
+        self.assertEqual(transport.posted, ["A1"])
+        self.assertFalse(sender.has_undrained())
+
+        failed.clear()
+        sender.revive("A")
+        a4 = self._Scatter("A4")
+        a4.ticket.finish(0)
+        g4 = SendGroup(4)
+        sender.submit(g4, "A", a4, slices=1)
+        sender.seal(g4, conclusions.append)
+        self.wait_until(lambda: len(conclusions) == 4)
+        self.assertIsNone(g4.failure)
+
+    def test_a_waiter_that_raises_fails_its_rooms_and_is_replaced(self):
+        """A waiter that raises fails the rooms writing to its rank; a new one
+        drains what is in flight, the rank serves later rooms, and the rank is
+        forgotten once idle."""
+        sender, transport, drained = self._sender()
+        wait, raised = transport.wait, []
+
+        def wait_raising_once(handle, *, timeout_s):
+            if not raised:
+                raised.append(handle)
+                raise RuntimeError("drain broke")
+            return wait(handle, timeout_s=timeout_s)
+
+        transport.wait = wait_raising_once
+        a1, a2, conclusions = self._Scatter("A1"), self._Scatter("A2"), []
+        a2.ticket.finish(0)
+        g1, g2 = SendGroup(1), SendGroup(2)
+        with (
+            patch.object(send_tickets, "_WAITER_IDLE_S", 0.05),
+            self.assertLogs(send_tickets.logger, "ERROR"),
+        ):
+            sender.submit(g1, "A", a1, slices=1)
+            sender.seal(g1, conclusions.append)
+            self.wait_until(lambda: conclusions == [g1])
+            self.assertIn("raised", g1.failure)
+            self.assertTrue(sender.has_parked(1))
+            a1.ticket.finish(0)
+            self.wait_until(lambda: drained == [1])
+
+            sender.submit(g2, "A", a2, slices=1)
+            sender.seal(g2, conclusions.append)
+            self.wait_until(lambda: len(conclusions) == 2)
+            self.assertIsNone(g2.failure)
+            self.wait_until(lambda: not sender._sessions)
 
     def test_a_raw_write_gives_its_source_back_once_drained(self):
         """A write of absolute addresses (a TP-up gather scratch) submits one
