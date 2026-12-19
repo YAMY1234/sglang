@@ -39,9 +39,6 @@ class SendContext(threading.local):
     # The group the writes of this worker's current chunk join; None when the
     # sends are synchronous.
     group: Optional[SendGroup] = None
-    # Conclusions and waiters message decodes other than the one they wait
-    # for, so those messages never block.
-    nonblocking: bool = False
 
 
 send_context = SendContext()
@@ -518,14 +515,9 @@ class TicketSender:
     def _run_conclusion(self, group: SendGroup) -> None:
         for give_back in group.give_backs:
             _call_logged(give_back)
-        if group.conclude is None or self._closing:
-            return
-        nonblocking, send_context.nonblocking = send_context.nonblocking, True
-        try:
+        if group.conclude is not None and not self._closing:
             # A worker or waiter must outlive one room's conclusion.
             _call_logged(group.conclude, group)
-        finally:
-            send_context.nonblocking = nonblocking
 
 
 def _call_logged(fn: Callable[..., object], *args) -> None:

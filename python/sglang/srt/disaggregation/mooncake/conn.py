@@ -195,7 +195,7 @@ class FailedSessionProbe:
     interval: float
 
 
-# Arbitrary: far above an uncontended send, far below a dead decode's send timeout.
+# Arbitrary: far above a send that does not block, which is all of them with tickets.
 _NONBLOCKING_SEND_LOCK_S = 0.05
 
 
@@ -1190,16 +1190,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
     def _init_ticket_waiter(self) -> None:
         bind_thread_to_device(self.kv_args.gpu_id)
-        send_context.nonblocking = True
 
     def _send_multipart_locked(
         self, endpoint: str, parts: List[bytes], is_ipv6: bool = False
     ):
-        if not send_context.nonblocking:
+        # With tickets no thread waits on a decode: a message that cannot go
+        # at once fails, as if that decode were dead.
+        if self._ticket_sender is None:
             return super()._send_multipart_locked(endpoint, parts, is_ipv6=is_ipv6)
         sock = self._connect(endpoint, is_ipv6=is_ipv6)
         lock = self._socket_send_locks[endpoint]
-        # A worker can hold the lock for the 30 s send timeout of a dead decode.
         if not lock.acquire(timeout=_NONBLOCKING_SEND_LOCK_S):
             raise zmq.Again(f"send lock of {endpoint} is busy")
         try:
@@ -4491,8 +4491,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 decode_kv_args.dst_dcp_size, include_draft=True
             )
         if self.send_ticket:
-            # Here, not on a worker's first write: a submit opens the segment.
-            self.transport.open_peer(mooncake_session_id)
+            # Before a worker's first write, whose submit would open the segment,
+            # and off this thread: a fetch from a dead host waits out its timeout.
+            threading.Thread(
+                target=self.transport.open_peer,
+                args=(mooncake_session_id,),
+                name="MooncakeOpenPeer",
+                daemon=True,
+            ).start()
         layout_mismatch = self._publish_peer_registration(
             mooncake_session_id, decode_kv_args
         )

@@ -1275,38 +1275,28 @@ class TestMooncakeSendTicket(CustomTestCase):
         )
         self.assertEqual(budget.waits, 1)
 
-    def test_a_conclusion_never_waits_on_a_decode_socket(self):
-        """A conclusion messages decodes from a worker or another decode's
-        waiter: a socket another thread holds fails its message at once rather
-        than after the send timeout, and an idle one sends without blocking."""
+    def test_with_tickets_no_message_to_a_decode_waits_on_its_socket(self):
+        """With tickets no thread waits on a decode socket: one another thread
+        holds fails the message at once rather than after the send timeout,
+        and an idle one sends without blocking. Without them sends block."""
         endpoint = "tcp://127.0.0.1:1"
         manager = MooncakeKVManager.__new__(MooncakeKVManager)
         manager._connect = MagicMock(return_value=MagicMock())
         manager._socket_send_locks = {endpoint: Lock()}
-        sender = MooncakeKVManager.__new__(MooncakeKVManager)
-        attach_mooncake_transport(sender, TicketEngine())
-        sender.failed_sessions = set()
-        outcomes = []
+        manager._ticket_sender = MagicMock()
+        send = manager._connect.return_value.send_multipart
 
-        def conclude(group):
-            start = time.monotonic()
-            try:
-                MooncakeKVManager._send_multipart_locked(manager, endpoint, [b"x"])
-                outcomes.append("sent")
-            except zmq.Again:
-                outcomes.append(time.monotonic() - start)
-
-        tickets = attach_ticket_sender(sender)
         with manager._socket_send_locks[endpoint]:
-            tickets.seal(SendGroup(1), conclude)
-        tickets.seal(SendGroup(2), conclude)
+            start = time.monotonic()
+            with self.assertRaises(zmq.Again):
+                MooncakeKVManager._send_multipart_locked(manager, endpoint, [b"x"])
+            self.assertLess(time.monotonic() - start, 1)
+        MooncakeKVManager._send_multipart_locked(manager, endpoint, [b"y"])
+        send.assert_called_once_with([b"y"], flags=zmq.NOBLOCK)
 
-        self.assertLess(outcomes[0], 1)
-        self.assertEqual(outcomes[1], "sent")
-        manager._connect.return_value.send_multipart.assert_called_once_with(
-            [b"x"], flags=zmq.NOBLOCK
-        )
-        self.assertFalse(send_context.nonblocking)
+        manager._ticket_sender = None
+        MooncakeKVManager._send_multipart_locked(manager, endpoint, [b"z"])
+        send.assert_called_with([b"z"])
 
     class _Scatter:
         """A write whose submit waits for `gate`, when given."""

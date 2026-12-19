@@ -18,7 +18,7 @@ from sglang.srt.disaggregation.mooncake.buffers import (
     MooncakeBufferKey,
 )
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager, PeerBuffers
-from sglang.srt.disaggregation.mooncake.send_tickets import TicketSender, send_context
+from sglang.srt.disaggregation.mooncake.send_tickets import TicketSender
 from sglang.srt.disaggregation.mooncake.transport import MooncakeTransport, Registration
 from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
     KVTransferEngine,
@@ -345,6 +345,6 @@ def attach_ticket_sender(manager, *, slice_budget=None):
         session_failed=lambda session_id: session_id in manager.failed_sessions,
         on_write_failed=partial(MooncakeKVManager._fail_session, manager),
         on_room_drained=partial(MooncakeKVManager._on_room_drained, manager),
-        init_waiter=partial(setattr, send_context, "nonblocking", True),
+        init_waiter=lambda: None,
     )
     return manager._ticket_sender
