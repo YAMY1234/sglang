@@ -4873,17 +4873,19 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         FAILED_SESSION_RECOVERIES.inc()
 
     def _log_send_stats(self) -> None:
-        """At most once a second, and only on change: transfer workers busy,
+        """At DEBUG, once a second and only on change: transfer workers busy,
         then the ticket sender's counts."""
         last = None
         while not self._stopped:
             time.sleep(_SEND_STATS_INTERVAL_S)
+            if self._stopped:
+                return
             busy = sum(
                 held for held, _ in self._transfer_scheduler.target_counts().values()
             )
             stats = (busy, len(self.executors), *self._ticket_sender.stats())
             if stats != last:
-                logger.info(
+                logger.debug(
                     "Ticket sends: %d of %d workers busy, %d waiters, %d writes "
                     "posted, %d submitting, %d pending, %d parked in %d rooms, "
                     "%d sessions failed",

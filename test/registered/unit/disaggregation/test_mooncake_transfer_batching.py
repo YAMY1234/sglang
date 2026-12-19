@@ -1388,16 +1388,19 @@ class TestMooncakeSendTicket(CustomTestCase):
             patch(
                 "sglang.srt.disaggregation.mooncake.conn._SEND_STATS_INTERVAL_S", 0.01
             ),
-            self.assertLogs("sglang.srt.disaggregation.mooncake.conn") as logs,
+            self.assertLogs("sglang.srt.disaggregation.mooncake.conn", "DEBUG") as logs,
         ):
             thread.start()
             time.sleep(0.1)
             self._send(manager, 1)
             time.sleep(0.1)
             manager._stopped = True
+            manager._transfer_scheduler = None
             thread.join(5)
-        lines = [m.split("Ticket sends: ")[1] for m in logs.output]
+        records = [r for r in logs.records if "Ticket sends" in r.getMessage()]
+        lines = [r.getMessage().split("Ticket sends: ")[1] for r in records]
         self.assertEqual(len(lines), len(set(lines)))
+        self.assertTrue(all(r.levelname == "DEBUG" for r in records))
         self.assertEqual(
             (lines[0], lines[-1]),
             (
