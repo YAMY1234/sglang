@@ -7,7 +7,7 @@ import unittest
 from collections import defaultdict
 from functools import partial
 from queue import Queue
-from threading import Event, Lock, Thread
+from threading import Event, Lock, Thread, current_thread
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -35,6 +35,7 @@ from sglang.srt.disaggregation.mooncake.conn import (
     MooncakeKVManager,
     MooncakeKVSender,
 )
+from sglang.srt.disaggregation.mooncake.decode_outbox import DecodeOutboxes
 from sglang.srt.disaggregation.mooncake.draft_head_packer import (
     DraftEntryJob,
     DraftHeadPacker,
@@ -1404,28 +1405,79 @@ class TestMooncakeSendTicket(CustomTestCase):
         )
         engine.tickets("d1")[0].finish(0)
 
-    def test_with_tickets_no_message_to_a_decode_waits_on_its_socket(self):
-        """With tickets no thread waits on a decode socket: one another thread
-        holds fails the message at once rather than after the send timeout,
-        and an idle one sends without blocking. Without them sends block."""
+    def test_with_tickets_a_message_a_decode_cannot_take_yet_goes_later_in_order(
+        self,
+    ):
+        """With tickets no thread waits on a decode socket, and no message is
+        lost: one the socket refuses waits in its endpoint's outbox, whose own
+        sender sends it and every later one in order; an idle outbox sends on
+        the caller. Without tickets sends block as before."""
         endpoint = "tcp://127.0.0.1:1"
+
+        class Socket:
+            def __init__(self, refusals):
+                self.refusals, self.sent = refusals, []
+
+            def poll(self, timeout, flags):
+                return True
+
+            def send_multipart(self, parts, flags):
+                if self.refusals:
+                    self.refusals -= 1
+                    raise zmq.Again()
+                self.sent.append((parts[0], current_thread().name))
+
+        sock = Socket(refusals=3)
         manager = MooncakeKVManager.__new__(MooncakeKVManager)
-        manager._connect = MagicMock(return_value=MagicMock())
+        manager._connect = MagicMock(return_value=sock)
         manager._socket_send_locks = {endpoint: Lock()}
         manager._ticket_sender = MagicMock()
-        send = manager._connect.return_value.send_multipart
+        manager._decode_outboxes = DecodeOutboxes(
+            connect=manager._connect, endpoint_failed=lambda endpoint: False
+        )
+        self.addCleanup(manager._decode_outboxes.close)
 
-        with manager._socket_send_locks[endpoint]:
-            start = time.monotonic()
-            with self.assertRaises(zmq.Again):
-                MooncakeKVManager._send_multipart_locked(manager, endpoint, [b"x"])
-            self.assertLess(time.monotonic() - start, 1)
-        MooncakeKVManager._send_multipart_locked(manager, endpoint, [b"y"])
-        send.assert_called_once_with([b"y"], flags=zmq.NOBLOCK)
+        start = time.monotonic()
+        for message in (b"chunk ready", b"success"):
+            MooncakeKVManager._send_multipart_locked(manager, endpoint, [message])
+        self.assertLess(time.monotonic() - start, 0.1)
+        self.wait_until(lambda: len(sock.sent) == 2)
+        sender = f"MooncakeDecodeOutbox-{endpoint}"
+        self.assertEqual(sock.sent, [(b"chunk ready", sender), (b"success", sender)])
+        MooncakeKVManager._send_multipart_locked(manager, endpoint, [b"next"])
+        self.assertEqual(sock.sent[-1], (b"next", current_thread().name))
 
-        manager._ticket_sender = None
+        manager._decode_outboxes = None
+        sync = manager._connect.return_value = MagicMock()
         MooncakeKVManager._send_multipart_locked(manager, endpoint, [b"z"])
-        send.assert_called_with([b"z"])
+        sync.send_multipart.assert_called_once_with([b"z"])
+
+    def test_an_outbox_drops_its_messages_only_once_its_decode_failed(self):
+        """A decode that takes no message keeps its messages queued while live,
+        and loses them once its session failed; closing drops the rest."""
+        failed = Event()
+        sock = MagicMock()
+        sock.poll.side_effect = lambda timeout, flags: time.sleep(0.001)
+        outboxes = DecodeOutboxes(
+            connect=lambda endpoint, is_ipv6: sock,
+            endpoint_failed=lambda endpoint: failed.is_set(),
+        )
+        self.addCleanup(outboxes.close)
+        sock.send_multipart.side_effect = zmq.Again()
+        for message in (b"a", b"b"):
+            outboxes.put("d1", [message], is_ipv6=False)
+        time.sleep(0.05)
+        self.assertEqual(len(outboxes._outboxes["d1"].messages), 2)
+
+        with self.assertLogs(
+            "sglang.srt.disaggregation.mooncake.decode_outbox", "WARNING"
+        ) as logs:
+            failed.set()
+            self.wait_until(lambda: not outboxes._outboxes["d1"].messages)
+        self.assertIn("Dropped 2 messages to failed decode d1", logs.output[0])
+        outboxes.close()
+        outboxes.put("d1", [b"c"], is_ipv6=False)
+        self.assertFalse(outboxes._outboxes["d1"].messages)
 
     class _Scatter:
         """A write whose submit waits for `gate`, when given."""

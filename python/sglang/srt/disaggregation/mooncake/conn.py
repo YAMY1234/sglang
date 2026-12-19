@@ -27,7 +27,6 @@ import msgspec
 import numpy as np
 import numpy.typing as npt
 import torch
-import zmq
 from prometheus_client import Counter
 
 from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
@@ -96,6 +95,7 @@ from sglang.srt.disaggregation.mooncake.buffers import (
     MooncakeBufferKey,
     copy_ranges,
 )
+from sglang.srt.disaggregation.mooncake.decode_outbox import DecodeOutboxes
 from sglang.srt.disaggregation.mooncake.peer_info import (
     KVArgsRegisterInfo,
     TransferInfo,
@@ -196,8 +196,6 @@ class FailedSessionProbe:
     interval: float
 
 
-# Arbitrary: far above a send that does not block, which is all of them with tickets.
-_NONBLOCKING_SEND_LOCK_S = 0.05
 # The ticket send counts are logged at most this often, and only on change.
 _SEND_STATS_INTERVAL_S = 1.0
 
@@ -328,6 +326,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     send_ticket = False
     # Prefill with send_ticket only.
     _ticket_sender: Optional[TicketSender] = None
+    _decode_outboxes: Optional[DecodeOutboxes] = None
     _staging_leases: Optional[LeasePool] = None
     _dcp_pack_leases: Optional[LeasePool] = None
 
@@ -467,6 +466,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     peer_failed=self.failed_sessions.__contains__,
                 )
             if self.send_ticket:
+                self._decode_outboxes = DecodeOutboxes(
+                    connect=self._connect,
+                    endpoint_failed=self._decode_endpoint_failed,
+                )
                 self._ticket_sender = TicketSender(
                     transport=self.transport,
                     slice_budget=self._slice_budget,
@@ -643,6 +646,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 logger.warning(
                     "Tearing down with %d Mooncake sends not drained", undrained
                 )
+        if self._decode_outboxes is not None:
+            self._decode_outboxes.close()
 
         # Close cached PUSH sockets (used by _connect for status sync).
         with self._socket_lock:
@@ -1222,18 +1227,27 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     def _send_multipart_locked(
         self, endpoint: str, parts: List[bytes], is_ipv6: bool = False
     ):
-        # With tickets no thread waits on a decode: a message that cannot go
-        # at once fails, as if that decode were dead.
-        if self._ticket_sender is None:
+        # With tickets no thread waits on a decode, and no message is lost: one
+        # the decode cannot take yet goes later, in order, from its own sender.
+        if self._decode_outboxes is None:
             return super()._send_multipart_locked(endpoint, parts, is_ipv6=is_ipv6)
-        sock = self._connect(endpoint, is_ipv6=is_ipv6)
-        lock = self._socket_send_locks[endpoint]
-        if not lock.acquire(timeout=_NONBLOCKING_SEND_LOCK_S):
-            raise zmq.Again(f"send lock of {endpoint} is busy")
-        try:
-            sock.send_multipart(parts, flags=zmq.NOBLOCK)
-        finally:
-            lock.release()
+        self._decode_outboxes.put(endpoint, parts, is_ipv6=is_ipv6)
+
+    def _sessions_at(self, endpoint: str) -> List[str]:
+        """Caller holds session_lock. The sessions of the decode rank whose
+        status socket is at endpoint."""
+        return [
+            session_id
+            for session_id, info in self.decode_kv_args_table.items()
+            if NetworkAddress(info.endpoint, info.dst_port).to_tcp() == endpoint
+        ]
+
+    def _decode_endpoint_failed(self, endpoint: str) -> bool:
+        with self.session_lock:
+            return any(
+                session_id in self.failed_sessions
+                for session_id in self._sessions_at(endpoint)
+            )
 
     def _state_stride_mismatch(
         self,
@@ -4895,9 +4909,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         with self.session_lock:
             sessions = [
                 session_id
-                for session_id, info in self.decode_kv_args_table.items()
+                for session_id in self._sessions_at(endpoint)
                 if session_id not in self._dead_sessions
-                and NetworkAddress(info.endpoint, info.dst_port).to_tcp() == endpoint
             ]
         for session_id in sessions:
             rc = self._send_probe(session_id)
