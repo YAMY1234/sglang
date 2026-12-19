@@ -1439,9 +1439,7 @@ class TestMooncakeSendTicket(CustomTestCase):
         manager._connect = MagicMock(return_value=sock)
         manager._socket_send_locks = {endpoint: Lock()}
         manager._ticket_sender = MagicMock()
-        manager._decode_outboxes = DecodeOutboxes(
-            connect=manager._connect, endpoint_failed=lambda endpoint: False
-        )
+        manager._decode_outboxes = DecodeOutboxes(connect=manager._connect)
         self.addCleanup(manager._decode_outboxes.close)
 
         start = time.monotonic()
@@ -1459,32 +1457,78 @@ class TestMooncakeSendTicket(CustomTestCase):
         MooncakeKVManager._send_multipart_locked(manager, endpoint, [b"z"])
         sync.send_multipart.assert_called_once_with([b"z"])
 
-    def test_an_outbox_drops_its_messages_only_once_its_decode_failed(self):
-        """A decode that takes no message keeps its messages queued while live,
-        and loses them once its session failed; closing drops the rest."""
-        failed = Event()
+    def test_a_decode_wrongly_found_dead_gets_its_queued_messages_in_order(self):
+        """A live decode that reads slowly is taken for dead: the Success queued
+        for it before, and the Failed of the room failed with it, stay queued
+        while it is failed and reach it in order once it reads again."""
+        engine = TicketEngine(lambda session: 0)
+        manager = self._manager(engine, {1: ["d1"]})
+        endpoint, reading, sent = "tcp://127.0.0.1:9000", Event(), []
         sock = MagicMock()
-        sock.poll.side_effect = lambda timeout, flags: time.sleep(0.001)
-        outboxes = DecodeOutboxes(
-            connect=lambda endpoint, is_ipv6: sock,
-            endpoint_failed=lambda endpoint: failed.is_set(),
+        sock.poll.side_effect = lambda timeout, flags: reading.wait(timeout / 1000)
+
+        def send_multipart(parts, flags):
+            if not reading.is_set():
+                raise zmq.Again()
+            sent.append(parts[0])
+
+        sock.send_multipart.side_effect = send_multipart
+        manager._decode_outboxes = DecodeOutboxes(
+            connect=lambda endpoint, is_ipv6: sock
+        )
+        self.addCleanup(manager._decode_outboxes.close)
+        manager._decode_outboxes.put(endpoint, [b"success 1"], is_ipv6=False)
+        manager._mark_session_dead("d1", signal="a probe failed")
+        manager._decode_outboxes.put(endpoint, [b"failed 2"], is_ipv6=False)
+        time.sleep(0.3)
+        self.assertEqual(len(manager._decode_outboxes._outboxes[endpoint].messages), 2)
+
+        self.wait_until(lambda: "d1" not in manager.failed_sessions)
+        reading.set()
+        self.wait_until(lambda: len(sent) == 2)
+        self.assertEqual(sent, [b"success 1", b"failed 2"])
+
+    def test_an_outbox_is_dropped_only_when_its_decode_is_replaced_or_gone(self):
+        """Messages queued for a decode rank are dropped when another launch of
+        that decode registers at its endpoint, or when its socket drops and no
+        decode is registered there; its sender ends."""
+        engine = TicketEngine(lambda session: 0, probe=lambda session: -1)
+        manager = self._manager(engine, {1: ["d1"]})
+        manager.decode_kv_args_table["d1"].decode_instance_id = "launch-1"
+        sock = MagicMock()
+        sock.poll.side_effect = lambda timeout, flags: time.sleep(timeout / 1000)
+        sock.send_multipart.side_effect = zmq.Again()
+        outboxes = manager._decode_outboxes = DecodeOutboxes(
+            connect=lambda endpoint, is_ipv6: sock
         )
         self.addCleanup(outboxes.close)
-        sock.send_multipart.side_effect = zmq.Again()
-        for message in (b"a", b"b"):
-            outboxes.put("d1", [message], is_ipv6=False)
-        time.sleep(0.05)
-        self.assertEqual(len(outboxes._outboxes["d1"].messages), 2)
+        registered, unknown = "tcp://127.0.0.1:9000", "tcp://127.0.0.1:9999"
+        for endpoint in (registered, unknown):
+            outboxes.put(endpoint, [b"m"], is_ipv6=False)
+        senders = [outboxes._outboxes[e].sender for e in (registered, unknown)]
+        same, other = (
+            SimpleNamespace(
+                endpoint="127.0.0.1", dst_port=9000, decode_instance_id=launch
+            )
+            for launch in ("launch-1", "launch-2")
+        )
 
+        with manager.session_lock:
+            manager._forget_replaced_decode("d1", same)
+        self.assertIn(registered, outboxes._outboxes)
         with self.assertLogs(
             "sglang.srt.disaggregation.mooncake.decode_outbox", "WARNING"
         ) as logs:
-            failed.set()
-            self.wait_until(lambda: not outboxes._outboxes["d1"].messages)
-        self.assertIn("Dropped 2 messages to failed decode d1", logs.output[0])
-        outboxes.close()
-        outboxes.put("d1", [b"c"], is_ipv6=False)
-        self.assertFalse(outboxes._outboxes["d1"].messages)
+            with manager.session_lock:
+                manager._forget_replaced_decode("d1", other)
+            manager._confirm_decode_dead(unknown, time.monotonic())
+        self.assertIn("in place of launch-1", logs.output[0])
+        self.assertIn("no decode registered there", logs.output[1])
+        for sender in senders:
+            sender.join(5)
+            self.assertFalse(sender.is_alive())
+        self.assertFalse(outboxes._outboxes)
+        self.assertFalse(manager.failed_sessions)
 
     class _Scatter:
         """A write whose submit waits for `gate`, when given."""

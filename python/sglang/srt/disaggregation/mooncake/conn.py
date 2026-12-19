@@ -474,10 +474,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     peer_failed=self.failed_sessions.__contains__,
                 )
             if self.send_ticket:
-                self._decode_outboxes = DecodeOutboxes(
-                    connect=self._connect,
-                    endpoint_failed=self._decode_endpoint_failed,
-                )
+                self._decode_outboxes = DecodeOutboxes(connect=self._connect)
                 self._ticket_sender = TicketSender(
                     transport=self.transport,
                     slice_budget=self._slice_budget,
@@ -1249,12 +1246,26 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             if NetworkAddress(info.endpoint, info.dst_port).to_tcp() == endpoint
         ]
 
-    def _decode_endpoint_failed(self, endpoint: str) -> bool:
-        with self.session_lock:
-            return any(
-                session_id in self.failed_sessions
-                for session_id in self._sessions_at(endpoint)
-            )
+    def _forget_replaced_decode(
+        self, mooncake_session_id: str, decode_kv_args: KVArgsRegisterInfo
+    ) -> None:
+        """Caller holds session_lock. Drop what is queued for the decode rank
+        at this registration's endpoint when another decode launch held it."""
+        if self._decode_outboxes is None:
+            return
+        instance_id = decode_kv_args.decode_instance_id
+        endpoint = NetworkAddress(
+            decode_kv_args.endpoint, decode_kv_args.dst_port
+        ).to_tcp()
+        for session_id in self._sessions_at(endpoint):
+            previous = self.decode_kv_args_table[session_id].decode_instance_id
+            if previous is not None and previous != instance_id:
+                self._decode_outboxes.remove(
+                    endpoint,
+                    reason=f"decode launch {instance_id} registered "
+                    f"{mooncake_session_id} in place of {previous}",
+                )
+                return
 
     def _state_stride_mismatch(
         self,
@@ -1362,6 +1373,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             mooncake_session_id, len(decode_kv_args.dst_aux_ptrs)
         )
         with self.session_lock:
+            self._forget_replaced_decode(mooncake_session_id, decode_kv_args)
             self._unblacklist_session(mooncake_session_id)
             self.state_layout_rejections.pop(mooncake_session_id, None)
             self.state_strides_validated.discard(mooncake_session_id)
@@ -4958,11 +4970,17 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         """Mark the sessions of the decode rank at endpoint dead, unless they
         still answer a probe: a dropped connection alone may be a network blip."""
         with self.session_lock:
+            registered = self._sessions_at(endpoint)
             sessions = [
                 session_id
-                for session_id in self._sessions_at(endpoint)
+                for session_id in registered
                 if session_id not in self._dead_sessions
             ]
+        if not registered and self._decode_outboxes is not None:
+            # No session there to probe: the dropped socket is all there is.
+            self._decode_outboxes.remove(
+                endpoint, reason="its socket dropped and no decode registered there"
+            )
         for session_id in sessions:
             rc = self._send_probe(session_id)
             if rc == 0:
