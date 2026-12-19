@@ -198,6 +198,8 @@ class FailedSessionProbe:
 
 # Arbitrary: far above a send that does not block, which is all of them with tickets.
 _NONBLOCKING_SEND_LOCK_S = 0.05
+# The ticket send counts are logged at most this often, and only on change.
+_SEND_STATS_INTERVAL_S = 1.0
 
 
 class _ChunkResume(msgspec.Struct, frozen=True):
@@ -424,6 +426,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             # Peers already cleared at registration; skip the per-transfer check.
             self.state_strides_validated: Set[str] = set()
             self.session_lock = threading.Lock()
+            if self.send_ticket:
+                # A lost decode host drops its socket within ~4 s, idle or not,
+                # for the watcher below (ASYNC-DESIGN 2.10 item 3).
+                self._peer_keepalive = (1, 1, 3)
+                self._peer_max_rt_ms = 3000
+            # Sessions found dead and fenced; a recovered one leaves.
+            self._dead_sessions: Set[str] = set()
             # Set before any thread here can call _connect, so it owns every monitor.
             self._disconnect_watcher = PeerDisconnectWatcher(
                 on_disconnect=self._on_decode_disconnected
@@ -465,6 +474,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     on_write_failed=self._fail_session,
                     on_room_drained=self._on_room_drained,
                     init_waiter=self._init_ticket_waiter,
+                    probe=self._send_probe,
+                    on_probe_failed=self._on_stalled_session_probe_failed,
                 )
             # Twice the per-decode cap: a decode whose sends hang leaves half
             # of the workers to the other decodes. Ticket workers never wait.
@@ -509,6 +520,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         ),
                         i,
                     ),
+                    daemon=True,
+                )
+                t.start()
+                self._worker_threads.append(t)
+            if self.send_ticket:
+                t = threading.Thread(
+                    target=self._log_send_stats,
+                    name="MooncakeSendStats",
                     daemon=True,
                 )
                 t.start()
@@ -4744,6 +4763,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         self.failed_sessions.discard(session_id)
         self.session_failures.pop(session_id, None)
         self.failed_session_probes.pop(session_id, None)
+        self._dead_sessions.discard(session_id)
         if self._ticket_sender is not None:
             self._ticket_sender.revive(session_id)
 
@@ -4753,6 +4773,60 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         except Exception as e:
             logger.warning("send_probe(%s) raised: %s", session_id, e)
             return -1
+
+    def _fence_peer(self, session_id: str) -> int:
+        try:
+            return self.transport.fence_peer(session_id)
+        except Exception as e:
+            logger.warning("fence_peer(%s) raised: %s", session_id, e)
+            return -1
+
+    def _mark_session_dead(self, session_id: str, *, signal: str) -> None:
+        """ASYNC-DESIGN 2.2 step 5 for a decode session found dead: blacklist
+        it, fail its sends now, and fence it so its posted writes end."""
+        with self.session_lock:
+            if session_id in self._dead_sessions:
+                return
+            self._dead_sessions.add(session_id)
+            self.session_failures[session_id] += 1
+            self.failed_sessions.add(session_id)
+        logger.warning("Decode session %s is dead: %s", session_id, signal)
+        if self._ticket_sender is not None:
+            self._ticket_sender.fail_session(
+                session_id, f"decode session {session_id} is dead: {signal}"
+            )
+        fenced = self._fence_peer(session_id)
+        logger.info(
+            "fence_peer(%s) for the dead decode returned %d", session_id, fenced
+        )
+
+    def _on_stalled_session_probe_failed(
+        self, session_id: str, rc: int, stalled_s: float
+    ) -> None:
+        self._mark_session_dead(
+            session_id,
+            signal=f"no write done for {stalled_s * 1000:.0f} ms, then a probe "
+            f"failed (rc={rc})",
+        )
+
+    def _log_send_stats(self) -> None:
+        """At most once a second, and only on change: transfer workers busy,
+        then the ticket sender's counts."""
+        last = None
+        while not self._stopped:
+            time.sleep(_SEND_STATS_INTERVAL_S)
+            busy = sum(
+                held for held, _ in self._transfer_scheduler.target_counts().values()
+            )
+            stats = (busy, len(self.executors), *self._ticket_sender.stats())
+            if stats != last:
+                logger.info(
+                    "Ticket sends: %d of %d workers busy, %d waiters, %d writes "
+                    "posted, %d submitting, %d pending, %d parked in %d rooms, "
+                    "%d sessions failed",
+                    *stats,
+                )
+                last = stats
 
     def _run_one_probe_pass(self) -> None:
         """Probe due sessions with per-session exponential backoff, and drop
@@ -4816,14 +4890,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         ).start()
 
     def _confirm_decode_dead(self, endpoint: str, disconnected_at: float) -> None:
-        """Blacklist the sessions of the decode rank at endpoint, so that its
-        queued sends fail at once, unless they still answer a probe: a dropped
-        connection alone may be a network blip."""
+        """Mark the sessions of the decode rank at endpoint dead, unless they
+        still answer a probe: a dropped connection alone may be a network blip."""
         with self.session_lock:
             sessions = [
                 session_id
                 for session_id, info in self.decode_kv_args_table.items()
-                if session_id not in self.failed_sessions
+                if session_id not in self._dead_sessions
                 and NetworkAddress(info.endpoint, info.dst_port).to_tcp() == endpoint
             ]
         for session_id in sessions:
@@ -4835,16 +4908,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     session_id,
                 )
                 continue
-            with self.session_lock:
-                self.session_failures[session_id] += 1
-                self.failed_sessions.add(session_id)
-            logger.warning(
-                "Decode %s is dead: disconnected, and session %s failed a probe "
-                "(rc=%d) %.0f ms later; failing its queued sends",
-                endpoint,
+            self._mark_session_dead(
                 session_id,
-                rc,
-                (time.monotonic() - disconnected_at) * 1000,
+                signal=f"{endpoint} disconnected, then a probe failed (rc={rc}) "
+                f"{(time.monotonic() - disconnected_at) * 1000:.0f} ms later",
             )
 
     def _failed_session_probe_loop(self) -> None:

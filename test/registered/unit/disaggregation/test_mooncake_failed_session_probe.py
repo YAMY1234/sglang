@@ -36,7 +36,10 @@ def _manager(probe_rc: int = -1, idle_timeout: float = 600.0) -> MooncakeKVManag
     manager.failed_session_probe_interval = 30.0
     manager.failed_session_probe_max_interval = 300.0
     manager.failed_session_idle_timeout = idle_timeout
-    manager.transport = SimpleNamespace(send_probe=Mock(return_value=probe_rc))
+    manager._dead_sessions = set()
+    manager.transport = SimpleNamespace(
+        send_probe=Mock(return_value=probe_rc), fence_peer=Mock(return_value=1)
+    )
     return manager
 
 
@@ -249,10 +252,12 @@ class TestMooncakeDecodeDisconnect(CustomTestCase):
             self._kill_decode_and_wait_for_probe(SESSION)
 
         self.manager.transport.send_probe.assert_called_once_with(SESSION)
+        self.manager.transport.fence_peer.assert_called_once_with(SESSION)
         self.assertEqual(self.manager.failed_sessions, {SESSION})
-        (dead,) = [r for r in logs.records if "failed a probe" in r.getMessage()]
+        (dead,) = [r for r in logs.records if "is dead" in r.getMessage()]
         self.assertEqual(dead.levelname, "WARNING")
-        self.assertIn(f"session {SESSION}", dead.getMessage())
+        self.assertIn(f"session {SESSION} is dead", dead.getMessage())
+        self.assertIn("a probe failed (rc=-102)", dead.getMessage())
         self.assertIs(self.manager._connect(other), other_sock)
         # The next chunk for the dead decode fails without a transfer.
         _request_blacklisted_session(self.manager, now=0)
@@ -268,7 +273,28 @@ class TestMooncakeDecodeDisconnect(CustomTestCase):
 
         self.assertFalse(self.manager.failed_sessions)
         self.assertFalse(self.manager.session_failures)
+        self.manager.transport.fence_peer.assert_not_called()
         self.assertIsNot(self.manager._connect(endpoint), sock)
+
+    def test_a_ticket_prefills_sockets_find_a_lost_host_within_seconds(self):
+        """With tickets a prefill's sockets to decodes probe an idle connection
+        after 1 s and drop one whose data goes unacknowledged for 3 s."""
+        self.manager._peer_keepalive = (1, 1, 3)
+        self.manager._peer_max_rt_ms = 3000
+        sock = self.manager._socket_cache[self._start_decode(SESSION)]
+        self.assertEqual(
+            [
+                sock.getsockopt(option)
+                for option in (
+                    zmq.TCP_KEEPALIVE,
+                    zmq.TCP_KEEPALIVE_IDLE,
+                    zmq.TCP_KEEPALIVE_INTVL,
+                    zmq.TCP_KEEPALIVE_CNT,
+                    zmq.TCP_MAXRT,
+                )
+            ],
+            [1, 1, 1, 3, 3000],
+        )
 
 
 if __name__ == "__main__":

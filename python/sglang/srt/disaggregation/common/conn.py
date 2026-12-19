@@ -343,6 +343,10 @@ class CommonKVManager(BaseKVManager):
     # Prefill only: the version each decode rank (host, port) last spoke, which
     # replies to it use. Created on first use.
     _peer_wire_versions: Optional[Dict[Tuple[str, int], WireVersion]] = None
+    # TCP keepalive (idle s, interval s, probes) of the sockets to peers, and
+    # their TCP_USER_TIMEOUT in ms (0: the kernel's).
+    _peer_keepalive: Tuple[int, int, int] = (30, 5, 3)
+    _peer_max_rt_ms = 0
     # Set by a backend's teardown to end its control-message loops; a backend
     # without teardown never flips it.
     _stopped: bool = False
@@ -2497,10 +2501,13 @@ class CommonKVManager(BaseKVManager):
                 else 30000,
             )
             sock.setsockopt(zmq.LINGER, 0)
+            idle_s, interval_s, probes = self._peer_keepalive
             sock.setsockopt(zmq.TCP_KEEPALIVE, 1)
-            sock.setsockopt(zmq.TCP_KEEPALIVE_IDLE, 30)
-            sock.setsockopt(zmq.TCP_KEEPALIVE_INTVL, 5)
-            sock.setsockopt(zmq.TCP_KEEPALIVE_CNT, 3)
+            sock.setsockopt(zmq.TCP_KEEPALIVE_IDLE, idle_s)
+            sock.setsockopt(zmq.TCP_KEEPALIVE_INTVL, interval_s)
+            sock.setsockopt(zmq.TCP_KEEPALIVE_CNT, probes)
+            if self._peer_max_rt_ms:
+                sock.setsockopt(zmq.TCP_MAXRT, self._peer_max_rt_ms)
             sock.connect(endpoint)
             self._socket_cache[endpoint] = sock
             monitor = sock.get_monitor_socket(zmq.EVENT_DISCONNECTED)

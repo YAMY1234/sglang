@@ -307,15 +307,25 @@ class FakeTicket:
 class TicketEngine:
     """A Mooncake engine stand-in whose scatter writes return FakeTickets:
     outcome(session_id) is a new ticket's status, or None for one that waits
-    for finish()."""
+    for finish(). probe(session_id) is send_probe's return code."""
 
     supports_scatter_write = True
 
-    def __init__(self, outcome=lambda session_id: 0):
+    def __init__(self, outcome=lambda session_id: 0, probe=lambda session_id: 0):
         self.outcome = outcome
+        self.probe = probe
         # (session_id, ticket, the submit's range arguments), in submit order.
         self.writes = []
+        # Sessions passed to fence_peer, in call order.
+        self.fenced = []
         self._lock = threading.Lock()
+
+    def send_probe(self, session_id):
+        return self.probe(session_id)
+
+    def fence_peer(self, session_id):
+        self.fenced.append(session_id)
+        return 1
 
     def batch_register(self, ptrs, lengths):
         return 0
@@ -346,5 +356,9 @@ def attach_ticket_sender(manager, *, slice_budget=None):
         on_write_failed=partial(MooncakeKVManager._fail_session, manager),
         on_room_drained=partial(MooncakeKVManager._on_room_drained, manager),
         init_waiter=lambda: None,
+        probe=partial(MooncakeKVManager._send_probe, manager),
+        on_probe_failed=partial(
+            MooncakeKVManager._on_stalled_session_probe_failed, manager
+        ),
     )
     return manager._ticket_sender

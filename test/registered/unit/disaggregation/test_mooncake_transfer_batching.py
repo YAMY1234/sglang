@@ -1032,7 +1032,11 @@ class TestMooncakeSendTicket(CustomTestCase):
             session_lock=Lock(),
             session_failures=defaultdict(int),
             failed_session_probes={},
+            failed_session_probe_interval=30.0,
+            failed_session_probe_max_interval=300.0,
+            failed_session_idle_timeout=600.0,
             failed_sessions=set(),
+            _dead_sessions=set(),
             state_layout_rejections={},
             req_to_decode_prefix_len={},
             kv_args=SimpleNamespace(kv_data_ptrs=list(kv)),
@@ -1040,6 +1044,8 @@ class TestMooncakeSendTicket(CustomTestCase):
             _get_dsa_cache_transfer_skip_flags=lambda info: (False, False),
             decode_kv_args_table={
                 session: SimpleNamespace(
+                    endpoint="127.0.0.1",
+                    dst_port=9000 + i,
                     requires_dcp_relayout=False,
                     dst_kv_ptrs=[5000],
                     dst_kv_layer_ids=None,
@@ -1049,7 +1055,7 @@ class TestMooncakeSendTicket(CustomTestCase):
                     dst_aux_item_lens=None,
                     num_draft_entries=None,
                 )
-                for session in sessions
+                for i, session in enumerate(sessions)
             },
             transfer_infos={
                 room: {
@@ -1275,6 +1281,129 @@ class TestMooncakeSendTicket(CustomTestCase):
         )
         self.assertEqual(budget.waits, 1)
 
+    def _send(self, manager, *rooms):
+        queue = self._scheduler(*(self._chunk(room) for room in rooms))
+        queue.close()
+        MooncakeKVManager.transfer_worker(manager, queue, MagicMock())
+
+    def test_a_decode_that_exits_fails_its_rooms_at_once_and_is_fenced_once(self):
+        """Once the exit watcher's probe confirms a decode rank dead, its posted
+        and queued writes' rooms fail on that thread, without waiting for the
+        tickets: the queued write is dropped unsent, the posted one stays parked
+        until it drains. Repeated signals of the same death fence it once."""
+        engine = TicketEngine(lambda session: None, probe=lambda session: -1)
+        budget = PeerSliceBudget(1, 4, peer_failed=lambda peer: False)
+        manager = self._manager(engine, {1: ["d1"], 2: ["d1"]}, slice_budget=budget)
+        self._send(manager, 1, 2)
+        sender = manager._ticket_sender
+        self.assertEqual(len(engine.writes), 1)
+
+        with self.assertLogs("sglang.srt.disaggregation.mooncake") as logs:
+            manager._confirm_decode_dead("tcp://127.0.0.1:9000", time.monotonic())
+
+        self.assertEqual(manager.request_status, {1: KVPoll.Failed, 2: KVPoll.Failed})
+        self.assertTrue(sender.has_parked(1))
+        self.assertFalse(sender.has_parked(2))
+        self.assertEqual(engine.fenced, ["d1"])
+        lines = [r.getMessage() for r in logs.records]
+        self.assertTrue(
+            any("d1 is dead: tcp://127.0.0.1:9000 disc" in m for m in lines)
+        )
+        self.assertTrue(any("2 rooms, 1 tickets parked, 1 queued" in m for m in lines))
+        manager._confirm_decode_dead("tcp://127.0.0.1:9000", time.monotonic())
+        manager._on_stalled_session_probe_failed("d1", -1, 1.0)
+        self.assertEqual(engine.fenced, ["d1"])
+
+        with self.assertLogs("sglang.srt.disaggregation.mooncake") as logs:
+            engine.tickets("d1")[0].finish(-1)
+            self.wait_until(lambda: not sender.has_parked(1))
+        self.assertTrue(
+            any(
+                "Parked tickets of decode session d1 drained: 1" in m
+                for m in logs.output
+            )
+        )
+        self.assertEqual(len(engine.writes), 1)
+
+    @patch.object(send_tickets, "_STALL_PROBE_S", 0.05)
+    def test_a_decode_whose_writes_stall_is_probed_and_failed_without_an_exit(self):
+        """No exit signal comes (a lost host): a rank with writes in flight and
+        none done is probed, and fails with its rooms only once the probe fails.
+        A rank that answers its probe keeps its rooms."""
+        engine = TicketEngine(
+            lambda session: None, probe=lambda session: -102 if session == "d1" else 0
+        )
+        manager = self._manager(engine, {1: ["d1"], 2: ["d2"]})
+
+        self._send(manager, 1, 2)
+
+        self.wait_until(lambda: manager.request_status[1] == KVPoll.Failed)
+        self.assertEqual(engine.fenced, ["d1"])
+        self.assertEqual(manager._dead_sessions, {"d1"})
+        time.sleep(0.2)
+        self.assertEqual(manager.request_status[2], KVPoll.WaitingForInput)
+        engine.tickets("d2")[0].finish(0)
+        self.wait_until(lambda: manager.request_status[2] == KVPoll.Success)
+        engine.tickets("d1")[0].finish(-1)
+        self.wait_until(lambda: not manager._ticket_sender.has_undrained())
+
+    @patch.object(send_tickets, "_STALL_PROBE_S", 0.05)
+    def test_a_rank_wrongly_found_dead_sends_again_once_it_answers(self):
+        """A live rank whose writes stall and whose probe fails once is taken
+        for dead; once the failed-session probe loop finds it answering, its
+        next room is sent and succeeds."""
+        probes = iter([-1])
+        engine = TicketEngine(
+            lambda session: None, probe=lambda session: next(probes, 0)
+        )
+        manager = self._manager(engine, {1: ["d1"], 2: ["d1"]})
+        self._send(manager, 1)
+        self.wait_until(lambda: manager.request_status[1] == KVPoll.Failed)
+        engine.tickets("d1")[0].finish(-1)
+        self.wait_until(lambda: not manager._ticket_sender.has_undrained())
+        self.assertIn("d1", manager.failed_sessions)
+
+        manager._run_one_probe_pass()
+
+        self.assertFalse(manager.failed_sessions or manager._dead_sessions)
+        engine.outcome = lambda session: 0
+        self._send(manager, 2)
+        self.wait_until(lambda: manager.request_status[2] == KVPoll.Success)
+
+    def test_send_counts_are_logged_only_when_they_change(self):
+        engine = TicketEngine(lambda session: None)
+        manager = self._manager(engine, {1: ["d1"]})
+        manager.__dict__.update(
+            _stopped=False,
+            executors=[None] * 2,
+            _transfer_scheduler=self._scheduler(),
+        )
+        thread = Thread(target=manager._log_send_stats)
+        with (
+            patch(
+                "sglang.srt.disaggregation.mooncake.conn._SEND_STATS_INTERVAL_S", 0.01
+            ),
+            self.assertLogs("sglang.srt.disaggregation.mooncake.conn") as logs,
+        ):
+            thread.start()
+            time.sleep(0.1)
+            self._send(manager, 1)
+            time.sleep(0.1)
+            manager._stopped = True
+            thread.join(5)
+        lines = [m.split("Ticket sends: ")[1] for m in logs.output]
+        self.assertEqual(len(lines), len(set(lines)))
+        self.assertEqual(
+            (lines[0], lines[-1]),
+            (
+                "0 of 2 workers busy, 0 waiters, 0 writes posted, 0 submitting, "
+                "0 pending, 0 parked in 0 rooms, 0 sessions failed",
+                "0 of 2 workers busy, 1 waiters, 1 writes posted, 0 submitting, "
+                "0 pending, 0 parked in 0 rooms, 0 sessions failed",
+            ),
+        )
+        engine.tickets("d1")[0].finish(0)
+
     def test_with_tickets_no_message_to_a_decode_waits_on_its_socket(self):
         """With tickets no thread waits on a decode socket: one another thread
         holds fails the message at once rather than after the send timeout,
@@ -1332,6 +1461,8 @@ class TestMooncakeSendTicket(CustomTestCase):
             on_write_failed=on_write_failed or MagicMock(),
             on_room_drained=drained.append,
             init_waiter=lambda: None,
+            probe=lambda session_id: 0,
+            on_probe_failed=MagicMock(),
         )
         return sender, transport, drained
 

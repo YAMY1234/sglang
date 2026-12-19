@@ -30,6 +30,10 @@ logger = logging.getLogger(__name__)
 _DRAIN_SLICE_S = 0.01
 # Arbitrary: a waiter with nothing in flight exits after this long.
 _WAITER_IDLE_S = 5.0
+# A session with writes in flight and none done for this long is probed. Far
+# above a healthy write under the slice cap, far below the ~4.3 s Mooncake takes
+# to fail a write to a dead decode (IMPL-NOTES, PR-C).
+_STALL_PROBE_S = 1.0
 # Tickets still undrained at teardown: dropping one waits for its DMA with the
 # GIL held, so they stay referenced for the process lifetime.
 UNDRAINED_AT_TEARDOWN: List[MooncakeHandle] = []
@@ -131,6 +135,11 @@ class _Session:
         "submitting",
         "pending",
         "failed",
+        "failed_at",
+        "orphans",
+        "orphan_count",
+        "progress_at",
+        "probing",
         "waiter",
         "wake",
     )
@@ -146,6 +155,13 @@ class _Session:
         # Why the session failed. Set under the sender lock in the step that
         # fails it, which also drops its pending writes.
         self.failed: Optional[str] = None
+        self.failed_at = 0.0
+        # The writes in flight when it failed, until each drained.
+        self.orphans: Set[_Write] = set()
+        self.orphan_count = 0
+        # When a write last drained, or was posted with none in flight.
+        self.progress_at = 0.0
+        self.probing = False
         self.waiter: Optional[threading.Thread] = None
         self.wake = threading.Condition(lock)
 
@@ -154,9 +170,17 @@ class _Effects:
     """What a step under the sender lock leaves to run after the lock is
     released, in field order."""
 
-    __slots__ = ("give_backs", "failed_writes", "starts", "groups", "drained_rooms")
+    __slots__ = (
+        "logs",
+        "give_backs",
+        "failed_writes",
+        "starts",
+        "groups",
+        "drained_rooms",
+    )
 
     def __init__(self):
+        self.logs: List[tuple] = []
         self.give_backs: List[Callable[[], None]] = []
         self.failed_writes: List[Tuple[str, str]] = []
         self.starts: List[Tuple[_Session, _Write]] = []
@@ -183,6 +207,8 @@ class TicketSender:
         on_write_failed: Callable[[str, str], None],
         on_room_drained: Callable[[int], None],
         init_waiter: Callable[[], None],
+        probe: Callable[[str], int],
+        on_probe_failed: Callable[[str, int, float], None],
     ):
         self._transport = transport
         self._budget = slice_budget
@@ -192,6 +218,10 @@ class TicketSender:
         self._on_write_failed = on_write_failed
         self._on_room_drained = on_room_drained
         self._init_waiter = init_waiter
+        # send_probe(session) for a session whose writes stopped draining, and
+        # what to do when it fails: (session, rc, seconds without progress).
+        self._probe = probe
+        self._on_probe_failed = on_probe_failed
         self._lock = threading.Lock()
         self._sessions: Dict[str, _Session] = {}
         # Per room, the writes of its concluded groups submitting or posted.
@@ -256,6 +286,16 @@ class TicketSender:
             self._try_conclude(group, fx)
         self._apply(fx)
 
+    def fail_session(self, session_id: str, reason: str) -> None:
+        """The session is dead (ASYNC-DESIGN 2.2 step 5): fail its groups, drop
+        its pending writes and park its tickets now, without waiting for them."""
+        fx = _Effects()
+        with self._lock:
+            session = self._sessions.get(session_id)
+            if session is not None:
+                self._fail_session(session, reason, fx)
+        self._apply(fx)
+
     def revive(self, session_id: str) -> None:
         """The session answers again: later writes to it are sent."""
         with self._lock:
@@ -270,6 +310,21 @@ class TicketSender:
     def has_undrained(self) -> bool:
         with self._lock:
             return any(s.inflight or s.submitting for s in self._sessions.values())
+
+    def stats(self) -> Tuple[int, int, int, int, int, int, int]:
+        """Waiters; writes posted, submitting and pending; writes parked and
+        their rooms; failed sessions."""
+        with self._lock:
+            sessions = self._sessions.values()
+            return (
+                sum(s.waiter is not None for s in sessions),
+                sum(len(s.inflight) for s in sessions),
+                sum(len(s.submitting) for s in sessions),
+                sum(len(s.pending) for s in sessions),
+                sum(self._parked.values()),
+                len(self._parked),
+                sum(s.failed is not None for s in sessions),
+            )
 
     def close(self, timeout_s: float) -> int:
         """Fail every group still sending and wait up to timeout_s for the
@@ -369,8 +424,8 @@ class TicketSender:
             self._parked[room] = count
         return not count
 
-    def _fail_groups(self, session: _Session, reason: str, fx: _Effects) -> None:
-        """Fail every group with a write to this session."""
+    def _fail_groups(self, session: _Session, reason: str, fx: _Effects) -> int:
+        """Fail every group with a write to this session; return their rooms."""
         groups = {}
         for writes in (session.inflight, session.submitting, session.pending):
             for write in writes:
@@ -381,16 +436,33 @@ class TicketSender:
                 group.failure = reason
         for group in groups.values():
             self._try_conclude(group, fx)
+        return len({group.room for group in groups.values()})
 
     def _fail_session(self, session: _Session, reason: str, fx: _Effects) -> None:
         """Fail the session, every group with a write to it, and drop its
         pending writes, in one step."""
-        if session.failed is None:
-            session.failed = reason
-        self._fail_groups(session, reason, fx)
+        if session.failed is not None:
+            return
+        session.failed = reason
+        session.failed_at = time.monotonic()
+        session.orphans = set(session.inflight) | session.submitting
+        session.orphan_count = len(session.orphans)
+        dropped = len(session.pending)
+        rooms = self._fail_groups(session, reason, fx)
         # Left by groups not sealed yet, which conclude as failed at seal.
         while session.pending:
             self._drop(session.pending.popleft(), fx)
+        fx.logs.append(
+            (
+                "Failed the sends of decode session %s: %d rooms, %d tickets "
+                "parked, %d queued writes dropped (%s)",
+                session.session_id,
+                rooms,
+                session.orphan_count,
+                dropped,
+                reason,
+            )
+        )
 
     def _spawn_waiter(self, session: _Session) -> None:
         session.waiter = threading.Thread(
@@ -404,6 +476,8 @@ class TicketSender:
     # ------------------------------------------------------------------
 
     def _apply(self, fx: _Effects) -> None:
+        for args in fx.logs:
+            logger.info(*args)
         for give_back in fx.give_backs:
             _call_logged(give_back)
         for session_id, reason in fx.failed_writes:
@@ -428,6 +502,8 @@ class TicketSender:
             write.handle = handle
             write.state = _WriteState.POSTED
             session.submitting.discard(write)
+            if not session.inflight:
+                session.progress_at = time.monotonic()
             session.inflight.append(write)
             if session.waiter is None:
                 self._spawn_waiter(session)
@@ -481,9 +557,36 @@ class TicketSender:
                 fx = _Effects()
                 with self._lock:
                     self._failure(session.session_id, fx)
+                    stalled_s = self._stall_to_probe(session)
                 self._apply(fx)
+                if stalled_s is not None:
+                    threading.Thread(
+                        target=self._probe_stalled,
+                        args=(session, stalled_s),
+                        name=f"MooncakeStallProbe-{session.session_id}",
+                        daemon=True,
+                    ).start()
             else:
                 self._settle(session, write, result)
+
+    def _stall_to_probe(self, session: _Session) -> Optional[float]:
+        """Caller holds the lock. How long a live session's writes have made no
+        progress, once that is long enough to probe it and no probe is out."""
+        stalled_s = time.monotonic() - session.progress_at
+        if session.failed is not None or session.probing or stalled_s < _STALL_PROBE_S:
+            return None
+        session.probing = True
+        return stalled_s
+
+    def _probe_stalled(self, session: _Session, stalled_s: float) -> None:
+        # Writes need no decode process, so a hung one may still answer; only a
+        # failed probe is taken for death.
+        rc = self._probe(session.session_id)
+        with self._lock:
+            session.probing = False
+            session.progress_at = time.monotonic()
+        if rc != 0:
+            self._on_probe_failed(session.session_id, rc, stalled_s)
 
     def _settle(self, session: _Session, write: _Write, result: Result) -> None:
         failed = result.status is Status.FAILED
@@ -491,9 +594,22 @@ class TicketSender:
         fx = _Effects()
         with self._lock:
             session.inflight.popleft()
+            session.progress_at = time.monotonic()
             write.state = _WriteState.SETTLED
             if self._budget is not None:
                 self._budget.release(write.session_id, write.slices)
+            if write in session.orphans:
+                session.orphans.discard(write)
+                if not session.orphans:
+                    fx.logs.append(
+                        (
+                            "Parked tickets of decode session %s drained: %d, "
+                            "%.0f ms after it failed",
+                            session.session_id,
+                            session.orphan_count,
+                            (session.progress_at - session.failed_at) * 1000,
+                        )
+                    )
             group = write.group
             if not group.concluded:
                 group.unsettled -= 1
@@ -502,11 +618,11 @@ class TicketSender:
                 self._try_conclude(group, fx)
             elif self._unpark(group.room) and not self._closing:
                 fx.drained_rooms.append(group.room)
-            if failed:
+            if failed and session.failed is None:
                 # A failed write fails its session, as a synchronous one does.
                 self._fail_session(session, reason, fx)
                 fx.failed_writes.append((session.session_id, reason))
-            else:
+            elif self._failure(session.session_id, fx) is None:
                 self._admit_pending(session, fx)
             if write.give_back is not None:
                 fx.give_backs.append(write.give_back)

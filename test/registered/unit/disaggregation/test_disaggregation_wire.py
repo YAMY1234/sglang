@@ -195,6 +195,7 @@ class TestDisaggregationWire(unittest.TestCase):
                     manager.failure_lock = threading.Lock()
                     manager.failed_sessions = set()
                     manager.session_failures = defaultdict(int)
+                    manager._dead_sessions = set()
                     manager.failed_session_probes = {}
                     manager.state_layout_rejections = {}
                     manager.state_strides_validated = set()
@@ -418,6 +419,7 @@ class TestDisaggregationWire(unittest.TestCase):
         manager.session_lock = threading.Lock()
         manager.failed_sessions = {"decode"}
         manager.session_failures = defaultdict(int, {"decode": 2})
+        manager._dead_sessions = set()
         manager.failed_session_probes = {
             "decode": FailedSessionProbe(
                 last_requested=0.0, next_probe_at=0.0, interval=300.0
@@ -603,6 +605,7 @@ class TestDisaggregationWire(unittest.TestCase):
         manager.session_lock = threading.Lock()
         manager.failed_sessions = set()
         manager.session_failures = defaultdict(int)
+        manager._dead_sessions = set()
         manager.failed_session_probes = {}
         manager.state_layout_rejections = {}
         manager.state_strides_validated = set()
@@ -776,6 +779,7 @@ class TestDisaggregationWire(unittest.TestCase):
         manager.failure_lock = threading.Lock()
         manager.failed_sessions = set()
         manager.session_failures = defaultdict(int)
+        manager._dead_sessions = set()
         manager.failed_session_probes = {}
         manager.failure_records = {}
         manager._staging_outstanding = defaultdict(int)
