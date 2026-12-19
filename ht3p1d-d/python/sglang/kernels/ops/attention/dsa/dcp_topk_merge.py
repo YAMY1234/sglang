@@ -203,6 +203,8 @@ def _jit_dcp_topk_merge_pushed_wide_module(
             ("dcp_topk_merge_pushed_owner4", f"DcpTopKMergePushedWideKernel<{args}>::run_owner4"),
             ("dcp_topk_merge_pushed_owner4_traced", f"DcpTopKMergePushedWideKernel<{args}>::run_owner4_traced"),
             ("dcp_topk_merge_pushed_owner4_mutant", f"DcpTopKMergePushedWideKernel<{args}>::run_owner4_mutant"),
+            # owner queue (SGLANG_K31_DCP_OWNER_QUEUE): the owner merges on a persistent grid, rows by ticket
+            ("dcp_topk_merge_pushed_owner_q", f"DcpTopKMergePushedWideKernel<{args}>::run_owner_q"),
         ],
     )
 
@@ -230,6 +232,8 @@ def dcp_topk_merge_pushed(
     owner_v4: bool = False,
     _s16_mutant: bool = False,
     sel_squeeze: int = 0,
+    owner_queue: Optional[torch.Tensor] = None,
+    owner_queue_grid: int = 0,
 ) -> None:
     """``dcp_topk_merge`` for candidates the local top-k already pushed
     (``topk_transform_candidates_dcp_push`` with the same ``buffer``,
@@ -248,6 +252,9 @@ def dcp_topk_merge_pushed(
     for the owners' t*. Same outputs. ``owner_v2`` (with ``owner_mc``): owner merge v2 (page-table slots
     gathered off the t* path, tight t* poll), same outputs. ``owner_v4`` (with ``owner_v2``): owner merge v4
     (the owner block's gather shared by all of its threads after the t* publish), same outputs.
+    ``owner_queue`` (with ``owner_mc``): int32 [1], zero before the first call; the owner merge runs on a persistent
+    grid (at most ``owner_queue_grid`` blocks if > 0) whose blocks take rows by ticket, own rows first, so it cannot
+    hang at any row count. Same outputs.
     """
     num_ranks = peer_ptrs.shape[0]
     topk = out_slots.shape[1]
@@ -263,13 +270,19 @@ def dcp_topk_merge_pushed(
         module = _jit_dcp_topk_merge_pushed_wide_module(num_ranks, topk, warps_per_rank, _s, int(sel_squeeze) if _s else 0)
         run = module.dcp_topk_merge_pushed_wide
         if owner_mc is not None:
-            if owner_v2:
-                owner = module.dcp_topk_merge_pushed_owner4 if owner_v4 else module.dcp_topk_merge_pushed_owner2
+            if owner_queue is not None:
+                variant = (4 if owner_v4 else 2) if owner_v2 else 1
+                run = lambda *args: module.dcp_topk_merge_pushed_owner_q(  # noqa: E731
+                    *args, owner_mc, owner_queue, variant, int(owner_queue_grid)
+                )
             else:
-                owner = module.dcp_topk_merge_pushed_owner
-            run = lambda *args: owner(*args, owner_mc)  # noqa: E731
+                if owner_v2:
+                    owner = module.dcp_topk_merge_pushed_owner4 if owner_v4 else module.dcp_topk_merge_pushed_owner2
+                else:
+                    owner = module.dcp_topk_merge_pushed_owner
+                run = lambda *args: owner(*args, owner_mc)  # noqa: E731
     else:
-        if owner_mc is not None:
+        if owner_mc is not None or owner_queue is not None:
             raise ValueError("owner_mc needs warps_per_rank > 0")
         module = _jit_dcp_topk_merge_pushed_module(num_ranks, topk, cand_k, _s)
         run = module.dcp_topk_merge_pushed
