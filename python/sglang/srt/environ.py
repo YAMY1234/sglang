@@ -1074,7 +1074,8 @@ class Envs:
     SGLANG_MOONCAKE_SEND_AUX_TCP = EnvBool(False)
     # Send PD KV with Mooncake's submit_scatter_write: prefill workers never
     # wait for decode, and a failed send settles by its ticket's drained state.
-    SGLANG_MOONCAKE_SEND_TICKET = EnvBool(True)
+    # Unset: only when the engine has submit_scatter_write_arrays.
+    SGLANG_MOONCAKE_SEND_TICKET = EnvBool(None)
     # "te" (classic mooncake.engine) or "tent" (native `tent` module).
     SGLANG_MOONCAKE_TRANSFER_ENGINE = EnvStr("te")
     # JSON object deep-merged into the generated TENT config, e.g.

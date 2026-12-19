@@ -114,6 +114,7 @@ from sglang.srt.disaggregation.mooncake.transport import (
     MooncakeRemoteBuffers,
     MooncakeTransport,
     Registration,
+    choose_send_ticket,
 )
 from sglang.srt.disaggregation.mooncake.utils import (
     _validate_efa_allocator_compatibility,
@@ -353,12 +354,20 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         super().__init__(args, disaggregation_mode, server_args, is_mla_backend)
         self.init_engine()
         # A custom memory pool (NVLink, BAREX) gets one engine task per fragment.
-        self.transport = MooncakeTransport(
-            engine=self.engine,
-            send_ticket=envs.SGLANG_MOONCAKE_SEND_TICKET.get()
-            and not enable_custom_mem_pool,
-        )
+        if enable_custom_mem_pool:
+            send_ticket, why = False, "a custom memory pool is in use"
+        else:
+            send_ticket, why = choose_send_ticket(
+                self.engine, envs.SGLANG_MOONCAKE_SEND_TICKET.get()
+            )
+        self.transport = MooncakeTransport(engine=self.engine, send_ticket=send_ticket)
         self.send_ticket = self.transport.send_ticket
+        if self.disaggregation_mode == DisaggregationMode.PREFILL:
+            logger.info(
+                "Mooncake KV sends are %s: %s",
+                "ticketed" if self.send_ticket else "synchronous",
+                why,
+            )
         # Staging rings and DCP pack buffers by base address: they reach
         # register_fn as bare (ptr, size), and their senders hold that base.
         self._staging_keys: Dict[int, MooncakeBufferKey] = {}

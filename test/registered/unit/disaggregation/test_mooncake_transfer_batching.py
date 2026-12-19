@@ -52,6 +52,7 @@ from sglang.srt.disaggregation.mooncake.transport import (
     MooncakeHandle,
     MooncakeTransport,
     Registration,
+    choose_send_ticket,
 )
 from sglang.srt.disaggregation.transport.base import Copy, Result, Status
 from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
@@ -60,6 +61,7 @@ from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
 from sglang.srt.distributed.device_communicators.mooncake_transfer_engine import (
     MooncakeTransferEngine,
 )
+from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.mooncake_utils import (
     FakeTicket,
@@ -993,6 +995,28 @@ class TestMooncakeSendTicket(CustomTestCase):
                     remote_offsets=[[8, 0], [2]],
                     lengths=[[4, 8], [6]],
                 )
+
+    def test_tickets_by_default_only_with_the_engines_array_form(self):
+        """Unset, SGLANG_MOONCAKE_SEND_TICKET sends with tickets only when the
+        engine takes arrays: with per-range lists a ticketed send is slower
+        than a synchronous one. Set, it decides, within what the engine can."""
+        self.assertIsNone(envs.SGLANG_MOONCAKE_SEND_TICKET.default)
+        for requested, scatter, arrays, tickets, why in (
+            (None, True, True, True, "the engine has submit_scatter_write_arrays"),
+            (None, True, False, False, "no submit_scatter_write_arrays"),
+            (True, True, False, True, "SGLANG_MOONCAKE_SEND_TICKET=1"),
+            (False, True, True, False, "SGLANG_MOONCAKE_SEND_TICKET=0"),
+            (None, False, False, False, "no submit_scatter_write over RDMA"),
+            (True, False, False, False, "no submit_scatter_write over RDMA"),
+        ):
+            with self.subTest(requested=requested, scatter=scatter, arrays=arrays):
+                engine = SimpleNamespace(
+                    supports_scatter_write=scatter,
+                    supports_scatter_write_arrays=arrays,
+                )
+                chosen, reason = choose_send_ticket(engine, requested)
+                self.assertEqual(chosen, tickets)
+                self.assertIn(why, reason)
 
     def test_tickets_only_on_the_classic_engine_over_rdma(self):
         """TENT, a transport other than RDMA, and Ascend keep synchronous sends;

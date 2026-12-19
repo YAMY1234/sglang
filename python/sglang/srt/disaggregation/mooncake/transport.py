@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Dict, List, NamedTuple, Sequence, Tuple, Union
+from typing import Dict, List, NamedTuple, Optional, Sequence, Tuple, Union
 
 import msgspec
 import numpy as np
@@ -67,6 +67,24 @@ class MooncakeHandle(Handle):
         self.result = result
         # A scatter write's ScatterTransferTicket; PENDING until it drains.
         self.ticket = ticket
+
+
+def choose_send_ticket(engine, requested: Optional[bool]) -> Tuple[bool, str]:
+    """Whether KV sends use scatter tickets, and why. Unless asked either way,
+    only with the engine's array form: with per-range lists, converting them
+    in the binding makes a ticketed send slower than a synchronous one."""
+    if requested is False:
+        return False, "SGLANG_MOONCAKE_SEND_TICKET=0"
+    if not engine.supports_scatter_write:
+        return False, "the engine has no submit_scatter_write over RDMA"
+    if requested:
+        return True, "SGLANG_MOONCAKE_SEND_TICKET=1"
+    if engine.supports_scatter_write_arrays:
+        return True, "the engine has submit_scatter_write_arrays"
+    return False, (
+        "the engine has no submit_scatter_write_arrays, and per-range lists "
+        "make ticketed sends slower (SGLANG_MOONCAKE_SEND_TICKET=1 forces them)"
+    )
 
 
 class MooncakeTransport(Transport):
