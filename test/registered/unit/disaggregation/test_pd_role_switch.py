@@ -1,6 +1,5 @@
 import concurrent.futures
 import unittest
-from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -277,14 +276,14 @@ try:
         TransferScheduler,
     )
     from sglang.srt.disaggregation.mooncake import conn as mooncake_conn  # noqa: E402
+    from sglang.srt.disaggregation.mooncake import send_tickets  # noqa: E402
     from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager  # noqa: E402
     from sglang.srt.disaggregation.mooncake.transport import (  # noqa: E402
-        MooncakeHandle,
         MooncakeTransport,
     )
-    from sglang.srt.disaggregation.transport.base import (  # noqa: E402
-        Result,
-        Status,
+    from sglang.test.mooncake_utils import (  # noqa: E402
+        TicketEngine,
+        attach_ticket_sender,
     )
 
     _HAS_MOONCAKE = True
@@ -419,48 +418,52 @@ class TestMooncakeTeardownNoThreadLeak(unittest.TestCase):
                 release.set()
                 del tp_up_gather._PINNED_SCRATCH[pinned:]
 
-    def test_teardown_drains_parked_send_tickets_before_deregistering(self):
-        """A parked send ticket may still read KV memory: teardown waits for it
-        to drain before deregistering, and keeps one that never drains
-        referenced, as dropping it waits for its DMA with the GIL held."""
-
-        class Ticket:
-            def __init__(self, undrained):
-                self.undrained = undrained
-
-            def drain(self, timeout_ms):
-                self.undrained -= 1
-                return -2 if self.undrained >= 0 else -1
-
+    def test_teardown_drains_send_tickets_before_deregistering(self):
+        """A send ticket may still read KV memory: teardown waits for it to
+        drain before deregistering, and keeps one that never drains referenced,
+        as dropping it waits for its DMA with the GIL held."""
         for never_drains in (False, True):
             with self.subTest(never_drains=never_drains):
                 m = self._manager()
-                ticket = Ticket(undrained=10**9 if never_drains else 3)
-                send = mooncake_conn.ParkedSend(
-                    handle=MooncakeHandle(Result(Status.PENDING), ticket=ticket),
-                    session_id="session",
+                engine = TicketEngine(lambda session: None)
+                m.transport = MooncakeTransport(engine=engine, send_ticket=True)
+                m.failed_sessions = set()
+                sender = attach_ticket_sender(m)
+                group = send_tickets.SendGroup(1)
+                sender.submit(
+                    group,
+                    "session",
+                    MooncakeTransport.prepare_raw(
+                        session_id="session", blocks=[(0x1000, 0x2000, 8)]
+                    ),
+                    slices=0,
                 )
-                m._unsettled_sends, m._unsettled_lock = {send}, threading.Lock()
-                m.transport = MooncakeTransport(engine=MagicMock(), send_ticket=True)
-                m.send_ticket = True
+                conclude = MagicMock()
+                sender.seal(group, conclude)
+                [(_, ticket, _)] = engine.writes
+                if not never_drains:
+                    threading.Timer(0.05, ticket.finish, args=(0,)).start()
                 undrained_at_close = []
                 m.transport.close = lambda: undrained_at_close.append(
-                    ticket.undrained >= 0
+                    ticket.status == -2
                 )
-
-                with (
-                    patch.object(
-                        mooncake_conn, "mooncake_transfer_timeout_ns", return_value=0
+                kept = len(send_tickets.UNDRAINED_AT_TEARDOWN)
+                try:
+                    with patch.object(
+                        mooncake_conn,
+                        "mooncake_transfer_timeout_ns",
+                        return_value=(0.1 if never_drains else 10) * 1e9,
+                    ):
+                        MooncakeKVManager.teardown(m)
+                    self.assertEqual(undrained_at_close, [never_drains])
+                    self.assertEqual(
+                        [h.ticket for h in send_tickets.UNDRAINED_AT_TEARDOWN[kept:]],
+                        [ticket] if never_drains else [],
                     )
-                    if never_drains
-                    else nullcontext()
-                ):
-                    MooncakeKVManager.teardown(m)
-
-                self.assertEqual(undrained_at_close, [never_drains])
-                self.assertEqual(
-                    send in mooncake_conn._UNDRAINED_AT_TEARDOWN, never_drains
-                )
+                    conclude.assert_not_called()
+                finally:
+                    ticket.finish(0)
+                    del send_tickets.UNDRAINED_AT_TEARDOWN[kept:]
 
 
 @unittest.skipUnless(_HAS_MOONCAKE, "mooncake not importable in this environment")

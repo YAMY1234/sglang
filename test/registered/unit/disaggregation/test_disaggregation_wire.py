@@ -47,6 +47,7 @@ from sglang.srt.disaggregation.common.negotiation import (
 )
 from sglang.srt.disaggregation.common.staging_buffer import (
     StagingAllocator,
+    gather_kv_head_slices,
 )
 from sglang.srt.disaggregation.common.staging_handler import (
     DecodeStagingHandler,
@@ -3482,6 +3483,86 @@ class TestMooncakePPStaging(unittest.TestCase):
                         dst_num_layers=4,
                         num_draft_entries=num_draft_entries,
                     )
+
+    def test_a_chunk_without_a_staging_buffer_writes_what_the_gather_would(self):
+        """With no staging buffer idle, a rank writes its part of the decode
+        staging region straight from its KV pages: byte for byte what the
+        gather lays out there, for a rank sending all its heads to fewer decode
+        ranks and one sending one head to more."""
+        page_size, base = 2, 0x100000
+        pages = np.array([3, 0, 1], dtype=np.int32)
+        tokens = torch.from_numpy(
+            (pages[:, None].astype(np.int64) * page_size + np.arange(page_size))
+        ).reshape(-1)
+        # (attn TP, decode attn TP, engine rank, decode rank, head start, heads,
+        # bytes of the writers before this one)
+        cases = ((2, 1, 1, 0, 0, 2, 384), (1, 2, 0, 1, 1, 1, 0))
+        for attn_tp, dst_tp, rank, dst_rank, head_start, heads, before in cases:
+            with self.subTest(attn_tp=attn_tp, dst_tp=dst_tp):
+                gen = torch.Generator().manual_seed(attn_tp)
+                slots = [
+                    torch.randint(-(2**15), 2**15, (8, 2, 4), generator=gen).to(
+                        torch.int16
+                    )
+                    for _ in range(4)
+                ]
+                manager = object.__new__(MooncakeKVManager)
+                manager.kv_buffer_tensors = {
+                    "k_buffers": slots[:2],
+                    "v_buffers": slots[2:],
+                    "page_size": page_size,
+                }
+                manager.attn_tp_size = attn_tp
+                manager.pp_size = 1
+                manager.kv_args = SimpleNamespace(
+                    engine_rank=rank,
+                    total_kv_head_num=2 * attn_tp,
+                    kv_data_ptrs=[t.data_ptr() for t in slots],
+                )
+                writes = []
+                attach_mooncake_transport(
+                    manager,
+                    engine_writes(lambda session, blocks: writes.extend(blocks) or 0),
+                    kv=manager.kv_args.kv_data_ptrs,
+                    peer_staging=base,
+                    sessions=("peer",),
+                )
+                manager.decode_kv_args_table = {
+                    "peer": SimpleNamespace(staging_base_ptr=base)
+                }
+
+                ret = manager.send_kvcache_staged(
+                    "peer",
+                    pages,
+                    dst_staging_ptr=base + 64,
+                    dst_staging_size=1024,
+                    dst_tp_rank=dst_rank,
+                    dst_attn_tp_size=dst_tp,
+                    dst_kv_item_len=0,
+                    dst_layer_ids=[],
+                    staging_buffer=None,
+                )
+
+                self.assertEqual(ret, 0)
+                memory = {
+                    t.data_ptr(): t.view(torch.uint8).numpy().tobytes() for t in slots
+                }
+                staged = bytearray(2048)
+                for src, dst, length in writes:
+                    ptr = max(p for p in memory if p <= src)
+                    staged[dst - base : dst - base + length] = memory[ptr][
+                        src - ptr : src - ptr + length
+                    ]
+                gathered = bytearray(2048)
+                offset = 64 + before
+                index = tokens.view(-1, 1, 1).expand(tokens.numel(), heads, 4)
+                for t in slots:
+                    out = torch.empty((tokens.numel(), heads, 4), dtype=t.dtype)
+                    gather_kv_head_slices(t, index, head_start, heads, out)
+                    layer = out.view(torch.uint8).numpy().tobytes()
+                    gathered[offset : offset + len(layer)] = layer
+                    offset += len(layer)
+                self.assertEqual(staged, gathered)
 
 
 def _wire_type_name(kind):

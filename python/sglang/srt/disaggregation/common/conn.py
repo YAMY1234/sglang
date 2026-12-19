@@ -872,17 +872,18 @@ class CommonKVManager(BaseKVManager):
 
     def wait_sends_settled(self, heartbeat: Callable[[], None]) -> None:
         """Block until no transfer worker of this rank can still access KV memory:
-        no dequeued chunk is unfinished, and the last unsettled send has had one
-        more transfer timeout to end, or has drained (_poll_unsettled_sends)."""
+        no dequeued chunk is unfinished, the last unsettled send has had one
+        more transfer timeout to end, and no send is undrained."""
         timeout_s = mooncake_transfer_timeout_ns() / 1e9
         # A send returns within one timeout and an unsettled one gets one more;
         # a chunk counted past both belongs to a stuck or dead worker.
         deadline = time.monotonic() + 2 * timeout_s
-        # Counts first: a worker parks an undrained send before its count drops.
+        # Counts first: a failed chunk parks its undrained sends before its
+        # count drops.
         while (
             any(count > 0 for count in list(self._staging_outstanding.values()))
             or time.monotonic() < self._unsettled_send_time + timeout_s
-            or self._poll_unsettled_sends()
+            or self._has_undrained_sends()
         ):
             if time.monotonic() >= deadline:
                 logger.warning(
@@ -894,9 +895,9 @@ class CommonKVManager(BaseKVManager):
             heartbeat()
             time.sleep(0.01)
 
-    def _poll_unsettled_sends(self) -> bool:
-        """Check once whether a send that already returned may still access KV
-        memory, for a backend that can tell when such a send stops."""
+    def _has_undrained_sends(self, room: Optional[int] = None) -> bool:
+        """Whether a send of `room`, or of any room, may still access memory
+        after its chunk finished, for a backend that can tell when a send stops."""
         return False
 
     def _failed_by_requested_abort_pp(self, bootstrap_room: int) -> bool:
@@ -1690,8 +1691,10 @@ class CommonKVManager(BaseKVManager):
 
     def _maybe_ack_drained_abort(self, room: int) -> None:
         """Send the deferred ack once an aborted room's chunks have drained
-        (outstanding == 0). pop() makes it fire at most once."""
-        if self._staging_outstanding.get(room, 0) > 0:
+        (outstanding == 0) and so have their sends. pop() makes it fire at most once."""
+        if self._staging_outstanding.get(room, 0) > 0 or self._has_undrained_sends(
+            room
+        ):
             return
         if room in self._deferred_ack_poisoned_rooms:
             # A target registered concurrently with the poison must not fire.

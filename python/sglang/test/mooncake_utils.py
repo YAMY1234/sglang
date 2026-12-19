@@ -3,6 +3,7 @@ import signal
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 from functools import partial
 from types import SimpleNamespace
@@ -16,7 +17,8 @@ from sglang.srt.disaggregation.mooncake.buffers import (
     BufferKind,
     MooncakeBufferKey,
 )
-from sglang.srt.disaggregation.mooncake.conn import PeerBuffers
+from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager, PeerBuffers
+from sglang.srt.disaggregation.mooncake.send_tickets import TicketSender, send_context
 from sglang.srt.disaggregation.mooncake.transport import MooncakeTransport, Registration
 from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
     KVTransferEngine,
@@ -269,6 +271,7 @@ def attach_mooncake_transport(
     if peer_staging:
         peer_bases[PEER_STAGING_KEY] = peer_staging
     manager.transport = transport
+    manager.send_ticket = transport.send_ticket
     manager._staging_keys = staging_keys
     manager._local_keys = local_keys
     manager._peers = {
@@ -278,3 +281,70 @@ def attach_mooncake_transport(
         )
         for session in sessions
     }
+
+
+class FakeTicket:
+    """A ScatterTransferTicket stand-in: drain() waits up to its timeout for
+    finish() and returns the status, COMPLETION_UNKNOWN (-2) until then."""
+
+    def __init__(self, status=None):
+        self._finished = threading.Event()
+        self.status = -2
+        self.drains = 0
+        if status is not None:
+            self.finish(status)
+
+    def finish(self, status: int) -> None:
+        self.status = status
+        self._finished.set()
+
+    def drain(self, timeout_ms: int) -> int:
+        self.drains += 1
+        self._finished.wait(timeout_ms / 1000)
+        return self.status
+
+
+class TicketEngine:
+    """A Mooncake engine stand-in whose scatter writes return FakeTickets:
+    outcome(session_id) is a new ticket's status, or None for one that waits
+    for finish()."""
+
+    supports_scatter_write = True
+
+    def __init__(self, outcome=lambda session_id: 0):
+        self.outcome = outcome
+        # (session_id, ticket, the submit's range arguments), in submit order.
+        self.writes = []
+        self._lock = threading.Lock()
+
+    def batch_register(self, ptrs, lengths):
+        return 0
+
+    def batch_deregister(self, ptrs):
+        return 0
+
+    def submit_scatter_write(self, session_id, **ranges):
+        ticket = FakeTicket(self.outcome(session_id))
+        with self._lock:
+            self.writes.append((session_id, ticket, ranges))
+        return ticket
+
+    def tickets(self, session_id):
+        with self._lock:
+            return [t for s, t, _ in self.writes if s == session_id]
+
+
+def attach_ticket_sender(manager, *, slice_budget=None):
+    """Send `manager`'s writes with tickets over its transport, as a prefill
+    whose engine has submit_scatter_write does; its waiters skip binding a GPU."""
+    manager.transport.send_ticket = manager.send_ticket = True
+    manager._slice_budget = slice_budget
+    manager._ticket_sender = TicketSender(
+        transport=manager.transport,
+        slice_budget=slice_budget,
+        session_failed=lambda session_id: session_id in manager.failed_sessions,
+        on_write_failed=partial(MooncakeKVManager._fail_session, manager),
+        on_room_drained=partial(MooncakeKVManager._on_room_drained, manager),
+        init_waiter=partial(setattr, send_context, "nonblocking", True),
+    )
+    return manager._ticket_sender

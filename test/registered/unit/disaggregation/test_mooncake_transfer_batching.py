@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 import torch
+import zmq
 
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
 from sglang.srt.disaggregation.common.utils import (
@@ -31,10 +32,14 @@ from sglang.srt.disaggregation.mooncake.buffers import (
 from sglang.srt.disaggregation.mooncake.conn import (
     MooncakeKVManager,
     MooncakeKVSender,
-    ParkedSend,
+)
+from sglang.srt.disaggregation.mooncake.peer_info import TransferInfo
+from sglang.srt.disaggregation.mooncake.send_tickets import (
+    LeasePool,
+    SendGroup,
+    send_context,
 )
 from sglang.srt.disaggregation.mooncake.transport import (
-    MooncakeHandle,
     MooncakeTransport,
     Registration,
 )
@@ -46,7 +51,13 @@ from sglang.srt.distributed.device_communicators.mooncake_transfer_engine import
     MooncakeTransferEngine,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
+from sglang.test.mooncake_utils import (
+    FakeTicket,
+    TicketEngine,
+    attach_mooncake_transport,
+    attach_ticket_sender,
+    engine_writes,
+)
 from sglang.test.test_utils import CustomTestCase
 
 FOREGROUND = TransferIntent.FOREGROUND
@@ -905,30 +916,15 @@ class TestMooncakeTransferBatching(unittest.TestCase):
         self.assertEqual(ret, -1)
 
 
-class _Ticket:
-    """A ScatterTransferTicket stand-in: drain() returns `status`, after
-    calling on_drain; `drains` records each wait in ms."""
-
-    def __init__(self, status: int = -2):
-        self.status = status
-        self.drains = []
-        self.on_drain = lambda: None
-
-    def drain(self, timeout_ms: int) -> int:
-        self.drains.append(timeout_ms)
-        self.on_drain()
-        return self.status
-
-
 class TestMooncakeSendTicket(CustomTestCase):
-    @staticmethod
-    def _engine(ticket, *, supported=True):
-        return SimpleNamespace(
-            supports_scatter_write=supported,
-            batch_register=lambda ptrs, lengths: 0,
-            batch_transfer_sync=MagicMock(return_value=0),
-            submit_scatter_write=MagicMock(return_value=ticket),
-        )
+    """With send tickets a worker submits a chunk's writes and moves on; one
+    waiter per decode rank drains them and concludes the chunk."""
+
+    def wait_until(self, condition):
+        deadline = time.monotonic() + 10
+        while not condition():
+            self.assertLess(time.monotonic(), deadline, "condition not met")
+            time.sleep(0.01)
 
     def test_scatter_write_only_when_asked_and_supported(self):
         """Without the flag or an engine that has submit_scatter_write, sends
@@ -948,7 +944,12 @@ class TestMooncakeSendTicket(CustomTestCase):
         ]
         for asked, supported in ((False, True), (True, False), (True, True)):
             with self.subTest(asked=asked, supported=supported):
-                engine = self._engine(_Ticket(status=0), supported=supported)
+                engine = SimpleNamespace(
+                    supports_scatter_write=supported,
+                    batch_register=lambda ptrs, lengths: 0,
+                    batch_transfer_sync_arrays=MagicMock(return_value=0),
+                    submit_scatter_write=MagicMock(return_value=FakeTicket(0)),
+                )
                 transport = MooncakeTransport(engine=engine, send_ticket=asked)
                 transport.register_all(
                     [
@@ -962,12 +963,14 @@ class TestMooncakeSendTicket(CustomTestCase):
 
                 handles = transport.write_all(remote, copies)
 
-                self.assertIs(transport.status_all(handles).status, Status.DONE)
+                self.assertIs(
+                    transport.wait(handles[0], timeout_s=0).status, Status.DONE
+                )
                 if not (asked and supported):
                     engine.submit_scatter_write.assert_not_called()
-                    engine.batch_transfer_sync.assert_called_once()
+                    engine.batch_transfer_sync_arrays.assert_called_once()
                     continue
-                engine.batch_transfer_sync.assert_not_called()
+                engine.batch_transfer_sync_arrays.assert_not_called()
                 engine.submit_scatter_write.assert_called_once_with(
                     "session",
                     local_bases=[1000, 2000],
@@ -979,94 +982,360 @@ class TestMooncakeSendTicket(CustomTestCase):
                     lengths=[[4, 8], [6]],
                 )
 
-    def _manager(self, ticket):
-        manager = TestMooncakeTransferBatching._make_manager()
-        attach_mooncake_transport(
-            manager, self._engine(ticket), kv=[1000], peer_kv=[5000]
+    def test_tickets_only_on_the_classic_engine_over_rdma(self):
+        """TENT, a transport other than RDMA, and Ascend keep synchronous sends;
+        Mooncake reads MC_USE_TENT as set unless it is 0, false, off or no."""
+        engine = MooncakeTransferEngine.__new__(MooncakeTransferEngine)
+        engine.engine = SimpleNamespace(submit_scatter_write=MagicMock())
+        for env, supported in (
+            ({}, True),
+            ({"MC_USE_TENT": "off"}, True),
+            ({"MC_USE_TENT": "1"}, False),
+            ({"MC_USE_TEV1": "yes"}, False),
+            ({"MOONCAKE_PROTOCOL": "tcp"}, False),
+            ({"ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE": "1"}, False),
+        ):
+            with self.subTest(env=env), patch.dict(os.environ, env):
+                for name in ("MC_USE_TENT", "MC_USE_TEV1"):
+                    if name not in env:
+                        os.environ.pop(name, None)
+                self.assertEqual(engine.supports_scatter_write, supported)
+        engine.engine = SimpleNamespace()
+        self.assertFalse(engine.supports_scatter_write)
+
+    @staticmethod
+    def _manager(engine, rooms, *, slice_budget=None, kv=(1000,), staging=()):
+        """A prefill sending one 8-byte KV range per chunk to each decode
+        session of rooms[room], through `engine`'s tickets."""
+        manager = MooncakeKVManager.__new__(MooncakeKVManager)
+        sessions = sorted(
+            {s for room_sessions in rooms.values() for s in room_sessions}
         )
-        manager.transport.send_ticket = manager.send_ticket = True
-        manager.failed_sessions = set()
-        manager._unsettled_sends, manager._unsettled_lock = set(), Lock()
+        manager.__dict__.update(
+            enable_trace=False,
+            enable_staging=False,
+            enable_deferred_decode_kv_release=False,
+            is_mla_backend=True,
+            is_hybrid_mla_backend=False,
+            kv_shard_state_peer_only=False,
+            bootstrap_port=8998,
+            _staging_outstanding=defaultdict(int),
+            request_status={room: KVPoll.WaitingForInput for room in rooms},
+            session_lock=Lock(),
+            session_failures=defaultdict(int),
+            failed_session_probes={},
+            failed_sessions=set(),
+            state_layout_rejections={},
+            req_to_decode_prefix_len={},
+            kv_args=SimpleNamespace(kv_data_ptrs=list(kv)),
+            validate_aux_buffers=MagicMock(),
+            _get_dsa_cache_transfer_skip_flags=lambda info: (False, False),
+            decode_kv_args_table={
+                session: SimpleNamespace(
+                    requires_dcp_relayout=False,
+                    dst_kv_ptrs=[5000],
+                    dst_kv_layer_ids=None,
+                    dst_kv_item_len=8,
+                    dst_attn_tp_size=1,
+                    dst_aux_ptrs=[],
+                    dst_aux_item_lens=None,
+                    num_draft_entries=None,
+                )
+                for session in sessions
+            },
+            transfer_infos={
+                room: {
+                    session: TransferInfo(
+                        room=room,
+                        endpoint="127.0.0.1",
+                        dst_port=7000 + i,
+                        mooncake_session_id=session,
+                        dst_kv_indices=np.array([0, 1], dtype=np.int32),
+                        dst_aux_index=0,
+                        dst_state_indices=[],
+                        required_dst_info_num=len(room_sessions),
+                        is_dummy=False,
+                    )
+                    for i, session in enumerate(room_sessions)
+                }
+                for room, room_sessions in rooms.items()
+            },
+        )
+
+        def set_status(*, bootstrap_room, status=KVPoll.Failed, **kwargs):
+            manager.request_status[bootstrap_room] = status
+
+        manager.conclude_failure = MagicMock(side_effect=set_status)
+        manager.conclude_transfer = MagicMock(side_effect=set_status)
+        manager.check_status = lambda room: manager.request_status[room]
+        attach_mooncake_transport(
+            manager,
+            engine,
+            kv=kv,
+            staging=staging,
+            peer_kv=[5000],
+            peer_staging=0x100000,
+            sessions=sessions,
+        )
+        attach_ticket_sender(manager, slice_budget=slice_budget)
+
+        def send_kvcache(session, *args, **kwargs):
+            copy = Copy(
+                src=manager._local_keys.kv[0],
+                dst=manager._peers[session].keys.kv[0],
+                ranges=np.array([[0, 0, 8]], dtype=np.uint64),
+            )
+            return MooncakeKVManager._transfer_copies(manager, session, [copy])
+
+        manager.send_kvcache = MagicMock(side_effect=send_kvcache)
         return manager
 
     @staticmethod
-    def _copy(manager):
-        return Copy(
-            src=manager._local_keys.kv[0],
-            dst=manager._peers["session"].keys.kv[0],
-            ranges=np.array([[0, 0, 8]], dtype=np.uint64),
+    def _scheduler(*chunks):
+        queue = TransferScheduler(
+            max_inflight_per_target=1, target_of=lambda chunk: chunk.room
+        )
+        for chunk in chunks:
+            queue.put(chunk)
+        return queue
+
+    @staticmethod
+    def _chunk(room, *, last=True, page=0):
+        return TransferKVChunk(
+            room,
+            np.array([page], dtype=np.int32),
+            slice(page, page + 1),
+            last,
+            None,
+            None,
         )
 
-    def test_a_dead_decode_or_teardown_ends_the_wait_within_one_slice(self):
-        """A worker waits on a send ticket in slices of at most 100 ms, so a
-        decode found dead (or a teardown) frees it within one slice; at the
-        deadline it parks the ticket without waiting further."""
-        for stop in ("blacklisted", "teardown", "deadline"):
-            with self.subTest(stop=stop):
-                ticket = _Ticket()
-                manager = self._manager(ticket)
-                if stop == "blacklisted":
-                    ticket.on_drain = lambda: manager.failed_sessions.add("session")
-                elif stop == "teardown":
-                    ticket.on_drain = lambda: setattr(manager, "_stopped", True)
-                with patch(
-                    "sglang.srt.disaggregation.mooncake.transport."
-                    "mooncake_transfer_timeout_ns",
-                    return_value=0 if stop == "deadline" else 30 * 10**9,
-                ):
-                    ret = MooncakeKVManager._transfer_copies(
-                        manager, "session", [self._copy(manager)]
-                    )
+    def test_two_dead_decodes_hold_no_worker_and_delay_no_other_decode(self):
+        """One worker sends a room to each of three decode ranks, two of which
+        never answer: it returns once it submitted, the live rank's room
+        succeeds meanwhile, and the dead ranks' rooms fail once their sessions
+        are found dead. Their tickets stay parked until they drain."""
+        dead = ("d1", "d2")
+        engine = TicketEngine(lambda session: None if session in dead else 0)
+        manager = self._manager(engine, {1: ["d1"], 2: ["d2"], 3: ["d3"]})
+        queue = self._scheduler(*(self._chunk(room) for room in (1, 2, 3)))
+        queue.close()
 
-                self.assertEqual(ret, -1)
-                self.assertEqual(ticket.drains, [0 if stop == "deadline" else 100])
-                self.assertEqual(
-                    [send.handle.ticket for send in manager._unsettled_sends], [ticket]
-                )
+        MooncakeKVManager.transfer_worker(manager, queue, MagicMock())
 
-    def test_a_ticket_has_one_drainer_at_a_time(self):
-        """Only one thread may drain a ticket: a poll skips a parked ticket
-        another thread is draining, and counts it as not drained."""
-        ticket = _Ticket(status=-1)
-        manager = self._manager(ticket)
-        send = ParkedSend(
-            handle=MooncakeHandle(Result(Status.PENDING), ticket=ticket),
-            session_id="session",
-        )
-        manager._unsettled_sends.add(send)
+        self.assertEqual([s for s, _, _ in engine.writes], ["d1", "d2", "d3"])
+        self.wait_until(lambda: manager.request_status[3] == KVPoll.Success)
+        self.assertEqual(manager.request_status[1], KVPoll.WaitingForInput)
+        self.assertEqual(manager.request_status[2], KVPoll.WaitingForInput)
 
-        with send.drain_lock:
-            self.assertTrue(MooncakeKVManager._poll_unsettled_sends(manager))
-        self.assertEqual(ticket.drains, [])
-        self.assertFalse(MooncakeKVManager._poll_unsettled_sends(manager))
-        self.assertEqual(ticket.drains, [0])
-
-    def test_a_failed_layer_waits_for_the_layers_still_sending(self):
-        """With send tickets, a chunk whose layer failed returns only after its
-        other layers' sends ended or parked their tickets, also without deferred
-        release: its count then drops, and a KV release must see those tickets."""
-        manager = TestMooncakeTransferBatching._make_manager()
-        manager.send_ticket = True
-        sending, release = Event(), Event()
-
-        def send():
-            sending.set()
-            self.assertTrue(release.wait(10))
-            return 0
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor:
-            futures = [executor.submit(send)]
-            self.assertTrue(sending.wait(10))
-            futures.append(executor.submit(lambda: -1))
-            waiter = executor.submit(
-                MooncakeKVManager._await_transfer_futures, manager, futures
+        manager.failed_sessions.update(dead)
+        self.wait_until(
+            lambda: (
+                manager.request_status[1] == manager.request_status[2] == KVPoll.Failed
             )
+        )
+        sender = manager._ticket_sender
+        self.assertTrue(sender.has_parked(1) and sender.has_parked(2))
+        self.assertEqual(queue._rooms, {})
+        for session in dead:
+            engine.tickets(session)[0].finish(-1)
+        self.wait_until(lambda: not sender.has_undrained())
+        self.assertFalse(sender.has_parked(1) or sender.has_parked(2))
+        self.assertEqual(manager._staging_outstanding, {})
+
+    @patch(
+        "sglang.srt.disaggregation.common.staging_buffer.gather_all_layers_to_staging"
+    )
+    @patch(
+        "sglang.srt.disaggregation.common.staging_handler.get_schedule",
+        return_value=SimpleNamespace(chunked_prefill_size=1),
+    )
+    def test_a_decode_finds_no_staging_buffer_and_still_sends(self, _schedule, _gather):
+        """Two decodes that never answer, not yet found dead, hold both staging
+        buffers: a third decode's room writes straight from the KV pages instead
+        of waiting for one, and succeeds while they still hold them."""
+        dead = ("d1", "d2")
+        engine = TicketEngine(lambda session: None if session in dead else 0)
+        k, v = (torch.zeros((2, 1, 4), dtype=torch.int16) for _ in range(2))
+        buffers = [
+            SimpleNamespace(fits=lambda size: True, get_ptr=lambda ptr=ptr: ptr)
+            for ptr in (0x9000, 0xA000)
+        ]
+        manager = self._manager(
+            engine,
+            {1: ["d1"], 2: ["d2"], 3: ["d3"]},
+            kv=(k.data_ptr(), v.data_ptr()),
+            staging=(0x9000, 0xA000),
+        )
+        for infos in manager.transfer_infos.values():
+            for info in infos.values():
+                info.staging = SimpleNamespace(offsets=[0], rounds=[0], ends=[64])
+        for registration in manager.decode_kv_args_table.values():
+            vars(registration).update(
+                dst_tp_rank=0,
+                staging_base_ptr=0x100000,
+                staging_total_size=4096,
+                staging=None,
+            )
+        vars(manager.kv_args).update(
+            main_kv_page_row=None, engine_rank=0, total_kv_head_num=2
+        )
+        vars(manager).update(
+            enable_staging=True,
+            is_mla_backend=False,
+            attn_tp_size=2,
+            pp_size=1,
+            kv_buffer_tensors={"k_buffers": [k], "v_buffers": [v], "page_size": 1},
+            send_chunk_ready=MagicMock(),
+            _is_watermark_ready=lambda *args: True,
+            _staging_leases=LeasePool(buffers),
+        )
+        queue = self._scheduler(*(self._chunk(room) for room in (1, 2, 3)))
+        queue.close()
+
+        MooncakeKVManager.transfer_worker(
+            manager, queue, MagicMock(), staging_buffer=buffers[0]
+        )
+
+        bases = {s: ranges["local_bases"] for s, _, ranges in engine.writes}
+        self.assertEqual(
+            bases,
+            {"d1": [0x9000], "d2": [0xA000], "d3": [k.data_ptr(), v.data_ptr()]},
+        )
+        self.wait_until(lambda: manager.request_status[3] == KVPoll.Success)
+        self.assertEqual(manager.request_status[1], KVPoll.WaitingForInput)
+        self.assertEqual(manager.request_status[2], KVPoll.WaitingForInput)
+        self.assertIsNone(manager._staging_leases.lease())
+        for session in dead:
+            engine.tickets(session)[0].finish(0)
+        self.wait_until(
+            lambda: all(s == KVPoll.Success for s in manager.request_status.values())
+        )
+        leases = [manager._staging_leases.lease() for _ in range(3)]
+        self.assertCountEqual(leases, buffers + [None])
+
+    def test_a_room_sends_its_next_chunk_once_every_rank_has_the_last_one(self):
+        """A room's next chunk goes out only after every decode rank has the
+        previous one, and its Success only after every rank has its last one."""
+        engine = TicketEngine(lambda session: None)
+        manager = self._manager(engine, {1: ["d1", "d2"]})
+        queue = self._scheduler(
+            self._chunk(1, last=False, page=0), self._chunk(1, last=True, page=1)
+        )
+        worker = Thread(
+            target=MooncakeKVManager.transfer_worker,
+            args=(manager, queue, MagicMock()),
+            daemon=True,
+        )
+        worker.start()
+        try:
+            for chunk in range(2):
+                self.wait_until(lambda: len(engine.writes) == 2 * (chunk + 1))
+                for session in ("d1", "d2"):
+                    time.sleep(0.05)
+                    self.assertEqual(len(engine.writes), 2 * (chunk + 1))
+                    self.assertEqual(manager.request_status[1], KVPoll.WaitingForInput)
+                    engine.tickets(session)[chunk].finish(0)
+            self.wait_until(lambda: manager.request_status[1] == KVPoll.Success)
+        finally:
+            queue.close()
+            worker.join(10)
+        self.assertFalse(worker.is_alive())
+        manager.conclude_transfer.assert_called_once()
+
+    def test_a_write_over_the_slice_cap_queues_for_its_rank_not_a_worker(self):
+        """A write that would pass its rank's slice cap waits in that rank's
+        queue: the worker goes on, another rank is not held, and the rank's
+        waiter submits it once the write ahead of it drained."""
+        engine = TicketEngine(lambda session: None)
+        budget = PeerSliceBudget(1, 4, peer_failed=lambda peer: False)
+        manager = self._manager(
+            engine, {1: ["d1"], 2: ["d1"], 3: ["d2"]}, slice_budget=budget
+        )
+        queue = self._scheduler(*(self._chunk(room) for room in (1, 2, 3)))
+        queue.close()
+
+        MooncakeKVManager.transfer_worker(manager, queue, MagicMock())
+
+        self.assertEqual([s for s, _, _ in engine.writes], ["d1", "d2"])
+        engine.tickets("d1")[0].finish(0)
+        self.wait_until(lambda: len(engine.tickets("d1")) == 2)
+        for _, ticket, _ in engine.writes:
+            ticket.finish(0)
+        self.wait_until(
+            lambda: all(s == KVPoll.Success for s in manager.request_status.values())
+        )
+        self.assertEqual(budget.waits, 1)
+
+    def test_a_conclusion_never_waits_on_a_decode_socket(self):
+        """A conclusion messages decodes from a worker or another decode's
+        waiter: a socket another thread holds fails its message at once rather
+        than after the send timeout, and an idle one sends without blocking."""
+        endpoint = "tcp://127.0.0.1:1"
+        manager = MooncakeKVManager.__new__(MooncakeKVManager)
+        manager._connect = MagicMock(return_value=MagicMock())
+        manager._socket_send_locks = {endpoint: Lock()}
+        sender = MooncakeKVManager.__new__(MooncakeKVManager)
+        attach_mooncake_transport(sender, TicketEngine())
+        sender.failed_sessions = set()
+        outcomes = []
+
+        def conclude(group):
+            start = time.monotonic()
             try:
-                with self.assertRaises(concurrent.futures.TimeoutError):
-                    waiter.result(timeout=0.5)
-            finally:
-                release.set()
-            self.assertEqual(waiter.result(timeout=10), -1)
+                MooncakeKVManager._send_multipart_locked(manager, endpoint, [b"x"])
+                outcomes.append("sent")
+            except zmq.Again:
+                outcomes.append(time.monotonic() - start)
+
+        tickets = attach_ticket_sender(sender)
+        with manager._socket_send_locks[endpoint]:
+            tickets.seal(SendGroup(1), conclude)
+        tickets.seal(SendGroup(2), conclude)
+
+        self.assertLess(outcomes[0], 1)
+        self.assertEqual(outcomes[1], "sent")
+        manager._connect.return_value.send_multipart.assert_called_once_with(
+            [b"x"], flags=zmq.NOBLOCK
+        )
+        self.assertFalse(send_context.nonblocking)
+
+    def test_a_raw_write_gives_its_source_back_once_drained(self):
+        """A write of absolute addresses (a TP-up gather scratch) submits one
+        range based at its lowest source address, the decode addresses as
+        offsets from 0, and returns the scratch only once its ticket drained."""
+        engine = TicketEngine(lambda session: None)
+        manager = self._manager(engine, {1: ["d1"]})
+        group = send_context.group = SendGroup(1)
+        give_back = MagicMock()
+        try:
+            MooncakeKVManager._send_raw_blocks(
+                manager,
+                "d1",
+                [(0x2010, 0x9000, 8), (0x2000, 0xA000, 4)],
+                give_back=give_back,
+            )
+        finally:
+            send_context.group = None
+        manager._ticket_sender.seal(group, MagicMock())
+
+        [(_, ticket, ranges)] = engine.writes
+        self.assertEqual(
+            ranges,
+            dict(
+                local_bases=[0x2000],
+                local_capacities=[0x18],
+                remote_bases=[0],
+                remote_capacities=[0xA004],
+                local_offsets=[[0x10, 0]],
+                remote_offsets=[[0x9000, 0xA000]],
+                lengths=[[8, 4]],
+            ),
+        )
+        time.sleep(0.05)
+        give_back.assert_not_called()
+        ticket.finish(0)
+        self.wait_until(lambda: give_back.called)
 
 
 class TestMooncakeScatteredPages(unittest.TestCase):
@@ -1861,7 +2130,6 @@ class TestMooncakeEarlySend(CustomTestCase):
             session_failures=defaultdict(int),
             conclude_failure=MagicMock(),
             _poison_unsettled_send=MagicMock(),
-            _poll_unsettled_sends=MagicMock(return_value=False),
             poison_deferred_ack_room=MagicMock(),
             decode_kv_args_table={"peer": registration},
             _get_dsa_cache_transfer_skip_flags=lambda reg: (False, False),
@@ -1872,9 +2140,18 @@ class TestMooncakeEarlySend(CustomTestCase):
             validate_aux_buffers=MagicMock(),
             bootstrap_port=8998,
             note_send_finished=MagicMock(),
+            send_ticket=False,
+            _dcp_pack_leases=None,
         )
         manager.check_status = lambda room: manager.request_status[room]
-        for name in ("_add_staging_outstanding", "_pop_staging_outstanding"):
+        for name in (
+            "_add_staging_outstanding",
+            "_pop_staging_outstanding",
+            "_finish_chunk",
+            "_after_writes",
+            "_fail_chunk",
+            "_succeed_dummy",
+        ):
             setattr(manager, name, partial(getattr(MooncakeKVManager, name), manager))
         return manager, queue
 
@@ -2001,7 +2278,8 @@ class TestMooncakeEarlySend(CustomTestCase):
 
 
 class TestMooncakeDcpPackWindows(CustomTestCase):
-    def test_failed_window_fails_the_last_chunk(self):
+    @staticmethod
+    def _manager():
         # Request pages 2-4 hold 10 tokens; a window holds 2 pages.
         manager, queue = TestMooncakeEarlySend._worker(
             None,
@@ -2024,21 +2302,25 @@ class TestMooncakeDcpPackWindows(CustomTestCase):
             dst_tp_rank=0,
         )
         manager.kv_args.page_size = 4
+        vars(manager).update(
+            _dcp_pack_buffers=None,
+            _dcp_pack_max_tokens=8,
+            dsa_index_k_dcp_entries=lambda info: None,
+            req_to_decode_prefix_len={},
+            send_aux=MagicMock(),
+            maybe_send_extra=MagicMock(return_value=0),
+        )
+        return manager, queue
+
+    def test_failed_window_fails_the_last_chunk(self):
+        manager, queue = self._manager()
 
         def conclude_failure(*, bootstrap_room, failure_reason):
             manager.request_status[bootstrap_room] = KVPoll.Failed
 
         vars(manager).update(
-            _dcp_pack_buffers=None,
-            _dcp_pack_max_tokens=8,
-            dsa_index_k_dcp_entries=lambda info: None,
             send_kvcache_dcp=MagicMock(side_effect=[0, 1]),
-            session_failures=defaultdict(int),
-            _poison_unsettled_send=MagicMock(),
             conclude_failure=conclude_failure,
-            req_to_decode_prefix_len={},
-            send_aux=MagicMock(),
-            maybe_send_extra=MagicMock(),
         )
         MooncakeKVManager.transfer_worker(manager, queue, MagicMock())
 
@@ -2052,6 +2334,60 @@ class TestMooncakeDcpPackWindows(CustomTestCase):
         manager.maybe_send_extra.assert_not_called()
         manager.send_aux.assert_not_called()
 
+    def test_a_window_without_a_pack_buffer_sends_unpacked(self):
+        """With send tickets a window leases its pack buffer until its writes
+        drain: a window that finds none idle sends unpacked rather than waiting,
+        and the chunk concludes once, after both windows' writes."""
+        manager, closed = self._manager()
+        chunk = closed.get()
+        vars(manager.transfer_infos[1]["peer"]).update(room=1, required_dst_info_num=1)
+        engine = TicketEngine(lambda session: None)
+        manager.transport = MooncakeTransport(engine=engine, send_ticket=True)
+        attach_ticket_sender(manager)
+        for name in ("_lease", "_conclude_chunk"):
+            setattr(manager, name, partial(getattr(MooncakeKVManager, name), manager))
+
+        def send_kvcache_dcp(session, *args, pack_buffer, **kwargs):
+            manager._ticket_sender.submit(
+                send_context.group,
+                session,
+                MooncakeTransport.prepare_raw(
+                    session_id=session, blocks=[(0x1000, 0x2000, 8)]
+                ),
+                slices=0,
+            )
+            return 0
+
+        pool = LeasePool(["pack"])
+        vars(manager).update(
+            kv_shard_state_peer_only=False,
+            _dcp_pack_leases=pool,
+            send_kvcache_dcp=MagicMock(side_effect=send_kvcache_dcp),
+            conclude_transfer=MagicMock(),
+        )
+        queue = _closed_scheduler(chunk)
+
+        MooncakeKVManager.transfer_worker(manager, queue, MagicMock())
+
+        calls = manager.send_kvcache_dcp.call_args_list
+        self.assertEqual(
+            [(c.kwargs["src_page_offset"], c.kwargs["pack_buffer"]) for c in calls],
+            [(2, "pack"), (4, None)],
+        )
+        engine.writes[0][1].finish(0)
+        time.sleep(0.05)
+        manager.conclude_transfer.assert_not_called()
+        self.assertIsNone(pool.lease())
+        engine.writes[1][1].finish(0)
+        TestMooncakeSendTicket.wait_until(
+            self, lambda: manager.conclude_transfer.called
+        )
+        self.assertEqual(pool.lease(), "pack")
+        manager.conclude_transfer.assert_called_once()
+        self.assertEqual(
+            manager.conclude_transfer.call_args.kwargs["status"], KVPoll.Success
+        )
+
 
 class TestMooncakeStagingSendFailure(CustomTestCase):
     @patch(
@@ -2064,12 +2400,13 @@ class TestMooncakeStagingSendFailure(CustomTestCase):
     def test_failed_staging_write_fails_only_its_room(self, _schedule, _gather):
         """A staged write the transport fails must fail only its room; the
         worker thread stays alive and sends the next chunk."""
-        manager, queue = TestMooncakeEarlySend._worker(None, rooms=(1, 2))
-        queue.get_nowait()
-        queue.get_nowait()
-        for room in (1, 2):
-            queue.put(TransferKVChunk(room, [0], slice(0, 1), False, None, None))
-        queue.put(None)
+        manager, _ = TestMooncakeEarlySend._worker(None, rooms=(1, 2))
+        queue = _closed_scheduler(
+            *(
+                TransferKVChunk(room, [0], slice(0, 1), False, None, None)
+                for room in (1, 2)
+            )
+        )
         # Room 1 goes to a dead decode, room 2 to a live one; both need staging.
         for room, session in ((1, "dead"), (2, "live")):
             manager.transfer_infos[room] = {
@@ -2119,12 +2456,14 @@ class TestMooncakeStagingSendFailure(CustomTestCase):
             conclude_failure=conclude_failure,
             send_chunk_ready=MagicMock(),
             _is_watermark_ready=lambda *args: True,
+            _slice_budget=None,
         )
         for name in (
             "_try_create_staging_strategy",
             "_do_staging_transfer",
             "send_kvcache_staged",
             "_transfer_copies",
+            "_hold_slices",
         ):
             setattr(manager, name, partial(getattr(MooncakeKVManager, name), manager))
         attach_mooncake_transport(

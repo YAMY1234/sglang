@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import time
 from typing import Dict, List, NamedTuple, Sequence, Tuple
 
 import msgspec
@@ -17,9 +16,6 @@ from sglang.srt.disaggregation.transport.base import (
 )
 from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
     TransferIntent,
-)
-from sglang.srt.distributed.device_communicators.tent_transfer_engine import (
-    mooncake_transfer_timeout_ns,
 )
 
 # ScatterTransferCompletionStatus values of a drained ticket.
@@ -67,12 +63,10 @@ class MooncakeScatter(NamedTuple):
 
 
 class MooncakeHandle(Handle):
-    def __init__(self, result: Result, ticket=None, deadline: float = 0.0):
+    def __init__(self, result: Result, ticket=None):
         self.result = result
         # A scatter write's ScatterTransferTicket; PENDING until it drains.
         self.ticket = ticket
-        # time.monotonic() at which batch_transfer_sync would have given up.
-        self.deadline = deadline
 
 
 class MooncakeTransport(Transport):
@@ -83,8 +77,10 @@ class MooncakeTransport(Transport):
     blocks. A timeout can leave transfers running after FAILED, for T_err of
     about 5 s (ADR #44186). The protocol's worker threads supply concurrency.
 
-    With send_ticket, write_all() submits one scatter write and returns at once;
-    its handle is PENDING until the ticket drains, and FAILED means drained.
+    With send_ticket, write_all() and submit() start one scatter write and
+    return at once; its handle is PENDING until the ticket drains, and FAILED
+    means drained. Drop a PENDING handle only once it drained: the ticket's
+    destructor waits for the DMA with the GIL held.
     """
 
     def __init__(self, *, engine, send_ticket: bool = False):
@@ -164,7 +160,7 @@ class MooncakeTransport(Transport):
         if not copies:
             return []
         if self.send_ticket:
-            return [self._submit_scatter(remote, copies)]
+            return [self.submit(self.prepare_scatter(remote=remote, copies=copies))]
         return self.write_prepared(self.prepare_all(remote, copies))
 
     def prepare_all(
@@ -204,12 +200,12 @@ class MooncakeTransport(Transport):
             )
         ]
 
-    def _submit_scatter(
+    def prepare_scatter(
         self, remote: MooncakeRemoteBuffers, copies: Sequence[Copy]
-    ) -> MooncakeHandle:
-        """One scatter write, one range per copy."""
+    ) -> MooncakeScatter:
+        """The submit() arguments of one scatter write, one range per copy."""
         copies = [c for c in copies if len(c.ranges)]
-        ticket = self._engine.submit_scatter_write(
+        return MooncakeScatter(
             remote.session_id,
             local_bases=[self._registrations[c.src][0] for c in copies],
             local_capacities=[self._registrations[c.src][1] for c in copies],
@@ -223,15 +219,39 @@ class MooncakeTransport(Transport):
             remote_offsets=[c.ranges[:, 1].tolist() for c in copies],
             lengths=[c.ranges[:, 2].tolist() for c in copies],
         )
-        # batch_transfer_sync's budget: MC_TRANSFER_TIMEOUT plus 1 ns per byte.
-        budget_ns = mooncake_transfer_timeout_ns() + sum(
-            int(c.ranges[:, 2].sum()) for c in copies
+
+    @staticmethod
+    def prepare_raw(
+        session_id: str, blocks: Sequence[Tuple[int, int, int]]
+    ) -> MooncakeScatter:
+        """One scatter write of (src, dst, length) blocks by absolute address,
+        all inside one region registered with the engine directly."""
+        src, dst, lengths = (np.array(col, dtype=np.uint64) for col in zip(*blocks))
+        base = int(src.min())
+        return MooncakeScatter(
+            session_id,
+            local_bases=[base],
+            local_capacities=[int((src + lengths).max()) - base],
+            # Base 0: the offsets are the decode addresses themselves.
+            remote_bases=[0],
+            remote_capacities=[int((dst + lengths).max())],
+            local_offsets=[(src - base).tolist()],
+            remote_offsets=[dst.tolist()],
+            lengths=[lengths.tolist()],
         )
-        return MooncakeHandle(
-            Result(Status.PENDING),
-            ticket=ticket,
-            deadline=time.monotonic() + budget_ns / 1e9,
+
+    def submit(self, write: MooncakeScatter) -> MooncakeHandle:
+        ticket = self._engine.submit_scatter_write(
+            write.session_id,
+            local_bases=write.local_bases,
+            local_capacities=write.local_capacities,
+            remote_bases=write.remote_bases,
+            remote_capacities=write.remote_capacities,
+            local_offsets=write.local_offsets,
+            remote_offsets=write.remote_offsets,
+            lengths=write.lengths,
         )
+        return MooncakeHandle(Result(Status.PENDING), ticket=ticket)
 
     def status(self, handle: MooncakeHandle) -> Result:
         return self.wait(handle, timeout_s=0)
@@ -247,6 +267,11 @@ class MooncakeTransport(Transport):
                     Status.FAILED, reason="scatter write failed; drained"
                 )
         return handle.result
+
+    def open_peer(self, session_id: str) -> None:
+        """Fetch a peer's segment metadata now: submit() fetches an unknown one
+        over the network on the calling thread. On failure the first submit does."""
+        self._engine.open_segment(session_id)
 
     def send_probe(self, session_id: str) -> int:
         """Lifts the engine's blacklist of a failed session when it answers."""

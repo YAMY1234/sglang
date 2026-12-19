@@ -36,7 +36,11 @@ from sglang.srt.disaggregation.utils import is_abort_failure_reason
 from sglang.srt.environ import envs
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.mooncake_utils import attach_mooncake_transport
+from sglang.test.mooncake_utils import (
+    TicketEngine,
+    attach_mooncake_transport,
+    attach_ticket_sender,
+)
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -80,43 +84,43 @@ def _chunk(room: int = ROOM) -> TransferKVChunk:
     )
 
 
-class _Ticket:
-    """A ScatterTransferTicket stand-in: drain() reports COMPLETION_UNKNOWN (-2)
-    for its first `undrained` calls, then FAILED_DRAINED (-1)."""
-
-    def __init__(self, undrained: int):
-        self.undrained = undrained
-        self.drains = 0
-        self.on_drain = lambda: None
-
-    def drain(self, timeout_ms: int) -> int:
-        self.drains += 1
-        self.on_drain()
-        return -2 if self.drains <= self.undrained else -1
-
-
-def _send_with_ticket(manager, ticket: _Ticket) -> None:
-    """send_kvcache writes one range through a send-ticket transport whose
-    write fails with `ticket`; the decode is found dead at the first drain."""
-    session = "decode-session-0"
-    engine = SimpleNamespace(
-        batch_register=lambda ptrs, lengths: 0,
-        submit_scatter_write=MagicMock(return_value=ticket),
-    )
+def _send_with_tickets(manager, engine: TicketEngine) -> None:
+    """send_kvcache writes one range to its decode session through `engine`'s
+    scatter tickets, which a waiter per session drains."""
     attach_mooncake_transport(
-        manager, engine, kv=[0x1000], peer_kv=[0x9000], sessions=(session,)
+        manager,
+        engine,
+        kv=[0x1000],
+        peer_kv=[0x9000],
+        sessions=tuple(manager.decode_kv_args_table),
     )
-    manager.transport.send_ticket = manager.send_ticket = True
-    manager._unsettled_sends, manager._unsettled_lock = set(), threading.Lock()
-    ticket.on_drain = lambda: manager.failed_sessions.add(session)
-    copy = Copy(
-        src=manager._local_keys.kv[0],
-        dst=manager._peers[session].keys.kv[0],
-        ranges=np.array([[0, 0, 8]], dtype=np.uint64),
-    )
-    manager.send_kvcache.side_effect = lambda *args, **kwargs: manager._transfer_copies(
-        session, [copy]
-    )
+    attach_ticket_sender(manager)
+
+    def send(session, *args, **kwargs):
+        copy = Copy(
+            src=manager._local_keys.kv[0],
+            dst=manager._peers[session].keys.kv[0],
+            ranges=np.array([[0, 0, 8]], dtype=np.uint64),
+        )
+        return manager._transfer_copies(session, [copy])
+
+    manager.send_kvcache.side_effect = send
+
+
+def _wait_until(condition) -> None:
+    deadline = time.monotonic() + 10
+    while not condition():
+        assert time.monotonic() < deadline, "condition not met"
+        time.sleep(0.01)
+
+
+def _send_chunk_with_tickets(manager, chunk: TransferKVChunk) -> MagicMock:
+    """Run one chunk through transfer_worker and wait for its conclusion."""
+    queue = MagicMock()
+    queue.get.side_effect = [chunk, None]
+    manager.transfer_worker(queue, MagicMock())
+    _wait_until(lambda: queue.done.called)
+    return queue
 
 
 def _last_chunk() -> TransferKVChunk:
@@ -301,9 +305,11 @@ class TestMooncakeAbortNotification(
         decode's pages: the ACK fires, and a KV release does not wait."""
         manager = _manager()
         self._prepare_worker(manager)
-        _send_with_ticket(manager, _Ticket(undrained=0))
+        _send_with_tickets(manager, TicketEngine(lambda session: -1))
 
-        self._run_worker(manager, _chunk())
+        _send_chunk_with_tickets(manager, _chunk())
+        self.assertEqual(manager.request_status[ROOM], KVPoll.Failed)
+        self.assertIn("decode-session-0", manager.failed_sessions)
         self._dispatch_abort(manager)
 
         target = AckTarget(DECODE_IP, DECODE_PORT, ABORT_GENERATION)
@@ -312,29 +318,49 @@ class TestMooncakeAbortNotification(
         with patch("time.sleep", side_effect=AssertionError("the release waited")):
             manager.wait_sends_settled(heartbeat=MagicMock())
 
-    def test_failed_tp_up_state_send_never_acks_with_send_tickets(self):
-        """State gathered for a decode with a larger attention TP size is sent
-        without a ticket: its failure withholds the ACK and holds a KV release
-        for a timeout. Failed state to a same-TP decode parked no ticket, so the
-        ACK fires."""
-        for dst_attn_tp_size, poisoned in ((2, True), (1, False)):
-            with self.subTest(dst_attn_tp_size=dst_attn_tp_size):
-                manager = _manager()
-                self._prepare_worker(manager)
-                manager.send_ticket = True
-                manager._unsettled_sends = set()
-                manager._unsettled_lock = threading.Lock()
-                manager.attn_tp_size, manager._gathers_tp_up_state = 1, True
-                peer = manager.decode_kv_args_table["decode-session-0"]
-                peer.dst_attn_tp_size = dst_attn_tp_size
-                manager.maybe_send_extra.return_value = -1
+    def test_abort_acks_once_the_parked_ticket_of_a_failed_room_drains(self):
+        """A room fails at its first failed write while its write to another
+        decode rank is still in flight: the ABORT's ACK waits for that ticket
+        to drain, then fires once, without a timeout."""
+        manager = _manager()
+        self._prepare_worker(manager, num_dsts=2)
+        engine = TicketEngine(
+            lambda session: None if session == "decode-session-0" else -1
+        )
+        _send_with_tickets(manager, engine)
 
-                self._run_worker(manager, _last_chunk())
-                self._dispatch_abort(manager)
+        _send_chunk_with_tickets(manager, _chunk())
+        self.assertEqual(manager.request_status[ROOM], KVPoll.Failed)
+        self.assertEqual(manager._staging_outstanding[ROOM], 0)
+        self.assertTrue(manager._ticket_sender.has_parked(ROOM))
+        self._dispatch_abort(manager)
+        self.assertEqual(manager._sent, [])
 
-                self.assertEqual(manager._sent == [], poisoned)
-                self.assertEqual(ROOM in manager._deferred_ack_poisoned_rooms, poisoned)
-                self.assertEqual(manager._unsettled_send_time > float("-inf"), poisoned)
+        engine.tickets("decode-session-0")[0].finish(0)
+        target = AckTarget(DECODE_IP, DECODE_PORT, ABORT_GENERATION)
+        _wait_until(lambda: manager._sent == [(ROOM, target)])
+        self.assertFalse(manager._ticket_sender.has_parked(ROOM))
+        self.assertNotIn("decode-session-0", manager.failed_sessions)
+
+    def test_a_state_send_failing_before_its_write_acks_with_send_tickets(self):
+        """With tickets a failed state send that submitted nothing leaves no
+        write in flight: the room fails at its conclusion and its ACK fires."""
+        manager = _manager()
+        self._prepare_worker(manager)
+        _send_with_tickets(manager, TicketEngine())
+        manager.maybe_send_extra.return_value = -1
+
+        _send_chunk_with_tickets(manager, _last_chunk())
+        self._dispatch_abort(manager)
+
+        self.assertIn(
+            "Failed to send state components",
+            manager.conclude_failure.call_args.kwargs["failure_reason"],
+        )
+        target = AckTarget(DECODE_IP, DECODE_PORT, ABORT_GENERATION)
+        _wait_until(lambda: manager._sent == [(ROOM, target)])
+        manager.send_aux.assert_not_called()
+        manager.conclude_transfer.assert_not_called()
 
     def test_abort_during_failed_state_send_never_acks(self):
         """A state send that fails after an ABORT marked the room Failed must
@@ -768,43 +794,39 @@ class TestKVMemoryReleaseWaitsForSends(CustomTestCase):
                 self.assertEqual(waited, 7)
 
     def test_waits_for_an_undrained_send_ticket_not_a_timeout(self):
-        """A failed send whose ticket had not drained when its decode was found
-        dead may still read: its room never acks, and the release waits until
-        the ticket drains rather than a transfer timeout."""
+        """A failed room whose ticket had not drained when its decode was found
+        dead may still be written: the release waits until the ticket drains,
+        not a transfer timeout, and the room acks then."""
         manager = _manager()
         TestMooncakeAbortNotification._prepare_worker(self, manager)
-        # Undrained at the worker's drain and the release's first three polls.
-        ticket = _Ticket(undrained=4)
-        _send_with_ticket(manager, ticket)
-
-        def run_worker():
-            TestMooncakeAbortNotification._run_worker(self, manager, _chunk())
-            self.assertTrue(
-                manager._handle_abort_notification(
-                    TestMooncakeAbortNotification._abort_message(self)
-                )
-            )
-
-        waited = self._wait_of_release(manager, run_worker, after_s=0)
-        self.assertEqual(waited, 3)
-        self.assertEqual(ticket.drains, 5)
-        self.assertEqual(manager._sent, [])
-        self.assertIn(ROOM, manager._deferred_ack_poisoned_rooms)
-
-    def test_a_worker_drops_drained_parked_tickets(self):
-        """A worker polls the parked tickets when it takes a chunk, so drained
-        ones do not pile up between KV releases."""
-        manager = _manager()
-        TestMooncakeAbortNotification._prepare_worker(self, manager)
-        ticket = _Ticket(undrained=1)
-        _send_with_ticket(manager, ticket)
+        engine = TicketEngine(lambda session: None)
+        _send_with_tickets(manager, engine)
         queue = MagicMock()
-        queue.get.side_effect = [_chunk(), _chunk(ROOM + 1), None]
-
+        queue.get.side_effect = [_chunk(), None]
         manager.transfer_worker(queue, MagicMock())
 
-        self.assertEqual(ticket.drains, 2)
-        self.assertEqual(manager._unsettled_sends, set())
+        manager.failed_sessions.add("decode-session-0")
+        _wait_until(lambda: queue.done.called)
+        self.assertEqual(manager.request_status[ROOM], KVPoll.Failed)
+        self.assertTrue(
+            manager._handle_abort_notification(
+                TestMooncakeAbortNotification._abort_message(self)
+            )
+        )
+        self.assertEqual(manager._sent, [])
+        events = []
+        threading.Timer(
+            0.3, lambda: (events.append("drained"), engine.writes[0][1].finish(-1))
+        ).start()
+        start = time.monotonic()
+        with patch.dict(os.environ, {"MC_TRANSFER_TIMEOUT": "10"}):
+            PrefillBootstrapQueue.release_memory_occupation(
+                self._bootstrap_queue(manager, events)
+            )
+        self.assertLess(time.monotonic() - start, 5)
+        self.assertEqual(events, ["drained", "deregister"])
+        target = AckTarget(DECODE_IP, DECODE_PORT, ABORT_GENERATION)
+        _wait_until(lambda: manager._sent == [(ROOM, target)])
 
     def test_gives_up_after_two_transfer_timeouts(self):
         """A worker that died with a chunk dequeued leaves it counted for good: the

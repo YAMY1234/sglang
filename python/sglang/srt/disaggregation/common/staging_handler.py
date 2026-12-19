@@ -783,8 +783,10 @@ class PrefillStagingStrategy:
         dst_staging_ptr: int,
         dst_staging_size: int,
         target_info,
+        staging_buffer,
     ) -> int:
-        """Execute staged transfer (gather + RDMA).
+        """Execute staged transfer (gather + RDMA) through `staging_buffer`, or
+        straight from the KV pages when it is None.
 
         Returns 0 on success; non-zero fails the room.
         """
@@ -798,7 +800,7 @@ class PrefillStagingStrategy:
                 target_info.dst_attn_tp_size,
                 target_info.dst_kv_item_len,
                 target_info.dst_kv_layer_ids,
-                staging_buffer=self.staging_buffer,
+                staging_buffer=staging_buffer,
                 dst_slot_layer_ids=(
                     target_info.staging.slot_layer_ids
                     if target_info.staging is not None

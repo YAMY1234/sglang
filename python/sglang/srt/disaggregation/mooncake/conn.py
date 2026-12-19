@@ -8,7 +8,9 @@ import os
 import threading
 import time
 from collections import defaultdict
+from functools import partial
 from typing import (
+    Callable,
     ContextManager,
     Dict,
     Hashable,
@@ -25,6 +27,7 @@ import msgspec
 import numpy as np
 import numpy.typing as npt
 import torch
+import zmq
 from prometheus_client import Counter
 
 from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
@@ -81,6 +84,7 @@ from sglang.srt.disaggregation.common.utils import (
     contiguous_units,
     dcp_pack_windows,
     run_on_device,
+    staging_ranges_from_kv,
 )
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.mooncake import tp_up_gather
@@ -95,12 +99,17 @@ from sglang.srt.disaggregation.mooncake.peer_info import (
     KVArgsRegisterInfo,
     TransferInfo,
 )
+from sglang.srt.disaggregation.mooncake.send_tickets import (
+    LeasePool,
+    SendGroup,
+    TicketSender,
+    send_context,
+)
 from sglang.srt.disaggregation.mooncake.tp_up_gather import (
     StateSendFailure,
     is_cuda_fatal,
 )
 from sglang.srt.disaggregation.mooncake.transport import (
-    MooncakeHandle,
     MooncakeRemoteBuffers,
     MooncakeTransport,
     Registration,
@@ -186,21 +195,30 @@ class FailedSessionProbe:
     interval: float
 
 
-# How often a worker waiting on a send ticket checks whether its decode died.
-_SEND_TICKET_SLICE_S = 0.1
-# Tickets still undrained at teardown: dropping one waits for its DMA with the
-# GIL held.
-_UNDRAINED_AT_TEARDOWN: List[ParkedSend] = []
+# Arbitrary: far above an uncontended send, far below a dead decode's send timeout.
+_NONBLOCKING_SEND_LOCK_S = 0.05
 
 
-class ParkedSend(msgspec.Struct, eq=False):
-    """A failed send whose scatter ticket has not drained: its DMA may still
-    access memory."""
+class _ChunkResume(msgspec.Struct, frozen=True):
+    """Where a chunk sent with tickets continues once its sent part is done:
+    the request whose staging was not ready."""
 
-    handle: MooncakeHandle
-    session_id: str
-    # Held by the one thread draining the ticket.
-    drain_lock: object = msgspec.field(default_factory=threading.Lock)
+    req_index: int
+    polls: Tuple[bool, ...]
+    dst_ranks_infos: Tuple[Tuple[str, int], ...]
+
+
+class _InlineExecutor(concurrent.futures.Executor):
+    """Runs a submitted call at once: with send tickets a layer's work only
+    builds and submits its writes, and they join the worker's chunk."""
+
+    def submit(self, fn, /, *args, **kwargs):
+        future = concurrent.futures.Future()
+        try:
+            future.set_result(fn(*args, **kwargs))
+        except BaseException as exc:
+            future.set_exception(exc)
+        return future
 
 
 class PeerBuffers(msgspec.Struct, frozen=True):
@@ -303,8 +321,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     supports_role_switch = True
     # Bootstrap thread defers the ABORT ack until the transfer worker drains.
     supports_deferred_decode_kv_release = True
-    # Set in __init__: failed sends settle by their scatter ticket, not a timer.
+    # Set in __init__: sends submit scatter tickets that waiter threads drain.
     send_ticket = False
+    # Prefill with send_ticket only.
+    _ticket_sender: Optional[TicketSender] = None
+    _staging_leases: Optional[LeasePool] = None
+    _dcp_pack_leases: Optional[LeasePool] = None
 
     def __init__(
         self,
@@ -321,15 +343,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         )
         super().__init__(args, disaggregation_mode, server_args, is_mla_backend)
         self.init_engine()
-        # The MSA-v1 page-row send calls the engine directly, without a ticket.
+        # The MSA-v1 page-row send calls the engine directly, and a custom
+        # memory pool (NVLink, BAREX) gets one engine task per fragment.
         self.transport = MooncakeTransport(
             engine=self.engine,
             send_ticket=envs.SGLANG_MOONCAKE_SEND_TICKET.get()
-            and not self.kv_args.main_kv_page_row,
+            and not self.kv_args.main_kv_page_row
+            and not enable_custom_mem_pool,
         )
         self.send_ticket = self.transport.send_ticket
-        self._unsettled_sends: Set[ParkedSend] = set()
-        self._unsettled_lock = threading.Lock()
         # Staging rings and DCP pack buffers by base address: they reach
         # register_fn as bare (ptr, size), and their senders hold that base.
         self._staging_keys: Dict[int, MooncakeBufferKey] = {}
@@ -355,7 +377,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             and not get_parallel().enable_cp_tp_group_sharing
         )
         self._tp_up_scratch = tp_up_gather.GatherScratchPool(
-            engine=self.engine, gpu_id=self.kv_args.gpu_id
+            engine=self.engine, gpu_id=self.kv_args.gpu_id, lend=self.send_ticket
         )
         self.max_transfer_batch_indices = (
             envs.SGLANG_MOONCAKE_MAX_TRANSFER_BATCH_INDICES.get()
@@ -430,13 +452,26 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     int(os.environ.get("MC_SLICE_SIZE") or 65536),
                     peer_failed=self.failed_sessions.__contains__,
                 )
+            if self.send_ticket:
+                self._ticket_sender = TicketSender(
+                    transport=self.transport,
+                    slice_budget=self._slice_budget,
+                    session_failed=self.failed_sessions.__contains__,
+                    on_write_failed=self._fail_session,
+                    on_room_drained=self._on_room_drained,
+                    init_waiter=self._init_ticket_waiter,
+                )
             # Twice the per-decode cap: a decode whose sends hang leaves half
-            # of the workers to the other decodes.
+            # of the workers to the other decodes. Ticket workers never wait.
             self.executors = [
-                concurrent.futures.ThreadPoolExecutor(
-                    transfer_thread_pool_size // max_inflight_per_decode,
-                    initializer=bind_thread_to_device,
-                    initargs=(self.kv_args.gpu_id,),
+                (
+                    _InlineExecutor()
+                    if self.send_ticket
+                    else concurrent.futures.ThreadPoolExecutor(
+                        transfer_thread_pool_size // max_inflight_per_decode,
+                        initializer=bind_thread_to_device,
+                        initargs=(self.kv_args.gpu_id,),
+                    )
                 )
                 for _ in range(2 * max_inflight_per_decode)
             ]
@@ -446,6 +481,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             self._staging_ctx = PrefillStagingContext() if self.enable_staging else None
             if self.enable_staging:
                 self._init_staging_buffers(len(self.executors))
+                if self.send_ticket:
+                    self._staging_leases = LeasePool(self._staging_ctx.buffers)
             for i, executor in enumerate(self.executors):
                 # Track the thread so teardown() can join it: otherwise every
                 # P->D->P flip that re-enters PREFILL leaks threads
@@ -572,6 +609,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         # Drop the scheduler so its buffered tasks/senders are released too.
         self._transfer_scheduler = None
 
+        if self._ticket_sender is not None:
+            # A ticket may still read the buffers deregistered below, and a
+            # waiter may still be concluding a room over the sockets closed next.
+            undrained = self._ticket_sender.close(mooncake_transfer_timeout_ns() / 1e9)
+            if undrained:
+                logger.warning(
+                    "Tearing down with %d Mooncake sends not drained", undrained
+                )
+
         # Close cached PUSH sockets (used by _connect for status sync).
         with self._socket_lock:
             for sock in self._socket_cache.values():
@@ -606,8 +652,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 self._tp_up_scratch.close()
         except Exception:
             logger.exception("Failed to release TP-up gather scratch on teardown")
-        if self.send_ticket:
-            self._drain_unsettled_sends_for_teardown()
         # Deregister memory from the transfer engine, staging buffers included.
         try:
             self.transport.close()
@@ -713,22 +757,30 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 self._staging_ctx.watermark_cv.wait(STAGING_WATERMARK_WAIT_S)
             return (-1, True)
 
+        staging_buffer = staging_strategy.staging_buffer
+        if self.send_ticket:
+            # None writes straight from the KV pages: slower, never waits.
+            staging_buffer = self._lease(self._staging_leases)
         ret = staging_strategy.transfer(
             req.mooncake_session_id,
             kv_chunk.prefill_kv_indices,
             target_info.staging_base_ptr + c_offset,
             target_info.staging_total_size - c_offset,
             target_info,
+            staging_buffer=staging_buffer,
         )
         if ret == 0:
             logger.info_once("[Staging] Sending KV through the decode staging buffer")
-            self.send_chunk_ready(
-                room=req.room,
-                chunk_idx=chunk_idx,
-                page_start=kv_chunk.index_slice.start,
-                num_pages=len(kv_chunk.prefill_kv_indices),
-                writer_id=req.mooncake_session_id,
-                targets=[(req.endpoint, req.dst_port)],
+            self._after_writes(
+                partial(
+                    self.send_chunk_ready,
+                    room=req.room,
+                    chunk_idx=chunk_idx,
+                    page_start=kv_chunk.index_slice.start,
+                    num_pages=len(kv_chunk.prefill_kv_indices),
+                    writer_id=req.mooncake_session_id,
+                    targets=[(req.endpoint, req.dst_port)],
+                )
             )
         return (ret, False)
 
@@ -783,7 +835,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             resolve_total_kv_heads,
         )
 
-        if self.kv_buffer_tensors is None or staging_buffer is None:
+        if self.kv_buffer_tensors is None:
             return -1
 
         k_buffers = self.kv_buffer_tensors["k_buffers"]
@@ -863,7 +915,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         writer_idx = local_tp_rank % num_writers if num_writers > 1 else 0
         rank_offset = sum(writer_rank_bytes[:writer_idx])
 
-        if not staging_buffer.fits(local_bytes):
+        if staging_buffer is not None and not staging_buffer.fits(local_bytes):
             logger.warning(
                 f"Prefill staging too small for {local_bytes} bytes; failing the request"
             )
@@ -876,6 +928,28 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 "chunked_prefill_size."
             )
             return -1
+
+        # dst_staging_ptr points inside the peer's single staging ring.
+        dst_staging_base = self.decode_kv_args_table[
+            mooncake_session_id
+        ].staging_base_ptr
+        dst_start = dst_staging_ptr - dst_staging_base + rank_offset
+        if staging_buffer is None:
+            return self._transfer_copies(
+                mooncake_session_id,
+                self._staged_copies_from_kv(
+                    prefill_kv_indices=prefill_kv_indices,
+                    slot_pairs=(
+                        pairs
+                        if pairs is not None
+                        else [(i, i) for i in range(2 * num_layers)]
+                    ),
+                    dst_start=dst_start,
+                    per_layer_bytes=per_layer_bytes,
+                    src_head_start=src_head_start,
+                    num_heads=num_heads_to_send,
+                ),
+            )
 
         from sglang.srt.disaggregation.common.staging_buffer import (
             gather_all_layers_to_staging,
@@ -894,11 +968,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             ),
         )
 
-        # dst_staging_ptr points inside the peer's single staging ring.
-        dst_staging_base = self.decode_kv_args_table[
-            mooncake_session_id
-        ].staging_base_ptr
-        dst_start = dst_staging_ptr - dst_staging_base + rank_offset
         if pairs is None:
             blocks = [(0, dst_start, local_bytes)]
         else:
@@ -921,6 +990,39 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             ],
         )
 
+    def _staged_copies_from_kv(
+        self,
+        *,
+        prefill_kv_indices: npt.NDArray[np.int32],
+        slot_pairs: Sequence[Tuple[int, int]],
+        dst_start: int,
+        per_layer_bytes: int,
+        src_head_start: int,
+        num_heads: int,
+    ) -> List[Copy]:
+        """This rank's part of a staging chunk written straight from its KV pages
+        in the layout the gather packs; for when no staging buffer is idle."""
+        tensors = (
+            self.kv_buffer_tensors["k_buffers"] + self.kv_buffer_tensors["v_buffers"]
+        )
+        keys = dict(zip(self.kv_args.kv_data_ptrs, self._local_keys.kv))
+        copies = []
+        for src_slot, dst_slot in slot_pairs:
+            tensor = tensors[src_slot]
+            head_bytes = tensor.shape[-1] * tensor.element_size()
+            ranges = staging_ranges_from_kv(
+                prefill_kv_indices,
+                page_size=self.kv_buffer_tensors["page_size"],
+                src_token_bytes=tensor.shape[1] * head_bytes,
+                src_head_offset=src_head_start * head_bytes,
+                run_bytes=num_heads * head_bytes,
+            )
+            ranges[:, 1] += dst_start + dst_slot * per_layer_bytes
+            copies.append(
+                Copy(src=keys[tensor.data_ptr()], dst=PEER_STAGING_KEY, ranges=ranges)
+            )
+        return copies
+
     def _hold_slices(
         self, mooncake_session_id: str, lengths: Iterable[Sequence[int]]
     ) -> ContextManager[bool]:
@@ -933,22 +1035,24 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         )
 
     def _transfer_copies(self, mooncake_session_id: str, copies: List[Copy]) -> int:
-        """Write `copies` to a decode peer through the transport; 0 on success."""
+        """Write `copies` to a decode peer through the transport; 0 on success,
+        or once submitted with send tickets."""
         if not any(len(c.ranges) for c in copies):
             return 0
         remote = self._peers[mooncake_session_id].remote
+        lengths = [c.ranges[:, 2] for c in copies]
+        if self.send_ticket:
+            return self._submit_write(
+                mooncake_session_id,
+                self.transport.prepare_scatter(remote=remote, copies=copies),
+                lengths=lengths,
+            )
         # Built before the cap, so a capped decode's next batch waits with its
         # lists ready and only the engine submit follows the previous batch.
-        write = None if self.send_ticket else self.transport.prepare_all(remote, copies)
-        with self._hold_slices(
-            mooncake_session_id, [c.ranges[:, 2] for c in copies]
-        ) as admitted:
+        write = self.transport.prepare_all(remote, copies)
+        with self._hold_slices(mooncake_session_id, lengths) as admitted:
             if not admitted:
                 result = Result(Status.FAILED, reason="session failed while queued")
-            elif self.send_ticket:
-                result = self._wait_send_ticket(
-                    self.transport.write_all(remote, copies)[0], mooncake_session_id
-                )
             else:
                 result = self.transport.status_all(self.transport.write_prepared(write))
         if result.status is not Status.DONE:
@@ -961,11 +1065,28 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             return -1
         return 0
 
-    def _send_raw_blocks(self, mooncake_session_id, transfer_blocks) -> int:
+    def _send_raw_blocks(
+        self,
+        mooncake_session_id,
+        transfer_blocks,
+        give_back: Optional[Callable[[], None]] = None,
+    ) -> int:
+        """`give_back` returns a leased source once the write drained."""
         # A gather scratch has no transport buffer key, so this calls the engine
         # the way the transport does for keyed writes.
         if not transfer_blocks:
+            if give_back is not None:
+                give_back()
             return 0
+        if self.send_ticket:
+            return self._submit_write(
+                mooncake_session_id,
+                self.transport.prepare_raw(
+                    session_id=mooncake_session_id, blocks=transfer_blocks
+                ),
+                lengths=[[length for _, _, length in transfer_blocks]],
+                give_back=give_back,
+            )
         src_addrs, dst_addrs, lengths = map(list, zip(*transfer_blocks))
         with self._hold_slices(mooncake_session_id, [lengths]) as admitted:
             if not admitted:
@@ -1005,63 +1126,88 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             and len(set(dst_lens)) == 1
         )
 
-    def _wait_send_ticket(self, handle: MooncakeHandle, session_id: str) -> Result:
-        """Drain a send ticket in slices until batch_transfer_sync's deadline,
-        or until the decode is known dead or teardown began; then park it if
-        still undrained."""
-        while True:
-            remaining_s = handle.deadline - time.monotonic()
-            result = self.transport.wait(
-                handle, timeout_s=min(_SEND_TICKET_SLICE_S, max(remaining_s, 0))
-            )
-            if result.status is not Status.PENDING:
-                return result
-            if (
-                remaining_s <= _SEND_TICKET_SLICE_S
-                or session_id in self.failed_sessions
-                or self._stopped
-            ):
-                with self._unsettled_lock:
-                    self._unsettled_sends.add(
-                        ParkedSend(handle=handle, session_id=session_id)
-                    )
-                return Result(Status.PENDING, reason="still running; parked")
+    def _submit_write(
+        self,
+        mooncake_session_id: str,
+        scatter,
+        *,
+        lengths: Iterable[Sequence[int]],
+        give_back: Optional[Callable[[], None]] = None,
+    ) -> int:
+        slices = (
+            self._slice_budget.slices(lengths) if self._slice_budget is not None else 0
+        )
+        self._ticket_sender.submit(
+            send_context.group,
+            mooncake_session_id,
+            scatter,
+            slices=slices,
+            give_back=give_back,
+        )
+        return 0
 
-    def _poll_unsettled_sends(self) -> bool:
-        if not self.send_ticket:
+    def _after_writes(self, action: Callable[[], object]) -> None:
+        """Run `action` once the current chunk's writes are done: at once when
+        sends are synchronous, else at its conclusion, never after a failure."""
+        group = send_context.group
+        if group is None:
+            action()
+        else:
+            group.after_writes.append(action)
+
+    def _fail_chunk(self, *, room: int, reason: str) -> None:
+        """Fail the current chunk's room: at once when sends are synchronous,
+        else at its conclusion, so no action queued for its writes runs."""
+        group = send_context.group
+        if group is None:
+            self.conclude_failure(bootstrap_room=room, failure_reason=reason)
+        else:
+            self._ticket_sender.fail(group, reason)
+
+    def _lease(self, pool: LeasePool):
+        """A buffer of `pool` for the current chunk until it concludes; None if
+        none is idle, and the caller writes without one."""
+        buffer = pool.lease()
+        if buffer is not None:
+            send_context.group.give_backs.append(partial(pool.give_back, buffer))
+        return buffer
+
+    def _fail_session(self, session_id: str, reason: str) -> None:
+        # One failed write fails the session, as in transfer_worker.
+        with self.session_lock:
+            self.session_failures[session_id] += 1
+            self.failed_sessions.add(session_id)
+        logger.error("Session %s failed: %s", session_id, reason)
+
+    def _on_room_drained(self, room: int) -> None:
+        if self.enable_deferred_decode_kv_release:
+            self._maybe_ack_drained_abort(room)
+
+    def _has_undrained_sends(self, room: Optional[int] = None) -> bool:
+        if self._ticket_sender is None:
             return False
-        with self._unsettled_lock:
-            parked = list(self._unsettled_sends)
-        for send in parked:
-            # One drainer per ticket, outside the list lock.
-            if not send.drain_lock.acquire(blocking=False):
-                continue
-            try:
-                drained = (
-                    self.transport.status(send.handle).status is not Status.PENDING
-                )
-            finally:
-                send.drain_lock.release()
-            if drained:
-                with self._unsettled_lock:
-                    self._unsettled_sends.discard(send)
-        return bool(self._unsettled_sends)
+        if room is None:
+            return self._ticket_sender.has_undrained()
+        return self._ticket_sender.has_parked(room)
 
-    def _has_parked_send(self, session_id: str) -> bool:
-        with self._unsettled_lock:
-            return any(s.session_id == session_id for s in self._unsettled_sends)
+    def _init_ticket_waiter(self) -> None:
+        bind_thread_to_device(self.kv_args.gpu_id)
+        send_context.nonblocking = True
 
-    def _drain_unsettled_sends_for_teardown(self) -> None:
-        # A parked ticket may still read the buffers that teardown deregisters.
-        deadline = time.monotonic() + mooncake_transfer_timeout_ns() / 1e9
-        while self._poll_unsettled_sends() and time.monotonic() < deadline:
-            time.sleep(0.01)
-        if self._unsettled_sends:
-            logger.warning(
-                "Tearing down with %d Mooncake sends not drained",
-                len(self._unsettled_sends),
-            )
-            _UNDRAINED_AT_TEARDOWN.extend(self._unsettled_sends)
+    def _send_multipart_locked(
+        self, endpoint: str, parts: List[bytes], is_ipv6: bool = False
+    ):
+        if not send_context.nonblocking:
+            return super()._send_multipart_locked(endpoint, parts, is_ipv6=is_ipv6)
+        sock = self._connect(endpoint, is_ipv6=is_ipv6)
+        lock = self._socket_send_locks[endpoint]
+        # A worker can hold the lock for the 30 s send timeout of a dead decode.
+        if not lock.acquire(timeout=_NONBLOCKING_SEND_LOCK_S):
+            raise zmq.Again(f"send lock of {endpoint} is busy")
+        try:
+            sock.send_multipart(parts, flags=zmq.NOBLOCK)
+        finally:
+            lock.release()
 
     def _state_stride_mismatch(
         self,
@@ -1760,10 +1906,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
     def _await_transfer_futures(self, futures) -> int:
         """Await a chunk's per-layer RDMA writes; return the first non-zero status.
-        cancel() is a no-op for a running future, so with deferred release or
-        send tickets on we still drain the running ones before returning (no
-        write may outlive this call unparked, which the drain-ack and the KV
-        release wait rely on). Both off: original early-return."""
+        cancel() is a no-op for a running future, so with deferred release on we
+        still drain the running ones before returning (no write may outlive this
+        call, which the drain-ack relies on). Off: original early-return."""
         ret = 0
         for future in concurrent.futures.as_completed(futures):
             try:
@@ -1774,7 +1919,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 ret = status
                 for f in futures:
                     f.cancel()
-                if not (self.enable_deferred_decode_kv_release or self.send_ticket):
+                if not self.enable_deferred_decode_kv_release:
                     return ret
         return ret
 
@@ -2662,7 +2807,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         if (
             self.enable_custom_mem_pool and self.custom_mem_pool_type == "NVLINK"
         ) or envs.SGLANG_MOONCAKE_SEND_AUX_TCP.get():
-            return self.send_aux_tcp(req, prefill_aux_index, dst_aux_ptrs)
+            # After the KV writes: decode reads the aux row as the KV's arrival.
+            self._after_writes(
+                partial(self.send_aux_tcp, req, prefill_aux_index, dst_aux_ptrs)
+            )
+            return 0
 
         prefill_aux_item_lens = self.kv_args.aux_item_lens
         if dst_aux_item_lens is None:
@@ -3567,30 +3716,107 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             )
         return self._await_transfer_futures(futures)
 
-    def _poison_unsettled_send(
-        self,
-        room: int,
-        session_id: str,
-        state_peer: Optional[KVArgsRegisterInfo] = None,
-    ) -> None:
+    def _poison_unsettled_send(self, room: int) -> None:
         """Keep the drain ack from firing after a submitted transfer failed, and
         make a KV memory release wait it out (wait_sends_settled).
 
         batch_transfer_sync returns -1 on its wall-clock timeout with the batch
         still running (freeBatchID refuses a busy batch and the handle is
         dropped), so a failed send may still be writing decode's pages; decode
-        falls back to its release timeout instead. A send ticket tells: only a
-        ticket to the session still parked undrained poisons the room. State
-        gathered for a TP-up state_peer is sent without a ticket."""
-        if not self.send_ticket or (
-            state_peer is not None
-            and self._gathers_state_to(state_peer.dst_attn_tp_size)
-        ):
-            self._unsettled_send_time = time.monotonic()
-        elif not self._has_parked_send(session_id):
+        falls back to its release timeout instead. A send ticket is tracked
+        until it drains instead."""
+        if self.send_ticket:
             return
+        self._unsettled_send_time = time.monotonic()
         if self.enable_deferred_decode_kv_release:
             self.poison_deferred_ack_room(room)
+
+    def _conclude_chunk(
+        self,
+        transfer_scheduler: TransferScheduler,
+        kv_chunk: TransferKVChunk,
+        resume_at: Optional[_ChunkResume],
+        group: SendGroup,
+    ) -> None:
+        """Finish a chunk sent with tickets once its writes concluded, or hand
+        its unsent part back to the scheduler."""
+        requeue = False
+        try:
+            failure = group.failure
+            for action in group.after_writes if failure is None else ():
+                try:
+                    action()
+                except Exception as exc:
+                    failure = f"Failed to notify decode of room {kv_chunk.room}: {exc}"
+                    break
+            if failure is not None:
+                self.conclude_failure(
+                    bootstrap_room=kv_chunk.room, failure_reason=failure
+                )
+            elif resume_at is not None:
+                kv_chunk.resume = resume_at
+                requeue = True
+                return
+            self._finish_chunk(kv_chunk)
+        except Exception as exc:
+            # As when a worker raises: fail the room and never ack its abort.
+            self.poison_deferred_ack_room(kv_chunk.room)
+            self.record_failure(kv_chunk.room, f"Concluding its send failed: {exc}")
+            self.update_status(kv_chunk.room, KVPoll.Failed)
+            raise
+        finally:
+            transfer_scheduler.done(kv_chunk, requeue=requeue)
+
+    def _finish_chunk(self, kv_chunk: TransferKVChunk) -> None:
+        # A room started anew since this chunk was counted no longer
+        # counts it: the decrement and the report find nothing.
+        self._add_staging_outstanding(kv_chunk.room, -1, if_counted=True)
+        self.note_send_finished(kv_chunk.room, kv_chunk.send_record)
+        if self.enable_deferred_decode_kv_release:
+            # In-flight write finished; if aborted and nothing outstanding,
+            # the pages are idle -> release the held ack.
+            self._maybe_ack_drained_abort(kv_chunk.room)
+        # Tear down only when no chunk is still outstanding and the room
+        # has concluded: already cleared, Success, or a Failed *last*
+        # chunk. A non-last Failed chunk keeps the room (more chunks may
+        # follow), not on the last chunk alone since an earlier deferred
+        # chunk may still need to transfer.
+        # Read the status once: the scheduler can clear a Failed room
+        # between two reads.
+        status = self.request_status.get(kv_chunk.room)
+        if self._staging_outstanding.get(kv_chunk.room, 0) <= 0 and (
+            status is None
+            or status == KVPoll.Success
+            or (kv_chunk.is_last_chunk and status == KVPoll.Failed)
+        ):
+            self.transfer_infos.pop(kv_chunk.room, None)
+            self.req_to_decode_prefix_len.pop(kv_chunk.room, None)
+            if self.enable_staging:
+                # Purge prefetch bookkeeping for the finished room.
+                # Snapshot first: the scheduler thread adds concurrently.
+                for key in list(self._staging_ctx.prefetch_requested):
+                    if key[0] == kv_chunk.room:
+                        self._staging_ctx.prefetch_requested.discard(key)
+                self._staging_ctx.prefetched_rooms.discard(kv_chunk.room)
+            # Publish worker cleanup last: deferred allocation must not
+            # acknowledge Success while this worker can still erase
+            # bookkeeping for a subsequent transfer using the same room.
+            self._pop_staging_outstanding(kv_chunk.room)
+
+    def _succeed_dummy(self, room: int) -> None:
+        if room in self.request_status:
+            self.update_status(room, KVPoll.Success)
+
+    def _init_dcp_pack_buffers_once(
+        self, dcp_size: int, *, include_draft: bool = False
+    ) -> None:
+        super()._init_dcp_pack_buffers_once(dcp_size, include_draft=include_draft)
+        if (
+            self.send_ticket
+            and self._dcp_pack_buffers
+            and self._dcp_pack_leases is None
+        ):
+            self._dcp_pack_leases = LeasePool(self._dcp_pack_buffers)
 
     def transfer_worker(
         self,
@@ -3612,6 +3838,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             # When staging transfer is not yet ready (watermark/allocation pending),
             # the chunk is re-enqueued and we break out of the req loop to retry later.
             staging_deferred = False
+            # With send tickets: the chunk's writes, and where it continues.
+            group: Optional[SendGroup] = None
+            resume_at: Optional[_ChunkResume] = None
             try:
                 kv_chunk = transfer_scheduler.get()
                 # teardown() closes the scheduler to unblock get() and stop the
@@ -3619,8 +3848,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 # can never wake a parked worker during a role switch.
                 if kv_chunk is None:
                     break
-                # Drop drained parked tickets, so the set stays small.
-                self._poll_unsettled_sends()
                 if self.enable_trace:
                     kv_chunk.trace_ctx.rebuild_thread_context()
                     kv_chunk.trace_ctx.trace_slice_start(
@@ -3681,12 +3908,17 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     and staging_buffer is not None
                 ):
                     staging_strategy = self._try_create_staging_strategy(staging_buffer)
+                if self.send_ticket:
+                    group = send_context.group = SendGroup(kv_chunk.room)
+                resumed, kv_chunk.resume = kv_chunk.resume, None
                 reqs_to_be_processed = list(
                     self.transfer_infos.get(kv_chunk.room, {}).values()
                 )
-                polls = []
-                dst_ranks_infos = []
-                for req in reqs_to_be_processed:
+                polls = list(resumed.polls) if resumed else []
+                dst_ranks_infos = list(resumed.dst_ranks_infos) if resumed else []
+                for req_index, req in enumerate(reqs_to_be_processed):
+                    if resumed is not None and req_index < resumed.req_index:
+                        continue
                     start_ts = time.perf_counter()
                     if not req.is_dummy:
                         # Early exit if the request has failed
@@ -3703,9 +3935,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 )
                                 if probe is not None:
                                     probe.last_requested = time.monotonic()
-                                self.conclude_failure(
-                                    bootstrap_room=kv_chunk.room,
-                                    failure_reason=layout_rejection
+                                self._fail_chunk(
+                                    room=kv_chunk.room,
+                                    reason=layout_rejection
                                     or (
                                         "Decode instance could be dead, remote "
                                         f"mooncake session {req.mooncake_session_id} "
@@ -3723,9 +3955,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 target_rank_registration_info.dst_aux_item_lens,
                             )
                         except ValueError as exc:
-                            self.conclude_failure(
-                                bootstrap_room=kv_chunk.room, failure_reason=str(exc)
-                            )
+                            self._fail_chunk(room=kv_chunk.room, reason=str(exc))
                             break
                         is_dcp_transfer = (
                             target_rank_registration_info.requires_dcp_relayout
@@ -3797,8 +4027,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 page_size=self.kv_args.page_size,
                                 max_tokens=self._dcp_pack_max_tokens,
                             )
-                            # Synchronous: the pack buffer is free for the next window.
+                            # Synchronous: the pack buffer is free for the next
+                            # window. With tickets each window leases its own,
+                            # or sends unpacked when none is idle.
                             for pages, src_page_offset, num_kv_tokens in windows:
+                                if self._dcp_pack_leases is not None:
+                                    pack_buffer = self._lease(self._dcp_pack_leases)
                                 ret = self.send_kvcache_dcp(
                                     req.mooncake_session_id,
                                     kv_chunk.prefill_kv_indices[pages],
@@ -3887,7 +4121,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 executor,
                             )
                             if deferred:
-                                staging_deferred = True
+                                if group is None:
+                                    staging_deferred = True
+                                else:
+                                    resume_at = _ChunkResume(
+                                        req_index=req_index,
+                                        polls=tuple(polls),
+                                        dst_ranks_infos=tuple(dst_ranks_infos),
+                                    )
                                 # Chunk re-enqueued below; stop processing remaining reqs for this chunk
                                 break
                         else:
@@ -3911,12 +4152,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                     logger.error(
                                         f"Session {req.mooncake_session_id} failed."
                                     )
-                            self._poison_unsettled_send(
-                                kv_chunk.room, req.mooncake_session_id
-                            )
-                            self.conclude_failure(
-                                bootstrap_room=kv_chunk.room,
-                                failure_reason=(
+                            self._poison_unsettled_send(kv_chunk.room)
+                            self._fail_chunk(
+                                room=kv_chunk.room,
+                                reason=(
                                     f"Failed to send kv chunk of {kv_chunk.room} to "
                                     f"{NetworkAddress(req.endpoint, req.dst_port).to_host_port_str()}"
                                 ),
@@ -3944,11 +4183,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 # Before the Failed check: an ABORT during the
                                 # send also marks the room Failed.
                                 if state_rc != 0:
-                                    self._poison_unsettled_send(
-                                        kv_chunk.room,
-                                        req.mooncake_session_id,
-                                        target_rank_registration_info,
-                                    )
+                                    self._poison_unsettled_send(kv_chunk.room)
                                 if (
                                     self.request_status.get(
                                         kv_chunk.room, KVPoll.Failed
@@ -3966,9 +4201,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                             self.failed_sessions.add(
                                                 req.mooncake_session_id
                                             )
-                                    self.conclude_failure(
-                                        bootstrap_room=kv_chunk.room,
-                                        failure_reason=(
+                                    self._fail_chunk(
+                                        room=kv_chunk.room,
+                                        reason=(
                                             "Failed to send state components of "
                                             f"{kv_chunk.room} to "
                                             f"{NetworkAddress(req.endpoint, req.dst_port).to_host_port_str()}"
@@ -4002,30 +4237,31 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                     )
                                 # The aux write targets decode's metadata
                                 # slot, which the deferred release also frees.
-                                self._poison_unsettled_send(
-                                    req.room, req.mooncake_session_id
-                                )
+                                self._poison_unsettled_send(req.room)
                             polls.append(True if ret == 0 else False)
                             dst_ranks_infos.append((req.endpoint, req.dst_port))
 
                             # Only sync status when all the dst ranks have received the kvcache
                             if len(polls) == req.required_dst_info_num:
                                 status = KVPoll.Success if all(polls) else KVPoll.Failed
-                                self.conclude_transfer(
-                                    bootstrap_room=req.room,
-                                    status=status,
-                                    targets=dst_ranks_infos,
-                                    failure_reason=(
-                                        None
-                                        if status == KVPoll.Success
-                                        else f"Failed to send aux data of {req.room}"
-                                    ),
+                                self._after_writes(
+                                    partial(
+                                        self.conclude_transfer,
+                                        bootstrap_room=req.room,
+                                        status=status,
+                                        targets=dst_ranks_infos,
+                                        failure_reason=(
+                                            None
+                                            if status == KVPoll.Success
+                                            else f"Failed to send aux data of {req.room}"
+                                        ),
+                                    )
                                 )
                     else:
                         # Dummy request means the decode instance is not used, so its status can be marked as success directly
                         # Dummy request does not need to sync status to decode endpoint
-                        if kv_chunk.is_last_chunk and req.room in self.request_status:
-                            self.update_status(req.room, KVPoll.Success)
+                        if kv_chunk.is_last_chunk:
+                            self._after_writes(partial(self._succeed_dummy, req.room))
 
                     if self.enable_trace:
                         mooncake_trace_slice(
@@ -4041,47 +4277,34 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         thread_finish_flag=True,
                     )
 
+                if group is not None:
+                    # The chunk is the group's now: its conclusion finishes it.
+                    send_context.group = None
+                    self._ticket_sender.seal(
+                        group,
+                        partial(
+                            self._conclude_chunk,
+                            transfer_scheduler,
+                            kv_chunk,
+                            resume_at,
+                        ),
+                    )
+                    kv_chunk = None
+                    continue
+
                 if staging_deferred:
                     continue
 
-                # A room started anew since this chunk was counted no longer
-                # counts it: the decrement and the report find nothing.
-                self._add_staging_outstanding(kv_chunk.room, -1, if_counted=True)
-                self.note_send_finished(kv_chunk.room, kv_chunk.send_record)
-                if self.enable_deferred_decode_kv_release:
-                    # In-flight write finished; if aborted and nothing outstanding,
-                    # the pages are idle -> release the held ack.
-                    self._maybe_ack_drained_abort(kv_chunk.room)
-                # Tear down only when no chunk is still outstanding and the room
-                # has concluded: already cleared, Success, or a Failed *last*
-                # chunk. A non-last Failed chunk keeps the room (more chunks may
-                # follow), not on the last chunk alone since an earlier deferred
-                # chunk may still need to transfer.
-                # Read the status once: the scheduler can clear a Failed room
-                # between two reads.
-                status = self.request_status.get(kv_chunk.room)
-                if self._staging_outstanding.get(kv_chunk.room, 0) <= 0 and (
-                    status is None
-                    or status == KVPoll.Success
-                    or (kv_chunk.is_last_chunk and status == KVPoll.Failed)
-                ):
-                    self.transfer_infos.pop(kv_chunk.room, None)
-                    self.req_to_decode_prefix_len.pop(kv_chunk.room, None)
-                    if self.enable_staging:
-                        # Purge prefetch bookkeeping for the finished room.
-                        # Snapshot first: the scheduler thread adds concurrently.
-                        for key in list(self._staging_ctx.prefetch_requested):
-                            if key[0] == kv_chunk.room:
-                                self._staging_ctx.prefetch_requested.discard(key)
-                        self._staging_ctx.prefetched_rooms.discard(kv_chunk.room)
-                    # Publish worker cleanup last: deferred allocation must not
-                    # acknowledge Success while this worker can still erase
-                    # bookkeeping for a subsequent transfer using the same room.
-                    self._pop_staging_outstanding(kv_chunk.room)
+                self._finish_chunk(kv_chunk)
 
             except Exception as e:
                 # NOTE(shangming): Remove this when we make sure the transfer thread is bug-free
                 if kv_chunk is not None:
+                    if group is not None:
+                        send_context.group = None
+                        self._ticket_sender.abandon(
+                            group, f"Transfer worker failed: {e}"
+                        )
                     self.poison_deferred_ack_room(kv_chunk.room)
                     # The worker stops: fail its room so that no page move
                     # waits for a send it will never finish.
@@ -4259,6 +4482,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             self._init_dcp_pack_buffers_once(
                 decode_kv_args.dst_dcp_size, include_draft=True
             )
+        if self.send_ticket:
+            # Here, not on a worker's first write: a submit opens the segment.
+            self.transport.open_peer(mooncake_session_id)
         layout_mismatch = self._publish_peer_registration(
             mooncake_session_id, decode_kv_args
         )

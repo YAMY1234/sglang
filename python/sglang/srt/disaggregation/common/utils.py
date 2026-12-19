@@ -461,6 +461,30 @@ def contiguous_units(
     return units
 
 
+def staging_ranges_from_kv(
+    page_indices: npt.NDArray[np.integer],
+    *,
+    page_size: int,
+    src_token_bytes: int,
+    src_head_offset: int,
+    run_bytes: int,
+) -> npt.NDArray[np.uint64]:
+    """(src offset, dst offset, length) rows copying a head slice of one paged
+    KV layer into the layout the staging gather packs, [token, head, head_dim]."""
+    slots = (
+        np.asarray(page_indices, dtype=np.int64)[:, None] * page_size
+        + np.arange(page_size)
+    ).reshape(-1)
+    if run_bytes == src_token_bytes:
+        # Whole tokens: consecutive pages make one run.
+        return contiguous_units(slots, np.arange(slots.size)) * np.uint64(run_bytes)
+    rows = np.empty((slots.size, 3), dtype=np.uint64)
+    rows[:, 0] = slots * src_token_bytes + src_head_offset
+    rows[:, 1] = np.arange(slots.size) * run_bytes
+    rows[:, 2] = run_bytes
+    return rows
+
+
 @dataclasses.dataclass(frozen=True)
 class DCPTokenTransferPlan:
     target_src_token_indices: npt.NDArray[np.int64]

@@ -114,6 +114,11 @@ def get_ib_devices_for_gpu(ib_device_str: Optional[str], gpu_id: int) -> Optiona
     )
 
 
+def _mooncake_flag(name: str) -> bool:
+    # Mooncake's own reading of its boolean environment variables.
+    return os.environ.get(name, "0") not in ("0", "false", "off", "no")
+
+
 class MooncakeTransferEngine(KVTransferEngine):
     """Shared Mooncake transfer engine for RDMA/transfer operations."""
 
@@ -355,8 +360,20 @@ class MooncakeTransferEngine(KVTransferEngine):
 
     @property
     def supports_scatter_write(self) -> bool:
-        # The classic engine since Mooncake 0.3.14.
-        return hasattr(self.engine, "submit_scatter_write")
+        # The classic engine since Mooncake 0.3.14, over RDMA only: there a
+        # ticket is one task that drains when the NIC is done. TENT accepts only
+        # cancellable paths, and other transports split a ticket per fragment.
+        return (
+            hasattr(self.engine, "submit_scatter_write")
+            and envs.MOONCAKE_PROTOCOL.get() == "rdma"
+            and not envs.ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE.get()
+            and not any(_mooncake_flag(name) for name in ("MC_USE_TENT", "MC_USE_TEV1"))
+        )
+
+    def open_segment(self, session_id: str) -> bool:
+        """Fetch a peer's segment metadata into the engine's cache, which a
+        later submit_scatter_write to it reads; False if that failed."""
+        return self.engine.get_first_buffer_address(session_id) != 0
 
     def submit_scatter_write(
         self,
