@@ -253,7 +253,7 @@ def _qk_norm_fp8_store_kernel(
 
 
 # Prefill-sized FP8 slot-row stores take the per-kind kernel (GB300, T 8192:
-# 67 vs 158 us with rope, 47 vs 131 us without); decode sizes keep the original.
+# 77 vs 158 us with rope, 47 vs 131 us without); decode sizes keep the original.
 _FP8_STORE_MIN_TOKENS = 1024
 
 
@@ -492,8 +492,9 @@ class FusedQKNorm(BaseFusedOp):
                 and tokens >= _FP8_STORE_MIN_TOKENS
                 and d & (d - 1) == 0
             ):
-                # (BM_Q, BM_KV, num_warps) swept on GB300 at T 8192.
-                bm_q, bm_kv, warps = (32, 32, 8) if has_rope else (64, 64, 4)
+                # (BM_Q, BM_KV, num_warps) swept on GB300 at T 8192; 4 warps keep the
+                # row reduction, and so the bits, of the original kernel.
+                bm_q, bm_kv, warps = (32, 32, 4) if has_rope else (64, 64, 4)
                 grid = triton.cdiv(
                     tokens * self._num_q_heads, bm_q
                 ) + 2 * triton.cdiv(tokens * self._num_kv_heads, bm_kv)
