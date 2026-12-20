@@ -2332,6 +2332,8 @@ class PPAdmitPlanReq(BaseReq, kw_only=True):
     # admission's entry and just before its commit; stages 1..n-1 must have the same.
     cap0: Optional[Tuple[int, int, int]] = None
     cap1: Optional[Tuple[int, int, int]] = None
+    # Kept requests whose fork state PP0 skipped for lack of a slot; every stage skips it.
+    fork_skip: List[str] = msgspec.field(default_factory=list)
 
 
 class AbortReq(BaseReq, kw_only=True):

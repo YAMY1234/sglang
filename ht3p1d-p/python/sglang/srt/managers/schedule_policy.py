@@ -75,7 +75,8 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     zero_match_result,
 )
 from sglang.srt.mem_cache.common import match_kv_cache, touch_waiting_prefix
-from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
+from sglang.srt.mem_cache.allocation import reclaim_mamba_slots
+from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool, state_slots_needed
 from sglang.srt.mem_cache.prefill_budget import park_chunked_prefill_enabled
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey, TreeNode
 from sglang.srt.mem_cache.unified_cache.components import (
@@ -1287,6 +1288,8 @@ class PrefillAdder:
         self.new_chunked_req = None
         # Requests whose init_load_back ran in this pass (PP0 relays it).
         self.loads_tried: Set[str] = set()
+        # Requests whose fork state this pass skips for lack of a slot (PP0 relays it).
+        self.fork_skipped: List[str] = []
         self.log_hit_tokens = 0
         self.reprocessed_log_hit_tokens = 0
         self.log_device_hit_tokens = 0
@@ -1345,14 +1348,10 @@ class PrefillAdder:
         self.rem_state_slots = None
         state_pool = getattr(tree_cache, "req_to_token_pool", None)
         if not self._mamba_slot_cost and isinstance(state_pool, HybridReqToTokenPool):
-            self.rem_state_slots = state_pool.mamba_allocator.available_size()
+            self.rem_state_slots = state_pool.mamba_allocator.takeable_size()
             if self.is_hybrid_ssm_cache and not getattr(tree_cache, "request_mamba_only", False):
                 self.rem_state_slots += self.tree_cache.mamba_evictable_size()
-            self._state_track_slots = (
-                state_pool.mamba_initial_tracking_slots
-                if state_pool.enable_mamba_extra_buffer
-                else 0
-            )
+            self._state_track_slots = state_pool.mamba_track_slots
 
         self.priority_scheduling_preemption_threshold = (
             priority_scheduling_preemption_threshold
@@ -1489,18 +1488,36 @@ class PrefillAdder:
         return slots * self._mamba_slot_cost
 
     def _static_state_slots(
-        self, req: Req, extend_end: int, holds_mamba: Optional[bool] = None
+        self,
+        req: Req,
+        extend_end: int,
+        holds_mamba: Optional[bool] = None,
+        has_track: Optional[bool] = None,
     ) -> int:
         """Static-pool state slots an extend up to ``extend_end`` takes:
-        HybridReqToTokenPool.alloc's, and the fork slot when it reaches kv_fork_at.
-        ``holds_mamba``: whether req held its state slot before this admission's load."""
-        n = int(not (req.kv.holds_mamba if holds_mamba is None else holds_mamba))
-        if req.kv.mamba_ping_pong_track_buffer is None:
-            n += self._state_track_slots
-        fork_at = req.kv_fork_at
-        if fork_at is not None and req.kv_fork is None and req.prefix_len < fork_at <= extend_end:
-            n += 1
-        return n
+        HybridReqToTokenPool.alloc's count (state_slots_needed). ``holds_mamba`` /
+        ``has_track``: whether req held its state slot / ping-pong slots before this
+        admission's load took them."""
+        return state_slots_needed(
+            req, self._state_track_slots, extend_end, holds_mamba, has_track
+        )
+
+    def _take_load_slots(self, req: Req) -> bool:
+        """A planned load makes ``req`` run in this batch whatever comes after it, so
+        the slots its forward needs are taken now, before the load is posted: its
+        ping-pong slots (all or nothing) with one more left for the load's state. A
+        later take or pin of this pass cannot leave its commit short; only its fork
+        slot is still taken at the commit, and that one may be skipped. False: none
+        are taken and the load is not posted."""
+        pool = self.tree_cache.req_to_token_pool
+        if self.rem_state_slots is None or not isinstance(pool, HybridReqToTokenPool):
+            return True
+        track = (
+            0 if req.kv.mamba_ping_pong_track_buffer is not None else pool.mamba_track_slots
+        )
+        return reclaim_mamba_slots(pool, self.tree_cache, track + 1) and (
+            not track or pool._alloc_ping_pong_buffer(req)
+        )
 
     def _request_slot_reserve_for_req(
         self, req: Req, *, extend_input_len: Optional[int] = None
@@ -1941,7 +1958,7 @@ class PrefillAdder:
             raise RuntimeError("chunked request exceeds the sharded assembly scratch")
         req.extend_end = req.prefix_len + new_len
         self.can_run_list.append(req)
-        if self.rem_state_slots is not None:  # (its fork slot: taken if free, else skipped)
+        if self.rem_state_slots is not None:  # (its fork slot only: skipped if short)
             self.rem_state_slots -= self._static_state_slots(req, req.extend_end)
         self._update_prefill_budget(
             0,
@@ -2191,9 +2208,11 @@ class PrefillAdder:
                 ):
                     self.tree_cache.buffer_pipeline.defer_staged_admission(req, "mamba")
                 return AddReqResult.NO_TOKEN
-        # Read before init_load_back takes the state slot (a load's Mamba PREPARE),
-        # so the commit debits that slot too, as it reuses mamba_gap_reserve.
+        # Read before init_load_back takes the state slot (a load's Mamba PREPARE) and
+        # _take_load_slots the ping-pong ones, so the commit debits them too, as it
+        # reuses mamba_gap_reserve.
         holds_mamba = req.kv.holds_mamba
+        has_track = req.kv.mamba_ping_pong_track_buffer is not None
         if self.rem_state_slots is not None and self.rem_state_slots < self._static_state_slots(
             req, len(req.full_untruncated_fill_ids)
         ):
@@ -2288,6 +2307,8 @@ class PrefillAdder:
                             req, pool="load_back_budget"
                         )
                         return AddReqResult.NO_TOKEN
+                    if not self._take_load_slots(req):
+                        return AddReqResult.NO_TOKEN
                     promised_host_hit = req.host_hit_length
                     self.loads_tried.add(req.rid)
                     loaded = self.tree_cache.init_load_back(
@@ -2363,7 +2384,7 @@ class PrefillAdder:
                     return AddReqResult.OTHER
 
             self._commit_prefill_admission(
-                req, admission, mamba_gap_reserve, holds_mamba
+                req, admission, mamba_gap_reserve, holds_mamba, has_track
             )
 
         # This verdict controls the next candidate, not the committed request.
@@ -2477,6 +2498,7 @@ class PrefillAdder:
         admission: _PrefillAdmission,
         mamba_gap_reserve: int,
         holds_mamba: Optional[bool] = None,
+        has_track: Optional[bool] = None,
     ) -> None:
         assert req.prefix_len == admission.prefix_len
         req.extend_end = admission.prefix_len + admission.extend_len
@@ -2489,7 +2511,7 @@ class PrefillAdder:
             self.new_chunked_req = req
         if self.rem_state_slots is not None:
             self.rem_state_slots -= self._static_state_slots(
-                req, req.extend_end, holds_mamba
+                req, req.extend_end, holds_mamba, has_track
             )
         self._update_prefill_budget(
             admission.prefix_len,
@@ -2512,6 +2534,8 @@ class PrefillAdder:
     def replay_load(self, req: Req) -> None:
         """PP stages 1..n-1: the init_load_back PP0's add_one_req ran for req, under the
         same locks (every stage's linker answers it from PP0's relayed word)."""
+        if not self._take_load_slots(req):
+            raise RuntimeError(f"PP stage replay: {req.rid}'s load slots are short here")
         with self._lock_node(req.last_node), (
             self._lock_node(req.best_match_node, lock_host=True)
             if isinstance(self.tree_cache, UnifiedRadixCache)
@@ -2537,6 +2561,7 @@ class PrefillAdder:
         """PP stages 1..n-1: commit PP0's admission of req (its extend end and its load)
         with no budget check of this stage's own: PP0 decided it for every stage."""
         holds_mamba = req.kv.holds_mamba
+        has_track = req.kv.mamba_ping_pong_track_buffer is not None
         mamba_gap_reserve = self._mamba_gap_budget_for_req(req, include_host_hit=True)
         if loaded:
             self.replay_load(req)
@@ -2565,6 +2590,7 @@ class PrefillAdder:
             ),
             mamba_gap_reserve,
             holds_mamba,
+            has_track,
         )
 
     def replay_chunked_req(self, req: Req, extend_end: int) -> Optional[Req]:

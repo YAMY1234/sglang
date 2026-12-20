@@ -303,11 +303,11 @@ from sglang.srt.managers.utils import (
     validate_input_length,
 )
 from sglang.srt.mem_cache import kv_cache_builder, pmicro_hoststats
-from sglang.srt.mem_cache.allocation import paged_extend_num_tokens
+from sglang.srt.mem_cache.allocation import paged_extend_num_tokens, reclaim_mamba_slots
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
-from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome, EvictParams
+from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome
 from sglang.srt.mem_cache.common import (
     _req_radix_key,
     checkpoint_kv_cache,
@@ -317,7 +317,7 @@ from sglang.srt.mem_cache.common import (
     retraction_needs_rebootstrap,
 )
 from sglang.srt.mem_cache.events import KvEventLoraNames
-from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
+from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool, forks_at_extend
 from sglang.srt.mem_cache.prefill_budget import park_chunked_prefill_enabled
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.runner_utils.pool import prewarm_graph_pool_borrow
@@ -1545,6 +1545,8 @@ class Scheduler(
         self.prefill_kv_deferrals = 0
         # Admissions undone because the Mamba state pool could not place them.
         self.prefill_mamba_deferrals = 0
+        # Fork states of requests that run anyway, skipped for lack of a slot.
+        self.fork_skipped_no_slot = 0
         self.is_mixed_chunk = (
             self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
         )
@@ -4804,27 +4806,25 @@ class Scheduler(
         Every slot held outside the request rows (disagg_held_mamba, detached
         store holds, fork states) is out of the allocator already, so what it
         can hand out now bounds the batch. Unlike the KV check this runs with an
-        external linker too. A request with a row or a planned load runs; the
-        others are undone newest first and stay queued, as the KV check does.
+        external linker too. The others are undone newest first and stay queued,
+        as the KV check does. A request with a row or a planned load runs: all it
+        can still lack is its fork slot (a continuing chunk holds its state and
+        ping-pong slots; a load took them, PrefillAdder._take_load_slots), and a
+        fork state is cache, not work, so its fork is skipped (adder.fork_skipped,
+        relayed in PP0's word). The batch this leaves always fits.
         """
         pool = self.req_to_token_pool
         if not isinstance(pool, HybridReqToTokenPool):
             return False
         reqs = adder.can_run_list
-        takeable = pool.mamba_allocator.takeable_size()
-        track = pool.mamba_initial_tracking_slots if pool.enable_mamba_extra_buffer else 0
-        if len(reqs) * (2 + track) <= takeable:
+        if len(reqs) * (2 + pool.mamba_track_slots) <= pool.mamba_allocator.takeable_size():
             # At most what alloc() takes (a fork slot included) fits: not short.
             # alloc() sums the need once.
             return False
         need = pool.mamba_slots_needed(reqs)
-        short = need - takeable
-        tree = self.tree_cache
-        if short > 0 and tree.supports_mamba() and not getattr(tree, "request_mamba_only", False):
-            tree.evict_for_alloc(EvictParams(num_tokens=0, mamba_num=short))  # (a tree's states go first)
-            short = need - pool.mamba_allocator.takeable_size()
-        if short <= 0:
+        if reclaim_mamba_slots(pool, self.tree_cache, need):  # (a tree's states go first)
             return False
+        short = need - pool.mamba_allocator.takeable_size()
         kept, n = [], 0
         for req in reversed(reqs):
             if short <= 0 or req.kv.holds_kv or req.host_loaded_length:
@@ -4838,16 +4838,28 @@ class Scheduler(
             if req is adder.new_chunked_req:
                 adder.new_chunked_req = None
             n += 1
+        for req in kept:
+            if short <= 0:
+                break
+            if forks_at_extend(req):
+                req.kv_fork_at = None
+                adder.fork_skipped.append(req.rid)
+                short -= 1
         reqs[:] = kept[::-1]
-        before = self.prefill_mamba_deferrals
+        before = self.prefill_mamba_deferrals + self.fork_skipped_no_slot
         self.prefill_mamba_deferrals += n
-        if before.bit_length() < self.prefill_mamba_deferrals.bit_length():  # 1, 2, 4, ...: bounded logs
+        self.fork_skipped_no_slot += len(adder.fork_skipped)
+        if before.bit_length() < (
+            self.prefill_mamba_deferrals + self.fork_skipped_no_slot
+        ).bit_length():  # 1, 2, 4, ...: bounded logs
             logger.warning(
-                "Prefill Mamba shortfall: deferred %d admission(s), mamba_deferred=%d, "
-                "short=%d; they retry once held state slots come back.",
+                "Prefill Mamba shortfall: deferred %d admission(s), skipped %d fork "
+                "state(s), mamba_deferred=%d, fork_skipped_no_slot=%d; the deferred "
+                "retry once held state slots come back.",
                 n,
+                len(adder.fork_skipped),
                 self.prefill_mamba_deferrals,
-                short,
+                self.fork_skipped_no_slot,
             )
         if reqs:
             return False
@@ -4876,6 +4888,12 @@ class Scheduler(
                 req.kv.mamba_pool_idx.unsqueeze(-1)
             )
             req.kv.mamba_pool_idx = None
+        buf = req.kv.mamba_ping_pong_track_buffer
+        if buf is not None and req.kv.req_pool_idx is None:
+            # A load's ping-pong slots, taken at its admission (_take_load_slots); no row maps them.
+            pool = self.tree_cache.req_to_token_pool
+            pool.mamba_allocator.free(buf[: pool.mamba_initial_tracking_slots])
+            req.kv.mamba_ping_pong_track_buffer = req.kv.mamba_ping_pong_empty = None
 
     def _prefetch_after_device_hit_loss(self, req: Req) -> bool:
         """Re-query an L3 range newly exposed by queue-time device eviction."""
@@ -6050,6 +6068,7 @@ class Scheduler(
             word.kv_deferred = kv_shortfall > 0
             kept = set(can_run_list)
             word.deferred = [r.rid for r in admitted if r not in kept]
+            word.fork_skip = adder.fork_skipped
         if kv_shortfall > 0:
             if diag is not None:
                 diag.admit_nobatch["kv_shortfall"] += 1

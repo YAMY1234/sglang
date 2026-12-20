@@ -1992,6 +1992,12 @@ class SchedulerPPMixin:
             adder.can_run_list[:] = [
                 r for r in adder.can_run_list if r.rid not in deferred
             ]
+        if word.fork_skip:  # (PP0's decision, never this stage's: its tier gives back nothing)
+            skip = set(word.fork_skip)
+            for req in adder.can_run_list:
+                if req.rid in skip:
+                    req.kv_fork_at = None
+            self.fork_skipped_no_slot += len(skip)
         if not adder.can_run_list:
             return None, running_batch
         self._pp_admit_check(word.cap1, "the commit", seq)

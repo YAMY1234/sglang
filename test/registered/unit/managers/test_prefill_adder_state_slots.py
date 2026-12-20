@@ -16,6 +16,7 @@ from sglang.srt.managers.schedule_policy import (
 )
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_pp_mixin import PPDiverged, SchedulerPPMixin
+from sglang.srt.mem_cache.allocation import alloc_req_slots
 from sglang.srt.mem_cache.allocator.mamba import MambaSlotAllocator
 from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool, ReqToTokenPool
 from sglang.srt.mem_cache.prefill_budget import PrefillBudget
@@ -47,7 +48,7 @@ def bare_adder(free, track=1):
     adder.rem_state_slots, adder._state_track_slots = free, track
     adder.rem_mamba_slots, adder._mamba_slot_cost = None, 0
     adder.prefill_max_requests, adder.can_run_list = None, []
-    adder.loads_tried = set()
+    adder.loads_tried, adder.fork_skipped = set(), []
     adder.per_req_token_overhead = 0
     return adder
 
@@ -171,8 +172,8 @@ class TestStaticStateSlots(CustomTestCase):
             if static:
                 pool = MagicMock(spec=HybridReqToTokenPool)
                 pool.mamba_allocator = MagicMock()
-                pool.mamba_allocator.available_size.return_value = 7
-                pool.mamba_initial_tracking_slots, pool.enable_mamba_extra_buffer = 1, True
+                pool.mamba_allocator.takeable_size.return_value = 7
+                pool.mamba_track_slots = 1
                 tree_cache.req_to_token_pool = pool
             else:
                 tree_cache.req_to_token_pool = MagicMock()
@@ -199,15 +200,15 @@ class TestStaticStateSlots(CustomTestCase):
             self.assertEqual(adder.rem_state_slots, 7 if static else None)
 
 
-def state_pool(free, held=0, rows=30):
-    """A static-pool HybridReqToTokenPool (one ping-pong slot at admission) with
+def state_pool(free, held=0, rows=30, track=1):
+    """A static-pool HybridReqToTokenPool (``track`` ping-pong slots at admission) with
     ``free`` Mamba slots free and ``held`` taken outside request rows."""
     pool = object.__new__(HybridReqToTokenPool)
     pool.mamba_allocator = MambaSlotAllocator(free + held, "cpu")
     if held:
         pool.mamba_allocator.alloc(held)
     pool.enable_mamba_extra_buffer, pool.enable_mamba_extra_buffer_lazy = True, False
-    pool.mamba_initial_tracking_slots, pool.mamba_ping_pong_track_buffer_size = 1, 2
+    pool.mamba_initial_tracking_slots, pool.mamba_ping_pong_track_buffer_size = track, 2
     pool.mamba_pool = SimpleNamespace(
         replayssm_spec_write_pos=None, replayssm_write_pos=None, kda_fold_pending=None
     )
@@ -384,11 +385,14 @@ class TestForkSlotInTheBatchAllocation(CustomTestCase):
             req_to_token_pool=pool,
             tree_cache=MagicMock(),
             prefill_mamba_deferrals=0,
+            fork_skipped_no_slot=0,
             _revert_unadmitted_mamba=MagicMock(),
             _add_request_to_queue=MagicMock(),
         )
         sched.tree_cache.supports_mamba.return_value = False
-        adder = SimpleNamespace(can_run_list=list(reqs), new_chunked_req=None, preempt_list=[])
+        adder = SimpleNamespace(
+            can_run_list=list(reqs), new_chunked_req=None, preempt_list=[], fork_skipped=[]
+        )
         self.assertEqual(pool.mamba_slots_needed(reqs), 7)
         self.assertFalse(Scheduler._defer_mamba_short_prefill(sched, adder))
         self.assertEqual([r.rid for r in adder.can_run_list], ["a", "b"])
@@ -416,6 +420,176 @@ class TestForkSlotInTheBatchAllocation(CustomTestCase):
         self.assertIsNone(pool_alloc(short, reqs))
         self.assertEqual(short.mamba_allocator.available_size(), 4)
         self.assertIsNone(reqs[1].kv_fork)
+
+
+def mamba_tree(pool, evictable):
+    """A tree holding ``evictable`` Mamba states, slots out of ``pool``'s allocator;
+    ``pin()`` makes them unreclaimable (a later match's pin)."""
+    states = [pool.mamba_allocator.alloc(1) for _ in range(evictable)]
+    tree = SimpleNamespace(evicted=[], request_mamba_only=False, supports_mamba=lambda: True)
+    tree.mamba_evictable_size = lambda: len(states)
+    tree.pin = states.clear
+
+    def evict_for_alloc(params):
+        tree.evicted.append(params.mamba_num)
+        for _ in range(min(params.mamba_num, len(states))):
+            pool.mamba_allocator.free(states.pop())
+
+    tree.evict_for_alloc = evict_for_alloc
+    return tree
+
+
+def chunk_req(rid, fork_at, prefix_len=64, extend_end=128):
+    """A continuing chunk: its row, state slot and ping-pong slots are held."""
+    req = extend_req(rid, 200, fork_at)
+    req.prefix_len, req.extend_end, req.host_loaded_length = prefix_len, extend_end, 0
+    req.kv.holds_kv, req.kv.req_pool_idx = True, 3
+    req.kv.holds_mamba, req.kv.mamba_pool_idx = True, torch.tensor(1)
+    req.kv.mamba_ping_pong_track_buffer = torch.tensor([2, -1])
+    return req
+
+
+def forking_load(rid, fork_at=96):
+    """A new request whose load (64 of 100 tokens) runs at its admission."""
+    req = loading_req(rid)
+    req.kv_fork_at, req.kv.holds_kv, req.kv.req_pool_idx = fork_at, False, None
+    return req
+
+
+def mamba_sched(state, tree):
+    return SimpleNamespace(
+        req_to_token_pool=state,
+        tree_cache=tree,
+        prefill_mamba_deferrals=0,
+        fork_skipped_no_slot=0,
+        _revert_unadmitted_mamba=MagicMock(),
+        _add_request_to_queue=MagicMock(),
+    )
+
+
+def commit(state, reqs, tree):
+    """alloc_req_slots with the request rows stubbed (rows are not under test)."""
+    with patch.object(ReqToTokenPool, "alloc", lambda self, reqs: list(range(len(reqs)))):
+        return alloc_req_slots(state, reqs, tree)
+
+
+class TestOneMambaCount(CustomTestCase):
+    """PPCAP2-B: admission, reclaim and alloc count a batch's Mamba slots one way
+    (HybridReqToTokenPool.mamba_slots_needed), and a batch PP0 commits always fits."""
+
+    def test_the_commit_reclaims_a_continuing_chunks_fork_slot(self):
+        """B1: a continuing chunk whose extend reaches its fork point needs only that
+        slot; none is takeable and the tree holds one: the commit reclaims and forks."""
+        state = state_pool(1, held=4)
+        tree = mamba_tree(state, 1)
+        req = chunk_req("a", fork_at=96)
+        self.assertEqual(state.mamba_allocator.takeable_size(), 0)
+        self.assertEqual(len(commit(state, [req], tree)), 1)
+        self.assertEqual(tree.evicted, [1])
+        self.assertEqual(req.kv_fork[0], 96)
+
+    def test_the_commit_reclaims_a_loaded_requests_ping_pong_and_fork_slots(self):
+        """B2: a loaded request holds its state slot and needs two ping-pong slots and its
+        fork slot: two takeable, one in the tree; the commit reclaims one and places it."""
+        state = state_pool(3, held=4, track=2)
+        tree = mamba_tree(state, 1)
+        req = extend_req("a", 100, fork_at=96)
+        req.prefix_len, req.host_loaded_length = 64, 64
+        req.kv.holds_mamba, req.kv.mamba_pool_idx = True, torch.tensor(1)
+        self.assertEqual(state.mamba_allocator.takeable_size(), 2)
+        self.assertEqual(len(commit(state, [req], tree)), 1)
+        self.assertEqual(tree.evicted, [1])
+        self.assertEqual(state.mamba_allocator.takeable_size(), 0)
+
+    def test_a_must_run_request_short_only_of_its_fork_skips_it_on_every_stage(self):
+        """B3: PP0's load runs at its admission (so it must run), but the admission's count
+        was one slot high (a state the snapshot counted was pinned later): at the commit
+        nothing is takeable or in the tree. PP0 skips the fork, counts it and commits; a
+        stage replaying PP0's word skips the same fork with the same capacity. A stage
+        whose evictable differs by one stops at the admission's entry."""
+        states = [state_pool(2) for _ in range(3)]
+        reqs = [[forking_load("a")] for _ in range(3)]
+        pp0, adder0 = pp_stage(states[0].mamba_allocator, reqs[0], state=states[0])
+        adder0.tree_cache.req_to_token_pool = states[0]
+        adder0.rem_state_slots += 1
+        pp0._pp_admit_cap0 = SchedulerPPMixin._pp_admit_caps(pp0)
+        admission_pass(adder0, reqs[0])
+        self.assertEqual((adder0.loads, states[0].mamba_allocator.takeable_size()), (["a"], 0))
+        word = SchedulerPPMixin._pp_admit_note(pp0, adder0, reqs[0], None)
+        sched0 = mamba_sched(states[0], adder0.tree_cache)
+        self.assertFalse(Scheduler._defer_mamba_short_prefill(sched0, adder0))
+        word.fork_skip, word.cap1 = adder0.fork_skipped, SchedulerPPMixin._pp_admit_caps(pp0)
+        commit(states[0], adder0.can_run_list, adder0.tree_cache)
+        self.assertEqual((adder0.fork_skipped, sched0.fork_skipped_no_slot), (["a"], 1))
+        self.assertEqual([r.rid for r in adder0.can_run_list], ["a"])
+        self.assertEqual((reqs[0][0].kv_fork_at, reqs[0][0].kv_fork), (None, None))
+        out = []
+        SchedulerPPMixin._pp_admit_emit(pp0, out)
+
+        pp1, adder1 = pp_stage(states[1].mamba_allocator, reqs[1], state=states[1])
+        adder1.tree_cache.req_to_token_pool = states[1]
+        pp1.fork_skipped_no_slot = 0
+        pp1._commit_new_batch_prefill = lambda adder, running: (
+            commit(states[1], adder.can_run_list, adder.tree_cache),
+            running,
+        )
+        SchedulerPPMixin.handle_pp_admit_plan(pp1, out[0])
+        SchedulerPPMixin._pp_admit_replay(pp1, None)
+        self.assertEqual((reqs[1][0].kv_fork_at, reqs[1][0].kv_fork), (None, None))
+        self.assertEqual(pp1.fork_skipped_no_slot, 1)
+        self.assertEqual(
+            states[1].mamba_allocator.available_size(), states[0].mamba_allocator.available_size()
+        )
+
+        pp2, adder2 = pp_stage(states[2].mamba_allocator, reqs[2], state=states[2])
+        adder2.tree_cache.mamba_evictable_size.return_value = 1
+        SchedulerPPMixin.handle_pp_admit_plan(pp2, out[0])
+        with self.assertRaisesRegex(PPDiverged, r"mamba \+1"):
+            SchedulerPPMixin._pp_admit_replay(pp2, None)
+        self.assertEqual((adder2.loads, states[2].mamba_allocator.available_size()), ([], 2))
+
+    def test_a_load_takes_its_ping_pong_slots_at_its_admission(self):
+        """B4: the load makes the request must-run, so its ping-pong slots are taken with
+        it. A tree state the admission counted and a later match pins cannot leave its
+        commit short; a load that would leave no room posts nothing; an undone admission
+        gives the slots back."""
+        state = state_pool(2)
+        adder = loading_adder(state.mamba_allocator)
+        tree = mamba_tree(state, 1)
+        adder.tree_cache.req_to_token_pool = state
+        adder.tree_cache.supports_mamba.return_value = True
+        adder.tree_cache.request_mamba_only = False
+        adder.tree_cache.evict_for_alloc.side_effect = tree.evict_for_alloc
+        adder.rem_state_slots = 2  # (1 takeable + 1 in the tree)
+        a = forking_load("a", fork_at=None)
+        admission_pass(adder, [a])
+        self.assertEqual(adder.loads, ["a"])
+        tree.pin()
+        sched = mamba_sched(state, tree)
+        self.assertFalse(Scheduler._defer_mamba_short_prefill(sched, adder))
+        self.assertEqual(len(commit(state, [a], tree)), 1)
+
+        full = state_pool(1)
+        adder = loading_adder(full.mamba_allocator)
+        adder.tree_cache.req_to_token_pool = full
+        adder.tree_cache.supports_mamba.return_value = False
+        adder.rem_state_slots = 2
+        b = forking_load("b", fork_at=None)
+        self.assertEqual(
+            adder.add_one_req(b, has_chunked_req=False, truncation_align_size=None),
+            AddReqResult.NO_TOKEN,
+        )
+        self.assertEqual((adder.loads, full.mamba_allocator.available_size()), ([], 1))
+
+        state = state_pool(3)
+        adder = loading_adder(state.mamba_allocator)
+        adder.tree_cache.req_to_token_pool = state
+        c = forking_load("c", fork_at=None)
+        admission_pass(adder, [c])
+        self.assertEqual(state.mamba_allocator.available_size(), 1)
+        Scheduler._revert_unadmitted_mamba(SimpleNamespace(tree_cache=adder.tree_cache), c)
+        self.assertEqual(state.mamba_allocator.available_size(), 3)
+        self.assertIsNone(c.kv.mamba_ping_pong_track_buffer)
 
 
 if __name__ == "__main__":

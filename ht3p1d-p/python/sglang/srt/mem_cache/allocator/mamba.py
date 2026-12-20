@@ -22,7 +22,7 @@ free-slot bookkeeping.
 
 from __future__ import annotations
 
-from typing import Iterator, Optional
+from typing import Optional
 
 import torch
 
@@ -34,8 +34,9 @@ class MambaSlotAllocator:
     def __init__(self, size: int, device: str):
         self.size = size
         self.device = device
-        # Set by alloc_group_begin(); alloc(1) drains it until alloc_group_end().
-        self._alloc_iter: Optional[Iterator] = None
+        # Set by alloc_group_begin(); alloc() drains it until alloc_group_end().
+        self._group: Optional[torch.Tensor] = None
+        self._group_at = 0
         # forward_safe_free.FreeHold, armed by an external linker that writes allocated slots off-stream
         self.hold = None
         self.clear()
@@ -46,12 +47,17 @@ class MambaSlotAllocator:
         return len(self.free_slots)
 
     def takeable_size(self) -> int:
-        """Slots an alloc now can get: the free ones and the held frees a launched
-        forward covers (a free made while the launch is built waits for it)."""
+        """Slots an alloc now can get: the free ones, the open group's unused ones and
+        the held frees a launched forward covers (a free made while the launch is built
+        waits for it)."""
+        n = len(self.free_slots) + self._group_left()
         if self.hold is None:
-            return len(self.free_slots)
+            return n
         building = sum(g[3] for g in self.hold.groups if g[1] is None)
-        return len(self.free_slots) + self.hold.n - building
+        return n + self.hold.n - building
+
+    def _group_left(self) -> int:
+        return 0 if self._group is None else len(self._group) - self._group_at
 
     def schedulable_available_size(self) -> int:
         """Planner-facing free count. Same as ``available_size`` for a static pool;
@@ -60,26 +66,21 @@ class MambaSlotAllocator:
 
     def alloc_group_begin(self, num_reqs: int):
         """Pre-allocate a batch of slots for match_prefix to amortize overhead."""
-        self._alloc_iter = None
+        self._group, self._group_at = None, 0
         if num_reqs > 0:
-            result = self._do_alloc(num_reqs)
-            if result is not None:
-                self._alloc_iter = iter(result.split(1))
+            self._group = self._do_alloc(num_reqs)
 
     def alloc_group_end(self):
         """Return any unused pre-allocated slots from the current group."""
-        if self._alloc_iter is not None:
-            remaining = list(self._alloc_iter)
-            if remaining:
-                # taken this pass and never handed out: no forward touched them
-                self._free_now(*remaining)
-        self._alloc_iter = None
+        if self._group_left():
+            # taken this pass and never handed out: no forward touched them
+            self._free_now(self._group[self._group_at :])
+        self._group, self._group_at = None, 0
 
     def alloc(self, need_size: int) -> Optional[torch.Tensor]:
-        if self._alloc_iter is not None and need_size == 1:
-            slot = next(self._alloc_iter, None)
-            if slot is not None:
-                return slot
+        if 0 < need_size <= self._group_left():
+            self._group_at += need_size
+            return self._group[self._group_at - need_size : self._group_at]
         return self._do_alloc(need_size)
 
     def _do_alloc(self, need_size: int) -> Optional[torch.Tensor]:

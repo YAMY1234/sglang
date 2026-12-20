@@ -151,14 +151,38 @@ def conv_window_dedup_enabled(
     )
 
 
-def forks_at_extend(req: "Req") -> bool:
-    """Whether ``req``'s extend up to ``extend_end`` reaches its fork point
-    (``req.kv_fork_at``) with no fork state taken yet: alloc() takes its slot."""
+def forks_at_extend(req: "Req", extend_end: Optional[int] = None) -> bool:
+    """Whether ``req``'s extend up to ``extend_end`` (default ``req.extend_end``) reaches
+    its fork point (``req.kv_fork_at``) with no fork state taken yet: alloc() takes its slot."""
     fork_at = req.kv_fork_at
     return (
         fork_at is not None
         and req.kv_fork is None
-        and req.prefix_len < fork_at <= req.extend_end
+        and req.prefix_len
+        < fork_at
+        <= (req.extend_end if extend_end is None else extend_end)
+    )
+
+
+def state_slots_needed(
+    req: "Req",
+    track: int,
+    extend_end: Optional[int] = None,
+    holds_mamba: Optional[bool] = None,
+    has_track: Optional[bool] = None,
+) -> int:
+    """Mamba slots HybridReqToTokenPool.alloc takes for ``req``: its state slot unless
+    held, ``track`` ping-pong slots unless it has its buffer, and the fork slot when the
+    extend reaches ``req.kv_fork_at``. ``holds_mamba`` / ``has_track``: as they were
+    before this admission took them (default: now)."""
+    if holds_mamba is None:
+        holds_mamba = req.kv.holds_mamba
+    if has_track is None:
+        has_track = req.kv.mamba_ping_pong_track_buffer is not None
+    return (
+        int(not holds_mamba)
+        + (0 if has_track else track)
+        + int(forks_at_extend(req, extend_end))
     )
 
 
@@ -1909,13 +1933,13 @@ class HybridReqToTokenPool(ReqToTokenPool):
         """Mamba slots alloc() takes for ``reqs``: a state slot unless one is held,
         plus the ping-pong buffer's initial slots for a request without one, plus
         the fork-state slot of an extend that reaches ``req.kv_fork_at``."""
-        track = self.mamba_initial_tracking_slots if self.enable_mamba_extra_buffer else 0
-        return sum(
-            int(not req.kv.holds_mamba)
-            + (track if req.kv.mamba_ping_pong_track_buffer is None else 0)
-            + int(forks_at_extend(req))
-            for req in reqs
-        )
+        track = self.mamba_track_slots
+        return sum(state_slots_needed(req, track) for req in reqs)
+
+    @property
+    def mamba_track_slots(self) -> int:
+        """Ping-pong slots alloc() takes for a request without its buffer."""
+        return self.mamba_initial_tracking_slots if self.enable_mamba_extra_buffer else 0
 
     def _alloc_ping_pong_buffer(self, req: Req, slots: Optional[torch.Tensor] = None) -> bool:
         """Allocate the ping-pong track buffer for a new request.
