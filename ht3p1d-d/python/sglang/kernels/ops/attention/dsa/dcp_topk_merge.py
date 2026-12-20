@@ -368,3 +368,68 @@ def dcp_topk_fused(
         grid,
         trace,
     )
+
+
+@cache_once
+def _jit_dcp_topk_split_module(num_ranks: int, topk: int, trace: bool = False) -> Module:
+    args = make_cpp_args(num_ranks, topk, is_arch_support_pdl())
+    return load_jit(
+        "dcp_topk_split" + ("_tr" if trace else ""),
+        *args,
+        cuda_files=["dsa/dcp_topk_fused.cuh", "dsa/dcp_topk_split.cuh"],
+        extra_cuda_cflags=["-DSGL_DCP_SPLIT_TRACE=1"] if trace else [],
+        cuda_wrappers=[("dcp_topk_split", f"DcpTopKSplitKernel<{args}>::run")],
+    )
+
+
+def dcp_topk_split(
+    logits: torch.Tensor,
+    local_lens: torch.Tensor,
+    global_lens: torch.Tensor,
+    page_table: torch.Tensor,
+    *,
+    buffer: torch.Tensor,
+    multicast_ptr: int,
+    counters: torch.Tensor,
+    out_slots: torch.Tensor,
+    out_local: torch.Tensor,
+    out_lengths: torch.Tensor,
+    out_fallback: torch.Tensor,
+    queue: torch.Tensor,
+    rank: int,
+    span: int,
+    slot: int,
+    num_ranks: int,
+    row_map: Optional[torch.Tensor] = None,
+    stats: Optional[torch.Tensor] = None,
+    grid: int = 0,
+    trace: Optional[torch.Tensor] = None,
+) -> None:
+    """``dcp_topk_fused`` as two kernels (``jit/csrc/dsa/dcp_topk_split.cuh``; SGLANG_K31_DCP_TOPK_FUSED=2): a select
+    that streams each local row once and never waits, then a merge that holds every row at once. Same outputs and
+    arguments as ``dcp_topk_fused``, except ``queue``: int32 [2]; ``row_map``: the LPT map (used when built for these
+    rows); ``trace`` (bench only): int64 [>= rows, 16]. The stage lives in each row slot's private tail."""
+    if logits.dtype != torch.bfloat16:
+        raise ValueError("dcp_topk_split needs BF16 logits")
+    module = _jit_dcp_topk_split_module(num_ranks, out_slots.shape[1], trace is not None)
+    module.dcp_topk_split(
+        logits,
+        local_lens,
+        global_lens,
+        page_table,
+        buffer,
+        multicast_ptr,
+        counters,
+        out_slots,
+        out_local,
+        out_lengths,
+        out_fallback,
+        _stats_or_scratch(stats, out_slots.device),
+        queue,
+        row_map,
+        rank,
+        span,
+        slot,
+        grid,
+        trace,
+    )
