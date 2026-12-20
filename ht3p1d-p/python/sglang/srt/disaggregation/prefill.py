@@ -159,6 +159,11 @@ PREFILL_INPUT_POLL_INTERVAL_S = 0.0001
 _is_npu = is_npu()
 
 
+def _new_release_stats() -> Dict[str, int]:
+    """PP PD prefill frees that waited for PP0 to name them (_pp_pd_release_named)."""
+    return {"released": 0, "consensus_failed": 0, "named": 0, "lag_sum": 0, "lag_max": 0}
+
+
 def should_force_retry(req: Req) -> bool:
     """Test hook to force a request into optimistic prefill retry."""
     retry_prob = envs.SGLANG_TEST_FORCE_OPTIMISTIC_PREFILL_RETRY_PROB.get()
@@ -778,6 +783,11 @@ class SchedulerDisaggregationPrefillMixin:
     _pp_early_send_hold_loaded: bool = False
     # SGLANG_PP_PD_PREFILL_LOCAL_RELEASE_ROUNDS once event_loop_pp_disagg_prefill accepts it; 0 = off.
     _pp_local_release_rounds: int = 0
+    # The PP consensus store the stages report their ended sends in (_pp_pd_publish_ended),
+    # with the release relay; None: nothing waits on a stage's sends to be named.
+    _pp_se_store: Optional[PPConsensusStore] = None
+    # Release relays so far (_pp_pd_relay_prefill_release_polls), the same pass on every stage.
+    _pp_release_pass: int = 0
     # SGLANG_ENABLE_EXTERNAL_LOAD_QUARANTINE on event_loop_pp_disagg_prefill (_wd_init): a failed
     # external load voids its request on every stage at one relayed verdict; it computes again.
     _wd_on: bool = False
@@ -1201,7 +1211,10 @@ class SchedulerDisaggregationPrefillMixin:
                 if req.discard_output_reason is not None:
                     req.to_finish = req.discard_output_reason
                 if is_aborted(req):
-                    if self._retire_aborted_prefill_result(req):
+                    if self._forget_early_sent(req):
+                        # A stage may still send its last chunk: freed once PP0 names it.
+                        self._pp_pd_abort_after_send(req)
+                    elif self._retire_aborted_prefill_result(req):
                         req.time_stats.set_completion_time()
                         aborted_reqs.append(req)
                     advance_logprob_pt(i, req)
@@ -1413,6 +1426,7 @@ class SchedulerDisaggregationPrefillMixin:
             self._log_inflight_diag(polls)
 
         undone_reqs: List[Req] = []
+        retired: List[Req] = []
         # Check .poll() for the reqs in disagg_prefill_inflight_queue. If Success, respond to the client and remove it from the queue
         for req, poll in zip(self.disagg_prefill_inflight_queue, polls):
             if rids_to_check is not None:
@@ -1434,6 +1448,14 @@ class SchedulerDisaggregationPrefillMixin:
                     )
                     undone_reqs.append(req)
                     continue
+
+            if getattr(req, "disagg_abort_due", False):
+                # Aborted after its early send: retired here or once PP0 names it.
+                if poll in (KVPoll.Success, KVPoll.Failed):
+                    retired.append(req)
+                else:
+                    undone_reqs.append(req)
+                continue
 
             if req.pending_bootstrap:
                 # Parked: prefill finished before bootstrap completed.
@@ -1473,7 +1495,7 @@ class SchedulerDisaggregationPrefillMixin:
                     self.batch_result_processor._maybe_collect_routed_experts(req)
                 if not isinstance(req.finished_reason, FINISH_ABORT):
                     req.finished_reason = FINISH_LENGTH(length=0)
-                # unlock the tree, unless _pp_pd_local_release_due already did
+                # unlock the tree, unless _pp_pd_release_named already did
                 if not getattr(req, "disagg_locally_released", False):
                     self._apply_deferred_frees(req)
                     release_kv_cache(req, self.tree_cache, checkpoint=True)
@@ -1524,11 +1546,14 @@ class SchedulerDisaggregationPrefillMixin:
         for req in done_reqs:
             req: Req
 
+            self._pp_pd_forget_se(req)
             maybe_release_metadata_buffer(
                 req, self.req_to_metadata_buffer_idx_allocator
             )
 
         self.disagg_prefill_inflight_queue = undone_reqs
+        if retired:
+            self._pp_pd_retire_aborted(retired)
 
         return done_reqs
 
@@ -1580,7 +1605,6 @@ class SchedulerDisaggregationPrefillMixin:
 
     def _retire_aborted_prefill_result(self: Scheduler, req: Req) -> bool:
         """Release an aborted request when its last prefill result is safe."""
-        self._settle_early_sent_last_chunk(req, forget=True)
         self._apply_deferred_frees(req)
         self.clear_pending_chunk_send(req)
         owns_resources = (
@@ -1940,6 +1964,8 @@ class SchedulerDisaggregationPrefillMixin:
             self._pp_pd_stash_admitted(batch, result, launch_event, stash)
         if not reqs:
             return
+        # At launch, alike on every stage; when this stage posts it is its own matter.
+        self.disagg_prefill_early_sent_rids.update(req.rid for _, req in reqs)
         if not self.pp_group.is_last_rank:
             if launch_event is not None and (
                 self._pp_early_send_when_ready
@@ -2180,6 +2206,7 @@ class SchedulerDisaggregationPrefillMixin:
             stash, req.disagg_admit_stash = req.disagg_admit_stash, None
             if stash is None:
                 continue
+            self.disagg_prefill_early_sent_rids.add(req.rid)
             forward_iter, ready, first_tokens, i = stash
             # In forward order, so the flush before a result reaches it (it stops at
             # the first entry past its bound that is not ready).
@@ -2214,9 +2241,9 @@ class SchedulerDisaggregationPrefillMixin:
             for i, req in reqs:
                 if first_tokens is None:
                     # A stage before the last sends as it would have at launch, aborted
-                    # since or not: every stage keeps the same early-sent set.
+                    # since or not.
                     self._pp_pd_send_last_chunk_early(req, None, None)
-                # An abort since launch retires it at its result instead.
+                # An abort since launch is freed once PP0 names it (_pp_pd_abort_after_send).
                 elif not is_aborted(req):
                     self._pp_pd_send_last_chunk_early(req, None, int(first_tokens[i]))
 
@@ -2232,42 +2259,32 @@ class SchedulerDisaggregationPrefillMixin:
             first_output_id=first_output_id,
             send_aux=first_output_id is not None,
         )
-        self.disagg_prefill_early_sent_rids.add(req.rid)
         stats = self.disagg_prefill_early_send_stats
         stats["early"] += 1
         if stats["early"] % 4096 == 0:
             logger.info(
                 "PP PD prefill early send: %d last chunks sent at forward "
-                "completion; %d results waited for their transfer; %d admitted "
+                "completion; %d results deferred their frees; %d admitted "
                 "requests parked; %d passes held by decode headroom.",
                 stats["early"],
-                stats["waited"],
+                stats.get("deferred", 0),
                 self._pp_admit_parked,
                 self._decode_credit_holds,
             )
 
     def _pp_pd_settle_early_sends(self: Scheduler, batch: ScheduleBatch) -> None:
-        """Before batch's result: its early-sent transfers must end on this stage, as
-        the result's radix checkpoint (dedup) or abort release may free their pages."""
-        defer = envs.SGLANG_PP_PD_DEFER_EARLY_SETTLE.get()
+        """Before batch's result, which may free pages an early send still reads (the
+        radix checkpoint's dedup, an abort): an early-sent request's frees wait in the
+        inflight queue until PP0 names it or the consensus ends it. Decided from
+        early-send membership only, so every PP/TP rank defers the same frees."""
         for req in batch.reqs:
-            if (
-                self._pp_local_release_rounds
-                and req.rid in self.disagg_prefill_early_sent_rids
-                and not req.return_routed_experts  # collected from the row at consensus
-            ):
-                # Counts release rounds once the result puts it in the inflight queue.
-                req.disagg_local_release_age = 0
-            # Decided from early-send membership only, never this stage's transfer status:
-            # every PP/TP rank must defer the same checkpoint frees, or pool sizes diverge.
-            if defer and req.rid in self.disagg_prefill_early_sent_rids:
-                # The result runs now; its checkpoint frees wait for the transfer.
+            # The release pass after this result (a lag of 0: named in it).
+            req.disagg_result_pass = self._pp_release_pass + 1
+            if req.rid in self.disagg_prefill_early_sent_rids:
                 req.disagg_settle_deferred = True
                 self.disagg_prefill_early_send_stats["deferred"] = (
                     self.disagg_prefill_early_send_stats.get("deferred", 0) + 1
                 )
-                continue
-            self._settle_early_sent_last_chunk(req)
 
     def _log_pool_at_idle(self: Scheduler) -> None:
         """Deferred early-settle leak check: idle pool counts per PP stage, every 30 s."""
@@ -2376,30 +2393,27 @@ class SchedulerDisaggregationPrefillMixin:
     def _pp_pd_init_local_release(
         self: Scheduler, *, early_send: bool, release_relay: bool
     ) -> None:
-        """SGLANG_PP_PD_PREFILL_LOCAL_RELEASE_ROUNDS, at event_loop_pp_disagg_prefill entry."""
+        """At event_loop_pp_disagg_prefill entry. A free that waits on the stages' sends
+        (an early-sent abort, a void round, and with SGLANG_PP_PD_PREFILL_LOCAL_RELEASE_ROUNDS
+        > 0 a bound request's rows) happens on every stage at the pass PP0 names it, once
+        every stage reported in the PP consensus store that its sends of it ended
+        (_pp_pd_name_ready); no stage waits for its own."""
+        self._pp_local_release_stats = _new_release_stats()
+        kv_mgr = self.disagg_prefill_bootstrap_queue.kv_manager
+        if release_relay and isinstance(kv_mgr.request_status, PPConsensusStore):
+            self._pp_se_store = kv_mgr.request_status
         rounds = envs.SGLANG_PP_PD_PREFILL_LOCAL_RELEASE_ROUNDS.get()
         if rounds <= 0:
             return
-        if not (early_send and release_relay):
+        if not (early_send and self._pp_se_store is not None):
             logger.warning(
                 "SGLANG_PP_PD_PREFILL_LOCAL_RELEASE_ROUNDS=%d ignored: it needs "
-                "SGLANG_PP_PD_PREFILL_EARLY_SEND (on here: %s) and "
-                "SGLANG_PP_PD_PREFILL_RELEASE_RELAY (on here: %s).",
+                "SGLANG_PP_PD_PREFILL_EARLY_SEND (on here: %s), "
+                "SGLANG_PP_PD_PREFILL_RELEASE_RELAY (on here: %s) and the PP consensus "
+                "store.",
                 rounds,
                 early_send,
                 release_relay,
-            )
-            return
-        transfer_timeout = envs.SGLANG_DISAGGREGATION_TRANSFER_TIMEOUT.get()
-        if transfer_timeout <= 0:
-            # The free waits for this stage's send on the scheduler thread; with no
-            # timeout a stuck send would stall the stage, and with it the pipeline.
-            logger.warning(
-                "SGLANG_PP_PD_PREFILL_LOCAL_RELEASE_ROUNDS=%d ignored: it needs "
-                "SGLANG_DISAGGREGATION_TRANSFER_TIMEOUT > 0 (here %s), which bounds "
-                "the wait for a stage's own send.",
-                rounds,
-                transfer_timeout,
             )
             return
         if (
@@ -2415,15 +2429,11 @@ class SchedulerDisaggregationPrefillMixin:
                 "needs --mamba-radix-cache-strategy extra_buffer"
             )
         self._pp_local_release_rounds = rounds
-        self._pp_local_release_stats = {
-            "released": 0, "waited": 0, "wait_s": 0.0, "wait_max_s": 0.0,
-            "timed_out": 0, "consensus_failed": 0,
-        }
         logger.info(
-            "PP PD prefill: each stage frees an early-sent request's row, KV and Mamba "
-            "slot in release round %d of the inflight queue, once its own send ended; "
-            "streaming and the sender wait for PP0's consensus "
-            "(SGLANG_PP_PD_PREFILL_LOCAL_RELEASE_ROUNDS).",
+            "PP PD prefill: every stage frees a bound request's row and KV at the pass "
+            "PP0 names it, once every stage's send of it ended; the Mamba slot, streaming "
+            "and the sender wait for PP0's consensus "
+            "(SGLANG_PP_PD_PREFILL_LOCAL_RELEASE_ROUNDS=%d).",
             rounds,
         )
 
@@ -2500,10 +2510,7 @@ class SchedulerDisaggregationPrefillMixin:
             "judged_early": 0, "upstream_missing": 0,
         }
         if not hasattr(self, "_pp_local_release_stats"):
-            self._pp_local_release_stats = {
-                "released": 0, "waited": 0, "wait_s": 0.0, "wait_max_s": 0.0,
-                "timed_out": 0, "consensus_failed": 0,
-            }
+            self._pp_local_release_stats = _new_release_stats()
         logger.info(
             "External load quarantine with void recompute on the PP PD prefill loop: a "
             "failed load voids its request on every stage at PP0's relayed verdict and it "
@@ -2668,31 +2675,35 @@ class SchedulerDisaggregationPrefillMixin:
             return
         self._checkpoint_frees_held(req)
 
-    def _wd_requeue_voided(self: Scheduler) -> None:
-        """After the inflight queue's polls: requeue the voided requests that finished
-        their round, in queue order (the same on every stage)."""
+    def _wd_requeue_voided(self: Scheduler, named: List[Req]) -> None:
+        """After the inflight queue's polls: requeue the voided requests PP0 named in
+        this pass (every stage's sends of their round ended), in queue order."""
         if not self._wd_voided:
             return
+        void = {id(req) for req in named if req.wd_void}
         queue = self.disagg_prefill_inflight_queue
-        done = [req for req in queue if req.wd_void]
+        done = [req for req in queue if id(req) in void]
         if done:
-            self.disagg_prefill_inflight_queue = [req for req in queue if not req.wd_void]
+            self.disagg_prefill_inflight_queue = [
+                req for req in queue if id(req) not in void
+            ]
             for req in done:
+                self._pp_pd_note_named(req)
                 self._wd_requeue(req)
         self._wd_voided = [r for r in self._wd_voided if r.wd_void and r.kv.holds_kv]
 
     def _wd_requeue(self: Scheduler, req: Req) -> None:
-        if req.wd_posted:
-            # This stage's KV of the round was good and sent: let the send end before
-            # the rows go back; decode keeps it, so the new round sends nothing here.
-            self._wait_local_send_ended(req)
+        # Named by PP0: a stage that posted its good KV of the round has sent it; decode
+        # keeps it, so the new round sends nothing here.
         self._apply_deferred_frees(req)
         self.clear_pending_chunk_send(req)
-        if req.rid in self.disagg_prefill_early_sent_rids:
-            self.disagg_prefill_early_sent_rids.discard(req.rid)
+        self._forget_early_sent(req)
+        self._pp_pd_forget_se(req)
+        req.disagg_round += 1
+        req.disagg_last_posted = req.disagg_release_named = False
+        req.disagg_result_pass = None
         req.disagg_settle_deferred = False
         req.disagg_sent_on_arrival = False
-        req.disagg_local_release_age = None
         self.tree_cache.finish(req.cache_request_handle, CacheRequestOutcome.ABORT)
         # SGLANG_PD_MAMBA_STATE_LAST: a posted stage's parked state still reads this slot;
         # every stage holds it so the pools stay alike until the release consensus.
@@ -2747,74 +2758,126 @@ class SchedulerDisaggregationPrefillMixin:
             stats,
         )
 
-    def _pp_pd_local_release_due(self: Scheduler) -> None:
-        """Free the rows of the inflight requests whose release round came. Decided from
-        the round count and early-send membership only, so every PP/TP rank frees the
-        same requests in the same round, in queue order (prefill.py's settle rule); this
-        stage's send status only sets how long the free waits."""
-        rounds = self._pp_local_release_rounds
-        for req in self.disagg_prefill_inflight_queue:
-            age = getattr(req, "disagg_local_release_age", None)
-            if age is None:
-                continue
-            age += 1
-            if age < rounds or req.wd_pending:
-                # (A load's verdict decides whether its rows enter the tree: _wd_apply.)
-                req.disagg_local_release_age = age
-                continue
-            req.disagg_local_release_age = None
-            self._wait_local_send_ended(req)
-            if req.finished_reason is None:
-                # The mamba checkpoint takes a finished request; consensus sets the final reason.
-                req.finished_reason = FINISH_LENGTH(length=0)
-            self._apply_deferred_frees(req)
-            # SGLANG_PD_MAMBA_STATE_LAST: its final state may still wait for STATE_DST.
-            req.disagg_hold_mamba = req.disagg_kv_sender.kv_mgr.mamba_state_last
-            release_kv_cache(req, self.tree_cache, checkpoint=True)
-            req.disagg_hold_mamba = False
-            req.disagg_locally_released = True
-            self._count_local_release()
+    def _pp_pd_abort_after_send(self: Scheduler, req: Req) -> None:
+        """An early-sent request aborted at its result, alike on every stage: it waits in
+        the inflight queue until PP0 names it (every stage's send of it ended) or the
+        consensus ends it, and is retired then (_pp_pd_retire_aborted)."""
+        req.disagg_abort_due = True
+        self.disagg_prefill_inflight_queue.append(req)
 
-    def _wait_local_send_ended(self: Scheduler, req: Req) -> None:
-        """Block until this stage's transfer of req ends: nothing queued or in flight
-        reads its pages or state slots after this (_settle_early_sent_last_chunk's test,
-        without its membership check). Past the transfer timeout, counted from the last
-        chunk's enqueue as the sender's own check does, the room is failed here, so a
-        chunk still queued is dropped, as PP0's consensus would do then. Init keeps this
-        path off unless the timeout is > 0, so the wait is bounded."""
+    def _pp_pd_retire_aborted(self: Scheduler, reqs: List[Req]) -> None:
+        aborted = []
+        for req in reqs:
+            self._pp_pd_forget_se(req)
+            if self._retire_aborted_prefill_result(req):
+                req.time_stats.set_completion_time()
+                aborted.append(req)
+        if aborted:
+            self.output_streamer.stream_output(
+                aborted, any(req.return_logprob for req in aborted)
+            )
+
+    def _pp_pd_release_kind(self: Scheduler, req: Req) -> Optional[str]:
+        """What of an inflight request waits for every stage's send of its round to end,
+        from relayed state only, so the same on every stage at the same pass."""
+        if req.disagg_abort_due:
+            return "abort"
+        if req.wd_void:
+            return "void"
+        if (
+            self._pp_local_release_rounds
+            and not req.pending_bootstrap
+            # (A load's verdict decides whether its rows enter the tree: _wd_apply.)
+            and not req.wd_pending
+            and not req.return_routed_experts  # collected from the row at consensus
+        ):
+            return "release"
+        return None
+
+    def _pp_pd_send_ended_here(self: Scheduler, req: Req) -> bool:
+        """Nothing this stage posted of req's round is queued or in flight."""
         sender = req.disagg_kv_sender
-        kv_mgr = sender.kv_mgr
-        room = req.bootstrap_room
-        timeout = getattr(kv_mgr, "transfer_timeout", 0)
-        t0 = time.perf_counter()
-        start = getattr(sender, "_last_chunk_time", None)
-        if start is None:
-            start = t0
-        waited = False
-        while not kv_mgr.kv_send_ended(room):
-            elapsed = time.perf_counter() - start
-            if timeout > 0 and elapsed >= timeout:
-                stats = self._pp_local_release_stats
-                stats["timed_out"] += 1
-                logger.error(
-                    "PP PD prefill local release: room %s rid %s still sending after "
-                    "%.2f s (status %s, outstanding %d); failing the room and freeing.",
-                    room,
-                    req.rid,
-                    elapsed,
-                    kv_mgr.request_status.get(room),
-                    kv_mgr._staging_outstanding.get(room, 0),
-                )
-                kv_mgr.fail_room_on_timeout(room, "local release wait", elapsed)
-                break
-            waited = True
-            time.sleep(PREFILL_INPUT_POLL_INTERVAL_S)
-        if waited:
-            stats = self._pp_local_release_stats
-            wait_s = time.perf_counter() - t0
-            stats["waited"] += 1
-            stats["wait_s"] += wait_s
-            stats["wait_max_s"] = max(stats["wait_max_s"], wait_s)
+        return (
+            not req.disagg_last_posted
+            or isinstance(sender, FakeKVSender)
+            or sender.kv_mgr.kv_send_ended(req.bootstrap_room)
+        )
+
+    @staticmethod
+    def _pp_pd_se_key(req: Req) -> str:
+        return f"se:{req.bootstrap_room}:{req.disagg_round}"
+
+    def _pp_pd_publish_ended(self: Scheduler) -> None:
+        """Stages 1..n-1, each pass: report in the PP consensus store (its own thread
+        replicates it to PP0) every inflight request with a release kind whose sends
+        here ended. A fact, not a decision: nothing is freed before PP0 names it."""
+        store = self._pp_se_store
+        for req in self.disagg_prefill_inflight_queue:
+            if (
+                not req.disagg_se_published
+                and self._pp_pd_release_kind(req) is not None
+                and self._pp_pd_send_ended_here(req)
+            ):
+                store[self._pp_pd_se_key(req)] = 1
+                req.disagg_se_published = True
+
+    def _pp_pd_name_ready(self: Scheduler) -> List[int]:
+        """PP0, before the release relay: per inflight request, 1 if it has a release
+        kind, its sends here ended and every other stage reported its own ended."""
+        store = self._pp_se_store
+        return [
+            int(
+                not req.disagg_release_named
+                and self._pp_pd_release_kind(req) is not None
+                and self._pp_pd_send_ended_here(req)
+                and all(v == 1 for v in store.collect(self._pp_pd_se_key(req))[1:])
+            )
+            for req in self.disagg_prefill_inflight_queue
+        ]
+
+    def _pp_pd_forget_se(self: Scheduler, req: Req) -> None:
+        if getattr(req, "disagg_se_published", False):
+            req.disagg_se_published = False
+            self._pp_se_store.pop(self._pp_pd_se_key(req), None)
+
+    def _pp_pd_note_named(self: Scheduler, req: Req) -> None:
+        stats = self._pp_local_release_stats
+        stats["named"] += 1
+        if req.disagg_result_pass is not None:
+            lag = self._pp_release_pass - req.disagg_result_pass
+            stats["lag_sum"] += lag
+            stats["lag_max"] = max(stats["lag_max"], lag)
+
+    def _pp_pd_release_named(self: Scheduler, named: List[Req]) -> None:
+        """Every stage, at the pass PP0 named them, after the consensus polls (which end
+        any of them first): free what waited for every stage's send to end."""
+        queue = self.disagg_prefill_inflight_queue
+        here = {id(req) for req in queue}
+        aborted = []
+        for req in named:
+            if id(req) not in here:
+                continue
+            kind = self._pp_pd_release_kind(req)
+            req.disagg_release_named = True
+            self._pp_pd_forget_se(req)
+            self._pp_pd_note_named(req)
+            if kind == "abort":
+                aborted.append(req)
+            elif kind == "release":
+                if req.finished_reason is None:
+                    # The mamba checkpoint takes a finished request; consensus sets the final reason.
+                    req.finished_reason = FINISH_LENGTH(length=0)
+                self._apply_deferred_frees(req)
+                # SGLANG_PD_MAMBA_STATE_LAST: its final state may still wait for STATE_DST.
+                req.disagg_hold_mamba = req.disagg_kv_sender.kv_mgr.mamba_state_last
+                release_kv_cache(req, self.tree_cache, checkpoint=True)
+                req.disagg_hold_mamba = False
+                req.disagg_locally_released = True
+                self._count_local_release()
+        if aborted:
+            gone = {id(req) for req in aborted}
+            self.disagg_prefill_inflight_queue = [r for r in queue if id(r) not in gone]
+            self._pp_pd_retire_aborted(aborted)
 
     def _free_held_mamba(self: Scheduler, req: Req) -> None:
         """When req leaves prefill (the relayed consensus, or an abort), alike on every
@@ -2833,56 +2896,25 @@ class SchedulerDisaggregationPrefillMixin:
                 1 for r in queue if getattr(r, "disagg_locally_released", False)
             )
             logger.info(
-                "PP PD prefill local release: %d requests freed on their own send end, "
-                "%d waited (%.1f ms in all, max %.1f ms), %d past the transfer timeout, "
-                "%d concluded Failed after the free; inflight %d, %d still holding rows.",
+                "PP PD prefill release: %d requests freed at the pass PP0 named them "
+                "(every stage's send ended); %d named in all, release passes from result "
+                "to naming %.2f mean, %d max; %d concluded Failed after the free; "
+                "inflight %d, %d still holding rows.",
                 stats["released"],
-                stats["waited"],
-                stats["wait_s"] * 1e3,
-                stats["wait_max_s"] * 1e3,
-                stats["timed_out"],
+                stats["named"],
+                stats["lag_sum"] / max(stats["named"], 1),
+                stats["lag_max"],
                 stats["consensus_failed"],
                 len(queue),
                 len(queue) - freed,
             )
 
-    def _settle_early_sent_last_chunk(
-        self: Scheduler, req: Req, forget: bool = False
-    ) -> bool:
-        """Whether req's last chunk already left at forward completion; if so, first
-        wait until this stage's transfer of it ends (see _pp_pd_settle_early_sends)."""
+    def _forget_early_sent(self: Scheduler, req: Req) -> bool:
+        """Whether req's last chunk was set at its launch (or binding) to leave at
+        forward completion (_pp_pd_early_send_last_chunks); forgets it."""
         if req.rid not in self.disagg_prefill_early_sent_rids:
             return False
-        if forget:
-            self.disagg_prefill_early_sent_rids.discard(req.rid)
-        if req.wd_hold_sends:
-            return True  # Its send was held: nothing of it in flight here (_wd_*).
-        kv_mgr = req.disagg_kv_sender.kv_mgr
-        room = req.bootstrap_room
-        waited = False
-        t0 = time.perf_counter()
-        t_status = None
-        while not kv_mgr.kv_send_ended(room):
-            if t_status is None and kv_mgr.request_status.get(room) in (
-                None, KVPoll.Success, KVPoll.Failed
-            ):
-                t_status = time.perf_counter()
-            waited = True
-            time.sleep(PREFILL_INPUT_POLL_INTERVAL_S)
-        if waited:
-            self.disagg_prefill_early_send_stats["waited"] += 1
-        diag = getattr(kv_mgr, "settle_diag", None)
-        if diag is not None:
-            d = diag.pop(room, {})
-            t1 = time.perf_counter()
-            if t1 - t0 > 0.05:
-                rel = {k: round((v - t0) * 1e3, 1) for k, v in d.items() if k in ("deq", "processed", "conclude", "prev_end") and v is not None}
-                logger.info(
-                    "SETTLE_DIAG room=%s settle_ms=%.1f status_terminal_ms=%s rel_ms=%s info=%s",
-                    room, (t1 - t0) * 1e3,
-                    None if t_status is None else round((t_status - t0) * 1e3, 1), rel,
-                    {k: v for k, v in d.items() if k not in ("deq", "processed", "conclude", "prev_end")},
-                )
+        self.disagg_prefill_early_sent_rids.discard(req.rid)
         return True
 
     def send_kv_chunk(
@@ -2894,7 +2926,7 @@ class SchedulerDisaggregationPrefillMixin:
         if last_chunk and getattr(req, "disagg_settle_deferred", False):
             self.disagg_prefill_early_sent_rids.discard(req.rid)
             return  # Sent at forward completion; its frees wait in the inflight queue.
-        if last_chunk and self._settle_early_sent_last_chunk(req, forget=True):
+        if last_chunk and self._forget_early_sent(req):
             return  # Sent when this stage's forward of it completed.
         computer: Optional[KvChecksumComputer] = self.kv_checksum_computer
         if last_chunk and computer is not None:
@@ -3244,6 +3276,7 @@ class SchedulerDisaggregationPrefillMixin:
         # already put the request on `disagg_prefill_inflight_queue`.
         if last_chunk:
             self.disagg_prefill_pending_chunk_rids.discard(req.rid)
+            req.disagg_last_posted = True
             if req.wd_pending:
                 req.wd_posted = True  # (its void round's send must end first: _wd_requeue)
         else:

@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.managers.schedule_policy import (
     AddReqResult,
     PrefillAdder,
@@ -326,6 +327,35 @@ class TestPPAdmitReplay(CustomTestCase):
         with self.assertRaisesRegex(PPDiverged, r"mamba -1 \(5 here, 6 on PP0\)"):
             SchedulerPPMixin._pp_admit_replay(pp1, None)
         self.assertEqual((pools[1].available_size(), adder1.loads), (free1, []))
+
+    def test_the_admission_relay_refuses_a_loop_whose_frees_cannot_follow_pp0(self):
+        """PPLOCAL (T14): a free that waits on the stages' sends reaches every stage only
+        through PP0's release word, and a failed external load only through the PP-wide
+        void; without them PP0's word cannot keep the stages' capacity equal."""
+        store = PPConsensusStore.__new__(PPConsensusStore)
+
+        def stage(store=store, linker=False, wd=False, rec=True):
+            return SimpleNamespace(
+                _pp_admit_rec=rec,
+                _pp_admit_replaying=False,
+                disagg_prefill_bootstrap_queue=SimpleNamespace(
+                    kv_manager=SimpleNamespace(request_status=store)
+                ),
+                enable_unified_cache_external_linker=linker,
+                _wd_on=wd,
+            )
+
+        require = SchedulerPPMixin._pp_admit_require
+        require(stage(), True)
+        require(stage(linker=True, wd=True), True)
+        require(stage(store={}, rec=False), False)  # (every stage admits on its own)
+        for sched, relay, why in (
+            (stage(), False, "RELEASE_RELAY off"),
+            (stage(store={}), True, "no PP consensus store"),
+            (stage(linker=True), True, "external linker without void recompute"),
+        ):
+            with self.subTest(why=why), self.assertRaisesRegex(ValueError, why):
+                require(sched, relay)
 
     def test_a_word_naming_a_request_not_waiting_here_stops_the_stage(self):
         pp0, adder0 = pp_stage(MambaSlotAllocator(12, "cpu"), [loading_req("a")])

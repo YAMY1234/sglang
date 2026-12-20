@@ -7,6 +7,7 @@ import threading
 import time
 import unittest
 from collections import defaultdict, deque
+from contextlib import contextmanager, nullcontext
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from queue import Queue
 from types import MethodType, SimpleNamespace
@@ -37,12 +38,16 @@ from sglang.srt.disaggregation.mooncake.conn import (
     MooncakeKVSender,
     TransferInfo,
 )
-from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
+from sglang.srt.disaggregation.prefill import (
+    SchedulerDisaggregationPrefillMixin,
+    _new_release_stats,
+)
 from sglang.srt.disaggregation.utils import poll_and_all_reduce_state_last
 from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import PPLoadVerdictReq
 from sglang.srt.managers.schedule_batch import FINISH_ABORT, Req, ReqKvInfo
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
     CacheRequestOutcome,
@@ -1678,7 +1683,7 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
             [(7, event, None, [(0, a)]), (8, event, None, [(1, c)])]
         )
         scheduler.disagg_prefill_early_sent_rids = set()
-        scheduler.disagg_prefill_early_send_stats = {"early": 0, "waited": 0}
+        scheduler.disagg_prefill_early_send_stats = {"early": 0, "deferred": 0}
         sent = []
         scheduler._send_kv_chunk = lambda req, **kw: sent.append(req.rid)
         scheduler._pp_pd_flush_early_sends()
@@ -1856,6 +1861,8 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
     def _void_round_stage(self, sender, posted):
         req = SimpleNamespace(
             rid=f"r{sender.bootstrap_room}",
+            bootstrap_room=sender.bootstrap_room,
+            disagg_round=0,
             wd_posted=posted,
             wd_unjudged=False,
             wd_hold_sends=not posted,
@@ -1875,7 +1882,6 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
         scheduler.disagg_prefill_early_sent_rids = set()
         scheduler.disagg_prefill_pending_chunk_rids = set()
         scheduler._wd_stats = {"requeued": 0}
-        scheduler._wait_local_send_ended = Mock()
         scheduler._apply_deferred_frees = Mock()
         return scheduler, req
 
@@ -2011,7 +2017,6 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
                 scheduler.checkpoint_disagg_prefill = Mock()
                 scheduler._pp_pd_local_placeholder = False
                 scheduler.kv_checksum_computer = None
-                scheduler._settle_early_sent_last_chunk = Mock(return_value=False)
                 scheduler._send_kv_chunk = Mock()
 
                 def finalize(r):
@@ -2408,7 +2413,7 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
         scheduler.pp_group = SimpleNamespace(is_last_rank=False)
         scheduler.disagg_prefill_early_send_pending = deque()
         scheduler.disagg_prefill_early_sent_rids = set()
-        scheduler.disagg_prefill_early_send_stats = {"early": 0, "waited": 0}
+        scheduler.disagg_prefill_early_send_stats = {"early": 0, "deferred": 0}
         scheduler._send_kv_chunk = Mock()
         queue = SimpleNamespace(just_bound=[])
         scheduler.disagg_prefill_bootstrap_queue = queue
@@ -2462,6 +2467,346 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
         scheduler._pp_pd_send_bound()
         scheduler._pp_pd_flush_early_sends(6)
         self.assertEqual(scheduler._send_kv_chunk.call_count, 2)
+
+
+class _ReleaseStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
+    pass
+
+
+class _StageStore:
+    """Stage k's PP consensus store; a follower's write reaches PP0 at once."""
+
+    def __init__(self, maps, k):
+        self.maps, self.k = maps, k
+
+    def __setitem__(self, key, value):
+        self.maps[self.k][key] = value
+
+    def pop(self, key, default=None):
+        return self.maps[self.k].pop(key, default)
+
+    def collect(self, key):
+        return [m.get(key) for m in self.maps]
+
+
+class TestPPReleaseFollowsPP0(CustomTestCase):
+    """PPLOCAL: a free that waits on the stages' KV sends (an early-sent abort, a void
+    round, a bound request's local release) happens on every stage at the pass PP0
+    names it, once every stage reported its sends ended; no stage waits for its own."""
+
+    MIXIN = "sglang.srt.managers.scheduler_pp_mixin"
+    PREFILL = "sglang.srt.disaggregation.prefill"
+
+    def _stages(self, n):
+        maps = [{} for _ in range(n)]
+        stages = []
+        for k in range(n):
+            s = _ReleaseStage()
+            s.scheduler_stage_metrics = None
+            s.pp_group = SimpleNamespace(is_first_rank=k == 0, is_last_rank=k == n - 1)
+            s.attn_cp_cpu_group = s.attn_tp_cpu_group = None
+            s.pp_release_sync_work_list = []
+            s._pp_se_store = _StageStore(maps, k)
+            s._pp_local_release_rounds = 2
+            s._pp_local_release_stats = _new_release_stats()
+            s.disagg_prefill_inflight_queue = []
+            s.disagg_prefill_early_sent_rids = set()
+            s.disagg_prefill_pending_chunk_rids = set()
+            s.output_streamer = Mock()
+            s.tree_cache = MagicMock()
+            s.tree_cache.evictable_size.return_value = 0
+            s.tree_cache.supports_mamba.return_value = False
+            s.rows, s.freed, s.ended = 0, [], {}
+            s.req_to_token_pool = SimpleNamespace(available_size=lambda s=s: s.rows)
+            s.token_to_kv_pool_allocator = SimpleNamespace(available_size=lambda: 0)
+            s.req_to_metadata_buffer_idx_allocator = Mock()
+            s._apply_deferred_frees = Mock()
+            stages.append(s)
+        return stages, maps
+
+    @staticmethod
+    def _req(stage, rid="r", room=7, posted=True, **fields):
+        base = dict(
+            rid=rid,
+            bootstrap_room=room,
+            owner=stage,
+            pending_bootstrap=False,
+            wd_pending=False,
+            wd_void=False,
+            wd_hold_sends=False,
+            return_routed_experts=False,
+            return_logprob=False,
+            disagg_abort_due=False,
+            disagg_last_posted=posted,
+            disagg_se_published=False,
+            disagg_release_named=False,
+            disagg_round=0,
+            disagg_result_pass=1,
+            finished_reason=None,
+            to_finish=None,
+            metadata_buffer_index=0,
+            cache_request_handle=None,
+            disagg_held_mamba=None,
+            inflight_middle_chunks=0,
+            discard_output_reason=None,
+            kv=SimpleNamespace(holds_kv=True, holds_mamba=False),
+            time_stats=MagicMock(),
+            disagg_kv_sender=SimpleNamespace(
+                poll_pp_consensus=lambda: KVPoll.Transferring,
+                kv_mgr=SimpleNamespace(
+                    kv_send_ended=lambda r: stage.ended.get(r, False),
+                    mamba_state_last=False,
+                ),
+                abort=Mock(),
+            ),
+        )
+        base.update(fields)
+        return SimpleNamespace(**base)
+
+    @contextmanager
+    def _passes(self, stages):
+        """run(k): stage k's release phase of its next pass, as the PP loop orders it,
+        with PP0's word relayed (pickled) to the later stages in pass order."""
+        par = SimpleNamespace(pp_rank=0, pp_size=len(stages))
+        boxes = [deque() for _ in stages]
+        self.words = []
+
+        def sync(data, group, rank, size, work, tag, window):
+            if rank:
+                return boxes[rank].popleft()
+            self.words.append(data)
+            for box in boxes[1:]:
+                box.append(pickle.loads(pickle.dumps(data)))
+            return data
+
+        def release(req, cache, checkpoint):
+            req.owner.rows += 1
+            req.owner.freed.append((req.rid, req.owner._pp_release_pass))
+
+        def run(k):
+            par.pp_rank = k
+            s = stages[k]
+            polls, named = s._pp_pd_relay_prefill_release_polls()
+            s.process_disagg_prefill_inflight_queue(pp_consensus_polls=polls)
+            if s._wd_on:
+                s._wd_requeue_voided(named)
+            if named:
+                s._pp_pd_release_named(named)
+            if k:
+                s._pp_pd_publish_ended()
+
+        with (
+            patch(f"{self.MIXIN}.get_parallel", lambda: par),
+            patch(f"{self.MIXIN}.pp_sync_polls", sync),
+            patch(
+                f"{self.MIXIN}.poll_pp_consensus_and_all_reduce",
+                lambda pollers, cp, tp: [int(p.poll_pp_consensus()) for p in pollers],
+            ),
+            patch(f"{self.PREFILL}.release_kv_cache", side_effect=release),
+            patch(f"{self.PREFILL}.maybe_release_metadata_buffer"),
+        ):
+            yield run
+
+    def _early_stage(self, last, event):
+        s = _ReleaseStage()
+        s.chunked_req = None
+        s._pp_early_send_hold_loaded = False
+        s._pp_early_send_when_ready = True
+        s.pp_group = SimpleNamespace(is_first_rank=not last, is_last_rank=last)
+        s.disagg_prefill_early_send_pending = deque()
+        s.disagg_prefill_early_sent_rids = set()
+        s.disagg_prefill_early_send_stats = {"early": 0, "deferred": 0}
+        s.disagg_prefill_bootstrap_queue = SimpleNamespace(just_bound=[])
+        s.forward_stream_ctx = nullcontext()
+        s.device_module = SimpleNamespace(Event=lambda: event, current_stream=lambda: None)
+        s._send_kv_chunk = Mock(
+            side_effect=lambda req, **kw: setattr(req, "disagg_last_posted", True)
+        )
+        return s
+
+    def test_an_abort_before_the_last_stages_pop_leaves_the_early_sent_set_alike(self):
+        # T8. The last stage skips an aborted request at its flush and the stage before
+        # posts it: both still hold it as early-sent (set at the launch), both defer its
+        # frees at the result, and only the stage that posted has a send to wait for.
+        event = Mock()
+        event.query.return_value = True
+        stages = [self._early_stage(last, event) for last in (False, True)]
+        reqs = []
+        with patch(f"{self.PREFILL}.async_d2h", lambda t: t):
+            for s in stages:
+                req = self._req(
+                    s, posted=False, extend_end=4, origin_input_ids=[0] * 4,
+                    return_sampling_mask=False, grammar=None, bootstrap_host="decode",
+                    disagg_admit_noted=False,
+                    disagg_kv_sender=SimpleNamespace(supports_host_tensor_indices=True),
+                )
+                reqs.append(req)
+                s._pp_pd_early_send_last_chunks(
+                    SimpleNamespace(reqs=[req], forward_iter=5),
+                    SimpleNamespace(next_token_ids=torch.tensor([3])),
+                    event,
+                )
+            for s, req in zip(stages, reqs):
+                req.finished_reason = FINISH_ABORT()
+                s._pp_pd_flush_early_sends(5)
+                s._pp_pd_settle_early_sends(SimpleNamespace(reqs=[req]))
+        self.assertEqual([s.disagg_prefill_early_sent_rids for s in stages], [{"r"}, {"r"}])
+        self.assertEqual([r.disagg_settle_deferred for r in reqs], [True, True])
+        self.assertEqual([r.disagg_last_posted for r in reqs], [True, False])
+        stages[1]._send_kv_chunk.assert_not_called()
+        # Both take the abort-after-send path at the result.
+        self.assertEqual([s._forget_early_sent(r) for s, r in zip(stages, reqs)], [True, True])
+
+    def test_a_send_that_never_ends_holds_its_frees_and_never_stalls_the_stage(self):
+        # T9. Stage 1's send of a bound request never ends: no stage sleeps or waits in
+        # its release phase, nothing is freed, nothing is named.
+        stages, maps = self._stages(2)
+        stages[0].ended[7] = True
+        reqs = [self._req(s) for s in stages]
+        for s, req in zip(stages, reqs):
+            s.disagg_prefill_inflight_queue = [req]
+        with (
+            self._passes(stages) as run,
+            patch("time.sleep", side_effect=AssertionError("a release phase slept")),
+        ):
+            for _ in range(5):
+                for k in range(2):
+                    run(k)
+        self.assertEqual([s.freed for s in stages], [[], []])
+        self.assertEqual([s.disagg_prefill_inflight_queue for s in stages], [[r] for r in reqs])
+        self.assertEqual(stages[0]._pp_local_release_stats["named"], 0)
+        self.assertEqual(maps[1], {})
+        self.assertEqual([w[3] for w in self.words], [[]] * 5)
+
+    def test_pp0_names_a_request_only_once_every_stage_reported_its_send_ended(self):
+        # T10. PP0's own send ended; it names the request only once every later stage's
+        # report is in the store, and the word carries it as a position.
+        stages, maps = self._stages(3)
+        pp0 = stages[0]
+        pp0.ended[7] = True
+        req = self._req(pp0)
+        pp0.disagg_prefill_inflight_queue = [req]
+        key = "se:7:0"
+        maps[1][key] = 1
+        self.assertEqual(pp0._pp_pd_name_ready(), [0])
+        maps[2][key] = 1
+        self.assertEqual(pp0._pp_pd_name_ready(), [1])
+        pp0.ended[7] = False
+        self.assertEqual(pp0._pp_pd_name_ready(), [0])
+        pp0.ended[7] = True
+        with self._passes(stages) as run:
+            run(0)
+        self.assertEqual(self.words, [(["r"], [KVPoll.Transferring], None, [0])])
+        self.assertEqual(pp0.freed, [("r", 1)])
+
+    def test_every_stage_frees_at_the_pass_pp0_names_whatever_its_own_send_end(self):
+        # T11. Three stages; stage 2's send ends three passes after the others'. In
+        # lockstep and with PP0 ahead, every stage frees at the same pass and its
+        # capacity equals PP0's after every pass (_pp_admit_check raises PPDiverged).
+        ends = (1, 1, 4)
+        passes = 8
+        # Named at PP0's first pass after stage 2's report (at its pass 4): with PP0 two
+        # passes ahead of stage 2 that comes two passes later.
+        named_at = {"lockstep": 6, "lead": 8}
+        orders = {
+            "lockstep": [(n, k) for n in range(passes) for k in range(3)],
+            "lead": [
+                (n - k, k)
+                for n in range(passes + 2)
+                for k in range(3)
+                if 0 <= n - k < passes
+            ],
+        }
+        for name, order in orders.items():
+            with self.subTest(order=name):
+                stages, _ = self._stages(3)
+                for s in stages:
+                    s.disagg_prefill_inflight_queue = [self._req(s)]
+                caps = {}
+                with self._passes(stages) as run:
+                    for n, k in order:
+                        stages[k].ended[7] = n >= ends[k]
+                        run(k)
+                        caps[n, k] = stages[k]._pp_admit_caps()
+                        if k:
+                            stages[k]._pp_admit_check(caps[n, 0], "the release", n)
+                freed = [s.freed for s in stages]
+                self.assertEqual(len(freed[0]), 1)
+                self.assertEqual(freed, [freed[0]] * 3)
+                self.assertEqual(freed[0][0][1], named_at[name])
+                self.assertTrue(all(r.disagg_locally_released for s in stages
+                                    for r in s.disagg_prefill_inflight_queue))
+
+    def test_an_early_sent_request_aborted_at_its_result_is_retired_once_named(self):
+        # T12. At its result nothing of an aborted early-sent request is freed and its
+        # sender is not told; it waits in the inflight queue and is retired once, on
+        # every stage, at the pass PP0 names it. A request not early-sent retires there.
+        stages, _ = self._stages(2)
+        batch_reqs = []
+        for k, s in enumerate(stages):
+            s.batch_result_processor = MagicMock()
+            s.spec_algorithm = SimpleNamespace(is_eagle=lambda: False)
+            s.metrics_reporter = MagicMock()
+            s.maybe_send_health_check_signal = Mock()
+            s.disagg_prefill_early_sent_rids = {"r"}
+            r = self._req(s, posted=k == 0, finished_reason=FINISH_ABORT())
+            plain = self._req(s, rid="plain", room=8, finished_reason=FINISH_ABORT())
+            batch_reqs.append((r, plain))
+            result = SimpleNamespace(
+                logits_output=None, next_token_ids=torch.tensor([3, 3]),
+                extend_input_len_per_req=None, extend_logprob_start_len_per_req=None,
+                copy_done=None, auxiliary_host_output=None, routed_experts_output=None,
+                indexer_topk_output=None, next_draft_input=None, can_run_cuda_graph=False,
+            )
+            batch = SimpleNamespace(
+                reqs=[r, plain], spec_info=None, prefill_stats=None, dp_cooperation_info=None
+            )
+            with patch(f"{self.PREFILL}.release_kv_cache") as rel, patch(
+                f"{self.PREFILL}.maybe_release_metadata_buffer"
+            ):
+                s.process_batch_result_disagg_prefill(batch, result)
+            self.assertEqual([c.args[0] for c in rel.call_args_list], [plain])
+            r.disagg_kv_sender.abort.assert_not_called()
+            plain.disagg_kv_sender.abort.assert_called_once()
+            s.output_streamer.stream_output.assert_called_once_with([plain], False)
+            s.output_streamer.reset_mock()
+            self.assertEqual(s.disagg_prefill_inflight_queue, [r])
+            self.assertTrue(r.disagg_abort_due)
+        with self._passes(stages) as run:
+            for n in range(5):
+                stages[0].ended[7] = n >= 2
+                for k in range(2):
+                    run(k)
+        for s, (r, _) in zip(stages, batch_reqs):
+            self.assertEqual(s.freed, [("r", 3)])
+            r.disagg_kv_sender.abort.assert_called_once()
+            streamed = [c.args[0] for c in s.output_streamer.stream_output.call_args_list]
+            self.assertEqual([reqs for reqs in streamed if reqs], [[r]])
+            self.assertEqual(s.disagg_prefill_inflight_queue, [])
+
+    def test_a_void_round_one_stage_posted_requeues_at_the_named_pass_everywhere(self):
+        # T13. Stage 0 posted its good KV of a voided round, stage 1 held its own: both
+        # requeue the request at the pass PP0 names it, once stage 0's send ended.
+        stages, _ = self._stages(2)
+        requeued = []
+        for k, s in enumerate(stages):
+            s._wd_on = True
+            s._wd_relay_word = Mock(return_value=None)
+            r = self._req(s, posted=k == 0, wd_void=True, wd_pending=True)
+            s.disagg_prefill_inflight_queue = [r]
+            s._wd_voided = [r]
+            s._wd_requeue = Mock(
+                side_effect=lambda req, s=s: requeued.append((req.owner, s._pp_release_pass))
+            )
+        with self._passes(stages) as run:
+            for n in range(5):
+                stages[0].ended[7] = n >= 3
+                for k in range(2):
+                    run(k)
+                if n < 3:
+                    self.assertEqual(requeued, [])
+        self.assertEqual(requeued, [(stages[0], 4), (stages[1], 4)])
+        self.assertEqual([s.disagg_prefill_inflight_queue for s in stages], [[], []])
 
 
 class TestMambaStateLastPipelined(CustomTestCase):
@@ -2799,7 +3144,10 @@ class TestMambaStateLastPipelined(CustomTestCase):
             return_logprob=False,
             bootstrap_host="decode",
             cache_request_handle=None,
-            disagg_local_release_age=1,
+            disagg_abort_due=False,
+            wd_void=False,
+            disagg_release_named=False,
+            disagg_result_pass=None,
             disagg_held_mamba=None,
             disagg_kv_sender=Mock(kv_mgr=SimpleNamespace(mamba_state_last=flag)),
             time_stats=MagicMock(),
@@ -2812,7 +3160,7 @@ class TestMambaStateLastPipelined(CustomTestCase):
         scheduler.req_to_metadata_buffer_idx_allocator = Mock()
         scheduler.disagg_prefill_inflight_queue = [req]
         scheduler._pp_local_release_rounds = 2
-        scheduler._wait_local_send_ended = Mock()
+        scheduler._pp_local_release_stats = _new_release_stats()
         scheduler._apply_deferred_frees = Mock()
         scheduler._count_local_release = Mock()
 
@@ -2822,7 +3170,7 @@ class TestMambaStateLastPipelined(CustomTestCase):
         with patch(
             "sglang.srt.disaggregation.prefill.release_kv_cache", side_effect=release
         ):
-            scheduler._pp_pd_local_release_due()
+            scheduler._pp_pd_release_named([req])
         self.assertIsNone(req.kv.mamba_pool_idx)
         if not flag:
             pool.mamba_allocator.free.assert_called_once()
@@ -2851,6 +3199,7 @@ class TestMambaStateLastPipelined(CustomTestCase):
             rid="r",
             kv=SimpleNamespace(mamba_pool_idx=torch.tensor(5)),
             wd_posted=True,
+            disagg_round=0,
             grammar=None,
             output_ids=[],
             return_logprob=False,
@@ -2869,7 +3218,6 @@ class TestMambaStateLastPipelined(CustomTestCase):
         scheduler.disagg_prefill_early_sent_rids = set()
         scheduler.disagg_prefill_pending_chunk_rids = set()
         scheduler._wd_stats = {"requeued": 0}
-        scheduler._wait_local_send_ended = Mock()
         scheduler._apply_deferred_frees = Mock()
 
         def release(r, cache, checkpoint):

@@ -13,6 +13,7 @@ import torch
 import torch.distributed
 
 from sglang.srt.disaggregation.base.conn import KVPoll
+from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.utils import (
     poll_and_all_reduce_attn_cp_tp_group,
     poll_pp_consensus_and_all_reduce,
@@ -117,6 +118,18 @@ def _pp_exchange_outputs_before_forward(
 
 class PPDiverged(RuntimeError):
     """A PP stage's state differs from PP0's where every stage must have the same."""
+
+
+class _PPNameVote:
+    """PP0's vote (0/1) to name an inflight request, reduced as a poll (MIN over ranks)."""
+
+    __slots__ = ("vote",)
+
+    def __init__(self, vote: int):
+        self.vote = vote
+
+    def poll_pp_consensus(self) -> int:
+        return self.vote
 
 
 @dataclass
@@ -337,7 +350,7 @@ class SchedulerPPMixin:
         if early_send:
             self.disagg_prefill_early_sent_rids = set()
             self.disagg_prefill_early_send_pending = deque()
-            self.disagg_prefill_early_send_stats = {"early": 0, "waited": 0}
+            self.disagg_prefill_early_send_stats = {"early": 0, "deferred": 0}
             self._pp_early_send_when_ready = envs.SGLANG_PP_PD_EARLY_SEND_WHEN_READY.get()
             self._pp_early_send_hold_loaded = (
                 self.enable_unified_cache_external_linker
@@ -353,6 +366,9 @@ class SchedulerPPMixin:
             early_send=early_send, release_relay=release_relay
         )
         self._wd_init(release_relay=release_relay)
+        if self._wd_on:
+            # A load is judged PP-wide (_wd_judge), so loaded requests early-send too.
+            self._pp_early_send_hold_loaded = False
         self._pp_pd_send_on_arrival = (
             release_relay
             and get_disagg().disaggregation_decode_allocation_policy
@@ -363,10 +379,10 @@ class SchedulerPPMixin:
         fence_reads = self._pp_fence_init()
         # An external linker whose loads write allocated slots off-stream: frees held until safe, no load fence.
         fsf = arm_forward_safe_frees(self)
-        local_release = self._pp_local_release_rounds > 0
         decoupled = self._pp_maybe_init_decouple()
         self._pp_check_proxy_batch = envs.SGLANG_PP_CHECK_PROXY_BATCH.get()
         admit_out = self._pp_admit_init()
+        self._pp_admit_require(release_relay)
         overlap_input_wait = (
             decoupled and early_send and not self.pp_group.is_first_rank
         )
@@ -590,16 +606,17 @@ class SchedulerPPMixin:
                 if diag is not None:
                     diag.phase("release")
                 if release_relay:
-                    self.process_disagg_prefill_inflight_queue(
-                        pp_consensus_polls=self._pp_pd_relay_prefill_release_polls()
-                    )
+                    polls, named = self._pp_pd_relay_prefill_release_polls()
+                    self.process_disagg_prefill_inflight_queue(pp_consensus_polls=polls)
                     if self._wd_on:
-                        self._wd_requeue_voided()
+                        self._wd_requeue_voided(named)
                     if self._pp_pd_send_on_arrival:
                         self.send_parked_on_arrival()
-                    if local_release:
+                    if named:
                         # After the consensus, which concludes what it can first.
-                        self._pp_pd_local_release_due()
+                        self._pp_pd_release_named(named)
+                    if self._pp_se_store is not None and not self.pp_group.is_first_rank:
+                        self._pp_pd_publish_ended()
                 elif tmbs[next_mb_id] is not None:
                     self.process_disagg_prefill_inflight_queue(next_release_rids)
                 if diag is not None:
@@ -1317,28 +1334,33 @@ class SchedulerPPMixin:
         return transferred_rids
 
     @scheduler_stage_method(SCHEDULER_STAGE_PD_CONSENSUS)
-    def _pp_pd_relay_prefill_release_polls(self: Scheduler) -> List[int]:
-        """PP0 polls the inflight queue against every stage's transfer status
-        and relays the polls, so all stages release the same requests now."""
-        rids = [req.rid for req in self.disagg_prefill_inflight_queue]
+    def _pp_pd_relay_prefill_release_polls(
+        self: Scheduler,
+    ) -> Tuple[List[int], List[Req]]:
+        """PP0 polls the inflight queue against every stage's transfer status and names
+        the requests whose frees waited for every stage's send to end (prefill.py
+        _pp_pd_name_ready); it relays both, so all stages release the same requests now.
+        The word is (rids, polls, load verdicts or None, named positions)."""
+        queue = self.disagg_prefill_inflight_queue
+        rids = [req.rid for req in queue]
+        self._pp_release_pass += 1
         data = None
         if self.pp_group.is_first_rank:
-            data = (
-                rids,
-                poll_pp_consensus_and_all_reduce(
-                    [
-                        req.disagg_kv_sender
-                        for req in self.disagg_prefill_inflight_queue
-                    ],
-                    self.attn_cp_cpu_group,
-                    self.attn_tp_cpu_group,
-                ),
+            votes = self._pp_pd_name_ready() if self._pp_se_store is not None else []
+            # The votes ride the polls' MIN reduce over attention TP/CP: no collective added.
+            reduced = poll_pp_consensus_and_all_reduce(
+                [req.disagg_kv_sender for req in queue] + [_PPNameVote(v) for v in votes],
+                self.attn_cp_cpu_group,
+                self.attn_tp_cpu_group,
             )
+            n = len(queue)
+            data = [rids, reduced[:n], None, [i for i, v in enumerate(reduced[n:]) if v]]
         # External load verdicts ride along, read after the polls (prefill.py _wd_*).
         wd = self._wd_relay_word() if self._wd_on else None
-        if wd is not None:
-            data = data + (wd,)
-        relayed = pp_sync_polls(
+        if data is not None:
+            data[2] = wd
+            data = tuple(data)
+        relayed_rids, polls, wd, named = pp_sync_polls(
             data,
             self.pp_group,
             get_parallel().pp_rank,
@@ -1347,13 +1369,12 @@ class SchedulerPPMixin:
             tag=P2PTag.DISAGG_RELEASE_PP_SYNC,
             window=pp_sync_window(),
         )
-        relayed_rids, polls = relayed[0], relayed[1]
         assert (
             relayed_rids == rids
         ), f"PP rank {get_parallel().pp_rank}: inflight queue differs from PP0's"
-        if len(relayed) > 2:
-            self._wd_apply(*relayed[2])
-        return polls
+        if wd is not None:
+            self._wd_apply(*wd)
+        return polls, [queue[i] for i in named]
 
     def _pp_pd_send_consensus_bootstrapped_ids(
         self: Scheduler,
@@ -1777,6 +1798,38 @@ class SchedulerPPMixin:
             return []
         self._pp_admit_replaying = True
         return None
+
+    def _pp_admit_require(self: Scheduler, release_relay: bool) -> None:
+        """Under the admission relay every stage's capacity follows PP0's word, so a free
+        that waits on the stages' sends must reach that word (prefill.py
+        _pp_pd_name_ready): the release relay and the PP consensus store; and a failed
+        external load is voided PP-wide, not settled per stage."""
+        if not (self._pp_admit_rec or self._pp_admit_replaying):
+            return
+        missing = [
+            why
+            for why, bad in (
+                ("SGLANG_PP_PD_PREFILL_RELEASE_RELAY off", not release_relay),
+                (
+                    "no PP consensus store",
+                    not isinstance(
+                        self.disagg_prefill_bootstrap_queue.kv_manager.request_status,
+                        PPConsensusStore,
+                    ),
+                ),
+                (
+                    "an external linker without void recompute "
+                    "(SGLANG_ENABLE_EXTERNAL_LOAD_QUARANTINE and its needs)",
+                    self.enable_unified_cache_external_linker and not self._wd_on,
+                ),
+            )
+            if bad
+        ]
+        if missing:
+            raise ValueError(
+                "PP PD prefill: PP0 admits for every stage, which needs "
+                + "; ".join(missing)
+            )
 
     def _pp_admit_note(
         self: Scheduler,
