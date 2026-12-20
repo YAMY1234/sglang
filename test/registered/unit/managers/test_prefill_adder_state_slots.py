@@ -4,16 +4,19 @@ state slots, so a batch never asks HybridReqToTokenPool.alloc for more than is f
 import unittest
 from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
+
+import torch
 
 from sglang.srt.managers.schedule_policy import (
     AddReqResult,
     PrefillAdder,
     _PrefillAdmission,
 )
-from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
+from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_pp_mixin import PPDiverged, SchedulerPPMixin
 from sglang.srt.mem_cache.allocator.mamba import MambaSlotAllocator
-from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
+from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool, ReqToTokenPool
 from sglang.srt.mem_cache.prefill_budget import PrefillBudget
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
 from sglang.test.test_utils import CustomTestCase
@@ -195,26 +198,68 @@ class TestStaticStateSlots(CustomTestCase):
             self.assertEqual(adder.rem_state_slots, 7 if static else None)
 
 
-def pp_stage(pool, reqs, counted_less=0):
+def state_pool(free, held=0, rows=30):
+    """A static-pool HybridReqToTokenPool (one ping-pong slot at admission) with
+    ``free`` Mamba slots free and ``held`` taken outside request rows."""
+    pool = object.__new__(HybridReqToTokenPool)
+    pool.mamba_allocator = MambaSlotAllocator(free + held, "cpu")
+    if held:
+        pool.mamba_allocator.alloc(held)
+    pool.enable_mamba_extra_buffer, pool.enable_mamba_extra_buffer_lazy = True, False
+    pool.mamba_initial_tracking_slots, pool.mamba_ping_pong_track_buffer_size = 1, 2
+    pool.mamba_pool = SimpleNamespace(
+        replayssm_spec_write_pos=None, replayssm_write_pos=None, kda_fold_pending=None
+    )
+    pool.device = "cpu"
+    pool.req_index_to_mamba_index_mapping = torch.zeros(64, dtype=torch.int32)
+    pool.req_index_to_mamba_ping_pong_track_buffer_mapping = torch.zeros(
+        (64, 2), dtype=torch.int64
+    )
+    pool.available_size = lambda: rows  # (request rows; HybridReqToTokenPool's own)
+    return pool
+
+
+def extend_req(rid, n, fork_at=None):
+    req = make_req(n, fork_at=fork_at)
+    req.rid, req.extend_end = rid, n
+    req.kv.holds_kv, req.kv.req_pool_idx = False, None
+    return req
+
+
+def pool_alloc(pool, reqs):
+    """HybridReqToTokenPool.alloc with the request rows stubbed (rows are not under test)."""
+    with patch.object(ReqToTokenPool, "alloc", lambda self, reqs: list(range(len(reqs)))):
+        return pool.alloc(reqs)
+
+
+def pp_stage(pool, reqs, counted_less=0, state=None):
     """One PP prefill stage: its own requests, pool and adder; ``counted_less``: state
-    slots its admission count lacks against PP0's (a tier state still pinned there)."""
+    slots its admission count lacks against PP0's (a tier state still pinned there).
+    ``state``: the stage's HybridReqToTokenPool, whose Mamba allocator is ``pool``."""
     adder = loading_adder(pool)
     adder.rem_state_slots -= counted_less
     adder._replay_len = MagicMock(return_value=0)
+    adder.tree_cache.supports_mamba.return_value = True
+    adder.tree_cache.mamba_evictable_size.return_value = 0
+    adder.tree_cache.evictable_size.return_value = 0
     sched = SimpleNamespace(
         waiting_queue=list(reqs),
         chunked_req=None,
         chunked_prefill_size=None,
         policy=SimpleNamespace(match_log=[], replay_prefix_matches=MagicMock()),
-        req_to_token_pool=SimpleNamespace(),
+        req_to_token_pool=state if state is not None else SimpleNamespace(available_size=lambda: 30),
+        token_to_kv_pool_allocator=SimpleNamespace(available_size=lambda: 4096),
         tree_cache=adder.tree_cache,
         _pp_admit_seq=0,
         _pp_admit_word=None,
         _pp_admit_cur=None,
+        _pp_admit_cap0=None,
         _new_prefill_adder=lambda *args: adder,
         _revert_unadmitted_mamba=lambda req: None,
         _commit_new_batch_prefill=lambda adder, running: (list(adder.can_run_list), running),
     )
+    sched._pp_admit_caps = lambda: SchedulerPPMixin._pp_admit_caps(sched)
+    sched._pp_admit_check = lambda cap, at, seq: SchedulerPPMixin._pp_admit_check(sched, cap, at, seq)
     return sched, adder
 
 
@@ -246,6 +291,42 @@ class TestPPAdmitReplay(CustomTestCase):
         self.assertEqual(need1, need0)
         self.assertIsNotNone(pools[1].alloc(need1))
 
+    def test_a_stage_one_mamba_slot_short_of_pp0s_count_raises_before_it_allocates(self):
+        """PPCAP (T7): PP0's word carries its (rows, Mamba, KV) at the admission's entry
+        and before its commit; a stage one Mamba slot short names the pool and the delta
+        before it allocates anything, instead of failing in alloc_req_slots."""
+        pools = [MambaSlotAllocator(12, "cpu") for _ in range(2)]
+        pools[0].alloc(6)
+        pools[1].alloc(7)  # (a state slot this stage holds and PP0 does not)
+        states = [state_pool(0) for _ in range(2)]
+        for state, pool in zip(states, pools):
+            state.mamba_allocator = pool
+        reqs = [[loading_req(r) for r in "abc"] for _ in range(2)]
+        pp0, adder0 = pp_stage(pools[0], reqs[0], state=states[0])
+        pp0._pp_admit_cap0 = SchedulerPPMixin._pp_admit_caps(pp0)
+        need0 = admission_pass(adder0, reqs[0])  # (the queue at the limit: c just fits)
+        self.assertEqual(need0, pools[0].available_size())
+        word = SchedulerPPMixin._pp_admit_note(pp0, adder0, reqs[0], None)
+        word.cap1 = SchedulerPPMixin._pp_admit_caps(pp0)
+        out = []
+        SchedulerPPMixin._pp_admit_emit(pp0, out)
+        self.assertEqual((out[0].cap0, out[0].cap1), ((30, 6, 4096), (30, 3, 4096)))
+
+        pp1, adder1 = pp_stage(pools[1], reqs[1], state=states[1])
+
+        def commit(adder, running):  # (alloc_req_slots: fail loud when the pool cannot place it)
+            need = sum(int(not r.kv.holds_mamba) + adder._state_track_slots for r in adder.can_run_list)
+            if pools[1].alloc(need) is None:
+                raise RuntimeError("alloc_req_slots runs out of memory")
+            return list(adder.can_run_list), running
+
+        pp1._commit_new_batch_prefill = commit
+        free1 = pools[1].available_size()
+        SchedulerPPMixin.handle_pp_admit_plan(pp1, out[0])
+        with self.assertRaisesRegex(PPDiverged, r"mamba -1 \(5 here, 6 on PP0\)"):
+            SchedulerPPMixin._pp_admit_replay(pp1, None)
+        self.assertEqual((pools[1].available_size(), adder1.loads), (free1, []))
+
     def test_a_word_naming_a_request_not_waiting_here_stops_the_stage(self):
         pp0, adder0 = pp_stage(MambaSlotAllocator(12, "cpu"), [loading_req("a")])
         admission_pass(adder0, pp0.waiting_queue)
@@ -256,6 +337,55 @@ class TestPPAdmitReplay(CustomTestCase):
         SchedulerPPMixin.handle_pp_admit_plan(pp1, out[0])
         with self.assertRaisesRegex(RuntimeError, "not waiting here"):
             SchedulerPPMixin._pp_admit_replay(pp1, None)
+
+
+class TestForkSlotInTheBatchAllocation(CustomTestCase):
+    """PPCAP: the fork-state slot is part of the batch's all-or-nothing Mamba take, so
+    PP0's shortfall check covers it and every stage forks exactly where PP0 does."""
+
+    def test_rows_that_fit_exactly_plus_one_fork_defer_one_request(self):
+        """T1: three requests take 2 slots each (state + ping-pong), 6 are takeable, and
+        the newest one's extend reaches its fork point: one slot short, it is deferred."""
+        pool = state_pool(6, held=6)
+        reqs = [extend_req(r, 100) for r in "ab"] + [extend_req("c", 100, fork_at=64)]
+        for req in reqs:
+            req.host_loaded_length, req.lock = 0, None
+        sched = SimpleNamespace(
+            req_to_token_pool=pool,
+            tree_cache=MagicMock(),
+            prefill_mamba_deferrals=0,
+            _revert_unadmitted_mamba=MagicMock(),
+            _add_request_to_queue=MagicMock(),
+        )
+        sched.tree_cache.supports_mamba.return_value = False
+        adder = SimpleNamespace(can_run_list=list(reqs), new_chunked_req=None, preempt_list=[])
+        self.assertEqual(pool.mamba_slots_needed(reqs), 7)
+        self.assertFalse(Scheduler._defer_mamba_short_prefill(sched, adder))
+        self.assertEqual([r.rid for r in adder.can_run_list], ["a", "b"])
+        self.assertEqual(sched.prefill_mamba_deferrals, 1)
+        self.assertEqual(reqs[2].extend_end, None)
+
+    def test_every_stage_forks_from_the_batch_allocation_and_keeps_its_difference(self):
+        """T2: PP0 at the limit (its batch and the fork take every free slot) and a stage
+        one slot ahead replay the same batch: both fork the same request out of the
+        same take, and the stage stays exactly one slot ahead. A batch one slot short of
+        its fork takes nothing (all or nothing), never a batch without its fork."""
+        pools = [state_pool(5), state_pool(6)]
+        for pool in pools:
+            reqs = [extend_req("a", 100), extend_req("b", 100, fork_at=64)]
+            self.assertIsNotNone(pool_alloc(pool, reqs))
+            self.assertIsNone(reqs[0].kv_fork)
+            self.assertEqual(reqs[1].kv_fork[0], 64)
+            self.assertEqual(reqs[1].kv_fork[1].numel(), 1)
+        self.assertEqual(
+            (pools[0].mamba_allocator.available_size(), pools[1].mamba_allocator.available_size()),
+            (0, 1),
+        )
+        short = state_pool(4)
+        reqs = [extend_req("a", 100), extend_req("b", 100, fork_at=64)]
+        self.assertIsNone(pool_alloc(short, reqs))
+        self.assertEqual(short.mamba_allocator.available_size(), 4)
+        self.assertIsNone(reqs[1].kv_fork)
 
 
 if __name__ == "__main__":

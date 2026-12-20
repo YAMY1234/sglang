@@ -42,6 +42,7 @@ from sglang.srt.observability.req_time_stats import set_time_batch
 from sglang.srt.managers import pp_bubble_diag, pp_ce_push, pp_decouple
 from sglang.srt.managers.pp_decouple import PPRecvInbox, PPSendWindow, PPSendWindows
 from sglang.srt.mem_cache.allocator.forward_safe_free import arm_forward_safe_frees
+from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
 from sglang.srt.observability.scheduler_stage_metrics import (
     SCHEDULER_STAGE_BUILD_BATCH,
     SCHEDULER_STAGE_DISAGG_BOOKKEEPING,
@@ -114,6 +115,10 @@ def _pp_exchange_outputs_before_forward(
     return not (cur_batch.forward_mode.is_extend() or cur_batch.is_extend_in_batch)
 
 
+class PPDiverged(RuntimeError):
+    """A PP stage's state differs from PP0's where every stage must have the same."""
+
+
 @dataclass
 class PPBatchMetadata:
     can_run_cuda_graph: bool
@@ -150,6 +155,7 @@ class SchedulerPPMixin:
     _pp_admit_replaying: bool = False
     _pp_admit_cur: Optional[PPAdmitPlanReq] = None
     _pp_admit_word: Optional[PPAdmitPlanReq] = None
+    _pp_admit_cap0: Optional[Tuple[int, int, int]] = None
     _pp_late_recv: bool = False
     # SGLANG_PP_CHECK_PROXY_BATCH: proxy messages carry their batch's identity.
     _pp_check_proxy_batch: bool = False
@@ -1797,8 +1803,48 @@ class SchedulerPPMixin:
                 )
                 for r in matched
             ],
+            cap0=self._pp_admit_cap0,
         )
         return word
+
+    def _pp_admit_caps(self: Scheduler) -> Tuple[int, int, int]:
+        """(free request rows, Mamba free + takeable, KV free + takeable). Every
+        capacity change of a stage follows PP0's word, so at the same point of the
+        same pass every stage has PP0's. Takeable, because a take PP0 makes while it
+        builds the batch reaches the others at their ingest, before theirs (held
+        forward-safe frees count as free; no launch is being built here)."""
+        tree = self.tree_cache
+        pool = self.req_to_token_pool
+        mamba = 0
+        if isinstance(pool, HybridReqToTokenPool):
+            mamba = pool.mamba_allocator.available_size()
+            if tree.supports_mamba():
+                mamba += tree.mamba_evictable_size()
+        return (
+            pool.available_size(),
+            mamba,
+            self.token_to_kv_pool_allocator.available_size() + tree.evictable_size(),
+        )
+
+    def _pp_admit_check(
+        self: Scheduler, cap0: Optional[Tuple[int, int, int]], at: str, seq: int
+    ) -> None:
+        """Stages 1..n-1: this stage's capacity equals PP0's at ``at`` of pass ``seq``,
+        before anything of the pass is allocated here."""
+        if cap0 is None:
+            return
+        here = self._pp_admit_caps()
+        if tuple(here) == tuple(cap0):
+            return
+        diff = ", ".join(
+            f"{name} {h - c:+d} ({h} here, {c} on PP0)"
+            for name, h, c in zip(("rows", "mamba", "kv"), here, cap0)
+            if h != c
+        )
+        raise PPDiverged(
+            f"PP rank {get_parallel().pp_rank}: capacity differs from PP0's at {at} "
+            f"of pass {seq}: {diff}"
+        )
 
     def _pp_admit_emit(self: Scheduler, out: List[PPAdmitPlanReq]) -> None:
         """PP0, after get_new_batch_prefill: queue this pass's word for the relay."""
@@ -1857,6 +1903,7 @@ class SchedulerPPMixin:
                 f"PP rank {get_parallel().pp_rank}: chunked request here "
                 f"{getattr(self.chunked_req, 'rid', None)}, PP0's chunk end {word.chunk_end}"
             )
+        self._pp_admit_check(word.cap0, "the admission's entry", seq)
         adder = self._new_prefill_adder(running_batch, self.chunked_prefill_size, None)
         prior_chunked_req = self.chunked_req
         prior_chunk_end = None
@@ -1894,6 +1941,7 @@ class SchedulerPPMixin:
             ]
         if not adder.can_run_list:
             return None, running_batch
+        self._pp_admit_check(word.cap1, "the commit", seq)
         return self._commit_new_batch_prefill(adder, running_batch)
 
     def _pp_assert_proxy_batch(

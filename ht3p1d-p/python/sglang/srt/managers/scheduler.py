@@ -4813,8 +4813,9 @@ class Scheduler(
         reqs = adder.can_run_list
         takeable = pool.mamba_allocator.takeable_size()
         track = pool.mamba_initial_tracking_slots if pool.enable_mamba_extra_buffer else 0
-        if len(reqs) * (1 + track) <= takeable:
-            # At most what alloc() takes fits: not short. alloc() sums the need once.
+        if len(reqs) * (2 + track) <= takeable:
+            # At most what alloc() takes (a fork slot included) fits: not short.
+            # alloc() sums the need once.
             return False
         need = pool.mamba_slots_needed(reqs)
         short = need - takeable
@@ -5784,6 +5785,8 @@ class Scheduler(
             pp_full_chunk = chunked_prefill_size
             chunked_prefill_size = self._pp_chunk_size_for_pending(chunked_prefill_size)
 
+        if self._pp_admit_rec:
+            self._pp_admit_cap0 = self._pp_admit_caps()
         with pp_bubble_diag.admit_sub("admit_adder"):
             adder = self._new_prefill_adder(
                 running_batch, chunked_prefill_size, prefill_delayer_single_pass
@@ -6055,6 +6058,8 @@ class Scheduler(
             if diag is not None:
                 diag.admit_nobatch["mamba_short"] += 1
             return None, running_batch
+        if word is not None:
+            word.cap1 = self._pp_admit_caps()
         return self._commit_new_batch_prefill(adder, running_batch)
 
     def _commit_new_batch_prefill(

@@ -2328,6 +2328,10 @@ class PPAdmitPlanReq(BaseReq, kw_only=True):
     # Admissions PP0 undid after the loop: all of them (KV shortfall), or these rids (Mamba).
     kv_deferred: bool = False
     deferred: List[str] = msgspec.field(default_factory=list)
+    # PP0's (free request rows, Mamba free + takeable, KV free + takeable) at the
+    # admission's entry and just before its commit; stages 1..n-1 must have the same.
+    cap0: Optional[Tuple[int, int, int]] = None
+    cap1: Optional[Tuple[int, int, int]] = None
 
 
 class AbortReq(BaseReq, kw_only=True):

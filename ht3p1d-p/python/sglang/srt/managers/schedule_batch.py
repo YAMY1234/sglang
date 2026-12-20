@@ -118,7 +118,11 @@ from sglang.srt.mem_cache.common import (
     match_kv_cache,
     release_kv_cache,
 )
-from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool, ReqToTokenPool
+from sglang.srt.mem_cache.memory_pool import (
+    HybridReqToTokenPool,
+    ReqToTokenPool,
+    forks_at_extend,
+)
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.model_executor.encoder_swa_replay import resets_swa_window
 from sglang.srt.model_executor.forward_batch_info import (
@@ -3027,6 +3031,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                         "positional_embed_overrides"
                     )
             self.encoder_swa_reset = [resets_swa_window(r) for r in reqs]
+        forking = [forks_at_extend(r) for r in reqs]
         # Allocate memory
         out_cache_loc, req_pool_indices_tensor, req_pool_indices_cpu = alloc_for_extend(
             self
@@ -3119,14 +3124,11 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 mamba_track_positions_cpu.append(track_entry.track_position)
                 mamba_track_seqlens_cpu.append(track_entry.track_seqlen)
 
-            if req.kv_fork_at is not None and req.kv_fork is None and pre_len < req.kv_fork_at <= seq_len:
-                slot = self.req_to_token_pool.mamba_allocator.alloc(1)
-                if slot is not None:
-                    self.tree_cache.detached_mamba_slots += 1  # (free_detached_state gives it back)
-                    req.kv_fork = (req.kv_fork_at, slot)
-                    fork_rows.append(i)
-                    fork_offsets.append(req.kv_fork_at - pre_len)
-                    fork_slots.append(slot)
+            if forking[i]:  # (its slot came with the batch's Mamba slots, HybridReqToTokenPool.alloc)
+                self.tree_cache.detached_mamba_slots += 1  # (free_detached_state gives it back)
+                fork_rows.append(i)
+                fork_offsets.append(req.kv_fork_at - pre_len)
+                fork_slots.append(req.kv_fork[1])
 
             if self.return_logprob:
                 # Find input logprob token ids.

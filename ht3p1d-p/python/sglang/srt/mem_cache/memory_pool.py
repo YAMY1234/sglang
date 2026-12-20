@@ -151,6 +151,17 @@ def conv_window_dedup_enabled(
     )
 
 
+def forks_at_extend(req: "Req") -> bool:
+    """Whether ``req``'s extend up to ``extend_end`` reaches its fork point
+    (``req.kv_fork_at``) with no fork state taken yet: alloc() takes its slot."""
+    fork_at = req.kv_fork_at
+    return (
+        fork_at is not None
+        and req.kv_fork is None
+        and req.prefix_len < fork_at <= req.extend_end
+    )
+
+
 def get_tensor_size_bytes(t: Union[torch.Tensor, List[torch.Tensor]]):
     if isinstance(t, list):
         return sum(get_tensor_size_bytes(x) for x in t)
@@ -1716,6 +1727,11 @@ class HybridReqToTokenPool(ReqToTokenPool):
                 mamba_ping_pong_track_buffers.append(
                     req.kv.mamba_ping_pong_track_buffer
                 )
+            if forks_at_extend(req):
+                # Out of the same all-or-nothing take: a stage forks exactly where
+                # PP0's admission counted the slot (prepare_for_extend writes it).
+                req.kv_fork = (req.kv_fork_at, mamba_slots[taken : taken + 1])
+                taken += 1
         assert len(select_index) == len(mamba_indices), (
             "Not enough space for mamba cache, try to increase --mamba-full-memory-ratio or --max-mamba-cache-size."
         )
@@ -1891,11 +1907,13 @@ class HybridReqToTokenPool(ReqToTokenPool):
 
     def mamba_slots_needed(self, reqs: List[Req]) -> int:
         """Mamba slots alloc() takes for ``reqs``: a state slot unless one is held,
-        plus the ping-pong buffer's initial slots for a request without one."""
+        plus the ping-pong buffer's initial slots for a request without one, plus
+        the fork-state slot of an extend that reaches ``req.kv_fork_at``."""
         track = self.mamba_initial_tracking_slots if self.enable_mamba_extra_buffer else 0
         return sum(
             int(not req.kv.holds_mamba)
             + (track if req.kv.mamba_ping_pong_track_buffer is None else 0)
+            + int(forks_at_extend(req))
             for req in reqs
         )
 
