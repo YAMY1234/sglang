@@ -546,6 +546,7 @@ def _json_cache_autotune(model_runner: ModelRunner):
     tuner = AutoTuner.get()
     if reuse_cache and autotune_cache.is_file():
         tuner.load_configs(str(autotune_cache))
+    skip_ops = set(skip_ops) | _load_static_tactics(tuner)
     mega_context = empty_context()
     if (
         get_exec().moe.moe_runner_backend == "flashinfer_megamoe"
@@ -580,6 +581,30 @@ def _json_cache_autotune(model_runner: ModelRunner):
         yield
     if reuse_cache:
         tuner.save_configs(str(autotune_cache))
+
+
+def _load_static_tactics(tuner) -> set:
+    """w12: SGLANG_FLASHINFER_STATIC_TACTICS=<json> loads a reviewed, checked-in tactic table (save_configs format)
+    after the rank cache, so its entries win over any persisted file entry, and adds every op it covers to skip_ops,
+    so no live profiling result for those ops exists in memory (in-memory winners have priority over file configs in
+    AutoTuner.search_cache). Every rank then runs the same tactic for those ops, independent of autotune noise and of
+    any persisted cache. Unset = unchanged behaviour."""
+    import json as _json
+    import os as _os
+
+    path = _os.environ.get("SGLANG_FLASHINFER_STATIC_TACTICS", "").strip()
+    if not path:
+        return set()
+    with open(path) as f:
+        keys = [k for k in _json.load(f) if not k.startswith("_")]
+    if not tuner.load_configs(path):
+        raise RuntimeError(f"SGLANG_FLASHINFER_STATIC_TACTICS {path}: metadata does not match this environment")
+    ops = {k.split("'")[1] for k in keys if k.startswith("('")}
+    logger.info(
+        "Static FlashInfer tactics: %d entries for %s from %s (live tuning skipped for these ops)",
+        len(keys), sorted(ops), path,
+    )
+    return ops
 
 
 @contextlib.contextmanager
