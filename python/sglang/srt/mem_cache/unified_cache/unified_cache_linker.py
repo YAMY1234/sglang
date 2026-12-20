@@ -666,7 +666,7 @@ class UnifiedCacheLinkerWrapper:
                         transfer.device_indices,
                     )
                 skipped = any(window is w for w in self._skipped_windows)
-                kept = (window.sliding_window_size + page - 1) // page * page
+                kept = (window.reader_window + page - 1) // page * page
                 evicted[window.component_type] = end if skipped else max(0, end - kept)
             prefix = self.cache.path_device_indices(state.anchor_node_id)
             assert len(prefix) == start

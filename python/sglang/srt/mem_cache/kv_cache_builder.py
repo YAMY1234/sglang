@@ -396,6 +396,7 @@ def build_kv_cache(
     dynamo_kv_event_format: bool = False,
     kv_event_lora_names: Optional[KvEventLoraNames] = None,
     draft_window_reaches: Optional[dict[str, int]] = None,
+    export_window_reaches: Optional[dict[str, int]] = None,
 ) -> KVCacheBuildResult:
     parallel = get_parallel()
     sliding_window_size: Optional[int] = None
@@ -426,9 +427,10 @@ def build_kv_cache(
     )
     # The tail a running request keeps of each window, which the prefix tree,
     # PD peers and admission read from the storage alone.
-    kv_storage_of(req_to_token_pool, token_to_kv_pool_allocator).bind_window_retention(
-        sliding_window_size, draft_window_reaches
-    )
+    storage = kv_storage_of(req_to_token_pool, token_to_kv_pool_allocator)
+    storage.bind_window_retention(sliding_window_size, draft_window_reaches)
+    if export_window_reaches:
+        storage.bind_window_export(export_window_reaches)
     mtp_draft_device_pools = tp_worker.model_runner.mtp_draft_device_pools
     # SWA the tree does not own must not gate prefix matching: a per-request ring,
     # or paged SWA beside the target's encoder-replay request window, which then
