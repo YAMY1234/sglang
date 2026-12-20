@@ -26,8 +26,9 @@ dispatches it marked landed: the rank sends no BOOTSTRAP and allocates and sends
 goes straight to that rank and no rank holds a request before its KV lands. Any other prefill message for a held room
 (a failure, an eager-recompute control), its waiting timeout or a client abort dispatches it at once as bootstrapped
 (the rank acts as if it had sent the BOOTSTRAP) with the message relayed behind it; later messages for a dispatched
-room are relayed to its rank. A prefill's stage endpoints come from the first rank that resolves them; until then its
-requests are placed at arrival.
+room are relayed to its rank. Such a request adds no step work until its KV lands, so its rank's loads leave it out
+until then (``num_context_tokens`` and ``num_context_reqs``). A prefill's stage endpoints come from the first rank
+that resolves them; until then its requests are placed at arrival.
 """
 
 import logging
@@ -266,7 +267,7 @@ class DecodePlacementBudget:
             if load.timestamp == self.last_timestamp[r]:
                 continue
             self.last_timestamp[r] = load.timestamp
-            context = getattr(load, "num_context_tokens", None)
+            context, context_reqs = getattr(load, "num_context_tokens", None), getattr(load, "num_context_reqs", None)
             if context is None:
                 # A scheduler without the matching load_inquirer: pool usage, which also counts held pages.
                 if not self._warned_no_context:
@@ -274,7 +275,8 @@ class DecodePlacementBudget:
                     logger.warning("decode placement: rank %d reports no num_context_tokens; using num_total_tokens", r)
                 context = load.num_total_tokens
             self.snap_tokens[r] = context
-            self.snap_reqs[r] = load.num_running_reqs + load.num_waiting_reqs
+            # The requests the context counts; running plus queued from a scheduler that reports no such number.
+            self.snap_reqs[r] = load.num_running_reqs + load.num_waiting_reqs if context_reqs is None else context_reqs
             self.cap_tokens[r] = load.max_total_num_tokens
             self.cap_reqs[r] = load.max_running_requests
             # Requests numbered up to the last one the rank received are in the snapshot's loads (or finished, or
@@ -305,7 +307,7 @@ class DecodePlacementBudget:
 
     def place_at_landing(self, candidates, new_tokens) -> int:
         """A request whose prefill just completed: ``step_pick`` on the snapshot loads plus the in-flight ledger
-        (under bind at landing every request a rank holds has landed)."""
+        (under bind at landing the loads count only requests whose KV has landed or is landing)."""
         rank = step_pick(candidates, self.tokens, self.reqs, self.cap_tokens, self.cap_reqs, new_tokens,
                          self.req_cost_tokens, self.pool)
         self.record(rank, new_tokens)
