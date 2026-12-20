@@ -1407,6 +1407,12 @@ class SchedulerDisaggregationPrefillMixin:
         rids_to_check: For PP, on rank > 0, check the rids from the previous rank has consensus with the current rank.
         pp_consensus_polls: For PP, PP0's polls over every stage, in queue order.
         """
+        # A dead mooncake worker stops the instance (its rooms' jobs are never counted done).
+        queue = getattr(self, "disagg_prefill_bootstrap_queue", None)
+        kv_manager = getattr(queue, "kv_manager", None)
+        failure = getattr(kv_manager, "worker_failure", None)
+        if failure is not None:
+            raise RuntimeError(f"The prefill instance stops: {failure}")
         if len(self.disagg_prefill_inflight_queue) == 0:
             return []
 

@@ -643,6 +643,38 @@ class TestAllocationIntegration(CustomTestCase):
         )
         return scheduler
 
+    def test_a_dead_mooncake_worker_stops_the_prefill_instance_at_the_next_pass(self):
+        """QLOCK (W1): a P-side mooncake worker (transfer worker, bootstrap thread) that
+        ends by an exception records it, and the scheduler raises it with the worker's
+        traceback at its next pass, inflight requests or not. A worker that returns
+        (teardown's sentinel) stops nothing. No timer is involved."""
+        for f in (MooncakeKVManager.__init__, MooncakeKVManager.start_prefill_thread):
+            self.assertIn("target=self._fatal_to_instance", inspect.getsource(f))
+        mgr = SimpleNamespace(worker_failure=None)
+        run = MethodType(MooncakeKVManager._fatal_to_instance, mgr)
+        scheduler = self.inflight_scheduler([])
+        scheduler.disagg_prefill_bootstrap_queue = SimpleNamespace(
+            kv_manager=mgr, queue=[]
+        )
+        t = threading.Thread(target=run, args=("mooncake transfer worker 3", lambda: None))
+        t.start()
+        t.join()
+        self.assertEqual(scheduler.process_disagg_prefill_inflight_queue(), [])
+
+        def worker():
+            raise ValueError("batch_transfer_sync exploded")
+
+        with patch("threading.excepthook"):  # (the thread's own report)
+            t = threading.Thread(target=run, args=("mooncake transfer worker 3", worker))
+            t.start()
+            t.join()
+        with self.assertRaises(RuntimeError) as cm:
+            scheduler.process_disagg_prefill_inflight_queue()
+        msg = str(cm.exception)
+        self.assertIn("mooncake transfer worker 3 ended by an exception", msg)
+        self.assertIn("Traceback", msg)
+        self.assertIn("ValueError: batch_transfer_sync exploded", msg)
+
     def test_completed_prefill_parks_until_normal_pointer_handshake(self):
         sender, receiver = self.sender(), self.receiver()
         self.flush()

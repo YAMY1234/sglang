@@ -7,6 +7,7 @@ import os
 import struct
 import threading
 import time
+import traceback
 from collections import defaultdict
 from typing import Dict, List, Optional, Set, Tuple, Union
 
@@ -834,6 +835,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         # Set by teardown() to make worker threads exit (P<->D role switch).
         self._stopped = False
         self._worker_threads: List[threading.Thread] = []
+        # The first P-side worker thread (transfer worker, bootstrap thread) that ended by an exception, with its
+        # traceback: the scheduler raises it at its next pass (process_disagg_prefill_inflight_queue).
+        self.worker_failure: Optional[str] = None
         self._dcp_send_stats_lock = threading.Lock()
         self._dcp_send_stats = self._new_dcp_send_stats()
         self._xt_interval = envs.SGLANG_DISAGG_TRANSFER_TIME_STATS_INTERVAL.get()
@@ -933,8 +937,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 # a thread without a current device would run them on device 0
                 # and open a second context on another rank's GPU.
                 t = threading.Thread(
-                    target=run_on_device,
+                    target=self._fatal_to_instance,
                     args=(
+                        f"mooncake transfer worker {i}",
+                        run_on_device,
                         self.kv_args.gpu_id,
                         self.transfer_worker,
                         queue,
@@ -4402,9 +4408,25 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 self._xt_dst[room] = time.perf_counter()
                         self.update_status(room, KVPoll.WaitingForInput)
 
-        t = threading.Thread(target=bootstrap_thread, daemon=True)
+        t = threading.Thread(
+            target=self._fatal_to_instance,
+            args=("mooncake prefill bootstrap thread", bootstrap_thread),
+            daemon=True,
+        )
         t.start()
         self._worker_threads.append(t)
+
+    def _fatal_to_instance(self, name: str, fn, *args) -> None:
+        """A P-side worker that ends by an exception stops the prefill instance: its
+        rooms' jobs would never be counted done (the requests that may have sent wait for
+        a naming that never comes). Recorded here, raised by the scheduler at its next
+        pass. No timer: a slow but live worker is never stopped."""
+        try:
+            fn(*args)
+        except BaseException:
+            if self.worker_failure is None:
+                self.worker_failure = f"{name} ended by an exception:\n{traceback.format_exc()}"
+            raise
 
     def start_decode_thread(self):
         recv = self._make_worker_recv(self.server_socket)
