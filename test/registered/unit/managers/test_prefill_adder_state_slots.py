@@ -2,6 +2,7 @@
 state slots, so a batch never asks HybridReqToTokenPool.alloc for more than is free."""
 
 import unittest
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -10,6 +11,7 @@ from sglang.srt.managers.schedule_policy import (
     PrefillAdder,
     _PrefillAdmission,
 )
+from sglang.srt.mem_cache.allocator.mamba import MambaSlotAllocator
 from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
 from sglang.srt.mem_cache.prefill_budget import PrefillBudget
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
@@ -42,6 +44,54 @@ def bare_adder(free, track=1):
     adder.prefill_max_requests, adder.can_run_list = None, []
     adder.per_req_token_overhead = 0
     return adder
+
+
+def loading_req(rid, n=100, hit=64):
+    req = make_req(n)
+    req.rid, req.host_hit_length, req.host_loaded_length = rid, hit, 0
+    req.swa_host_hit_length, req.best_match_node = 0, None
+    req.needs_host_load_back = lambda: req.host_hit_length > 0
+    return req
+
+
+def loading_adder(pool, track=1):
+    """bare_adder over a real slot pool whose loads take the state slot at pick,
+    as an external linker's Mamba PREPARE does."""
+    adder = bare_adder(pool.available_size(), track)
+    adder.rem_input_tokens, adder.rem_chunk_tokens, adder.dllm_config = 10**6, None, None
+    adder.page_size = 1
+    adder.prefill_delayer_single_pass = adder.kv_shard_scratch_spec = None
+    adder.memory_budget = MagicMock()
+    adder.memory_budget.has_capacity.return_value = True
+    adder.memory_budget.prepare_load_back.return_value = True
+    adder._lock_node = MagicMock(return_value=nullcontext())
+    adder._request_slot_reserve_for_req = MagicMock(return_value=0)
+    adder._update_prefill_budget = MagicMock()
+    adder._account_prefill_cache_admission = MagicMock()
+    adder._select_prefill_admission = MagicMock(
+        side_effect=lambda req, host_hit_length, **kw: _PrefillAdmission(
+            host_hit_length, len(req.full_untruncated_fill_ids) - host_hit_length, 16, False, 0
+        )
+    )
+    adder.loads = []
+
+    def init_load_back(params):
+        adder.loads.append(params.req.rid)
+        params.req.kv.holds_mamba = True
+        params.req.kv.mamba_pool_idx = pool.alloc(1)[0]
+        return params.host_hit_length, None
+
+    adder.tree_cache = MagicMock(branch_head_fate=None)
+    adder.tree_cache.init_load_back.side_effect = init_load_back
+    return adder
+
+
+def admission_pass(adder, reqs):
+    for req in reqs:
+        if adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None) != AddReqResult.CONTINUE:
+            break
+    # HybridReqToTokenPool.alloc: the batch's remaining state slots, all or nothing
+    return sum(int(not r.kv.holds_mamba) + adder._state_track_slots for r in adder.can_run_list)
 
 
 class TestStaticStateSlots(CustomTestCase):
@@ -78,6 +128,28 @@ class TestStaticStateSlots(CustomTestCase):
         adder.memory_budget = MagicMock()
         adder.memory_budget.has_capacity.return_value = True
         self.assertEqual(adder.budget_state(), AddReqResult.NO_TOKEN)
+
+    def test_a_pool_full_of_held_slots_picks_only_the_loads_it_can_place(self):
+        pool = MambaSlotAllocator(12, "cpu")
+        pool.alloc(7)  # (disagg_held_mamba, detached store holds: outside request rows)
+        adder = loading_adder(pool)
+        a, b, c = loading_req("a"), loading_req("b"), loading_req("c")
+        need = admission_pass(adder, [a, b, c])
+        self.assertEqual(adder.can_run_list, [a, b])
+        self.assertEqual(adder.loads, ["a", "b"])  # c's read is never posted
+        self.assertFalse(c.kv.holds_mamba)
+        self.assertEqual((c.host_loaded_length, c.prefix_len, c.extend_end), (0, 0, None))
+        self.assertEqual(adder.rem_state_slots, pool.available_size() - need)
+        self.assertIsNotNone(pool.alloc(need))
+
+    def test_with_room_every_load_is_picked_as_before(self):
+        pool = MambaSlotAllocator(12, "cpu")
+        adder = loading_adder(pool)
+        reqs = [loading_req(r) for r in "abc"]
+        need = admission_pass(adder, reqs)
+        self.assertEqual(adder.can_run_list, reqs)
+        self.assertEqual(adder.loads, ["a", "b", "c"])
+        self.assertIsNotNone(pool.alloc(need))
 
     def test_the_adder_counts_a_static_pool_and_leaves_other_pools_alone(self):
         set_global_server_args_for_scheduler(ServerArgs(model_path="dummy"))

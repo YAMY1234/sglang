@@ -1326,8 +1326,9 @@ class PrefillAdder:
             if self.is_hybrid_ssm_cache:
                 self.rem_mamba_slots += self.tree_cache.mamba_evictable_size()
         # A static Mamba pool (--max-mamba-cache-size) is counted in slots: what
-        # alloc_req_slots and a fork state (req.kv_fork_at) take, against what is
-        # free now; slots held past a release (kv_detached, kv_fork) are not free.
+        # alloc_req_slots, a load (init_load_back) and a fork state (req.kv_fork_at)
+        # take, against what is free now; slots held past a release
+        # (disagg_held_mamba, kv_detached, kv_fork) are not free.
         self.rem_state_slots = None
         state_pool = getattr(tree_cache, "req_to_token_pool", None)
         if not self._mamba_slot_cost and isinstance(state_pool, HybridReqToTokenPool):
@@ -1474,10 +1475,13 @@ class PrefillAdder:
             slots += req.mamba_host_hit_length
         return slots * self._mamba_slot_cost
 
-    def _static_state_slots(self, req: Req, extend_end: int) -> int:
+    def _static_state_slots(
+        self, req: Req, extend_end: int, holds_mamba: Optional[bool] = None
+    ) -> int:
         """Static-pool state slots an extend up to ``extend_end`` takes:
-        HybridReqToTokenPool.alloc's, and the fork slot when it reaches kv_fork_at."""
-        n = int(not req.kv.holds_mamba)
+        HybridReqToTokenPool.alloc's, and the fork slot when it reaches kv_fork_at.
+        ``holds_mamba``: whether req held its state slot before this admission's load."""
+        n = int(not (req.kv.holds_mamba if holds_mamba is None else holds_mamba))
         if req.kv.mamba_ping_pong_track_buffer is None:
             n += self._state_track_slots
         fork_at = req.kv_fork_at
@@ -2174,6 +2178,9 @@ class PrefillAdder:
                 ):
                     self.tree_cache.buffer_pipeline.defer_staged_admission(req, "mamba")
                 return AddReqResult.NO_TOKEN
+        # Read before init_load_back takes the state slot (a load's Mamba PREPARE),
+        # so the commit debits that slot too, as it reuses mamba_gap_reserve.
+        holds_mamba = req.kv.holds_mamba
         if self.rem_state_slots is not None and self.rem_state_slots < self._static_state_slots(
             req, len(req.full_untruncated_fill_ids)
         ):
@@ -2341,7 +2348,9 @@ class PrefillAdder:
                 ):
                     return AddReqResult.OTHER
 
-            self._commit_prefill_admission(req, admission, mamba_gap_reserve)
+            self._commit_prefill_admission(
+                req, admission, mamba_gap_reserve, holds_mamba
+            )
 
         # This verdict controls the next candidate, not the committed request.
         return self.budget_state()
@@ -2449,7 +2458,11 @@ class PrefillAdder:
         )
 
     def _commit_prefill_admission(
-        self, req: Req, admission: _PrefillAdmission, mamba_gap_reserve: int
+        self,
+        req: Req,
+        admission: _PrefillAdmission,
+        mamba_gap_reserve: int,
+        holds_mamba: Optional[bool] = None,
     ) -> None:
         assert req.prefix_len == admission.prefix_len
         req.extend_end = admission.prefix_len + admission.extend_len
@@ -2461,7 +2474,9 @@ class PrefillAdder:
         if admission.is_chunked:
             self.new_chunked_req = req
         if self.rem_state_slots is not None:
-            self.rem_state_slots -= self._static_state_slots(req, req.extend_end)
+            self.rem_state_slots -= self._static_state_slots(
+                req, req.extend_end, holds_mamba
+            )
         self._update_prefill_budget(
             admission.prefix_len,
             admission.extend_len,
