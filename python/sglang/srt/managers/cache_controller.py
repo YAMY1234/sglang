@@ -15,6 +15,7 @@ limitations under the License.
 
 
 import logging
+import os
 import threading
 import time
 from dataclasses import dataclass
@@ -80,6 +81,18 @@ def storage_model_name(
         f"dtype_{normalize_dtype(kv_cache_dtype)}",
     ]
     return "-".join(part for part in parts if part)
+
+
+def _prefetch_capacity_fraction() -> float:
+    raw = os.getenv("SGLANG_HICACHE_PREFETCH_CAPACITY_FRACTION", "")
+    if not raw:
+        return 0.5
+    value = float(raw)
+    if not 0.0 < value <= 0.95:
+        raise ValueError(
+            f"SGLANG_HICACHE_PREFETCH_CAPACITY_FRACTION={raw} must be in (0, 0.95]"
+        )
+    return value
 
 
 class LayerLoadingEvent:
@@ -241,6 +254,9 @@ class PrefetchAck:
     completed_tokens: Optional[int] = None
     # Number of hits in extra pools.
     pool_hits: Optional[dict[str, int]] = None
+    # Rank-agreed: every rank's own sidecar reads got all their pages. A PP
+    # stage holds only its own pools, so the per-pool hits cannot agree this.
+    pool_transfers_complete: Optional[bool] = None
     completed_req: Optional[bool] = None
 
 
@@ -804,8 +820,11 @@ class HiCacheController:
             else:
                 # Leave half the pool for write-back. Prefetch occupancy counts
                 # logical tokens, not physical rows on each DCP rank.
+                # SGLANG_HICACHE_PREFETCH_CAPACITY_FRACTION overrides the 0.5:
+                # occupancy counts requested spans (misses included), so 0.5
+                # declines revisit bursts well before host memory is short.
                 self.prefetch_capacity_limit = int(
-                    0.5 * self.mem_pool_host.logical_size
+                    _prefetch_capacity_fraction() * self.mem_pool_host.logical_size
                 )
             # tracking the number of tokens locked in prefetching, updated by the main scheduler thread
             self.prefetch_tokens_occupied = 0
