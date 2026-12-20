@@ -498,6 +498,14 @@ class PrefillBootstrapQueue:
         kv_args.ib_device = get_disagg().disaggregation_ib_device
         kv_args.gpu_id = get_device().gpu_id
 
+        muse_kv_layout = (
+            getattr(
+                getattr(self.scheduler.model_config, "hf_text_config", None),
+                "model_type",
+                None,
+            )
+            == "muse_spark_text"
+        )
         setup_state_kv_args(
             kv_args,
             storage,
@@ -506,6 +514,7 @@ class PrefillBootstrapQueue:
             window_tails=storage.retained_window_lengths(),
             draft_kv_ring=self.draft_kv_ring,
             empty_draft_kv_ring=get_spec().speculative_dflash_draft_kv_ring,
+            label_swa_model_ids=muse_kv_layout,
         )
 
         kv_manager_class = get_kv_class(self.transfer_backend, KVClassType.MANAGER)
@@ -538,9 +547,20 @@ class PrefillBootstrapQueue:
                 num_draft_entries=num_draft_entries,
                 kv_pool=kv_pool,
                 draft_kv_pool=draft_kv_pool,
+                num_hidden_layers=(
+                    self.scheduler.model_config.num_hidden_layers
+                    if muse_kv_layout
+                    else None
+                ),
             )
             if staging_slots is not None:
                 k_buffers, v_buffers, slot_layer_ids = staging_slots
+                if muse_kv_layout and get_parallel().pp_size > 1:
+                    from sglang.srt.disaggregation.common.staging_buffer import (
+                        validate_staging_buffers,
+                    )
+
+                    validate_staging_buffers(k_buffers, v_buffers)
                 kv_manager.set_kv_buffer_tensors(
                     k_buffers,
                     v_buffers,
@@ -676,6 +696,15 @@ class PrefillBootstrapQueue:
 
     def can_prefill_before_bootstrap(self, req: Req) -> bool:
         """Check eligibility; pause and metadata admission stay in the shared queue."""
+        if (
+            envs.SGLANG_DISAGG_PREFILL_COMPLETE_HYBRID.get()
+            and get_disagg().disaggregation_decode_allocation_policy
+            == "prefill_complete"
+        ):
+            # Decode allocates only after prefill signals readiness: a request
+            # that may not prefill first would wait for a bootstrap that never
+            # comes. advance_unpublished_req checkpoints its SWA branch itself.
+            return True
         return (
             req.prefill_attempt_count < get_disagg().optimistic_prefill_attempts
             or get_disagg().disaggregation_decode_allocation_policy
@@ -803,6 +832,14 @@ class SchedulerDisaggregationPrefillMixin:
         cache = self.tree_cache
         if req.pending_bootstrap and _uses_write_through_cache(cache):
             cache.advance_unpublished_req(req)
+            req.prefix_len = req.extend_end
+            return
+        if (
+            self.enable_unified_cache_external_linker
+            and req.rid in cache.linker.unverified_load_rids
+        ):
+            # Its external load is read at its batch's result, after this
+            # stash: until then its pages stay out of the tree.
             req.prefix_len = req.extend_end
             return
 
@@ -1278,6 +1315,16 @@ class SchedulerDisaggregationPrefillMixin:
 
         if copy_done is not None:
             copy_done.synchronize()
+        if (
+            self.enable_unified_cache_external_linker
+            and self.tree_cache.external_linker_finishes_itself
+        ):
+            # The forward is past its layer waits (PP synchronized on its event
+            # before this call): a failed load is known now, before any of the
+            # batch's KV goes to decode.
+            failed = self.tree_cache.drop_failed_external_loads(batch.reqs)
+            if self.chunked_req in failed:
+                self._pending_chunked_abort_req = self.chunked_req
         auxiliary_output_starts = (
             self.batch_result_processor.snapshot_auxiliary_output_starts(batch, result)
         )
@@ -1359,6 +1406,9 @@ class SchedulerDisaggregationPrefillMixin:
                         )
                     )
                 if sampling_mask_finish_reason is not None:
+                    if self._recover_failed_external_result(req):
+                        advance_logprob_pt(i, req)
+                        continue
                     req.request_finish(sampling_mask_finish_reason)
                     req.time_stats.trace_ctx.abort(
                         abort_info={"reason": sampling_mask_finish_reason.message}
@@ -1374,6 +1424,11 @@ class SchedulerDisaggregationPrefillMixin:
                     try:
                         req.grammar.accept_token(next_token_id)
                     except ValueError as e:
+                        if self._recover_failed_external_result(
+                            req, unaccepted_token=True
+                        ):
+                            advance_logprob_pt(i, req)
+                            continue
                         error_message = f"Grammar accept_token failed for req {req.rid} with token {next_token_id}: {e}"
                         prepare_abort(
                             req,
@@ -1796,7 +1851,12 @@ class SchedulerDisaggregationPrefillMixin:
         the pack buffer, which only decode's transfer info tells."""
         kv_manager = self.disagg_prefill_bootstrap_queue.kv_manager
         return (
-            get_parallel().pp_size == 1
+            # Under PP each stage queues its own layers' held send when decode's
+            # transfer info reaches it, as with PP1; only the bookkeeping waits
+            # for the cross-stage poll (finish_bootstrap_after_send), which PP0
+            # decides for every stage. Without it, the send waits for that
+            # lagged poll: seconds per request when PP iterations are slow.
+            (get_parallel().pp_size == 1 or envs.SGLANG_DISAGG_PP_EAGER_SEND.get())
             and not get_memory().enable_unified_memory
             and kv_manager._dcp_pack_max_tokens is None
         )
@@ -1896,6 +1956,13 @@ class SchedulerDisaggregationPrefillMixin:
         request leaves the transfer queue through the retirer.
         """
         for req, poll in zip(parked, polls, strict=True):
+            if req.kv_sent_on_transfer_info:
+                # Its send was queued when the transfer info arrived (eager PP
+                # send): only the bookkeeping is left, and the transfer queue
+                # handles it from here, a failure included.
+                if poll != KVPoll.Bootstrapping:
+                    self.finish_bootstrap_after_send(req)
+                continue
             if self.handle_pending_bootstrap(req, poll):
                 self.send_kv(req)
 
@@ -2000,6 +2067,9 @@ class SchedulerDisaggregationPrefillMixin:
     def send_kv(self, req: Req, end_idx: Optional[int] = None) -> None:
         """Send the request's KV computed so far, or up to end_idx. The send that
         reaches the end of the input is the request's last."""
+        if req.discard_output_reason is not None:
+            # An external load of its KV failed: nothing goes to decode.
+            return
         if end_idx is None:
             end_idx = min(req.extend_end, len(req.origin_input_ids))
         computer: Optional[KvChecksumComputer] = self.kv_checksum_computer
@@ -2322,6 +2392,81 @@ class SchedulerDisaggregationPrefillMixin:
                     num_kv_tokens=seg_end - seg_start,
                 )
         req.start_send_idx = end_idx
+
+    def _recover_failed_external_result(
+        self: Scheduler, req: Req, *, unaccepted_token: bool = False
+    ) -> bool:
+        """Park an invalid output whose linker coordinates pipeline recovery.
+
+        Only an existing result-error branch calls this. A later stage may
+        discover a failed read after an earlier stage receives its invalid
+        sampled token. Keep that request's schedule until all stages retry it.
+        """
+        if not self.enable_unified_cache_external_linker:
+            return False
+        handle = self.tree_cache.linker.cache_linker.handle_failed_result
+        if handle is None or not handle(req):
+            return False
+        if unaccepted_token:
+            # Grammar did not accept this token; retry must not roll it back.
+            req.output_ids.pop()
+        req.skip_radix_cache_insert = True
+        self.checkpoint_disagg_prefill(req)
+        move([req], self.disagg_prefill_transfer_queue)
+        if (
+            get_disagg().disaggregation_decode_allocation_policy
+            == "prefill_complete"
+        ):
+            req.disagg_kv_sender.mark_prefill_complete()
+        req.time_stats.set_prefill_transfer_queue_entry_time()
+        return True
+
+    def requeue_failed_load(
+        self: Scheduler, req: Req, src=None, *, kept_at_decode: bool = False
+    ) -> None:
+        """Retry a failed external read without changing the decode handshake.
+
+        Called only after the pipeline has no step in flight for this request
+        and any earlier stage's send has released its pages. ``src`` is accepted
+        for callers shared with the source-list queue API; this tree's move
+        finds the owner directly. A stage already complete at decode keeps its
+        sender's cursor and conclusion; the caller withholds its retry's sends.
+        """
+        self.tree_cache.finish(req.cache_request_handle, CacheRequestOutcome.ABORT)
+        release_kv_cache(req, self.tree_cache, checkpoint=False)
+        if req.output_ids:
+            if req.grammar is not None:
+                req.grammar.rollback(len(req.output_ids))
+                req.grammar.finished = False
+            if req.return_logprob:
+                req.logprob.output_token_logprobs_val.clear()
+                req.logprob.output_token_logprobs_idx.clear()
+                req.logprob.output_top_logprobs_val.clear()
+                req.logprob.output_top_logprobs_idx.clear()
+                req.logprob.output_token_ids_logprobs_val.clear()
+                req.logprob.output_token_ids_logprobs_idx.clear()
+            if req.return_sampling_mask:
+                req.sampling_mask_rows.take()
+        req.reset_for_retract()
+        req.output_ids = array("q")
+        req.customized_info = None
+        if not kept_at_decode:
+            req.disagg_kv_sender.curr_idx = 0
+            req.kv_sent_on_transfer_info = False
+        req.start_send_idx = req.disagg_decode_prefix_len
+        req.end_send_idx = -1
+        req.early_send_prefix_end = None
+        req.hidden_states_tensor = None
+        req.output_dsa_topk_indices = None
+        req.clear_requested_finish()
+        req.discard_output_reason = None
+        req.time_stats.reset_prefill_retry_time()
+        req.advance_cache_request_handle()
+        req.storage_prefetch_retry_attempts = 0
+        req.storage_prefetch_last_match_len = None
+        req.time_stats.set_wait_queue_entry_time()
+        req.arrival_processed_tokens = self.processed_tokens_counter
+        move([req], self.waiting_queue, at=0)
 
     def optimistic_release_and_requeue(self: Scheduler, req: Req) -> None:
         """Release KV cache and requeue an optimistic prefill request."""
