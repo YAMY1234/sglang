@@ -1081,11 +1081,11 @@ class Req(ReqDllmMixin):
     # This stage has no verdict yet (its own and its upstream's) on the load of this round: it sends
     # nothing of the round until _wd_judge has one.
     wd_unjudged = False
-    # PP PD prefill frees named by PP0 (prefill.py _pp_pd_release_named): this stage posted the
-    # round's last chunk; aborted after its early send, it waits to be named; this stage reported
-    # its sends of the round ended; PP0 named it; the round; the release pass after its result.
-    disagg_last_posted = False
+    # PP PD prefill frees named by PP0 (prefill.py _pp_pd_release_named): aborted after a send,
+    # it waits to be named; its sender was told of the abort; this stage reported its sends of
+    # the round ended; PP0 named it; the round; the release pass after its result.
     disagg_abort_due = False
+    disagg_abort_sent = False
     disagg_se_published = False
     disagg_release_named = False
     disagg_round = 0

@@ -37,12 +37,16 @@ from sglang.srt.disaggregation.mooncake.conn import (
     MooncakeKVReceiver,
     MooncakeKVSender,
     TransferInfo,
+    _RoomSends,
 )
 from sglang.srt.disaggregation.prefill import (
     SchedulerDisaggregationPrefillMixin,
     _new_release_stats,
 )
-from sglang.srt.disaggregation.utils import poll_and_all_reduce_state_last
+from sglang.srt.disaggregation.utils import (
+    DisaggregationMode,
+    poll_and_all_reduce_state_last,
+)
 from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import PPLoadVerdictReq
 from sglang.srt.managers.schedule_batch import FINISH_ABORT, Req, ReqKvInfo
@@ -172,6 +176,7 @@ class TestAllocationIntegration(CustomTestCase):
         mgr.enable_staging = False
         mgr.is_dummy_cp_rank = False
         mgr._staging_outstanding = {}
+        mgr._room_sends = {}
         mgr._prefill_unique_rank = Mock(return_value=0)
         mgr.get_session_id = Mock(return_value="decode-session")
         mgr._send_multipart_locked = lambda endpoint, msg, **kw: self.wire.append(
@@ -801,6 +806,67 @@ class TestAllocationIntegration(CustomTestCase):
         self.flush()
         self.assertEqual(receiver.poll(), KVPoll.Success)
         self.assertFalse(self.decode.closing_rooms.closing(1))
+
+    def test_an_abort_during_a_jobs_transfer_ends_the_room_only_when_the_job_ends(self):
+        # T16. abort() fails the room while the worker is inside its first chunk's
+        # transfer: the room's sends have not ended (whatever its status says) until
+        # that job ends; the queued last chunk is then dropped, and they have.
+        sender, receiver = self.sender(), self.receiver()
+        self.flush()
+        sender.mark_prefill_complete()
+        self.flush()
+        mgr = self.prefill
+        mgr.disaggregation_mode = DisaggregationMode.PREFILL
+        mgr._xt_interval = 0
+        mgr._staging_outstanding = defaultdict(int)
+        mgr.session_lock = threading.Lock()
+        mgr.failed_sessions = set()
+        mgr.state_layout_rejections = {}
+        mgr.state_strides_validated = set()
+        mgr.enable_deferred_decode_kv_release = True
+        mgr.settle_diag = None
+        mgr.decode_kv_args_table = {
+            "decode:2": SimpleNamespace(requires_dcp_relayout=False, dst_aux_ptrs=[])
+        }
+        mgr.send_aux = Mock(return_value=0)
+        mgr.transfer_infos[1] = {
+            "decode:2": SimpleNamespace(
+                is_dummy=False,
+                mooncake_session_id="decode:2",
+                dst_kv_indices=[],
+                dst_device_kv_indices=None,
+                endpoint="decode",
+                dst_port=2,
+                room=1,
+                required_dst_info_num=1,
+            )
+        }
+        jobs = []
+        mgr.transfer_queues = [SimpleNamespace(put=jobs.append)]
+        for last in (False, True):
+            mgr.add_transfer_request(
+                1, np.empty(0, dtype=np.int32), slice(0, 0), last, aux_index=0
+            )
+        self.assertFalse(mgr.room_sends_ended(1))
+        in_flight = []
+
+        def transferring(info):
+            # Inside the first job's transfer.
+            if not in_flight:
+                sender.abort()
+                in_flight.append(mgr.room_sends_ended(1))
+            return False, False
+
+        mgr._get_dsa_cache_transfer_skip_flags = Mock(side_effect=transferring)
+        mgr.transfer_worker(Mock(get=Mock(side_effect=[*jobs, None])), None)
+        self.assertEqual(mgr.request_status[1], KVPoll.Failed)
+        self.assertEqual(in_flight, [False])
+        # The last chunk was dropped, never transferred.
+        mgr._get_dsa_cache_transfer_skip_flags.assert_called_once()
+        mgr.send_aux.assert_not_called()
+        self.assertTrue(mgr.room_sends_ended(1))
+        sender.clear()
+        self.assertNotIn(1, mgr._room_sends)
 
     def test_recompute_http_error_after_success_before_retirement_is_ignored(self):
         sender, receiver = self.sender(), self.receiver()
@@ -2537,7 +2603,7 @@ class TestPPReleaseFollowsPP0(CustomTestCase):
             return_routed_experts=False,
             return_logprob=False,
             disagg_abort_due=False,
-            disagg_last_posted=posted,
+            disagg_abort_sent=False,
             disagg_se_published=False,
             disagg_release_named=False,
             disagg_round=0,
@@ -2554,7 +2620,8 @@ class TestPPReleaseFollowsPP0(CustomTestCase):
             disagg_kv_sender=SimpleNamespace(
                 poll_pp_consensus=lambda: KVPoll.Transferring,
                 kv_mgr=SimpleNamespace(
-                    kv_send_ended=lambda r: stage.ended.get(r, False),
+                    # A stage that posted nothing has no job of it.
+                    room_sends_ended=lambda r: stage.ended.get(r, not posted),
                     mamba_state_last=False,
                 ),
                 abort=Mock(),
@@ -2619,9 +2686,7 @@ class TestPPReleaseFollowsPP0(CustomTestCase):
         s.disagg_prefill_bootstrap_queue = SimpleNamespace(just_bound=[])
         s.forward_stream_ctx = nullcontext()
         s.device_module = SimpleNamespace(Event=lambda: event, current_stream=lambda: None)
-        s._send_kv_chunk = Mock(
-            side_effect=lambda req, **kw: setattr(req, "disagg_last_posted", True)
-        )
+        s._send_kv_chunk = Mock()
         return s
 
     def test_an_abort_before_the_last_stages_pop_leaves_the_early_sent_set_alike(self):
@@ -2652,7 +2717,7 @@ class TestPPReleaseFollowsPP0(CustomTestCase):
                 s._pp_pd_settle_early_sends(SimpleNamespace(reqs=[req]))
         self.assertEqual([s.disagg_prefill_early_sent_rids for s in stages], [{"r"}, {"r"}])
         self.assertEqual([r.disagg_settle_deferred for r in reqs], [True, True])
-        self.assertEqual([r.disagg_last_posted for r in reqs], [True, False])
+        stages[0]._send_kv_chunk.assert_called_once()
         stages[1]._send_kv_chunk.assert_not_called()
         # Both take the abort-after-send path at the result.
         self.assertEqual([s._forget_early_sent(r) for s, r in zip(stages, reqs)], [True, True])
@@ -2739,8 +2804,9 @@ class TestPPReleaseFollowsPP0(CustomTestCase):
 
     def test_an_early_sent_request_aborted_at_its_result_is_retired_once_named(self):
         # T12. At its result nothing of an aborted early-sent request is freed and its
-        # sender is not told; it waits in the inflight queue and is retired once, on
-        # every stage, at the pass PP0 names it. A request not early-sent retires there.
+        # sender is told (its queued jobs drop); it waits in the inflight queue and is
+        # retired once, on every stage, at the pass PP0 names it. A request still
+        # pending its binding (nothing of it sent anywhere) retires there.
         stages, _ = self._stages(2)
         batch_reqs = []
         for k, s in enumerate(stages):
@@ -2750,7 +2816,9 @@ class TestPPReleaseFollowsPP0(CustomTestCase):
             s.maybe_send_health_check_signal = Mock()
             s.disagg_prefill_early_sent_rids = {"r"}
             r = self._req(s, posted=k == 0, finished_reason=FINISH_ABORT())
-            plain = self._req(s, rid="plain", room=8, finished_reason=FINISH_ABORT())
+            plain = self._req(
+                s, rid="plain", room=8, finished_reason=FINISH_ABORT(), pending_bootstrap=True
+            )
             batch_reqs.append((r, plain))
             result = SimpleNamespace(
                 logits_output=None, next_token_ids=torch.tensor([3, 3]),
@@ -2766,7 +2834,7 @@ class TestPPReleaseFollowsPP0(CustomTestCase):
             ):
                 s.process_batch_result_disagg_prefill(batch, result)
             self.assertEqual([c.args[0] for c in rel.call_args_list], [plain])
-            r.disagg_kv_sender.abort.assert_not_called()
+            r.disagg_kv_sender.abort.assert_called_once()
             plain.disagg_kv_sender.abort.assert_called_once()
             s.output_streamer.stream_output.assert_called_once_with([plain], False)
             s.output_streamer.reset_mock()
@@ -2807,6 +2875,148 @@ class TestPPReleaseFollowsPP0(CustomTestCase):
                     self.assertEqual(requeued, [])
         self.assertEqual(requeued, [(stages[0], 4), (stages[1], 4)])
         self.assertEqual([s.disagg_prefill_inflight_queue for s in stages], [[], []])
+
+    @staticmethod
+    def _counted_sender(sends):
+        mgr = SimpleNamespace(_room_sends={7: sends}, mamba_state_last=False)
+        mgr.room_sends_ended = MethodType(MooncakeKVManager.room_sends_ended, mgr)
+        return SimpleNamespace(
+            poll_pp_consensus=lambda: KVPoll.Failed, kv_mgr=mgr, abort=Mock()
+        )
+
+    def test_an_abort_with_an_earlier_chunk_in_flight_is_freed_once_it_ends(self):
+        # T15. A two-chunk request: both stages posted its first chunk; the last stage
+        # skipped its last chunk (aborted since launch), so its first chunk is the one
+        # job it has, still in flight. The abort fails the room at once; nothing is
+        # named or freed until that job ends, then both stages free it in one pass.
+        stages, _ = self._stages(2)
+        jobs = [_RoomSends(), _RoomSends()]
+        jobs[0].posted = jobs[0].done = 2
+        jobs[1].posted = 1
+        reqs = []
+        for s, sends in zip(stages, jobs):
+            r = self._req(
+                s, finished_reason=FINISH_ABORT(), disagg_kv_sender=self._counted_sender(sends)
+            )
+            s._pp_pd_abort_after_send(r)
+            reqs.append(r)
+        with self._passes(stages) as run:
+            for n in range(6):
+                if n == 3:
+                    jobs[1].done = 1
+                for k in range(2):
+                    run(k)
+                if n < 4:
+                    self.assertEqual([s.freed for s in stages], [[], []])
+        self.assertEqual([s.freed for s in stages], [[("r", 5)], [("r", 5)]])
+        for s, r in zip(stages, reqs):
+            r.disagg_kv_sender.abort.assert_called_once()
+            self.assertEqual(s.disagg_prefill_inflight_queue, [])
+
+    def test_a_follower_reports_a_request_once_and_forgets_it_once(self):
+        # T18. Per follower, one PUT and one DELETE of a released request's key: none
+        # again after the naming, while it waits for the consensus.
+        stages, maps = self._stages(3)
+        ops = []
+
+        class Counted(_StageStore):
+            def __setitem__(self, key, value):
+                ops.append(("put", self.k))
+                super().__setitem__(key, value)
+
+            def pop(self, key, default=None):
+                ops.append(("del", self.k))
+                return super().pop(key, default)
+
+        for k, s in enumerate(stages):
+            s._pp_se_store = Counted(maps, k)
+            s.disagg_prefill_inflight_queue = [self._req(s)]
+            s.ended[7] = True
+        with self._passes(stages) as run:
+            for n in range(5):
+                for k in range(3):
+                    run(k)
+        self.assertEqual(len(stages[0].freed), 1)
+        for k in (1, 2):
+            self.assertEqual(
+                [op for op, at in ops if at == k], ["put", "del"], f"stage {k}"
+            )
+
+    def test_an_aborted_void_is_retired_not_requeued(self):
+        # T19. A request both voided and aborted is named once and retired on every
+        # stage; it is not requeued.
+        stages, _ = self._stages(2)
+        for s in stages:
+            s._wd_on = True
+            s._wd_relay_word = Mock(return_value=None)
+            r = self._req(
+                s, wd_void=True, disagg_abort_due=True, disagg_abort_sent=True,
+                finished_reason=FINISH_ABORT(),
+            )
+            s.disagg_prefill_inflight_queue = [r]
+            s._wd_voided = [r]
+            s._wd_requeue = Mock()
+            s.ended[7] = True
+        with self._passes(stages) as run:
+            for n in range(3):
+                for k in range(2):
+                    run(k)
+        for s in stages:
+            s._wd_requeue.assert_not_called()
+            self.assertEqual(s.freed, [("r", 2)])
+            self.assertEqual(s.disagg_prefill_inflight_queue, [])
+
+    def test_a_request_that_fails_its_bootstrap_takes_its_report_away(self):
+        # T20. A pending request a follower reported (a void) fails its bootstrap: it
+        # leaves the queue with its se: key popped.
+        stages, maps = self._stages(2)
+        s = stages[1]
+        failure = Mock(side_effect=RuntimeError("bootstrap failed"))
+        req = self._req(
+            s, posted=False, pending_bootstrap=True, wd_void=True,
+            disagg_kv_sender=SimpleNamespace(
+                failure_exception=failure,
+                kv_mgr=SimpleNamespace(room_sends_ended=lambda r: True),
+            ),
+        )
+        s.disagg_prefill_inflight_queue = [req]
+        s._pp_pd_publish_ended()
+        self.assertEqual(maps[1], {"se:7:0": 1})
+        s.metrics_reporter = SimpleNamespace(enable_metrics=False)
+        with (
+            patch(f"{self.PREFILL}.get_parallel", lambda: SimpleNamespace(tp_rank=0)),
+            patch(f"{self.PREFILL}.release_kv_cache"),
+            patch(f"{self.PREFILL}.maybe_release_metadata_buffer"),
+            patch(f"{self.PREFILL}.prepare_abort"),
+        ):
+            s.process_disagg_prefill_inflight_queue(pp_consensus_polls=[KVPoll.Failed])
+        failure.assert_called_once()
+        self.assertEqual(s.disagg_prefill_inflight_queue, [])
+        self.assertEqual(maps[1], {})
+
+    def test_a_void_requeue_starts_a_round_an_old_report_cannot_name(self):
+        # T21. _wd_requeue bumps the round, so the key moves: a follower's report of the
+        # old round (its DELETE not yet at PP0) does not name the new one.
+        stages, maps = self._stages(2)
+        pp0 = stages[0]
+        pp0.ended[7] = True
+        pp0.waiting_queue, pp0.processed_tokens_counter = [], 0
+        pp0._wd_stats = {"requeued": 0}
+        req = self._req(
+            pp0, wd_void=True, grammar=None, output_ids=[], wd_posted=False,
+            reset_for_retract=Mock(), advance_cache_request_handle=Mock(),
+        )
+        pp0.disagg_prefill_inflight_queue = [req]
+        maps[1][pp0._pp_pd_se_key(req)] = 1
+        self.assertEqual(pp0._pp_pd_name_ready(), [1])
+        with patch(f"{self.PREFILL}.release_kv_cache"):
+            pp0._wd_requeue(req)
+        self.assertEqual(pp0.waiting_queue, [req])
+        # Its new round is voided too, and stage 1's old report is still there.
+        req.wd_void = True
+        self.assertEqual(pp0._pp_pd_name_ready(), [0])
+        maps[1][pp0._pp_pd_se_key(req)] = 1
+        self.assertEqual(pp0._pp_pd_name_ready(), [1])
 
 
 class TestMambaStateLastPipelined(CustomTestCase):
@@ -3118,6 +3328,36 @@ class TestMambaStateLastPipelined(CustomTestCase):
         self.assertEqual(self.flush(), [])
         self.assertTrue(stage._handle_state_dst(state_dst))
         self.assertTrue(jobs.empty())
+
+    @unittest.skipUnless(
+        hasattr(MooncakeKVManager, "_handle_state_dst"),
+        "this tree has no prefill side of SGLANG_PD_MAMBA_STATE_LAST",
+    )
+    def test_state_last_abort_counts_a_released_state_job_until_it_ends(self):
+        # T17. STATE_DST released the parked state as its own job and the worker took
+        # it; then the request is aborted. Its sends end (and PP0 may name it, which
+        # frees the slot the job reads) only once that job ends. A last chunk the
+        # worker reaches after the abort parks nothing, so no job can follow the drop.
+        stage, sender, info, chunk, state_dst = self.parked_stage()
+        sends = stage._room_sends[1] = _RoomSends()
+        sends.posted = sends.done = 1
+        jobs = Queue()
+        stage._park_mamba_state(chunk, info, jobs)
+        stage._kv_landed(1, 1, self.targets())
+        self.flush()
+        # A parked state is held in the slot (disagg_hold_mamba), not a job.
+        self.assertTrue(stage.room_sends_ended(1))
+        self.assertTrue(stage._handle_state_dst(state_dst))
+        job = jobs.get_nowait()
+        self.assertFalse(stage.room_sends_ended(1))
+        sender.abort()
+        self.flush()
+        self.assertFalse(stage.room_sends_ended(1))
+        stage._room_send_done(job)
+        self.assertTrue(stage.room_sends_ended(1))
+        info.state_deferred = True
+        self.assertEqual(stage._park_mamba_state(chunk, info, jobs), ([[7], None], False))
+        self.assertEqual(stage._parked_states, {})
 
     @unittest.skipUnless(
         hasattr(SchedulerDisaggregationPrefillMixin, "_free_held_mamba"),
