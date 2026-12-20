@@ -1,4 +1,4 @@
-// Exact DSA decode top-k under DCP4 in two kernels (SGLANG_K31_DCP_TOPK_FUSED=2, or 3 with select3): a select that
+// Exact DSA decode top-k under DCP4 in two kernels (SGLANG_K31_DCP_TOPK_FUSED=2, 3 select3, 4 select4): a select that
 // streams each local row once and never waits, then a merge that holds every row at once, so the two cross-GPU round
 // trips cost about once per call. Keys, bins, exchange words and their helpers are those of dcp_topk_fused.cuh, which
 // the module includes first.
@@ -74,7 +74,7 @@ struct Params {
   int32_t max_rows;
   int32_t rows;
   int32_t cap;      // stage entries a row slot holds (even)
-  int32_t version;  // 2, or 3 (select3; trace [rows, 24])
+  int32_t version;  // 2, 3 (select3; trace [rows, 24]) or 4 (select4; trace [rows, 32])
 };
 
 struct SelSmem {
@@ -398,14 +398,19 @@ __global__ void __launch_bounds__(kSelThreads, 2) dcp_topk_split_select_kernel(c
 // ---- select3 (version 3): two floors from the sample, two vectors a thread a step, a SIMD-within-a-word hit test ----
 constexpr int kU = 2;      // vectors a select3 thread takes a step
 constexpr int kRing3 = 4;  // steps in flight
+constexpr int kU4 = 4;     // select4: four vectors a step, two steps in flight (the same 64 KB ring)
+constexpr int kRing4 = 2;
 
-struct Sel3Smem {
-  uint4 ring[kRing3][kU][kSelThreads];  // 64 KB (dynamic shared memory); thread t owns column t
+template <int kRing, int kUv>
+struct SelRingSmem {
+  uint4 ring[kRing][kUv][kSelThreads];  // 64 KB (dynamic shared memory); thread t owns column t
   int hist[kBins];
   int warp_sum[kSelThreads / 32];
   int warp_aux[kSelThreads / 32];
   int ticket, floor_c, floor_s, top, bl, n_stage;
 };
+using Sel3Smem = SelRingSmem<kRing3, kU>;
+using Sel4Smem = SelRingSmem<kRing4, kU4>;
 
 // bits 15 and 31: the halves of w (two BF16 scores) whose order-preserving key is >= the threshold key F, with
 // c2 = (kNeg ? 0x7FFF - F : F - 0x8000) in both halves; each half's difference stays in [1, 0xFFFF], so no borrow
@@ -435,10 +440,15 @@ SGL_DEVICE uint32_t thr2(int f, bool& neg) {
 // As select_row, with the coverage condition split in two floors. The histogram (exchange 1) counts keys >= fc, which
 // targets 2 k sampled-scaled keys: the local k-th key must be above it (else the row is recounted). The stage holds
 // keys >= fs, which targets k: the merge needs only b* >= fs (b* is about this rank's k/4-th key) and checks it.
-// trace: as select_row, plus 16 fc | fs << 16 | keys >= fc << 32, 17 stream clocks, 18 steps | hit steps << 32
-SGL_DEVICE void select_row3(const Params& p, const int row, Sel3Smem& s) {
+// kV4 (select4): a step's hit loop runs as often as the warp's most hits in a lane (about 4.4 a 16-key step for
+// iid), so four vectors a step (3.6 per 16 keys) with a branch-light loop body, and the sample loads first.
+// trace: as select_row, plus 16 fc | fs << 16 | keys >= fc << 32, 17 stream clocks, 18 steps | hit steps << 32;
+// kV4: 20 hit-loop rounds | hit-path clocks << 32 (warp 0)
+template <bool kV4, class S>
+SGL_DEVICE void select_row3(const Params& p, const int row, S& s) {
   constexpr int kPerT = kBins / kSelThreads;
-  constexpr int kStep = kU * kSelThreads;  // vectors a block takes a step
+  constexpr int kUv = kV4 ? kU4 : kU, kRingv = kV4 ? kRing4 : kRing3;
+  constexpr int kStep = kUv * kSelThreads;  // vectors a block takes a step
   const int tid = threadIdx.x;
   if (p.global_lens[row] <= kTopK) return;
   const int n = p.local_lens[row];
@@ -453,19 +463,13 @@ SGL_DEVICE void select_row3(const Params& p, const int row, Sel3Smem& s) {
   // vectors (i kU + u) kSelThreads + tid into ring[i % kRing3][u] (zero-filled past n); one group a step, issued or not
   const auto fetch = [&](int i) {
 #pragma unroll
-    for (int u = 0; u < kU; ++u) {
-      const int v = (i * kU + u) * kSelThreads + tid;
-      if (v < nv) cp_async16(&s.ring[i % kRing3][u][tid], sc + v * 8, min(n - v * 8, 8) * 2);
+    for (int u = 0; u < kUv; ++u) {
+      const int v = (i * kUv + u) * kSelThreads + tid;
+      if (v < nv) cp_async16(&s.ring[i % kRingv][u][tid], sc + v * 8, min(n - v * 8, 8) * 2);
     }
     cp_async_commit();
   };
-#pragma unroll
-  for (int i = 0; i < kRing3; ++i) fetch(i);
-
-  for (int i = tid; i < kBins; i += kSelThreads) s.hist[i] = 0;
-  if (tid == 0) s.n_stage = 0;
-  __syncthreads();
-  {
+  const auto sample = [&] {
     const int v = tid * (nv <= kSelThreads ? 1 : nv / kSelThreads);
     Vec x;
     if (v < nv) {
@@ -474,8 +478,18 @@ SGL_DEVICE void select_row3(const Params& p, const int row, Sel3Smem& s) {
       x.raw = make_uint4(0, 0, 0, 0);
       x.valid = 0;
     }
-    hist_add<false>(s.hist, x, x.valid);
-  }
+    return x;
+  };
+  Vec xs;
+  if constexpr (kV4) xs = sample();
+#pragma unroll
+  for (int i = 0; i < kRingv; ++i) fetch(i);
+
+  for (int i = tid; i < kBins; i += kSelThreads) s.hist[i] = 0;
+  if (tid == 0) s.n_stage = 0;
+  __syncthreads();
+  if constexpr (!kV4) xs = sample();
+  hist_add<false>(s.hist, xs, xs.valid);
   __syncthreads();
   {
     const int hb = kBins - 1 - tid * kPerT;
@@ -505,49 +519,76 @@ SGL_DEVICE void select_row3(const Params& p, const int row, Sel3Smem& s) {
   stamp(p, row, 1);
   bool neg_c, neg_s;
   const uint32_t cc = thr2(fc, neg_c), cs = thr2(fs, neg_s);
-  int hit_steps = 0;
+  int hit_steps = 0, rounds = 0;
+  uint32_t clk_hit = 0;
   const long long clk0 = SGL_DCP_SPLIT_TRACE ? clock64() : 0;
   // keys >= fc into the histogram (one shared atomic a run of same-bin hits), those >= fs also into the stage
   const auto stream = [&](auto neg_c_tag, auto neg_s_tag) {
     constexpr bool kNegC = decltype(neg_c_tag)::value, kNegS = decltype(neg_s_tag)::value;
     for (int i = 0; i < steps; ++i) {
-      cp_async_wait<kRing3 - 1>();
-      const int slot = i % kRing3;
+      cp_async_wait<kRingv - 1>();
+      const int slot = i % kRingv;
       uint32_t m = 0;
 #pragma unroll
-      for (int u = 0; u < kU; ++u) {
-        const int rem = n - ((i * kU + u) * kSelThreads + tid) * 8;
+      for (int u = 0; u < kUv; ++u) {
+        const int rem = n - ((i * kUv + u) * kSelThreads + tid) * 8;
         const uint32_t valid = rem >= 8 ? 0xFFu : rem > 0 ? (1u << rem) - 1 : 0u;
         m |= (ge8<kNegC>(s.ring[slot][u][tid], cc) & valid) << (8 * u);
       }
       if (__any_sync(kFull, m != 0)) {
         if constexpr (SGL_DCP_SPLIT_TRACE) ++hit_steps;
+        const uint32_t t_hit = SGL_DCP_SPLIT_TRACE && kV4 ? clock() : 0;
         uint32_t ms = 0;
         if (m) {
 #pragma unroll
-          for (int u = 0; u < kU; ++u) ms |= ge8<kNegS>(s.ring[slot][u][tid], cs) << (8 * u);
+          for (int u = 0; u < kUv; ++u) ms |= ge8<kNegS>(s.ring[slot][u][tid], cs) << (8 * u);
           ms &= m;
         }
-        int at = warp_reserve(&s.n_stage, __popc(ms));
-        int run_bin = -1, run_cnt = 0;
-        for (uint32_t mm = m; mm; mm &= mm - 1) {
-          const int j = __ffs(mm) - 1;
-          const uint32_t k = key16(reinterpret_cast<const uint16_t*>(&s.ring[slot][j >> 3][tid])[j & 7]);
-          const int b = static_cast<int>(k >> 5);
-          if (b != run_bin) {
-            if (run_cnt) atomicAdd(&s.hist[run_bin], run_cnt);
-            run_bin = b, run_cnt = 0;
+        if constexpr (kV4) {
+          // as below, without branches in the body: key j of vector j / 8 from this thread's ring column
+          const uint16_t* const rk = reinterpret_cast<const uint16_t*>(&s.ring[slot][0][tid]);
+          int at = warp_reserve(&s.n_stage, __popc(ms));
+          int run_bin = -1, run_cnt = 0;
+          for (uint32_t mm = m; mm; mm &= mm - 1) {
+            const int j = __ffs(mm) - 1;
+            const uint32_t k = key16(rk[(j >> 3) * (kSelThreads * 8) + (j & 7)]);
+            const int b = static_cast<int>(k >> 5);
+            const bool flush = b != run_bin;
+            if (flush && run_cnt) atomicAdd(&s.hist[run_bin], run_cnt);
+            run_cnt = flush ? 1 : run_cnt + 1;
+            run_bin = b;
+            const bool st = ms >> j & 1;
+            const int pos = ((i * kUv + (j >> 3)) * kSelThreads + tid) * 8 + (j & 7);
+            if (st && at < p.cap) stage[at] = static_cast<uint64_t>(k) << 32 | static_cast<uint32_t>(pos);
+            at += st;
           }
-          ++run_cnt;
-          if (ms >> j & 1) {
-            const int pos = ((i * kU + (j >> 3)) * kSelThreads + tid) * 8 + (j & 7);
-            if (at < p.cap) stage[at] = static_cast<uint64_t>(k) << 32 | static_cast<uint32_t>(pos);
-            ++at;
+          if (run_cnt) atomicAdd(&s.hist[run_bin], run_cnt);
+          if constexpr (SGL_DCP_SPLIT_TRACE) {
+            rounds += static_cast<int>(__reduce_max_sync(kFull, __popc(m)));
+            clk_hit += static_cast<uint32_t>(clock()) - t_hit;
           }
+        } else {
+          int at = warp_reserve(&s.n_stage, __popc(ms));
+          int run_bin = -1, run_cnt = 0;
+          for (uint32_t mm = m; mm; mm &= mm - 1) {
+            const int j = __ffs(mm) - 1;
+            const uint32_t k = key16(reinterpret_cast<const uint16_t*>(&s.ring[slot][j >> 3][tid])[j & 7]);
+            const int b = static_cast<int>(k >> 5);
+            if (b != run_bin) {
+              if (run_cnt) atomicAdd(&s.hist[run_bin], run_cnt);
+              run_bin = b, run_cnt = 0;
+            }
+            ++run_cnt;
+            if (ms >> j & 1) {
+              const int pos = ((i * kU + (j >> 3)) * kSelThreads + tid) * 8 + (j & 7);
+              if (at < p.cap) stage[at] = static_cast<uint64_t>(k) << 32 | static_cast<uint32_t>(pos);
+              ++at;
+            }
+          }
+          if (run_cnt) atomicAdd(&s.hist[run_bin], run_cnt);
         }
-        if (run_cnt) atomicAdd(&s.hist[run_bin], run_cnt);
       }
-      fetch(i + kRing3);  // after this slot's vectors were used
+      fetch(i + kRingv);  // after this slot's vectors were used
     }
   };
   if (!neg_c) {  // fs >= fc, so a non-negative count threshold has a non-negative stage threshold
@@ -580,6 +621,9 @@ SGL_DEVICE void select_row3(const Params& p, const int row, Sel3Smem& s) {
   note(p, row, 16, fc | fs << 16 | static_cast<int64_t>(above_c) << 32);
   note(p, row, 17, clk);
   note(p, row, 18, steps | static_cast<int64_t>(hit_steps) << 32);
+  if constexpr (kV4) {
+    note(p, row, 20, rounds | static_cast<int64_t>(clk_hit) << 32);
+  }
   __syncthreads();
 }
 
@@ -587,7 +631,14 @@ template <bool kUsePDL>
 __global__ void __launch_bounds__(kSelThreads, 2) dcp_topk_split_select3_kernel(const __grid_constant__ Params p) {
   extern __shared__ __align__(16) unsigned char smem3[];
   Sel3Smem& s = *reinterpret_cast<Sel3Smem*>(smem3);
-  select_rows<kUsePDL>(p, s, [&](int row) { select_row3(p, row, s); });
+  select_rows<kUsePDL>(p, s, [&](int row) { select_row3<false>(p, row, s); });
+}
+
+template <bool kUsePDL>
+__global__ void __launch_bounds__(kSelThreads, 2) dcp_topk_split_select4_kernel(const __grid_constant__ Params p) {
+  extern __shared__ __align__(16) unsigned char smem4[];
+  Sel4Smem& s = *reinterpret_cast<Sel4Smem*>(smem4);
+  select_rows<kUsePDL>(p, s, [&](int row) { select_row3<true>(p, row, s); });
 }
 
 // ---- merge: this rank's keys above b* and in b*, exchange 2, t*, emit ----
@@ -921,7 +972,7 @@ struct DcpTopKSplitKernel {
     RuntimeCheck(page_table.size(0) >= rows, "dcp_topk_split: page_table has fewer rows than ", rows);
     RuntimeCheck(mc != 0, "dcp_topk_split: no multicast address");
     RuntimeCheck(!row_map.has_value() || row_map.value().size(0) >= rows + 1, "dcp_topk_split: row map");
-    RuntimeCheck(version == 2 || version == 3, "dcp_topk_split: version ", version);
+    RuntimeCheck(version >= 2 && version <= 4, "dcp_topk_split: version ", version);
     RuntimeCheck(
         !SGL_DCP_SPLIT_TRACE || (trace.has_value() && trace.value().size(0) >= rows &&
                                  trace.value().size(1) == k::kTraceV * version && trace.value().stride(1) == 1),
@@ -929,22 +980,25 @@ struct DcpTopKSplitKernel {
     RuntimeCheck(reinterpret_cast<uintptr_t>(logits.data_ptr()) % 16 == 0, "dcp_topk_split: logits not 16-byte aligned");
     if (rows == 0) return;
     constexpr auto kSmem3 = sizeof(k::Sel3Smem);
-    static const auto resident = [] {  // blocks resident a GPU: select, select3, merge
-      int sel = 0, sel3 = 0, mrg = 0, dev = 0, sms = 0;
+    constexpr auto kSmem4 = sizeof(k::Sel4Smem);
+    static const auto resident = [] {  // blocks resident a GPU: select, select3, select4, merge
+      int sel = 0, sel3 = 0, sel4 = 0, mrg = 0, dev = 0, sms = 0;
       cudaFuncSetAttribute(
-          k::dcp_topk_split_select3_kernel<kUsePDL>,
-          cudaFuncAttributeMaxDynamicSharedMemorySize,
-          static_cast<int>(sizeof(k::Sel3Smem)));
+          k::dcp_topk_split_select3_kernel<kUsePDL>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmem3));
+      cudaFuncSetAttribute(
+          k::dcp_topk_split_select4_kernel<kUsePDL>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmem4));
       cudaOccupancyMaxActiveBlocksPerMultiprocessor(&sel, k::dcp_topk_split_select_kernel<kUsePDL>, k::kSelThreads, 0);
       cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-          &sel3, k::dcp_topk_split_select3_kernel<kUsePDL>, k::kSelThreads, sizeof(k::Sel3Smem));
+          &sel3, k::dcp_topk_split_select3_kernel<kUsePDL>, k::kSelThreads, kSmem3);
+      cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+          &sel4, k::dcp_topk_split_select4_kernel<kUsePDL>, k::kSelThreads, kSmem4);
       cudaOccupancyMaxActiveBlocksPerMultiprocessor(&mrg, k::dcp_topk_split_merge_kernel<kUsePDL>, k::kMrgThreads, 0);
       cudaGetDevice(&dev);
       cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-      return std::array<int, 3>{sel * sms, sel3 * sms, mrg * sms};
+      return std::array<int, 4>{sel * sms, sel3 * sms, sel4 * sms, mrg * sms};
     }();
-    const int sel_resident = resident[version == 3 ? 1 : 0];
-    RuntimeCheck(sel_resident >= 1 && resident[2] >= 1, "dcp_topk_split: no resident block");
+    const int sel_resident = resident[version - 2];
+    RuntimeCheck(sel_resident >= 1 && resident[3] >= 1, "dcp_topk_split: no resident block");
     const auto params = k::Params{
         .buffer = static_cast<uint64_t*>(buffer.data_ptr()),
         .mc = reinterpret_cast<uint64_t*>(mc),
@@ -973,14 +1027,17 @@ struct DcpTopKSplitKernel {
     };
     const int cap_blocks = grid > 0 ? static_cast<int>(grid) : rows;
     const int sel_grid = std::min({rows, sel_resident, cap_blocks});
-    if (version == 3) {
+    if (version == 4) {
+      LaunchKernel(sel_grid, k::kSelThreads, device_.unwrap(), kSmem4)
+          .enable_pdl(kUsePDL)(k::dcp_topk_split_select4_kernel<kUsePDL>, params);
+    } else if (version == 3) {
       LaunchKernel(sel_grid, k::kSelThreads, device_.unwrap(), kSmem3)
           .enable_pdl(kUsePDL)(k::dcp_topk_split_select3_kernel<kUsePDL>, params);
     } else {
       LaunchKernel(sel_grid, k::kSelThreads, device_.unwrap())
           .enable_pdl(kUsePDL)(k::dcp_topk_split_select_kernel<kUsePDL>, params);
     }
-    LaunchKernel(std::min({rows, resident[2], cap_blocks}), k::kMrgThreads, device_.unwrap())
+    LaunchKernel(std::min({rows, resident[3], cap_blocks}), k::kMrgThreads, device_.unwrap())
         .enable_pdl(kUsePDL)(k::dcp_topk_split_merge_kernel<kUsePDL>, params);
   }
 };

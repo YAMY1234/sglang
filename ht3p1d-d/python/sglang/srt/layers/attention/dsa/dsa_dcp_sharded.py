@@ -227,7 +227,7 @@ class DcpTopKMerge:
     owner_queue: Optional[torch.Tensor] = None  # SGLANG_K31_DCP_OWNER_QUEUE (default off): the merge's row ticket
     owner_queue_grid = 0
     fused_queue: Optional[torch.Tensor] = None  # SGLANG_K31_DCP_TOPK_FUSED (default off): the fused kernel's row ticket
-    fused_version = 0  # 1 = one fused kernel, 2 = split select + merge, 3 = 2 with select3
+    fused_version = 0  # 1 = one fused kernel, 2 = split select + merge, 3 = 2 with select3, 4 = 3 with select4
     fused_threads = 0
     fused_grid = 0
     fused_trace: Optional[torch.Tensor] = None  # bench only (SGLANG_K31_DCP_TOPK_FUSED_TRACE): per-row phase stamps
@@ -464,8 +464,9 @@ class DcpTopKMerge:
             # never mixes its words with the pair's. _THREADS 512 or 256; _GRID caps the blocks (tests only).
             # 2: the same exchange as a streaming select and a merge holding every row at once (dcp_topk_split.cuh).
             # 3: 2 with select3 (separate count and stage floors, two vectors a thread a step).
+            # 4: 3 with select4 (four vectors a thread a step, a branch-light hit loop, the floor sample loaded first).
             _fused = os.environ.get("SGLANG_K31_DCP_TOPK_FUSED", "0")
-            if _fused in ("1", "2", "3") and world == 4 and topk == 2048:
+            if _fused in ("1", "2", "3", "4") and world == 4 and topk == 2048:
                 self.fused_version = int(_fused)
                 self.fused_queue = torch.zeros(min(self.fused_version, 2), dtype=torch.int32, device=group.device)
                 self.fused_threads = int(os.environ.get("SGLANG_K31_DCP_TOPK_FUSED_THREADS", "512"))
