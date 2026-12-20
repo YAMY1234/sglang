@@ -42,6 +42,10 @@ from sglang.kernels.ops.layernorm.muse_spark_norm_residual import (
 from sglang.kernels.ops.layernorm.muse_spark_norm_residual_jit import (
     fused_norm_residual,
 )
+from sglang.kernels.ops.layernorm.muse_spark_pp_boundary import (
+    pp_entry_norm,
+    pp_exit_split,
+)
 from sglang.kernels.ops.moe.muse_spark_routing import (
     FusedMuseSparkRouting,
 )
@@ -498,6 +502,26 @@ def _ptfp4_output_cls():
         """FlashinferDispatchOutput that also carries received per-token scales."""
 
     return PtFp4DispatchOutput
+
+
+class _PPStageExit:
+    """FFN boundary of a non-last PP stage's last layer. In place of (next attention
+    input, stream) it returns the new fp32 stream's bf16 (tail, head) PP split."""
+
+    def __init__(self, post_norm: nn.Module, residual_gate: nn.Module):
+        self.post_norm, self.residual_gate = post_norm, residual_gate
+
+    def __call__(self, stream, branch, branch_dtype=None):
+        gate = self.residual_gate
+        head, tail = pp_exit_split(
+            branch,
+            stream,
+            self.post_norm._get_effective_weight().to(branch.dtype),
+            gate._alpha.reshape(-1),
+            gate._beta.reshape(-1),
+            self.post_norm.eps,
+        )
+        return tail, head, None
 
 
 class MuseSpark1xRouter(nn.Module):
@@ -2024,6 +2048,28 @@ class MuseSpark1xModel(nn.Module):
                     pre_norm_dtype=self.operator_dtype,
                 ),
             )
+        elif self.pp_group.world_size > 1:
+            # A stage's last layer has no next input norm: the last stage folds the
+            # final norm into its FFN boundary, the others emit the PP send's split.
+            last = local_layers[-1]
+            last._sp_ag_next, last._fused_ffn_boundary = (
+                None,
+                (
+                    functools.partial(
+                        _fused_norm_boundary(
+                            last.post_feedforward_layernorm,
+                            last.post_feedforward_residual_gate,
+                            self.norm,
+                        ),
+                        pre_norm_dtype=self.operator_dtype,
+                    )
+                    if self.pp_group.is_last_rank
+                    else _PPStageExit(
+                        last.post_feedforward_layernorm,
+                        last.post_feedforward_residual_gate,
+                    )
+                ),
+            )
 
     def forward(
         self,
@@ -2102,20 +2148,24 @@ class MuseSpark1xModel(nn.Module):
             if self.pp_group.is_first_rank:
                 if sp_active:
                     hidden_states = layernorm_sp.sp_entry_scatter(hidden_states)
-                stream = hidden_states.to(self.residual_dtype)
+                head, tail = hidden_states, None
                 aux_hidden_states = []
             else:
                 # Preserve the fp32 residual stream across bf16 PP transfers.
-                stream = pp_proxy_tensors["hidden_states"].to(
-                    self.residual_dtype
-                ) + pp_proxy_tensors["residual"].to(self.residual_dtype)
+                head, tail = (
+                    pp_proxy_tensors["hidden_states"],
+                    pp_proxy_tensors["residual"],
+                )
                 relayed = pp_proxy_tensors.tensors.get("dspark_hidden_states")
                 aux_hidden_states = (
                     list(relayed.split(self.config.hidden_size, dim=-1))
                     if relayed is not None
                     else []
                 )
-            attn_input = self.layers[self.start_layer].self_attn_input_norm(stream)
+            input_norm = self.layers[self.start_layer].input_layernorm
+            stream, attn_input = pp_entry_norm(
+                head, tail, input_norm._get_effective_weight(), input_norm.eps
+            )
             for layer_idx in range(self.start_layer, self.end_layer):
                 stream, attn_input = self.layers[layer_idx](
                     positions, stream, attn_input, forward_batch
@@ -2124,14 +2174,12 @@ class MuseSpark1xModel(nn.Module):
                     # Draft context projection reads operator dtype, not residual_dtype.
                     aux_hidden_states.append(stream.to(self.operator_dtype))
             if not self.pp_group.is_last_rank:
-                head = stream.to(self.operator_dtype)
-                tail = (stream - head.to(self.residual_dtype)).to(self.operator_dtype)
-                proxy = {"hidden_states": head, "residual": tail}
+                # The last layer's _PPStageExit returned the split: stream is the head.
+                proxy = {"hidden_states": stream, "residual": attn_input}
                 if aux_hidden_states:
                     proxy["dspark_hidden_states"] = torch.cat(aux_hidden_states, dim=-1)
                 return PPProxyTensors(proxy)
-            norm_input = stream.to(self.operator_dtype)
-            hidden_states = self.norm(norm_input).to(self.operator_dtype)
+            hidden_states = attn_input  # final norm applied by the last layer
         if aux_hidden_states:
             if _pack_taps_supported(aux_hidden_states, self.operator_dtype):
                 return hidden_states, _pack_taps(aux_hidden_states)
