@@ -281,6 +281,8 @@ class SchedulePolicy:
         self._spf_processed_tokens = 0
         self._spf_aged_promotions = 0
         self._spf_last_promotion_call = -(1 << 30)
+        # PP0 of a replayed PP prefill loop: the rids calc_priority matched (else None).
+        self.match_log: Optional[List[str]] = None
 
         # It is used to find the matching prefix for in-batch prefix caching.
         self.waiting_queue_radix_tree = RadixCache.create_simulated()
@@ -304,6 +306,8 @@ class SchedulePolicy:
         ):
             for r in waiting_queue:
                 match_kv_cache(r, self.tree_cache)
+                if self.match_log is not None:
+                    self.match_log.append(r.rid)
 
         if self.policy == CacheAgnosticPolicy.FCFS:
             if self.enable_priority_scheduling:
@@ -372,6 +376,11 @@ class SchedulePolicy:
                 raise ValueError(f"Unknown CacheAgnostic Policy: {policy=}")
 
         self._touch_waiting_prefixes(policy, waiting_queue, bootstrap_queue)
+
+    def replay_prefix_matches(self, reqs: List[Req]) -> None:
+        """PP stages 1..n-1: the matches PP0's calc_priority made in this pass, in its order."""
+        for r in reqs:
+            match_kv_cache(r, self.tree_cache)
 
     def _touch_waiting_prefixes(
         self,
@@ -583,6 +592,8 @@ class SchedulePolicy:
             # A skipped request keeps the prefix fields of its last match.
             if rematch is None or r.rid in rematch:
                 match_result = match_kv_cache(r, self.tree_cache, prefix_ids)
+                if self.match_log is not None:
+                    self.match_log.append(r.rid)
 
             # NOTE(sang): This logic is for in-batch prefix caching;
             # If there are more than 1 request that have small matching prefix from
@@ -1274,6 +1285,8 @@ class PrefillAdder:
         self.can_run_list = []
         self.preempt_list = []
         self.new_chunked_req = None
+        # Requests whose init_load_back ran in this pass (PP0 relays it).
+        self.loads_tried: Set[str] = set()
         self.log_hit_tokens = 0
         self.reprocessed_log_hit_tokens = 0
         self.log_device_hit_tokens = 0
@@ -2276,6 +2289,7 @@ class PrefillAdder:
                         )
                         return AddReqResult.NO_TOKEN
                     promised_host_hit = req.host_hit_length
+                    self.loads_tried.add(req.rid)
                     loaded = self.tree_cache.init_load_back(
                         InitLoadBackParams(
                             best_match_node=req.best_match_node,
@@ -2494,6 +2508,89 @@ class PrefillAdder:
             self.rem_chunk_tokens = 0  # one chunked request per batch: admit no more
             count_branch_split_cut()
         self._account_prefill_cache_admission(req, admission.prefix_len)
+
+    def replay_load(self, req: Req) -> None:
+        """PP stages 1..n-1: the init_load_back PP0's add_one_req ran for req, under the
+        same locks (every stage's linker answers it from PP0's relayed word)."""
+        with self._lock_node(req.last_node), (
+            self._lock_node(req.best_match_node, lock_host=True)
+            if isinstance(self.tree_cache, UnifiedRadixCache)
+            else nullcontext()
+        ):
+            loaded = self.tree_cache.init_load_back(
+                InitLoadBackParams(
+                    best_match_node=req.best_match_node,
+                    host_hit_length=req.host_hit_length,
+                    req=req,
+                )
+            )
+        if loaded is None:
+            raise RuntimeError(f"PP stage replay: the load of {req.rid} was refused here")
+        req.host_loaded_length, req.last_node = loaded
+        req.prefix_len += req.host_loaded_length
+        if self.tree_cache.load_back_is_cache_owned():
+            req.kv.cache_protected_len = req.prefix_len
+
+    def replay_one_req(
+        self, req: Req, extend_end: int, prefix_len: int, loaded: bool
+    ) -> None:
+        """PP stages 1..n-1: commit PP0's admission of req (its extend end and its load)
+        with no budget check of this stage's own: PP0 decided it for every stage."""
+        holds_mamba = req.kv.holds_mamba
+        mamba_gap_reserve = self._mamba_gap_budget_for_req(req, include_host_hit=True)
+        if loaded:
+            self.replay_load(req)
+        if req.prefix_len != prefix_len or not prefix_len < extend_end <= len(
+            req.full_untruncated_fill_ids
+        ):
+            raise RuntimeError(
+                f"PP stage replay: {req.rid} has prefix {req.prefix_len} of "
+                f"{len(req.full_untruncated_fill_ids)} here; PP0 ran [{prefix_len}, {extend_end})"
+            )
+        if self.kv_shard_scratch_spec is not None:
+            self._kv_shard_reserve_scratch(
+                prefix_len=prefix_len, extend_len=extend_end - prefix_len
+            )
+        is_chunked = extend_end < len(req.full_untruncated_fill_ids)
+        self._commit_prefill_admission(
+            req,
+            _PrefillAdmission(
+                prefix_len,
+                extend_end - prefix_len,
+                0
+                if is_chunked
+                else min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS),
+                is_chunked,
+                self._replay_len(req, prefix_len),
+            ),
+            mamba_gap_reserve,
+            holds_mamba,
+        )
+
+    def replay_chunked_req(self, req: Req, extend_end: int) -> Optional[Req]:
+        """PP stages 1..n-1: add_chunked_req's commit of PP0's next chunk of req."""
+        new_len = extend_end - req.prefix_len
+        if self.kv_shard_scratch_spec is not None:
+            self._kv_shard_reserve_scratch(prefix_len=req.prefix_len, extend_len=new_len)
+        truncated = extend_end < len(req.full_untruncated_fill_ids)
+        req.extend_end = extend_end
+        self.can_run_list.append(req)
+        if self.rem_state_slots is not None:
+            self.rem_state_slots -= self._static_state_slots(req, req.extend_end)
+        self._update_prefill_budget(
+            0,
+            req.extend_len,
+            0 if truncated else min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS),
+            req.retracted_stain,
+            mamba_gap_reserve=self._mamba_gap_budget_for_req(req),
+            request_slot_reserve=self._request_slot_reserve_for_req(
+                req, extend_input_len=new_len
+            ),
+            is_chunked_continuation=True,
+        )
+        if truncated:
+            self._reserve_chunked_tail(req, req.extend_end)
+        return req if truncated else None
 
     def preempt_to_schedule(self, req: Req) -> bool:
         """

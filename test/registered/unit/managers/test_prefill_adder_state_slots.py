@@ -11,6 +11,7 @@ from sglang.srt.managers.schedule_policy import (
     PrefillAdder,
     _PrefillAdmission,
 )
+from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
 from sglang.srt.mem_cache.allocator.mamba import MambaSlotAllocator
 from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
 from sglang.srt.mem_cache.prefill_budget import PrefillBudget
@@ -42,6 +43,7 @@ def bare_adder(free, track=1):
     adder.rem_state_slots, adder._state_track_slots = free, track
     adder.rem_mamba_slots, adder._mamba_slot_cost = None, 0
     adder.prefill_max_requests, adder.can_run_list = None, []
+    adder.loads_tried = set()
     adder.per_req_token_overhead = 0
     return adder
 
@@ -51,6 +53,7 @@ def loading_req(rid, n=100, hit=64):
     req.rid, req.host_hit_length, req.host_loaded_length = rid, hit, 0
     req.swa_host_hit_length, req.best_match_node = 0, None
     req.needs_host_load_back = lambda: req.host_hit_length > 0
+    req.init_next_round_input = lambda tree_cache=None: None
     return req
 
 
@@ -190,6 +193,69 @@ class TestStaticStateSlots(CustomTestCase):
                 rem_chunk_tokens=None,
             )
             self.assertEqual(adder.rem_state_slots, 7 if static else None)
+
+
+def pp_stage(pool, reqs, counted_less=0):
+    """One PP prefill stage: its own requests, pool and adder; ``counted_less``: state
+    slots its admission count lacks against PP0's (a tier state still pinned there)."""
+    adder = loading_adder(pool)
+    adder.rem_state_slots -= counted_less
+    adder._replay_len = MagicMock(return_value=0)
+    sched = SimpleNamespace(
+        waiting_queue=list(reqs),
+        chunked_req=None,
+        chunked_prefill_size=None,
+        policy=SimpleNamespace(match_log=[], replay_prefix_matches=MagicMock()),
+        req_to_token_pool=SimpleNamespace(),
+        tree_cache=adder.tree_cache,
+        _pp_admit_seq=0,
+        _pp_admit_word=None,
+        _pp_admit_cur=None,
+        _new_prefill_adder=lambda *args: adder,
+        _revert_unadmitted_mamba=lambda req: None,
+        _commit_new_batch_prefill=lambda adder, running: (list(adder.can_run_list), running),
+    )
+    return sched, adder
+
+
+class TestPPAdmitReplay(CustomTestCase):
+    """PP prefill: PP0 admits; stages 1..n-1 build PP0's batch from the word it relays."""
+
+    def test_a_stage_counting_one_state_slot_less_builds_pp0s_batch_and_places_it(self):
+        pools = [MambaSlotAllocator(12, "cpu") for _ in range(2)]
+        for pool in pools:
+            pool.alloc(6)  # (held outside request rows, alike on both stages)
+        reqs = [[loading_req(r) for r in "abc"] for _ in range(2)]
+        pp0, adder0 = pp_stage(pools[0], reqs[0])
+        need0 = admission_pass(adder0, reqs[0])  # (the queue at the limit: c just fits)
+        self.assertEqual([r.rid for r in adder0.can_run_list], ["a", "b", "c"])
+        SchedulerPPMixin._pp_admit_note(pp0, adder0, reqs[0], None)
+        out = []
+        SchedulerPPMixin._pp_admit_emit(pp0, out)
+        self.assertEqual(len(out), 1)
+
+        pp1, adder1 = pp_stage(pools[1], reqs[1], counted_less=1)
+        SchedulerPPMixin.handle_pp_admit_plan(pp1, out[0])
+        batch, _ = SchedulerPPMixin._pp_admit_replay(pp1, None)
+        self.assertEqual(
+            [(r.rid, r.prefix_len, r.extend_end) for r in batch],
+            [(r.rid, r.prefix_len, r.extend_end) for r in adder0.can_run_list],
+        )
+        self.assertEqual(adder1.loads, adder0.loads)
+        need1 = sum(int(not r.kv.holds_mamba) + adder1._state_track_slots for r in batch)
+        self.assertEqual(need1, need0)
+        self.assertIsNotNone(pools[1].alloc(need1))
+
+    def test_a_word_naming_a_request_not_waiting_here_stops_the_stage(self):
+        pp0, adder0 = pp_stage(MambaSlotAllocator(12, "cpu"), [loading_req("a")])
+        admission_pass(adder0, pp0.waiting_queue)
+        SchedulerPPMixin._pp_admit_note(pp0, adder0, pp0.waiting_queue, None)
+        out = []
+        SchedulerPPMixin._pp_admit_emit(pp0, out)
+        pp1, _ = pp_stage(MambaSlotAllocator(12, "cpu"), [loading_req("b")])
+        SchedulerPPMixin.handle_pp_admit_plan(pp1, out[0])
+        with self.assertRaisesRegex(RuntimeError, "not waiting here"):
+            SchedulerPPMixin._pp_admit_replay(pp1, None)
 
 
 if __name__ == "__main__":

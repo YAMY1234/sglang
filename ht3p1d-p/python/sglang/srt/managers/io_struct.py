@@ -2314,6 +2314,22 @@ class PPLoadVerdictReq(BaseReq, kw_only=True):
     verdicts: List[Tuple[int, List[int]]] = msgspec.field(default_factory=list)
 
 
+class PPAdmitPlanReq(BaseReq, kw_only=True):
+    # PP PD prefill: PP0's admission of one pass, relayed with that pass's requests; stages
+    # 1..n-1 build the same batch from it (scheduler_pp_mixin._pp_admit_replay).
+    seq: int = 0
+    # Waiting requests PP0's priority pass matched, in order (None: it did not run).
+    prio: Optional[List[str]] = None
+    # The chunked request's next chunk end; -1: not in the batch; None: no chunked request.
+    chunk_end: Optional[int] = None
+    # Each waiting request PP0's admission matched, in order: (rid, extend_end or -1 when
+    # not admitted, prefix_len after its load, whether its load ran).
+    reqs: List[Tuple[str, int, int, bool]] = msgspec.field(default_factory=list)
+    # Admissions PP0 undid after the loop: all of them (KV shortfall), or these rids (Mamba).
+    kv_deferred: bool = False
+    deferred: List[str] = msgspec.field(default_factory=list)
+
+
 class AbortReq(BaseReq, kw_only=True):
     # Whether to abort all requests
     abort_all: bool = False

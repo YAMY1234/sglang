@@ -171,6 +171,7 @@ from sglang.srt.managers.io_struct import (
     OpenSessionReqInput,
     PauseGenerationReqInput,
     PdRoleSwitchReqInput,
+    PPAdmitPlanReq,
     PPLoadVerdictReq,
     ProfileReq,
     ReleaseMemoryOccupationReqInput,
@@ -2164,6 +2165,7 @@ class Scheduler(
                 (AbortReq, self.abort_request),
                 (DecodeHeadroomReq, self.handle_decode_headroom),
                 (PPLoadVerdictReq, self.handle_pp_load_verdict),
+                (PPAdmitPlanReq, self.handle_pp_admit_plan),
                 (OpenSessionReqInput, self.open_session),
                 (CloseSessionReqInput, self.close_session),
                 (
@@ -4852,6 +4854,15 @@ class Scheduler(
             self._add_request_to_queue(req)
         return True
 
+    def _undo_prefill_admission(self, adder: PrefillAdder, req: Req) -> None:
+        """PP stages 1..n-1: _defer_mamba_short_prefill's undo of one admission PP0 undid."""
+        self.tree_cache.unlock(req.lock)
+        req.lock = None
+        req.extend_end = None
+        self._revert_unadmitted_mamba(req)
+        if req is adder.new_chunked_req:
+            adder.new_chunked_req = None
+
     def _revert_unadmitted_mamba(self, req: Req) -> None:
         # init_next_round_input() may stage a deferred Mamba COW/clear and take a
         # slot before the request is left unadmitted. Drop both, so a later pass
@@ -5643,6 +5654,37 @@ class Scheduler(
 
         return NextBatchPlan(batch_to_run=ret, running_batch=running_batch)
 
+    def _new_prefill_adder(
+        self,
+        running_batch: ScheduleBatch,
+        chunked_prefill_size: Optional[int],
+        prefill_delayer_single_pass: Optional[PrefillDelayerSinglePassExecutor],
+    ) -> PrefillAdder:
+        # Get BLOCK_M from the backend for tile-budget admission logic
+        attn_backend = self.tp_worker.model_runner.attn_backend
+        if hasattr(attn_backend, "extend_attention_block_m"):
+            prefill_tile_block_m = attn_backend.extend_attention_block_m
+        else:
+            prefill_tile_block_m = 64  # Fallback for non-Triton backends
+        return self.get_prefill_adder_class()(
+            self.page_size,
+            self.tree_cache,
+            self.token_to_kv_pool_allocator,
+            running_batch,
+            self.new_token_ratio_tracker.current,
+            self.max_prefill_tokens,
+            chunked_prefill_size,
+            len(running_batch.reqs) if self.is_mixed_chunk else 0,
+            self.priority_scheduling_preemption_threshold,
+            max_prefill_bs=int(self.max_prefill_bs),
+            max_running_requests=self.max_running_requests,
+            prefill_max_requests=get_schedule().prefill_max_requests,
+            prefill_delayer_single_pass=prefill_delayer_single_pass,
+            dllm_config=self.dllm_config,
+            waiting_queue_len=len(self.waiting_queue),
+            prefill_tile_block_m=prefill_tile_block_m,
+        )
+
     def _get_new_batch_prefill_raw(
         self,
         prefill_delayer_single_pass: Optional[PrefillDelayerSinglePassExecutor],
@@ -5654,6 +5696,9 @@ class Scheduler(
             ready_grammar_requests = self.grammar_manager.get_ready_grammar_requests()
             for req in ready_grammar_requests:
                 self._add_request_to_queue(req)
+
+        if self._pp_admit_replaying:
+            return self._pp_admit_replay(running_batch)
 
         if self.enable_priority_preemption or self.is_hybrid_swa:
             # Reset batch_is_full to try preemption with a prefill adder.
@@ -5739,32 +5784,9 @@ class Scheduler(
             pp_full_chunk = chunked_prefill_size
             chunked_prefill_size = self._pp_chunk_size_for_pending(chunked_prefill_size)
 
-        # Prefill policy
-        # Get BLOCK_M from the backend for tile-budget admission logic
-        attn_backend = self.tp_worker.model_runner.attn_backend
-        if hasattr(attn_backend, "extend_attention_block_m"):
-            prefill_tile_block_m = attn_backend.extend_attention_block_m
-        else:
-            prefill_tile_block_m = 64  # Fallback for non-Triton backends
-
         with pp_bubble_diag.admit_sub("admit_adder"):
-            adder = self.get_prefill_adder_class()(
-                self.page_size,
-                self.tree_cache,
-                self.token_to_kv_pool_allocator,
-                running_batch,
-                self.new_token_ratio_tracker.current,
-                self.max_prefill_tokens,
-                chunked_prefill_size,
-                running_bs if self.is_mixed_chunk else 0,
-                self.priority_scheduling_preemption_threshold,
-                max_prefill_bs=int(self.max_prefill_bs),
-                max_running_requests=self.max_running_requests,
-                prefill_max_requests=get_schedule().prefill_max_requests,
-                prefill_delayer_single_pass=prefill_delayer_single_pass,
-                dllm_config=self.dllm_config,
-                waiting_queue_len=len(self.waiting_queue),
-                prefill_tile_block_m=prefill_tile_block_m,
+            adder = self._new_prefill_adder(
+                running_batch, chunked_prefill_size, prefill_delayer_single_pass
             )
 
         # Restored if the built batch turns out not to fit (see below).
@@ -5818,6 +5840,8 @@ class Scheduler(
         decode_left = None
         if self._decode_credits is not None:
             decode_left = self._pp_pd_decode_left()
+        # PP0 of a replayed PP loop: every request matched below, for the relay.
+        matched = [] if self._pp_admit_rec else None
         # Get requests from the waiting queue to a new prefill batch
         for req in self.waiting_queue:
             # A spent pass budget admits no one, even before the first
@@ -5931,6 +5955,8 @@ class Scheduler(
 
             with pp_bubble_diag.admit_sub("admit_match"):
                 req.init_next_round_input(self.tree_cache)
+            if matched is not None:
+                matched.append(req)
             if pp_full_chunk is not None:
                 chunked_prefill_size = self._pp_restore_full_chunk(
                     req, adder, chunked_prefill_size, pp_full_chunk
@@ -5992,6 +6018,11 @@ class Scheduler(
             mamba_allocator.alloc_group_end()
         if spf_held_now is not None:
             self._spf_prefetch_held = spf_held_now
+        word = (
+            None
+            if matched is None
+            else self._pp_admit_note(adder, matched, prior_chunked_req)
+        )
 
         # Update waiting queue
         can_run_list: List[Req] = adder.can_run_list
@@ -6004,6 +6035,7 @@ class Scheduler(
                 self._add_request_to_queue(req)
             return None, running_batch
 
+        admitted = list(can_run_list) if word is not None else None
         with pp_bubble_diag.admit_sub("admit_shortfall"):
             kv_shortfall = self._prefill_kv_shortfall(can_run_list, prior_chunked_req)
             if kv_shortfall > 0:
@@ -6011,6 +6043,10 @@ class Scheduler(
                     adder, prior_chunked_req, prior_chunk_end
                 )
             mamba_none_left = kv_shortfall <= 0 and self._defer_mamba_short_prefill(adder)
+        if word is not None:
+            word.kv_deferred = kv_shortfall > 0
+            kept = set(can_run_list)
+            word.deferred = [r.rid for r in admitted if r not in kept]
         if kv_shortfall > 0:
             if diag is not None:
                 diag.admit_nobatch["kv_shortfall"] += 1
@@ -6019,7 +6055,13 @@ class Scheduler(
             if diag is not None:
                 diag.admit_nobatch["mamba_short"] += 1
             return None, running_batch
+        return self._commit_new_batch_prefill(adder, running_batch)
 
+    def _commit_new_batch_prefill(
+        self, adder: PrefillAdder, running_batch: ScheduleBatch
+    ) -> Tuple[Optional[ScheduleBatch], ScheduleBatch]:
+        """The admitted requests leave the queue and become the new prefill batch."""
+        can_run_list: List[Req] = adder.can_run_list
         can_run_set = set(can_run_list)
         retries = self.tree_cache.storage_prefetch_retries
         if self.enable_hicache_storage and retries is not None:

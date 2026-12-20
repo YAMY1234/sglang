@@ -25,6 +25,7 @@ from sglang.srt.distributed.parallel_state import P2PWork
 from sglang.srt.environ import PPEarlySendLinkerLevel, envs
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.managers.io_struct import PPAdmitPlanReq
 from sglang.srt.managers.overlap_utils import RelayPayload
 from sglang.srt.managers.schedule_batch import FINISH_ABORT, Req, ScheduleBatch
 from sglang.srt.managers.utils import (
@@ -72,6 +73,7 @@ _K31_L3_WALK = (
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from sglang.srt.managers.schedule_policy import PrefillAdder
     from sglang.srt.managers.scheduler import Scheduler
     from sglang.srt.observability.forward_pass_metrics import FpmTiming
 
@@ -142,6 +144,12 @@ class SchedulerPPMixin:
     # SGLANG_PP_DECOUPLE_HOST; the PD prefill loop replaces both when it is on.
     pp_send_windows: PPSendWindows = PPSendWindows()
     _pp_dict_inbox: Optional[PPRecvInbox] = None
+    # PP PD prefill admission relay (_pp_admit_init): PP0 records each pass's admission
+    # (_pp_admit_rec); stages 1..n-1 build their batch from it (_pp_admit_replaying).
+    _pp_admit_rec: bool = False
+    _pp_admit_replaying: bool = False
+    _pp_admit_cur: Optional[PPAdmitPlanReq] = None
+    _pp_admit_word: Optional[PPAdmitPlanReq] = None
     _pp_late_recv: bool = False
     # SGLANG_PP_CHECK_PROXY_BATCH: proxy messages carry their batch's identity.
     _pp_check_proxy_batch: bool = False
@@ -352,6 +360,7 @@ class SchedulerPPMixin:
         local_release = self._pp_local_release_rounds > 0
         decoupled = self._pp_maybe_init_decouple()
         self._pp_check_proxy_batch = envs.SGLANG_PP_CHECK_PROXY_BATCH.get()
+        admit_out = self._pp_admit_init()
         overlap_input_wait = (
             decoupled and early_send and not self.pp_group.is_first_rank
         )
@@ -445,6 +454,8 @@ class SchedulerPPMixin:
                     else:
                         prefill_plan = self.get_new_batch_prefill(self.running_batch)
                     batch = prefill_plan.batch_to_run
+                    if admit_out is not None:
+                        self._pp_admit_emit(admit_out)
                     if self._pp_ready_at_admit:
                         self._pp_pd_note_admitted(batch)
                     if diag is not None:
@@ -588,6 +599,9 @@ class SchedulerPPMixin:
                 if diag is not None:
                     diag.phase("send")
                 if not self.pp_group.is_last_rank:
+                    if admit_out:
+                        recv_reqs = recv_reqs + admit_out
+                        admit_out.clear()
                     if self._wd_on:
                         recv_reqs = self._wd_relay_out(recv_reqs)
                     self.send_req_work = self._pp_send_reqs_to_next_stage(recv_reqs)
@@ -1724,6 +1738,163 @@ class SchedulerPPMixin:
             )
             pp_proxy_tensors = PPProxyTensors(tensor_dict)
         return pp_proxy_tensors
+
+    def _pp_admit_init(self: Scheduler) -> Optional[List[PPAdmitPlanReq]]:
+        """event_loop_pp_disagg_prefill entry. PP0 alone runs admission; its pass's
+        decisions ride that pass's request relay, and stages 1..n-1 build the same batch
+        from them instead of admitting against their own pool counts, which differ between
+        stages. Returns PP0's outbox (None elsewhere)."""
+        self._pp_admit_seq = 0
+        if get_parallel().pp_size <= 1:
+            return None
+        off = [
+            why
+            for why, on in (
+                ("hicache storage", self.enable_hicache_storage),
+                ("lmcache", self.enable_lmcache),
+                ("priority preemption", self.enable_priority_preemption),
+                ("prefill delayer", self.prefill_delayer is not None),
+                ("lora", self.enable_lora),
+                ("dllm", self.dllm_config is not None),
+                ("mixed chunk", self.is_mixed_chunk),
+            )
+            if on
+        ]
+        if off:
+            logger.warning(
+                "PP PD prefill: every stage admits on its own (%s).", ", ".join(off)
+            )
+            return None
+        if self.pp_group.is_first_rank:
+            self._pp_admit_rec = True
+            self.policy.match_log = []
+            return []
+        self._pp_admit_replaying = True
+        return None
+
+    def _pp_admit_note(
+        self: Scheduler,
+        adder: PrefillAdder,
+        matched: List[Req],
+        prior_chunked_req: Optional[Req],
+    ) -> PPAdmitPlanReq:
+        """PP0, after its admission loop: what it committed, before any undo."""
+        admitted = {id(r) for r in adder.can_run_list}
+        word = self._pp_admit_cur = PPAdmitPlanReq(
+            chunk_end=(
+                None
+                if prior_chunked_req is None
+                else prior_chunked_req.extend_end
+                if id(prior_chunked_req) in admitted
+                else -1
+            ),
+            reqs=[
+                (
+                    r.rid,
+                    r.extend_end if id(r) in admitted else -1,
+                    r.prefix_len,
+                    r.rid in adder.loads_tried,
+                )
+                for r in matched
+            ],
+        )
+        return word
+
+    def _pp_admit_emit(self: Scheduler, out: List[PPAdmitPlanReq]) -> None:
+        """PP0, after get_new_batch_prefill: queue this pass's word for the relay."""
+        word, self._pp_admit_cur = self._pp_admit_cur, None
+        prio = self.policy.match_log
+        if prio:
+            self.policy.match_log = []
+        if word is not None or prio:
+            if word is None:
+                word = PPAdmitPlanReq()
+            word.prio = prio or None
+            word.seq = self._pp_admit_seq
+            out.append(word)
+        self._pp_admit_seq += 1
+
+    def handle_pp_admit_plan(self: Scheduler, recv_req: PPAdmitPlanReq) -> None:
+        if self._pp_admit_word is not None:
+            raise RuntimeError(
+                f"PP rank {get_parallel().pp_rank}: PP0's admission {recv_req.seq} arrived "
+                f"before {self._pp_admit_word.seq} was built"
+            )
+        self._pp_admit_word = recv_req
+
+    def _pp_admit_replay(
+        self: Scheduler, running_batch: ScheduleBatch
+    ) -> Tuple[Optional[ScheduleBatch], ScheduleBatch]:
+        """Stages 1..n-1: PP0's batch of this pass, with the same matches, loads,
+        commits and undos in the same order, so every allocation and every relayed
+        Atrium word is the same as PP0's; no budget of this stage is read."""
+        word, self._pp_admit_word = self._pp_admit_word, None
+        seq = self._pp_admit_seq
+        self._pp_admit_seq += 1
+        if word is None:
+            return None, running_batch
+        if word.seq != seq:
+            raise RuntimeError(
+                f"PP rank {get_parallel().pp_rank}: PP0's admission {word.seq} at pass {seq}"
+            )
+        waiting = {r.rid: r for r in self.waiting_queue}
+
+        def waiting_req(rid: str) -> Req:
+            req = waiting.get(rid)
+            if req is None:
+                raise RuntimeError(
+                    f"PP rank {get_parallel().pp_rank}: PP0 matched {rid} in pass {seq}; "
+                    "it is not waiting here"
+                )
+            return req
+
+        if word.prio:
+            self.policy.replay_prefix_matches([waiting_req(rid) for rid in word.prio])
+        if word.chunk_end is None and not word.reqs:
+            return None, running_batch
+        if (word.chunk_end is None) != (self.chunked_req is None):
+            raise RuntimeError(
+                f"PP rank {get_parallel().pp_rank}: chunked request here "
+                f"{getattr(self.chunked_req, 'rid', None)}, PP0's chunk end {word.chunk_end}"
+            )
+        adder = self._new_prefill_adder(running_batch, self.chunked_prefill_size, None)
+        prior_chunked_req = self.chunked_req
+        prior_chunk_end = None
+        if prior_chunked_req is not None:
+            prior_chunk_end = prior_chunked_req.extend_end
+            prior_chunked_req.init_next_round_input()
+            if word.chunk_end >= 0:
+                self.chunked_req = adder.replay_chunked_req(
+                    prior_chunked_req, word.chunk_end
+                )
+        mamba_allocator = getattr(self.req_to_token_pool, "mamba_allocator", None)
+        if mamba_allocator is not None:
+            mamba_allocator.alloc_group_begin(len(self.waiting_queue))
+        for rid, extend_end, prefix_len, loaded in word.reqs:
+            req = waiting_req(rid)
+            req.init_next_round_input(self.tree_cache)
+            if extend_end >= 0:
+                adder.replay_one_req(req, extend_end, prefix_len, loaded)
+                continue
+            if loaded:
+                adder.replay_load(req)
+            self._revert_unadmitted_mamba(req)
+        if mamba_allocator is not None:
+            mamba_allocator.alloc_group_end()
+        if word.kv_deferred:
+            self._defer_unallocatable_prefill(adder, prior_chunked_req, prior_chunk_end)
+            return None, running_batch
+        if word.deferred:
+            deferred = set(word.deferred)
+            for req in adder.can_run_list:
+                if req.rid in deferred:
+                    self._undo_prefill_admission(adder, req)
+            adder.can_run_list[:] = [
+                r for r in adder.can_run_list if r.rid not in deferred
+            ]
+        if not adder.can_run_list:
+            return None, running_batch
+        return self._commit_new_batch_prefill(adder, running_batch)
 
     def _pp_assert_proxy_batch(
         self: Scheduler, pp_proxy_tensors: Optional[PPProxyTensors], batch: ScheduleBatch
