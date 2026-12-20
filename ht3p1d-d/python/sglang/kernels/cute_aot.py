@@ -4,7 +4,7 @@ A CuTe DSL kernel instance is a function of its source, its compile-time inputs 
 to trace or JIT it again. With the switch on, ``cutlass.cute.compile`` is wrapped once per process:
 - key: sha256 over the callable and the compile arguments (kernel object attributes, fake tensor dtype / shape / stride /
   alignment with SymInts numbered by first use, scalars, options), the content of every non-stdlib module the callable's
-  code imports (static AST closure; a redirected overlay module counts by its patched blob from
+  code imports (static AST closure; a module the source-import hook redirects counts by its overlay file from
   ARIA_SOURCE_IMPORT_EXPECTED_B64) with the values of the env names those modules spell, the CUTE_DSL_* env, the
   toolchain versions and the device (capability, name, SM count). Computed before any trace.
 - hit: ``$SGLANG_CACHE_DIR/cute-aot/<key>.{o,meta}`` is loaded with ``cutlass.runtime.load_module`` (JITLink of the stored
@@ -31,6 +31,7 @@ import sysconfig
 import tempfile
 import time
 import types
+import warnings
 from pathlib import Path
 
 import cutlass
@@ -109,46 +110,49 @@ class Fingerprint:
 
 @functools.cache
 def redirects():
-    """module -> patched blob of the source-import overlay (the executed source of a redirected module)."""
+    """module -> the overlay file the source-import hook executes instead of the root copy."""
     raw = os.environ.get("ARIA_SOURCE_IMPORT_EXPECTED_B64")
     if not raw:
         return {}
     exp = json.loads(base64.b64decode(raw))
-    return {r["module"]: r["patched"] for o in exp.get("overlays", []) for r in o["redirect"]}
+    return {r["module"]: os.path.join(o["root"], r["path"]) for o in exp.get("overlays", []) for r in o["redirect"]}
 
 
 @functools.cache
 def module_file(name):
-    """(path, is_package) of a module without importing it; None for builtins, namespace packages and unknown names."""
+    """(source file or None, package dirs) of a module, found on disk without importing it; None when not found."""
     m = sys.modules.get(name)
     if m is not None and getattr(m, "__file__", None):
-        return m.__file__, hasattr(m, "__path__")
-    parent, _, _ = name.rpartition(".")
-    path = None
-    if parent:
-        p = module_file(parent)
-        if p is None or not p[1]:
-            return None
-        path = [os.path.dirname(p[0])]
-    spec = importlib.machinery.PathFinder.find_spec(name, path)
-    if spec is None or not spec.origin or not spec.has_location:
-        return None
-    return spec.origin, spec.submodule_search_locations is not None
+        return m.__file__, tuple(getattr(m, "__path__", ()))
+    parent, _, leaf = name.rpartition(".")
+    up = module_file(parent) if parent else (None, tuple(sys.path))
+    for d in up[1] if up else ():
+        base = os.path.join(d or ".", leaf)
+        if os.path.isfile(os.path.join(base, "__init__.py")):
+            return os.path.join(base, "__init__.py"), (base,)
+        for suffix in [".py"] + importlib.machinery.EXTENSION_SUFFIXES:
+            if os.path.isfile(base + suffix):
+                return base + suffix, ()
+        if os.path.isdir(base):
+            return None, (base,)
+    return None
 
 
 @functools.cache
 def module_facts(name):
     """(content id, imported module names, env-like names) of one module's source."""
     f = module_file(name)
-    if f is None or f[0].startswith(STDLIB):
+    if f is None or f[0] is None or f[0].startswith(STDLIB):
         return None
-    path, is_pkg = f
+    path = redirects().get(name, f[0])
     src = Path(path).read_bytes()
-    cid = redirects().get(name) or hashlib.sha256(src).hexdigest()
+    cid = hashlib.sha256(src).hexdigest()
     if not path.endswith(".py"):
         return cid, (), ()
-    tree = ast.parse(src)
-    pkg = name if is_pkg else name.rpartition(".")[0]
+    with warnings.catch_warnings():  # (invalid escapes in some docstrings)
+        warnings.simplefilter("ignore", SyntaxWarning)
+        tree = ast.parse(src)
+    pkg = name if f[0].endswith("__init__.py") else name.rpartition(".")[0]
     imports, envs = set(), set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
