@@ -43,7 +43,7 @@ from sglang.srt.disaggregation.checksum import (
     page_indices_for_request,
     state_indices_for_request,
 )
-from sglang.srt.disaggregation.common.conn import CommonKVManager
+from sglang.srt.disaggregation.common.conn import CommonKVManager, KVTransferError
 from sglang.srt.disaggregation.common.staging_buffer import (
     compute_grid_segments,
     staging_grid_tokens,
@@ -822,6 +822,15 @@ class SchedulerDisaggregationPrefillMixin:
 
     def release_aborted_prefill_waiting_req(self: Scheduler, req: Req) -> None:
         self.clear_pending_chunk_send(req)
+        if self._pp_pd_may_have_sent(req, this_round=False):
+            # A voided round's parked state may still be sent from the held main slot:
+            # freed once PP0 names it. abort_request already reported it.
+            if not isinstance(req.finished_reason, FINISH_ABORT):
+                prepare_abort(req, "Aborted by AbortReq.")
+            req.finished_output = True
+            self._pp_pd_abort_inflight(req)
+            self.disagg_prefill_inflight_queue.append(req)
+            return
         sender = getattr(req, "disagg_kv_sender", None)
         if sender is not None and hasattr(sender, "abort"):
             sender.abort()
@@ -1474,7 +1483,7 @@ class SchedulerDisaggregationPrefillMixin:
                     # slot so they can prefill, including peers still waiting
                     # for a metadata buffer in the bootstrap queue.
                     self.optimistic_release_and_requeue(req)
-                elif poll != KVPoll.Failed:
+                elif poll != KVPoll.Failed or getattr(req, "disagg_abort_due", False):
                     undone_reqs.append(req)
                 continue
 
@@ -1499,6 +1508,13 @@ class SchedulerDisaggregationPrefillMixin:
                 done_reqs.append(req)
                 req.time_stats.set_prefill_kv_transfer_finish_time()
             elif poll == KVPoll.Failed:
+                if self._pp_pd_may_have_sent(req, this_round=True):
+                    # Another stage's failure or PP0's timeout: a job of it may still
+                    # read here. Concluded now, freed once PP0 names it.
+                    self._pp_pd_conclude_failed(req, "transfer")
+                    self._pp_pd_abort_inflight(req)
+                    undone_reqs.append(req)
+                    continue
                 self._apply_deferred_frees(req)
                 self.handle_inflight_transfer_failure(req)
                 done_reqs.append(req)
@@ -1598,8 +1614,21 @@ class SchedulerDisaggregationPrefillMixin:
         """Release an aborted request when its last prefill result is safe."""
         self._apply_deferred_frees(req)
         self.clear_pending_chunk_send(req)
+        sender = req.disagg_kv_sender
+        if req.disagg_fail_pass is not None:
+            # Ended outside its result (_pp_pd_abort_inflight): the cleanup a failure
+            # did at once (clear, its failure record) waited for the naming.
+            try:
+                sender.failure_exception()
+            except KVTransferError:
+                pass
+        if hasattr(sender, "forget_sends"):
+            sender.forget_sends()
         owns_resources = (
-            req.kv.holds_kv or req.kv.holds_mamba or req.metadata_buffer_index >= 0
+            req.kv.holds_kv
+            or req.kv.holds_mamba
+            or req.metadata_buffer_index >= 0
+            or req.disagg_held_mamba is not None
         )
         if not owns_resources:
             # A bootstrap failure or earlier abort already retired it.
@@ -1607,8 +1636,6 @@ class SchedulerDisaggregationPrefillMixin:
 
         if not req.disagg_abort_sent:
             self._abort_sender(req)
-        if hasattr(req.disagg_kv_sender, "forget_sends"):
-            req.disagg_kv_sender.forget_sends()
 
         if req.to_finish is not None and not req.finished():
             req.update_finish_state()
@@ -1666,7 +1693,13 @@ class SchedulerDisaggregationPrefillMixin:
     def handle_pending_bootstrap(self: Scheduler, req: Req, poll: KVPoll) -> bool:
         """Return True when bootstrap is finalized and KV transfer can proceed."""
         if poll == KVPoll.Failed:
-            self.handle_bootstrap_failure(req)
+            if self._pp_pd_may_have_sent(req, this_round=self._pp_pd_send_on_arrival):
+                # A stage may have sent it on arrival: concluded now, freed once PP0
+                # names it (it stays in the inflight queue).
+                self._pp_pd_conclude_failed(req, "bootstrap")
+                self._pp_pd_abort_inflight(req)
+            else:
+                self.handle_bootstrap_failure(req)
             return False
         elif poll == KVPoll.Bootstrapping:
             return False
@@ -2769,8 +2802,8 @@ class SchedulerDisaggregationPrefillMixin:
         it, else once PP0 names it (_pp_pd_abort_after_send). Decided from relayed state
         (early-send membership, the binding), so alike on every stage: a bound request
         may have chunks of it queued or in flight."""
-        if self._forget_early_sent(req) or (
-            self._pp_se_store is not None and not req.pending_bootstrap
+        if self._forget_early_sent(req) or self._pp_pd_may_have_sent(
+            req, this_round=not req.pending_bootstrap
         ):
             self._pp_pd_abort_after_send(req)
         elif self._retire_aborted_prefill_result(req):
@@ -2787,6 +2820,70 @@ class SchedulerDisaggregationPrefillMixin:
         if self._pp_se_store is not None:
             self._abort_sender(req)
         self.disagg_prefill_inflight_queue.append(req)
+
+    def _pp_pd_may_have_sent(self: Scheduler, req: Req, this_round: bool) -> bool:
+        """With the store, from relayed state (alike on every stage): whether any stage
+        may have a job of req queued or in flight, so that every end of it is freed only
+        once PP0 names it. ``this_round``: the caller's word for the current round (bound,
+        or parked under send on arrival); an earlier, voided round may still have its
+        parked state's job (STATE_DST can release it after the requeue)."""
+        return (
+            self._pp_se_store is not None
+            and not isinstance(req.disagg_kv_sender, FakeKVSender)
+            and (this_round or req.disagg_round > 0)
+        )
+
+    def _pp_pd_abort_inflight(self: Scheduler, req: Req) -> None:
+        """A request a stage may have sent ends outside its result (the relayed consensus
+        failed it, an AbortReq, a waiting-queue abort of a voided round), at a point alike
+        on every stage. As at a result: its sender aborts now (queued jobs drop, a parked
+        state goes, jobs in flight finish) and rows, KV, the main Mamba slot and the
+        sender's cleanup wait in the inflight queue for PP0 to name it. A new round: a
+        report of its earlier kind cannot name it, and a naming PP0 voted before this
+        pass's consensus failed it is not taken (_pp_pd_release_named)."""
+        self._pp_pd_forget_se(req)
+        req.disagg_round += 1
+        req.disagg_release_named = False
+        req.disagg_fail_pass = self._pp_release_pass
+        req.disagg_abort_due = True
+        if not req.disagg_abort_sent:
+            self._abort_sender(req)
+
+    def _pp_pd_conclude_failed(self: Scheduler, req: Req, what: str) -> None:
+        """What handle_inflight_transfer_failure / handle_bootstrap_failure conclude at the
+        relayed Failed (the error, its metric, the abort reason), without their frees and
+        without the sender's cleanup (failure_exception): both wait for the naming."""
+        kv_mgr = req.disagg_kv_sender.kv_mgr
+        with kv_mgr.failure_lock:
+            reason = kv_mgr.failure_records.get(req.bootstrap_room)
+        exc = KVTransferError(
+            req.bootstrap_room,
+            reason or "Failed due to an unknown reason from another rank",
+            is_from_another_rank=reason is None,
+        )
+        error_message = (
+            f"Prefill {what} failed for request rank={get_parallel().tp_rank} "
+            f"{req.rid=} {req.bootstrap_room=} with exception {exc}"
+        )
+        # Mute error message for propagated exceptions to avoid duplicate logging
+        if exc.is_from_another_rank:
+            logger.debug(error_message)
+        else:
+            logger.warning(error_message)
+        req.time_stats.trace_ctx.abort(abort_info={"reason": error_message})
+        if what == "transfer":
+            if getattr(req, "disagg_locally_released", False):
+                self._pp_local_release_stats["consensus_failed"] += 1
+            self._release_aborted_request(req)
+        if not isinstance(req.finished_reason, FINISH_ABORT):
+            prepare_abort(
+                req, error_message, status_code=HTTPStatus.INTERNAL_SERVER_ERROR
+            )
+        if self.metrics_reporter.enable_metrics:
+            if what == "transfer":
+                self.metrics_collector.increment_transfer_failed_reqs()
+            else:
+                self.metrics_collector.increment_bootstrap_failed_reqs()
 
     def _pp_pd_retire_aborted(self: Scheduler, reqs: List[Req]) -> None:
         aborted = []
@@ -2882,12 +2979,15 @@ class SchedulerDisaggregationPrefillMixin:
             if id(req) not in here:
                 continue
             kind = self._pp_pd_release_kind(req)
+            if kind == "abort":
+                if req.disagg_fail_pass == self._pp_release_pass:
+                    # PP0 named its earlier kind before this pass's consensus failed it.
+                    continue
+                aborted.append(req)
             req.disagg_release_named = True
             self._pp_pd_forget_se(req)
             self._pp_pd_note_named(req)
-            if kind == "abort":
-                aborted.append(req)
-            elif kind == "release":
+            if kind == "release":
                 if req.finished_reason is None:
                     # The mamba checkpoint takes a finished request; consensus sets the final reason.
                     req.finished_reason = FINISH_LENGTH(length=0)

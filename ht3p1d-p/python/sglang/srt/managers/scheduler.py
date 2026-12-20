@@ -7591,7 +7591,17 @@ class Scheduler(
             for req in self.disagg_prefill_inflight_queue:
                 if recv_req.abort_all or req.rid.startswith(recv_req.rid):
                     logger.debug(f"Abort inflight queue request. {req.rid=}")
-                    if hasattr(req.disagg_kv_sender, "abort"):
+                    if not req.disagg_abort_due and self._pp_pd_may_have_sent(
+                        req,
+                        this_round=not req.pending_bootstrap
+                        or self._pp_pd_send_on_arrival,
+                    ):
+                        # A stage may still read its KV or state: freed once PP0 names it.
+                        self._pp_pd_abort_inflight(req)
+                        self._pp_pd_conclude_failed(req, "transfer")
+                    elif not req.disagg_abort_sent and hasattr(
+                        req.disagg_kv_sender, "abort"
+                    ):
                         req.disagg_kv_sender.abort()
 
         elif self.disaggregation_mode == DisaggregationMode.DECODE:

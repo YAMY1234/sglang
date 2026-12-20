@@ -1090,6 +1090,9 @@ class Req(ReqDllmMixin):
     disagg_release_named = False
     disagg_round = 0
     disagg_result_pass: Optional[int] = None
+    # The release pass it ended outside its result (prefill.py _pp_pd_abort_inflight): a failure
+    # or abort whose frees and sender cleanup wait for PP0's naming.
+    disagg_fail_pass: Optional[int] = None
     # SGLANG_PD_MAMBA_STATE_LAST (prefill): a free before the release consensus keeps the
     # main mamba slot here, as the stage may still send its final state from it.
     disagg_hold_mamba = False

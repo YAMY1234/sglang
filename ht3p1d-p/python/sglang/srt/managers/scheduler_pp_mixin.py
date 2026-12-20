@@ -1802,20 +1802,23 @@ class SchedulerPPMixin:
     def _pp_admit_require(self: Scheduler, release_relay: bool) -> None:
         """Under the admission relay every stage's capacity follows PP0's word, so a free
         that waits on the stages' sends must reach that word (prefill.py
-        _pp_pd_name_ready): the release relay and the PP consensus store; and a failed
-        external load is voided PP-wide, not settled per stage."""
+        _pp_pd_name_ready): the release relay, the PP consensus store and a transfer
+        backend that counts each room's jobs (room_sends_ended); and a failed external
+        load is voided PP-wide, not settled per stage."""
         if not (self._pp_admit_rec or self._pp_admit_replaying):
             return
+        kv_manager = self.disagg_prefill_bootstrap_queue.kv_manager
         missing = [
             why
             for why, bad in (
                 ("SGLANG_PP_PD_PREFILL_RELEASE_RELAY off", not release_relay),
                 (
                     "no PP consensus store",
-                    not isinstance(
-                        self.disagg_prefill_bootstrap_queue.kv_manager.request_status,
-                        PPConsensusStore,
-                    ),
+                    not isinstance(kv_manager.request_status, PPConsensusStore),
+                ),
+                (
+                    "a transfer backend without per-room job counts (room_sends_ended)",
+                    not hasattr(kv_manager, "room_sends_ended"),
                 ),
                 (
                     "an external linker without void recompute "

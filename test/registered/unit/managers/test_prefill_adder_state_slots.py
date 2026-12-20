@@ -335,13 +335,14 @@ class TestPPAdmitReplay(CustomTestCase):
         void; without them PP0's word cannot keep the stages' capacity equal."""
         store = PPConsensusStore.__new__(PPConsensusStore)
 
-        def stage(store=store, linker=False, wd=False, rec=True):
+        def stage(store=store, linker=False, wd=False, rec=True, counts=True):
+            kv_manager = SimpleNamespace(request_status=store)
+            if counts:
+                kv_manager.room_sends_ended = lambda room: True
             return SimpleNamespace(
                 _pp_admit_rec=rec,
                 _pp_admit_replaying=False,
-                disagg_prefill_bootstrap_queue=SimpleNamespace(
-                    kv_manager=SimpleNamespace(request_status=store)
-                ),
+                disagg_prefill_bootstrap_queue=SimpleNamespace(kv_manager=kv_manager),
                 enable_unified_cache_external_linker=linker,
                 _wd_on=wd,
             )
@@ -357,6 +358,10 @@ class TestPPAdmitReplay(CustomTestCase):
         ):
             with self.subTest(why=why), self.assertRaisesRegex(ValueError, why):
                 require(sched, relay)
+        # PPLOCAL3 (T26): a backend that does not count each room's jobs cannot say when
+        # a stage's sends ended, so nothing would ever be named.
+        with self.assertRaisesRegex(ValueError, r"per-room job counts \(room_sends_ended\)"):
+            require(stage(counts=False), True)
 
     def test_a_word_naming_a_request_not_waiting_here_stops_the_stage(self):
         pp0, adder0 = pp_stage(MambaSlotAllocator(12, "cpu"), [loading_req("a")])

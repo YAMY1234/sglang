@@ -23,7 +23,11 @@ from sglang.srt.arg_groups.serving_hook import handle_other_validations
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.common.bootstrap import ClosingRooms, DeferredBootstrap
-from sglang.srt.disaggregation.common.conn import CommonKVReceiver, PrefillServerInfo
+from sglang.srt.disaggregation.common.conn import (
+    CommonKVReceiver,
+    KVTransferError,
+    PrefillServerInfo,
+)
 from sglang.srt.disaggregation.common.utils import TransferKVChunk, unpack_int_lists
 from sglang.srt.disaggregation.decode import (
     DecodePreallocQueue,
@@ -48,7 +52,7 @@ from sglang.srt.disaggregation.utils import (
     poll_and_all_reduce_state_last,
 )
 from sglang.srt.environ import envs
-from sglang.srt.managers.io_struct import PPLoadVerdictReq
+from sglang.srt.managers.io_struct import AbortReq, PPLoadVerdictReq
 from sglang.srt.managers.schedule_batch import FINISH_ABORT, Req, ReqKvInfo
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
@@ -2608,6 +2612,7 @@ class TestPPReleaseFollowsPP0(CustomTestCase):
             disagg_release_named=False,
             disagg_round=0,
             disagg_result_pass=1,
+            disagg_fail_pass=None,
             finished_reason=None,
             to_finish=None,
             metadata_buffer_index=0,
@@ -3017,6 +3022,228 @@ class TestPPReleaseFollowsPP0(CustomTestCase):
         self.assertEqual(pp0._pp_pd_name_ready(), [0])
         maps[1][pp0._pp_pd_se_key(req)] = 1
         self.assertEqual(pp0._pp_pd_name_ready(), [1])
+
+    @staticmethod
+    def _failing_sender(sends, state, reason=None):
+        """A mooncake sender of room 7 whose relayed poll is state["poll"]; abort()
+        fails the room (the consensus reads Failed from then on)."""
+        mgr = SimpleNamespace(
+            _room_sends={7: sends},
+            mamba_state_last=False,
+            failure_lock=threading.Lock(),
+            failure_records={} if reason is None else {7: reason},
+        )
+        mgr.room_sends_ended = MethodType(MooncakeKVManager.room_sends_ended, mgr)
+        mgr.forget_room_sends = MethodType(MooncakeKVManager.forget_room_sends, mgr)
+        sender = SimpleNamespace(
+            bootstrap_room=7,
+            kv_mgr=mgr,
+            poll_pp_consensus=lambda: state["poll"],
+            abort=Mock(side_effect=lambda: state.update(poll=KVPoll.Failed)),
+            failure_exception=Mock(side_effect=KVTransferError(7, "failed")),
+        )
+        sender.forget_sends = MethodType(MooncakeKVSender.forget_sends, sender)
+        return sender
+
+    def _failure_stages(self, jobs, state, **fields):
+        stages, maps = self._stages(len(jobs))
+        reqs = []
+        for k, (s, sends) in enumerate(zip(stages, jobs)):
+            s.metrics_reporter = SimpleNamespace(enable_metrics=False)
+            s._release_aborted_request = Mock()
+            s.mamba_freed = []
+            s.req_to_token_pool.mamba_allocator = SimpleNamespace(
+                free=lambda idx, s=s: s.mamba_freed.append(s._pp_release_pass)
+            )
+            sender = self._failing_sender(sends, state, "Session failed" if k == 0 else None)
+            reqs.append(self._req(s, disagg_kv_sender=sender, **fields))
+        return stages, maps, reqs
+
+    @contextmanager
+    def _failure_passes(self, stages):
+        with self._passes(stages) as run, patch(
+            f"{self.PREFILL}.get_parallel", lambda: SimpleNamespace(tp_rank=0)
+        ):
+            yield run
+
+    def _assert_retired_once(self, stages, reqs, freed_at, failure_cleanup=True):
+        for s, r in zip(stages, reqs):
+            self.assertEqual(s.disagg_prefill_inflight_queue, [])
+            r.disagg_kv_sender.abort.assert_called_once()
+            self.assertEqual(
+                r.disagg_kv_sender.failure_exception.call_count, int(failure_cleanup)
+            )
+            self.assertEqual(r.disagg_kv_sender.kv_mgr._room_sends, {})
+            self.assertIsInstance(r.finished_reason, FINISH_ABORT)
+            self.assertEqual(s._pp_local_release_stats["named"], 1)
+        self.assertEqual({r.disagg_kv_sender.abort.call_count for r in reqs}, {1})
+        self.assertEqual(freed_at, [freed_at[0]] * len(stages))
+
+    def test_a_consensus_failure_frees_only_once_this_stages_job_ended(self):
+        # T22. Stage 0's transfer fails; the relayed consensus is Failed on both stages
+        # while stage 1's job of the room is in flight (posted 1, done 0). Nothing is
+        # freed anywhere until that job ends; then both free it in one pass.
+        jobs = [_RoomSends(), _RoomSends()]
+        jobs[0].posted = jobs[0].done = 1
+        jobs[1].posted = 1
+        state = {"poll": KVPoll.Failed}
+        stages, _, reqs = self._failure_stages(jobs, state)
+        for s, r in zip(stages, reqs):
+            s.disagg_prefill_inflight_queue = [r]
+        with self._failure_passes(stages) as run:
+            for n in range(6):
+                if n == 3:
+                    jobs[1].done = 1
+                for k in range(2):
+                    run(k)
+                if n < 4:
+                    self.assertEqual([s.freed for s in stages], [[], []])
+                    self.assertTrue(all(r.disagg_abort_due for r in reqs))
+        self.assertEqual([s.freed for s in stages], [[("r", 5)], [("r", 5)]])
+        self._assert_retired_once(stages, reqs, [s.freed for s in stages])
+        self.assertIn("Session failed", reqs[0].finished_reason.message)
+        for s, r in zip(stages, reqs):
+            streamed = [c.args[0] for c in s.output_streamer.stream_output.call_args_list]
+            self.assertEqual([reqs for reqs in streamed if reqs], [[r]])
+
+    def test_a_naming_voted_before_the_consensus_failed_it_is_not_taken(self):
+        # T22b. PP0 names a released request in the pass whose consensus fails it, and
+        # STATE_DST released stage 1's parked state after the vote: the naming of its
+        # earlier kind is not taken; the held main slot waits for that state job.
+        jobs = [_RoomSends(), _RoomSends()]
+        state = {"poll": KVPoll.Transferring}
+        held = [torch.tensor(3)]
+        stages, maps, reqs = self._failure_stages(jobs, state)
+        for s, r in zip(stages, reqs):
+            s.disagg_prefill_inflight_queue = [r]
+            r.disagg_held_mamba = list(held)
+            r.kv.holds_kv = False
+        with self._failure_passes(stages) as run:
+            run(0)
+            run(1)  # stage 1 reports its sends of the round ended
+            self.assertEqual(maps[1], {"se:7:0": 1})
+            state["poll"] = KVPoll.Failed
+            run(0)
+            jobs[1].state_posted = 1  # STATE_DST, after PP0's vote
+            run(1)
+            for n in range(4):
+                if n == 2:
+                    jobs[1].state_done = 1
+                for k in range(2):
+                    run(k)
+                if n < 3:
+                    self.assertEqual([s.mamba_freed for s in stages], [[], []])
+        self.assertEqual([s.mamba_freed for s in stages], [[6], [6]])
+        for r in reqs:
+            self.assertEqual(r.disagg_round, 1)
+
+    def _abort_stage(self, s, waiting=()):
+        s._deferred_responses = None
+        s.chunked_req = None
+        s.mm_receiver = None
+        s.dllm_config = None
+        s.waiting_queue = list(waiting)
+        s.grammar_manager = Mock()
+        s.beam_coordinator = Mock()
+        s.send_abort_output = Mock()
+        s.disaggregation_mode = DisaggregationMode.PREFILL
+        s.disagg_prefill_bootstrap_queue = SimpleNamespace(queue=[])
+        s.collect_inflight_reqs = lambda: []
+
+    def _abort_request(self, s):
+        with patch("sglang.srt.managers.scheduler._make_abort_req"), patch(
+            f"{self.PREFILL}.get_parallel", lambda: SimpleNamespace(tp_rank=0)
+        ):
+            Scheduler.abort_request(s, AbortReq(rid="r"))
+
+    def test_an_inflight_abort_req_waits_for_the_naming(self):
+        # T23. AbortReq for a bound inflight request: on every stage at once it is
+        # abort-due in a new round (a report of its earlier kind cannot name it), and it
+        # is freed in one pass once stage 1's job in flight ended.
+        jobs = [_RoomSends(), _RoomSends()]
+        jobs[0].posted = jobs[0].done = 1
+        jobs[1].posted = 1
+        state = {"poll": KVPoll.Transferring}
+        stages, maps, reqs = self._failure_stages(jobs, state)
+        for s, r in zip(stages, reqs):
+            self._abort_stage(s)
+            s.disagg_prefill_inflight_queue = [r]
+        maps[1]["se:7:0"] = 1  # stage 1's report of its earlier kind
+        reqs[1].disagg_se_published = True
+        for s in stages:
+            self._abort_request(s)
+        self.assertTrue(all(r.disagg_abort_due for r in reqs))
+        self.assertEqual([r.disagg_round for r in reqs], [1, 1])
+        self.assertEqual(maps[1], {})
+        with self._failure_passes(stages) as run:
+            for n in range(6):
+                if n == 3:
+                    jobs[1].done = 1
+                for k in range(2):
+                    run(k)
+                if n < 4:
+                    self.assertEqual([s.freed for s in stages], [[], []])
+        self.assertEqual([s.freed for s in stages], [[("r", 5)], [("r", 5)]])
+        self._assert_retired_once(stages, reqs, [s.freed for s in stages])
+
+    def test_a_bootstrap_failure_after_a_send_on_arrival_waits_for_the_counts(self):
+        # T24. prefill_complete: stage 0 sent a parked request on arrival (its job in
+        # flight), then the relayed consensus fails its bootstrap. Neither stage frees
+        # it until that job ends; then both do in one pass.
+        jobs = [_RoomSends(), _RoomSends()]
+        jobs[0].posted = 1
+        state = {"poll": KVPoll.Failed}
+        stages, _, reqs = self._failure_stages(jobs, state, pending_bootstrap=True)
+        for k, (s, r) in enumerate(zip(stages, reqs)):
+            s._pp_pd_send_on_arrival = True
+            r.disagg_sent_on_arrival = k == 0
+            s.disagg_prefill_inflight_queue = [r]
+        with self._failure_passes(stages) as run:
+            for n in range(6):
+                if n == 3:
+                    jobs[0].done = 1
+                for k in range(2):
+                    run(k)
+                if n < 3:
+                    self.assertEqual([s.freed for s in stages], [[], []])
+        self.assertEqual([s.freed for s in stages], [[("r", 4)], [("r", 4)]])
+        self._assert_retired_once(stages, reqs, [s.freed for s in stages])
+        self.assertFalse(any(r.pending_bootstrap for r in reqs))
+
+    def test_a_waiting_abort_of_a_voided_request_holds_its_slot_until_its_state_job_ends(
+        self,
+    ):
+        # T25. A voided request is back in the waiting queue (round 1) holding its round-0
+        # main slot; STATE_DST released stage 0's parked state as a job after the requeue.
+        # An AbortReq in the waiting queue keeps the slot on every stage until that job
+        # ends, then frees it in one pass and leaves no job counts behind.
+        jobs = [_RoomSends(), _RoomSends()]
+        jobs[0].state_posted = 1
+        state = {"poll": KVPoll.Transferring}
+        stages, _, reqs = self._failure_stages(
+            jobs, state, disagg_round=1, kv=SimpleNamespace(holds_kv=False, holds_mamba=False)
+        )
+        for s, r in zip(stages, reqs):
+            r.disagg_held_mamba = [torch.tensor(3)]
+            self._abort_stage(s, waiting=[r])
+            self._abort_request(s)
+            self.assertEqual(s.waiting_queue, [])
+            self.assertEqual(s.disagg_prefill_inflight_queue, [r])
+            s.send_abort_output.assert_called_once()
+        with self._failure_passes(stages) as run:
+            for n in range(6):
+                if n == 3:
+                    jobs[0].state_done = 1
+                for k in range(2):
+                    run(k)
+                if n < 3:
+                    self.assertEqual([s.mamba_freed for s in stages], [[], []])
+        self.assertEqual([s.mamba_freed for s in stages], [[4], [4]])
+        self._assert_retired_once(stages, reqs, [s.mamba_freed for s in stages])
+        for s in stages:
+            # Reported by abort_request; the retire does not stream it again.
+            for call in s.output_streamer.stream_output.call_args_list:
+                self.assertTrue(all(r.finished_output for r in call.args[0]))
 
 
 class TestMambaStateLastPipelined(CustomTestCase):
