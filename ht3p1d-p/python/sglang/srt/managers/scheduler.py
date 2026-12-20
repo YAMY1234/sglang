@@ -4809,8 +4809,13 @@ class Scheduler(
         if not isinstance(pool, HybridReqToTokenPool):
             return False
         reqs = adder.can_run_list
+        takeable = pool.mamba_allocator.takeable_size()
+        track = pool.mamba_initial_tracking_slots if pool.enable_mamba_extra_buffer else 0
+        if len(reqs) * (1 + track) <= takeable:
+            # At most what alloc() takes fits: not short. alloc() sums the need once.
+            return False
         need = pool.mamba_slots_needed(reqs)
-        short = need - pool.mamba_allocator.takeable_size()
+        short = need - takeable
         tree = self.tree_cache
         if short > 0 and tree.supports_mamba() and not getattr(tree, "request_mamba_only", False):
             tree.evict_for_alloc(EvictParams(num_tokens=0, mamba_num=short))  # (a tree's states go first)
