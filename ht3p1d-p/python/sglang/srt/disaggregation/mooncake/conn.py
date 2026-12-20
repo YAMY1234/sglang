@@ -598,6 +598,18 @@ class FailedSessionProbe:
     interval: float
 
 
+class _RoomSends:
+    """Prefill: one room's transfer jobs on this rank, as counts that only grow, each
+    written by one thread: posted by the scheduler (add_transfer_request), state_posted
+    under _state_last_lock (_handle_state_dst), done and state_done by the room's transfer
+    worker when a job is sent or dropped. No lock is taken to read them."""
+
+    __slots__ = ("posted", "done", "state_posted", "state_done")
+
+    def __init__(self):
+        self.posted = self.done = self.state_posted = self.state_done = 0
+
+
 _UINT64_MASK = (1 << 64) - 1
 
 
@@ -863,6 +875,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
             self.session_failures = defaultdict(int)
             self.failed_sessions = set()
+            # room -> its transfer jobs here (room_sends_ended).
+            self._room_sends: Dict[int, _RoomSends] = {}
             # Only the probe loop fills this; empty when the probe is off.
             self.failed_session_probes: Dict[str, FailedSessionProbe] = {}
             # Separate from failed_sessions, which _run_one_probe_pass clears
@@ -3851,6 +3865,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             thread_finish_flag=True,
                         )
                     self._staging_outstanding.pop(kv_chunk.room, None)
+                    self._room_send_done(kv_chunk)
                     if self.enable_deferred_decode_kv_release:
                         # Skipped => nothing written for this aborted room; ack.
                         self._maybe_ack_drained_abort(kv_chunk.room)
@@ -4178,6 +4193,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 if kv_chunk.enqueued_at:
                     self._record_transfer_time(kv_chunk, deq_t, worker_index, event_t)
 
+                self._room_send_done(kv_chunk)
                 self._staging_outstanding[kv_chunk.room] -= 1
                 if self.enable_deferred_decode_kv_release:
                     # In-flight write finished; if aborted and nothing outstanding,
@@ -4456,6 +4472,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             if not info.state_deferred:
                 return kv_chunk.state_indices, False
             src = kv_chunk.state_indices
+            # A room failed (aborted: abort() fails it before drop_state_last_room takes
+            # this lock) parks nothing, so no state job can follow its drop.
+            if self.request_status.get(kv_chunk.room, KVPoll.Failed) == KVPoll.Failed:
+                return [None if i == pos else s for i, s in enumerate(src)], False
             self._parked_states[(kv_chunk.room, info.mooncake_session_id)] = (
                 src[pos],
                 queue,
@@ -4499,6 +4519,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             info.dst_state_indices[self._mamba_state_pos] = dst
             info.state_deferred = False
             parked = self._parked_states.pop((room, session), None)
+            sends = self._room_sends.get(room) if parked is not None else None
+            if sends is not None:
+                # Under the lock: a drop after this sees the job counted.
+                sends.state_posted += 1
         if parked is not None:
             src, queue = parked
             state_indices = [None] * len(self.kv_args.state_types)
@@ -4521,6 +4545,29 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             for key in [k for k in self._parked_states if k[0] == room]:
                 del self._parked_states[key]
         self.state_waits.pop(room, None)
+
+    def _room_send_done(self, kv_chunk: TransferKVChunk) -> None:
+        """Transfer worker: one of the room's jobs was sent or dropped."""
+        sends = self._room_sends.get(kv_chunk.room)
+        if sends is None:
+            return
+        if kv_chunk.state_session is None:
+            sends.done += 1
+        else:
+            sends.state_done += 1
+
+    def room_sends_ended(self, room: int) -> bool:
+        """Prefill, scheduler thread: every job this rank enqueued for the room, KV
+        chunks and a parked state's job, was sent or dropped by its transfer worker,
+        whatever the room's status. No job can start after it unless the scheduler
+        posts one, or STATE_DST releases a parked state (until abort() drops it)."""
+        sends = self._room_sends.get(room)
+        return sends is None or (
+            sends.done >= sends.posted and sends.state_done >= sends.state_posted
+        )
+
+    def forget_room_sends(self, room: int) -> None:
+        self._room_sends.pop(room, None)
 
     def add_transfer_request(
         self,
@@ -4597,6 +4644,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             ready_at_enqueue = all(e is None or e.query() for e in (wait_event, indices_event))
             with self._xt_lock:
                 self._xt_first.setdefault(bootstrap_room, enqueued_at)
+        sends = self._room_sends.get(bootstrap_room)
+        if sends is None:
+            sends = self._room_sends[bootstrap_room] = _RoomSends()
+        sends.posted += 1
         self.transfer_queues[shard_idx].put(
             TransferKVChunk(
                 room=bootstrap_room,
@@ -4800,6 +4851,11 @@ class MooncakeKVSender(CommonKVSender):
         super().clear()
         if self.kv_mgr.mamba_state_last:
             self.kv_mgr.drop_state_last_room(self.bootstrap_room)
+        self.forget_sends()
+
+    def forget_sends(self) -> None:
+        """The request left prefill: its room's job counts go (room_sends_ended)."""
+        self.kv_mgr.forget_room_sends(self.bootstrap_room)
 
     def abort(self):
         super().abort()

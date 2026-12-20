@@ -1211,12 +1211,7 @@ class SchedulerDisaggregationPrefillMixin:
                 if req.discard_output_reason is not None:
                     req.to_finish = req.discard_output_reason
                 if is_aborted(req):
-                    if self._forget_early_sent(req):
-                        # A stage may still send its last chunk: freed once PP0 names it.
-                        self._pp_pd_abort_after_send(req)
-                    elif self._retire_aborted_prefill_result(req):
-                        req.time_stats.set_completion_time()
-                        aborted_reqs.append(req)
+                    self._abort_at_result(req, aborted_reqs)
                     advance_logprob_pt(i, req)
                     continue
 
@@ -1241,9 +1236,7 @@ class SchedulerDisaggregationPrefillMixin:
                     req.time_stats.trace_ctx.abort(
                         abort_info={"reason": sampling_mask_finish_reason.message}
                     )
-                    if self._retire_aborted_prefill_result(req):
-                        req.time_stats.set_completion_time()
-                        aborted_reqs.append(req)
+                    self._abort_at_result(req, aborted_reqs)
                     advance_logprob_pt(i, req)
                     continue
 
@@ -1260,9 +1253,7 @@ class SchedulerDisaggregationPrefillMixin:
                         )
                     req.grammar.finished = req.finished()
                     if is_aborted(req):
-                        if self._retire_aborted_prefill_result(req):
-                            req.time_stats.set_completion_time()
-                            aborted_reqs.append(req)
+                        self._abort_at_result(req, aborted_reqs)
                         advance_logprob_pt(i, req)
                         continue
 
@@ -1338,9 +1329,8 @@ class SchedulerDisaggregationPrefillMixin:
                 # Abort is terminal. Do not requeue an aborted optimistic
                 # request merely because bootstrap is still pending.
                 if is_aborted(req):
-                    if not still_chunking and self._retire_aborted_prefill_result(req):
-                        req.time_stats.set_completion_time()
-                        aborted_reqs.append(req)
+                    if not still_chunking:
+                        self._abort_at_result(req, aborted_reqs)
                     advance_logprob_pt(i, req)
                     req.time_stats.set_last_chunked_prefill_finish_time()
                     continue
@@ -1450,8 +1440,9 @@ class SchedulerDisaggregationPrefillMixin:
                     continue
 
             if getattr(req, "disagg_abort_due", False):
-                # Aborted after its early send: retired here or once PP0 names it.
-                if poll in (KVPoll.Success, KVPoll.Failed):
+                # Aborted after a send: retired once PP0 names it. Without the store
+                # nothing is named and the consensus retires it (its abort comes then).
+                if self._pp_se_store is None and poll in (KVPoll.Success, KVPoll.Failed):
                     retired.append(req)
                 else:
                     undone_reqs.append(req)
@@ -1614,14 +1605,10 @@ class SchedulerDisaggregationPrefillMixin:
             # A bootstrap failure or earlier abort already retired it.
             return False
 
-        sender = req.disagg_kv_sender
-        if sender is not None:
-            try:
-                sender.abort()
-            except Exception:
-                # Transport notification is best effort; local ownership must
-                # still be released or the next idle invariant check will fail.
-                logger.exception("Failed to notify KV sender of abort for %s", req.rid)
+        if not req.disagg_abort_sent:
+            self._abort_sender(req)
+        if hasattr(req.disagg_kv_sender, "forget_sends"):
+            req.disagg_kv_sender.forget_sends()
 
         if req.to_finish is not None and not req.finished():
             req.update_finish_state()
@@ -1633,8 +1620,20 @@ class SchedulerDisaggregationPrefillMixin:
         self._free_held_mamba(req)
         return True
 
+    def _abort_sender(self: Scheduler, req: Req) -> None:
+        sender = req.disagg_kv_sender
+        if sender is not None:
+            try:
+                sender.abort()
+            except Exception:
+                # Transport notification is best effort; local ownership must
+                # still be released or the next idle invariant check will fail.
+                logger.exception("Failed to notify KV sender of abort for %s", req.rid)
+        req.disagg_abort_sent = True
+
     def handle_bootstrap_failure(self: Scheduler, req: Req) -> None:
         self.clear_pending_chunk_send(req)
+        self._pp_pd_forget_se(req)
         error_message = (
             f"Prefill bootstrap failed for request rank={get_parallel().tp_rank} "
             f"{req.rid=} {req.bootstrap_room=}"
@@ -2400,7 +2399,12 @@ class SchedulerDisaggregationPrefillMixin:
         (_pp_pd_name_ready); no stage waits for its own."""
         self._pp_local_release_stats = _new_release_stats()
         kv_mgr = self.disagg_prefill_bootstrap_queue.kv_manager
-        if release_relay and isinstance(kv_mgr.request_status, PPConsensusStore):
+        if (
+            release_relay
+            and isinstance(kv_mgr.request_status, PPConsensusStore)
+            # A backend that counts each room's transfer jobs (mooncake).
+            and hasattr(kv_mgr, "room_sends_ended")
+        ):
             self._pp_se_store = kv_mgr.request_status
         rounds = envs.SGLANG_PP_PD_PREFILL_LOCAL_RELEASE_ROUNDS.get()
         if rounds <= 0:
@@ -2680,7 +2684,8 @@ class SchedulerDisaggregationPrefillMixin:
         this pass (every stage's sends of their round ended), in queue order."""
         if not self._wd_voided:
             return
-        void = {id(req) for req in named if req.wd_void}
+        # An aborted void is retired, not requeued (_pp_pd_release_named).
+        void = {id(req) for req in named if req.wd_void and not req.disagg_abort_due}
         queue = self.disagg_prefill_inflight_queue
         done = [req for req in queue if id(req) in void]
         if done:
@@ -2700,7 +2705,7 @@ class SchedulerDisaggregationPrefillMixin:
         self._forget_early_sent(req)
         self._pp_pd_forget_se(req)
         req.disagg_round += 1
-        req.disagg_last_posted = req.disagg_release_named = False
+        req.disagg_release_named = False
         req.disagg_result_pass = None
         req.disagg_settle_deferred = False
         req.disagg_sent_on_arrival = False
@@ -2758,11 +2763,28 @@ class SchedulerDisaggregationPrefillMixin:
             stats,
         )
 
+    def _abort_at_result(self: Scheduler, req: Req, aborted_reqs: List[Req]) -> None:
+        """An aborted request at a result. Retired now if no stage can have sent any of
+        it, else once PP0 names it (_pp_pd_abort_after_send). Decided from relayed state
+        (early-send membership, the binding), so alike on every stage: a bound request
+        may have chunks of it queued or in flight."""
+        if self._forget_early_sent(req) or (
+            self._pp_se_store is not None and not req.pending_bootstrap
+        ):
+            self._pp_pd_abort_after_send(req)
+        elif self._retire_aborted_prefill_result(req):
+            req.time_stats.set_completion_time()
+            aborted_reqs.append(req)
+
     def _pp_pd_abort_after_send(self: Scheduler, req: Req) -> None:
-        """An early-sent request aborted at its result, alike on every stage: it waits in
-        the inflight queue until PP0 names it (every stage's send of it ended) or the
-        consensus ends it, and is retired then (_pp_pd_retire_aborted)."""
+        """An aborted request a stage may have sent, alike on every stage: it waits in
+        the inflight queue until PP0 names it (no stage has a job of it left) and is
+        retired then (_pp_pd_retire_aborted). With the store its sender aborts now: the
+        transfer worker drops its queued jobs and a parked state goes, so only jobs in
+        flight finish; nothing local is freed until the naming."""
         req.disagg_abort_due = True
+        if self._pp_se_store is not None:
+            self._abort_sender(req)
         self.disagg_prefill_inflight_queue.append(req)
 
     def _pp_pd_retire_aborted(self: Scheduler, reqs: List[Req]) -> None:
@@ -2795,12 +2817,12 @@ class SchedulerDisaggregationPrefillMixin:
         return None
 
     def _pp_pd_send_ended_here(self: Scheduler, req: Req) -> bool:
-        """Nothing this stage posted of req's round is queued or in flight."""
+        """Nothing this stage enqueued of req (KV chunks, a released parked state) is
+        queued or in flight, counted by the transfer worker, not read from the room's
+        status. The kind says no more will be enqueued (_pp_pd_release_kind)."""
         sender = req.disagg_kv_sender
-        return (
-            not req.disagg_last_posted
-            or isinstance(sender, FakeKVSender)
-            or sender.kv_mgr.kv_send_ended(req.bootstrap_room)
+        return isinstance(sender, FakeKVSender) or sender.kv_mgr.room_sends_ended(
+            req.bootstrap_room
         )
 
     @staticmethod
@@ -2815,6 +2837,7 @@ class SchedulerDisaggregationPrefillMixin:
         for req in self.disagg_prefill_inflight_queue:
             if (
                 not req.disagg_se_published
+                and not req.disagg_release_named
                 and self._pp_pd_release_kind(req) is not None
                 and self._pp_pd_send_ended_here(req)
             ):
@@ -3276,7 +3299,6 @@ class SchedulerDisaggregationPrefillMixin:
         # already put the request on `disagg_prefill_inflight_queue`.
         if last_chunk:
             self.disagg_prefill_pending_chunk_rids.discard(req.rid)
-            req.disagg_last_posted = True
             if req.wd_pending:
                 req.wd_posted = True  # (its void round's send must end first: _wd_requeue)
         else:
