@@ -2649,6 +2649,9 @@ class Envs:
     # GB300 (SM103): dense BF16 GEMMs on the pinned shapes run the pinned cuBLASLt
     # algorithms of unquant.py (bit-identical to cuBLAS); off: cuBLAS picks the algorithm.
     SGLANG_MUSE_DENSE_PINNED_ALGO = EnvBool(False)
+    # Prefill server (disaggregation prefill, TP 1, one expert rank): run the NVFP4
+    # routed experts with DeepGEMM MegaMoE instead of the TRT-LLM MoE. Selected at load.
+    SGLANG_ENABLE_MUSE_SPARK_PREFILL_MEGAMOE = EnvBool(False)
     # Muse Spark on MI355X (gfx950): AgentX fast paths, all on by default. Each
     # variable is the off-switch of one optimization; the paths are shape-gated, so
     # they only engage on the Muse Spark shapes they were measured on.
