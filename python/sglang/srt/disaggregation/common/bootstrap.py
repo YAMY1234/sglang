@@ -13,14 +13,14 @@ import time
 import msgspec
 
 Endpoint = tuple[str, int]
-BootstrapNotification = tuple[list[Endpoint], bool] | None
+BootstrapNotification = tuple[list[Endpoint], bool | bytes] | None
 
 
 class BootstrapRoom(msgspec.Struct):
     owner: object | None = None
     endpoints: list[Endpoint] = []
     fan_in: int = 1
-    ready: bool = False
+    ready_reply: bool | bytes | None = None
     ready_notified: list[Endpoint] = []
     failed: bool = False
     expires_at: float = 0.0
@@ -61,14 +61,14 @@ class DeferredBootstrap:
             return None
         if state.failed:
             return endpoints, True
-        if state.ready:
+        if state.ready_reply is not None:
             # One readiness message per transfer and PP stage, sent before
             # that stage's Success; so none can trail the room's Success
             # and accidentally admit the next transfer using this room.
             pending = [e for e in endpoints if e not in state.ready_notified]
             if pending:
                 state.ready_notified = state.ready_notified + pending
-                return pending, False
+                return pending, state.ready_reply
         return None
 
     def open(self, room: int, owner: object) -> BootstrapRoom | None:
@@ -106,12 +106,12 @@ class DeferredBootstrap:
             state.endpoints = state.endpoints + [endpoint]
             return self._notification(state, [endpoint])
 
-    def complete(self, room: int, owner: object) -> BootstrapNotification:
+    def complete(self, room: int, owner: object, reply: bool | bytes = False) -> BootstrapNotification:
         with self.lock:
             state = self.rooms.get(room)
             if state is None or state.owner is not owner or state.failed:
                 return None
-            state.ready = True
+            state.ready_reply = reply
             return self._notification(state, state.endpoints)
 
     def conclude(self, room: int) -> bool:
