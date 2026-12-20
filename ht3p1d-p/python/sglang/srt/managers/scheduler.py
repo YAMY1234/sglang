@@ -2558,6 +2558,85 @@ class Scheduler(
             cost("pack", pack)
         return out
 
+    # (cached prefix, new tokens) of the P warm forwards: an extend over a cached prefix on
+    # the MHA path (prefix + new <= 2048; the first D-WARMUP chunk was 75 over 832) and on
+    # the absorbed path (prefix + new > 2048).
+    _K31_P_PWARM_SHAPES = ((832, 75), (4096, 75))
+
+    def _k31_p_pwarm(self) -> None:
+        """Prefill only, SGLANG_K31_P_PWARM=1. Before this stage serves, run once
+        through its own forward each shape class serving reaches but the boot never
+        ran (an extend over a cached prefix: every boot forward has prefix 0), so
+        its one-time work is paid here, on every PP stage at once, not inside the
+        first served prefill chained through 8 stages (BOOT-PWARM 12-20: 4.6 s of
+        host.launch per stage on 75 rows over 832 cached, 23.9 ms the second time).
+        Stages > 0 take zero hidden states and nothing is sent; the batch is the
+        boot's EXTEND dummy (request slot 0, the padding KV slot) plus the prefix.
+        Each shape runs twice: the first run is profiled and names the one-time
+        work in the log, the second is the served cost."""
+        if (
+            os.environ.get("SGLANG_K31_P_PWARM", "0") != "1"
+            or self.disaggregation_mode != DisaggregationMode.PREFILL
+            or not is_cuda()
+        ):
+            return
+        import cProfile
+        import pstats
+
+        from sglang.srt.model_executor.forward_batch_info import ForwardMode
+
+        mr = self.tp_worker.model_runner
+        runner = mr.eager_runner
+        dev = self.req_to_token_pool.req_to_token.device
+        prepare = mr.prepare_dummy_forward_batch
+        prefix = 0
+
+        def with_prefix(fb):
+            fb.extend_prefix_lens_cpu = [prefix] * fb.batch_size
+            fb.extend_prefix_lens.fill_(prefix)
+            fb.seq_lens.add_(prefix)  # orig_seq_lens is the same tensor
+            fb.seq_lens_cpu.add_(prefix)
+            fb.seq_lens_sum += prefix * fb.batch_size
+            fb.positions.copy_(torch.arange(prefix, prefix + fb.positions.numel(), device=dev))
+            fb.spec_info = None  # a served P extend carries no verify input
+            return prepare(fb)
+
+        def top(prof, key, n):
+            st = sorted(pstats.Stats(prof).stats.items(), key=lambda kv: -kv[1][key])[:n]
+            return ", ".join("%s:%d(%s) %.2f" % (os.path.basename(f), ln, fn, v[key]) for (f, ln, fn), v in st)
+
+        out = []
+        mr.prepare_dummy_forward_batch = with_prefix
+        try:
+            for prefix, rows in self._K31_P_PWARM_SHAPES:
+                buffers = runner._alloc_dummy_decode_buffers(
+                    1, num_tokens_per_req=rows, allocate_logits_buffer=False
+                )
+                for i in range(2):
+                    prof = cProfile.Profile() if i == 0 else None
+                    torch.cuda.synchronize(dev)
+                    t0, c0 = time.perf_counter(), time.process_time()
+                    if prof:
+                        prof.enable()
+                    runner._dummy_run(
+                        1,
+                        forward_mode_override=ForwardMode.EXTEND,
+                        buffers=buffers,
+                        extend_num_tokens_per_req=rows,
+                    )
+                    if prof:
+                        prof.disable()
+                    torch.cuda.synchronize(dev)
+                    out.append("%d+%d run %d %.3f s (cpu %.3f s)" % (
+                        prefix, rows, i, time.perf_counter() - t0, time.process_time() - c0))
+                    if prof:
+                        logger.info("K31 P PWARM profile %d+%d: cumulative [%s]; own [%s]",
+                                    prefix, rows, top(prof, 3, 14), top(prof, 2, 8))
+                del buffers
+        finally:
+            del mr.prepare_dummy_forward_batch  # the class method again
+        logger.info("K31 P PWARM done on PP%d: %s", get_parallel().pp_rank, "; ".join(out))
+
     def _k31_p_mark_ready(self) -> None:
         """READY is the first request with a real bootstrap host: dynamo serves P's
         generate endpoint only after the fake-bootstrap warmup returns (ai-dynamo
@@ -2703,6 +2782,7 @@ class Scheduler(
 
         The event loop blocks until shutdown.
         """
+        self._k31_p_pwarm()
         # Engine init (graph capture, warmups) is done; from here on any
         # Triton kernel device-load is a lazy first-use at serving time.
         triton_load_watch.install()
