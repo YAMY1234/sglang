@@ -122,13 +122,19 @@ class SchedulerLoadInquirer:
             decode_prealloc_queue = lists[ListKind.PD_PREALLOC]
             decode_transfer_queue = lists[ListKind.PD_RECEIVING]
             decode_retracted_queue = lists[ListKind.PD_RETRACTED]
+            decode_local_queue = lists[ListKind.PD_LOCAL_PREFILL]
             waiting_queues.append(decode_prealloc_queue)
             waiting_queues.append(decode_transfer_queue)
             waiting_queues.append(decode_retracted_queue)
+            waiting_queues.append(decode_local_queue)
             # In disaggregated decode, transfer-queue requests and transferred
             # waiting-queue requests have already pre-allocated decode-side KV
             # slots, so they are already included in num_used_tokens.
-            pending_token_queues = [decode_prealloc_queue, decode_retracted_queue]
+            pending_token_queues = [
+                decode_prealloc_queue,
+                decode_retracted_queue,
+                decode_local_queue,
+            ]
             # KV not yet arrived from the prefill side.
             awaiting_kv_tokens = sum(
                 req.seqlen

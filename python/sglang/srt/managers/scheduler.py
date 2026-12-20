@@ -98,6 +98,7 @@ from sglang.srt.disaggregation.decode import (
     DecodePreallocQueue,
     DecodeTransferQueue,
     SchedulerDisaggregationDecodeMixin,
+    is_decode_local_prefill,
 )
 from sglang.srt.disaggregation.decode_kvcache_offload_manager import (
     DecodeKVCacheOffloadManager,
@@ -3654,6 +3655,10 @@ class Scheduler(
                     recv_req.bootstrap_room is None
                     and self.transfer_backend != TransferBackend.FAKE
                     and not self._lacks_decode_peer(req)
+                    and not (
+                        self.disaggregation_mode == DisaggregationMode.DECODE
+                        and is_decode_local_prefill(req)
+                    )
                 ):
                     error_msg = (
                         f"Invalid request: Disaggregated request received without "
@@ -4180,13 +4185,20 @@ class Scheduler(
             )
             req.time_stats.set_prefill_bootstrap_queue_entry_time()
         elif self.disaggregation_mode == DisaggregationMode.DECODE:
-            self.disagg_decode_prealloc_queue.add(req, is_retracted=is_retracted)
-            if not is_retracted:
-                req.time_stats.set_decode_prealloc_queue_entry_time()
-            else:
-                # Restart the queue wait here;
-                # move_resumed() re-queues the request without stamping it.
+            if not is_retracted and is_decode_local_prefill(req):
+                # Prefilled here (`get_new_local_prefill_batch`); no peer sends its KV.
+                req.disagg_local_prefill = True
+                move([req], self.disagg_decode_prealloc_queue.local_prefill_queue)
                 req.time_stats.set_wait_queue_entry_time()
+                req.arrival_processed_tokens = self.processed_tokens_counter
+            else:
+                self.disagg_decode_prealloc_queue.add(req, is_retracted=is_retracted)
+                if not is_retracted:
+                    req.time_stats.set_decode_prealloc_queue_entry_time()
+                else:
+                    # Restart the queue wait here;
+                    # move_resumed() re-queues the request without stamping it.
+                    req.time_stats.set_wait_queue_entry_time()
         else:
             raise ValueError(f"Invalid {self.disaggregation_mode=}")
 
