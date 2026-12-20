@@ -106,6 +106,7 @@ from sglang.srt.mem_cache.common import (
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.observability.req_time_stats import set_schedule_time_batch
 from sglang.srt.observability.scheduler_stage_metrics import (
@@ -182,15 +183,18 @@ def _uses_write_through_cache(cache: object) -> bool:
     )
 
 
-def _transfer_start_layer(*, pool, hf_text_config) -> int:
-    # A pool wrapping one token KV view (its other layers hold state) counts all
-    # layers in start_layer, but peer KV lists contain only full-attention
-    # layers, so translate to a full-attention-relative offset.
-    if pool.layer_router.wrapped_view() is None:
+def _transfer_start_layer(
+    *, pool, hf_text_config, full_attention_layer_ids=None
+) -> int:
+    # A pool wrapping one token KV view (its other layers hold state), and an SWA
+    # pool (its KV entries are its full-attention sub-pool), count all layers in
+    # start_layer, but peer KV lists contain only full-attention layers, so
+    # translate to a full-attention-relative offset.
+    if pool.layer_router.wrapped_view() is not None:
+        full_attention_layer_ids = hf_text_config.full_attention_layer_ids
+    elif not isinstance(pool, SWAKVPool):
         return pool.start_layer
-    return sum(
-        1 for lid in hf_text_config.full_attention_layer_ids if lid < pool.start_layer
-    )
+    return sum(1 for lid in full_attention_layer_ids if lid < pool.start_layer)
 
 
 class _DeviceRows:
@@ -412,6 +416,9 @@ class PrefillBootstrapQueue:
             else _transfer_start_layer(
                 pool=self.token_to_kv_pool,
                 hf_text_config=self.scheduler.model_config.hf_text_config,
+                full_attention_layer_ids=(
+                    self.scheduler.model_config.full_attention_layer_ids
+                ),
             )
         )
         storage = kv_storage_of(
