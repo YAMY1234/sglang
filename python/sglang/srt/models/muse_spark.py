@@ -13,6 +13,8 @@ from __future__ import annotations
 import contextlib
 import functools
 import logging
+import os
+import threading
 from typing import Iterable, List, Optional, Tuple, Union
 
 import torch
@@ -64,6 +66,7 @@ from sglang.srt.layers.dp_attention import (
     dp_gather_replicate,
     dp_scatter,
     get_global_dp_buffer,
+    get_is_extend_in_batch,
     get_local_dp_buffer,
     is_dp_attention_enabled,
 )
@@ -405,6 +408,96 @@ def _fused_norm_boundary(
             residual_add, MuseSpark1xNormPreservingResidualConnection
         ),
     )
+
+
+class _DepMoeStats:
+    """Opt-in DEP all-to-all load counters (SGLANG_MUSE_DEP_STATS_DIR).
+
+    Per MoE layer and a2a forward: the token-expert pairs this rank receives for
+    its own experts (ring of the last ``RING`` forwards, aligned across ranks by
+    the shared forward counter) and the per-expert picks of this rank's real
+    tokens. Graph-safe (static shapes). A side thread writes them to
+    ``<dir>/<tag>.rank<r>.pt`` when ``<dir>/dump.req`` holds a new tag.
+    """
+
+    RING = 8192
+
+    def __init__(self, out_dir: str, layer_ids: List[int], num_experts: int):
+        dev = torch.device("cuda", torch.cuda.current_device())
+        self.dir, self.layer_ids = out_dir, list(layer_ids)
+        self.slot = {lid: i for i, lid in enumerate(self.layer_ids)}
+        n = len(self.layer_ids)
+        self.step = torch.zeros(1, dtype=torch.int64, device=dev)
+        self.recv_pairs = torch.zeros(self.RING * n, dtype=torch.int32, device=dev)
+        self.recv_tokens = torch.zeros(self.RING * n, dtype=torch.int32, device=dev)
+        self.own_tokens = torch.zeros(self.RING, dtype=torch.int32, device=dev)
+        self.expert_picks = torch.zeros(n, num_experts, dtype=torch.int64, device=dev)
+        self.rank = torch.distributed.get_rank()
+        threading.Thread(target=self._dump_loop, daemon=True).start()
+
+    def record(self, layer_idx, own_ids, recv_ids, lo, hi, last: bool) -> None:
+        i = self.slot[layer_idx]
+        n = len(self.layer_ids)
+        pos = (self.step % self.RING) * n + i
+        mine = (recv_ids >= lo) & (recv_ids < hi)
+        self.recv_pairs.index_copy_(0, pos, mine.sum().to(torch.int32).view(1))
+        self.recv_tokens.index_copy_(
+            0, pos, mine.any(dim=1).sum().to(torch.int32).view(1)
+        )
+        valid = own_ids >= 0
+        self.expert_picks[i].index_add_(
+            0, own_ids.clamp_min(0).flatten().long(), valid.flatten().long()
+        )
+        if last:
+            self.own_tokens.index_copy_(
+                0,
+                self.step % self.RING,
+                valid.any(dim=1).sum().to(torch.int32).view(1),
+            )
+            self.step.add_(1)
+
+    def _dump_loop(self) -> None:
+        import time
+
+        req, done = os.path.join(self.dir, "dump.req"), None
+        stream = torch.cuda.Stream(device=self.step.device)
+        while True:
+            time.sleep(2.0)
+            try:
+                tag = open(req).read().strip()
+            except OSError:
+                continue
+            if not tag or tag == done:
+                continue
+            with torch.cuda.stream(stream):
+                out = {
+                    k: getattr(self, k).to("cpu", non_blocking=True)
+                    for k in (
+                        "step",
+                        "recv_pairs",
+                        "recv_tokens",
+                        "own_tokens",
+                        "expert_picks",
+                    )
+                }
+            stream.synchronize()
+            out.update(layer_ids=self.layer_ids, rank=self.rank, ring=self.RING)
+            tmp = os.path.join(self.dir, f".{tag}.rank{self.rank}.pt")
+            torch.save(out, tmp)
+            os.replace(tmp, os.path.join(self.dir, f"{tag}.rank{self.rank}.pt"))
+            done = tag
+
+
+@functools.cache
+def _ptfp4_output_cls():
+    from sglang.srt.layers.moe.token_dispatcher.flashinfer import (
+        FlashinferDispatchOutput,
+    )
+
+    class PtFp4DispatchOutput(FlashinferDispatchOutput):
+        """FlashinferDispatchOutput that also carries received per-token scales."""
+
+    return PtFp4DispatchOutput
 
 
 class MuseSpark1xRouter(nn.Module):
@@ -838,6 +931,10 @@ class MuseSpark1xMoE(nn.Module):
         self.experts.post_expert_norm = post_expert_norm
         self.experts.use_megamoe = self.use_megamoe
         self.sp_dispatcher = None
+        self.dp_dispatcher = None
+        self.dp_stats: Optional[_DepMoeStats] = None
+        self.dp_stats_last = False
+        self._dp_check_left = int(os.environ.get("SGLANG_MUSE_DEP_A2A_CHECK", "0"))
         self.sp_gathers, self.sp_buffers = False, None
         self.finalize_ar_workspace = None
         self.unpool_gather_boundary: Optional[FusedPostNormResidualPreNorm] = None
@@ -846,6 +943,20 @@ class MuseSpark1xMoE(nn.Module):
     def set_sp_dispatcher(self, dispatcher) -> None:
         """Bind the model-scoped FlashInfer A2A workspace to this MoE layer."""
         self.sp_dispatcher = dispatcher
+
+    def set_dp_dispatcher(self, dispatcher, nvfp4_dispatch: bool) -> None:
+        """Bind the model-scoped DEP decode all-to-all (attention DP + EP = world)."""
+        self.dp_dispatcher = dispatcher
+        self._dp_nvfp4_dispatch = nvfp4_dispatch
+        # SGLANG_MUSE_DEP_A2A_PTFP4=1: FP4 layers with per-token activation scales
+        # quantize at the source and send FP4 rows + block scales + the per-token
+        # scale (the same per-row quantization the runner would do on receipt).
+        self._dp_ptfp4 = (
+            os.environ.get("SGLANG_MUSE_DEP_A2A_PTFP4", "0") == "1"
+            and self.nvfp4_checkpoint
+            and not getattr(self.experts, "use_marlin", False)
+            and self.experts.quant_config.use_per_token_activation
+        )
 
     def set_finalize_ar_workspace(self, workspace) -> None:
         """Bind the model-scoped decode finalize/all-reduce workspace."""
@@ -891,6 +1002,14 @@ class MuseSpark1xMoE(nn.Module):
             and is_dp_attention_enabled()
             and get_parallel().attn_dp_size > 1
         ):
+            # Extend batches (any DP rank prefilling) keep the gather path; the
+            # flag is DP-global, so every rank takes the same branch.
+            if self.dp_dispatcher is not None and not get_is_extend_in_batch():
+                output = self._forward_dp_a2a(hidden_states, router_input, forward_batch)
+                if self._dp_check_left > 0 and not torch.cuda.is_current_stream_capturing():
+                    self._dp_check_left -= 1
+                    self._check_dp_a2a(hidden_states, forward_batch)
+                return output
             return self._forward_dp_attention(hidden_states, forward_batch)
         return self._forward_tp(hidden_states, router_input, forward_batch)
 
@@ -1007,6 +1126,209 @@ class MuseSpark1xMoE(nn.Module):
         local_output = get_local_dp_buffer(tp_group)
         dp_scatter(local_output, output, forward_batch)
         return local_output
+
+    def _dp_a2a_quant_config(self) -> dict:
+        if (
+            self._dp_nvfp4_dispatch
+            and self.nvfp4_checkpoint
+            and not getattr(self.experts, "use_marlin", False)
+            and not self.experts.quant_config.use_per_token_activation
+        ):
+            return {"input_global_scale": self.experts.w13_input_scale_quant}
+        return {}
+
+    def _forward_dp_a2a(
+        self,
+        hidden_states: torch.Tensor,
+        router_input: Optional[torch.Tensor],
+        forward_batch: ForwardBatch,
+    ) -> torch.Tensor:
+        """DEP decode/verify: route this rank's own tokens, all-to-all them to the
+        experts' ranks, and run post_expert_proj on the combined own rows only."""
+        num_tokens = hidden_states.shape[0]
+        if num_tokens:
+            # Router input and GEMM as in _forward_experts (same numerics).
+            use_split2 = (
+                self.router_in_fp32
+                and _use_split_bf16_router(num_tokens)
+                and self.gate.weight.dtype == torch.float32
+                and hidden_states.dtype in (torch.bfloat16, torch.float16)
+            )
+            if not use_split2 and router_input is None:
+                router_input = (
+                    hidden_states.float() if self.router_in_fp32 else hidden_states
+                )
+            main_stream = torch.cuda.current_stream()
+            side_stream = self._side_stream()
+            side_stream.wait_stream(main_stream)
+            with torch.cuda.stream(side_stream):
+                router_logits = (
+                    self.gate.forward_split2(hidden_states)
+                    if use_split2
+                    else self.gate(router_input)
+                )
+                routing = self._routing_op()
+                # Padded graph rows route to -1: never dispatched.
+                routing.set_num_valid_tokens(forward_batch.num_token_non_padded)
+                try:
+                    topk_scores, topk_ids = routing(
+                        None, router_logits, self.top_k, True
+                    )[:2]
+                finally:
+                    routing.set_num_valid_tokens(None)
+            expert_input = (
+                hidden_states
+                if self.pre_expert_proj is None
+                else bf16_gemm_dispatch(hidden_states, self.pre_expert_proj.weight, None)
+            )
+            if self.pre_expert_norm is not None:
+                expert_input = self.pre_expert_norm(expert_input)
+            main_stream.wait_stream(side_stream)
+            if not torch.cuda.is_current_stream_capturing():
+                for tensor in (router_logits, topk_scores, topk_ids):
+                    tensor.record_stream(main_stream)
+            if (capturer := get_global_experts_capturer()) is not None:
+                capturer.capture(layer_id=self.layer_idx, topk_indices=topk_ids)
+        else:
+            expert_input = hidden_states.new_zeros((0, self.expert_hidden_size))
+            router_logits = hidden_states.new_zeros(
+                (0, self.num_experts), dtype=torch.float32
+            )
+            topk_scores = hidden_states.new_zeros((0, self.top_k), dtype=torch.float32)
+            topk_ids = hidden_states.new_zeros((0, self.top_k), dtype=torch.int32)
+        dispatcher = self.dp_dispatcher
+        if self._dp_ptfp4:
+            dispatch_output = self._dp_dispatch_ptfp4(
+                expert_input, topk_scores, topk_ids, router_logits
+            )
+        else:
+            dispatcher.quant_config = self._dp_a2a_quant_config()
+            dispatch_output = dispatcher.dispatch(
+                expert_input, StandardTopKOutput(topk_scores, topk_ids, router_logits)
+            )
+        if self.dp_stats is not None:
+            lo = self.local_expert_start
+            self.dp_stats.record(
+                self.layer_idx,
+                topk_ids,
+                dispatch_output.topk_output.topk_ids,
+                lo,
+                lo + self.num_local_experts,
+                self.dp_stats_last,
+            )
+        combine_input = self.experts.forward_dispatched(
+            dispatch_output, self.experts.post_expert_norm
+        )
+        output = dispatcher.combine(combine_input)
+        if self.post_expert_proj is None:
+            return output
+        if num_tokens == 0:
+            return hidden_states.new_zeros((0, self.hidden_size))
+        return bf16_gemm_dispatch(output, self.post_expert_proj.weight, None)
+
+    def _dp_dispatch_ptfp4(self, expert_input, topk_scores, topk_ids, router_logits):
+        from flashinfer import SfLayout, nvfp4_quantize
+
+        from sglang.srt.layers.dp_attention import get_dp_global_num_tokens
+        from sglang.srt.layers.moe.token_dispatcher.flashinfer import (
+            _max_tokens_per_scattered_source,
+        )
+
+        d, n, h = self.dp_dispatcher, expert_input.shape[0], self.expert_hidden_size
+        if n:
+            # Same call and global scale as fused_experts_none_to_flashinfer_trtllm_fp4.
+            e4m3_max = (
+                256.0
+                if envs.FLASHINFER_NVFP4_4OVER6.get()
+                and envs.FLASHINFER_NVFP4_4OVER6_E4M3_USE_256.get()
+                else 448.0
+            )
+            inv = torch.full(
+                (1,), 1.0 / (e4m3_max * 6.0), dtype=torch.float32, device=expert_input.device
+            )
+            fp4, sf, pts = nvfp4_quantize(
+                expert_input,
+                inv,
+                sfLayout=SfLayout.layout_linear,
+                per_token_activation=True,
+                backend="cute-dsl",
+            )
+            x = fp4.view(torch.uint8).reshape(n, h // 2)
+            x_sf = torch.cat(
+                [sf.view(torch.uint8).reshape(n, h // 16), pts.reshape(n, 1).view(torch.uint8)],
+                dim=1,
+            )
+        else:
+            x = expert_input.new_zeros((0, h // 2), dtype=torch.uint8)
+            x_sf = expert_input.new_zeros((0, h // 16 + 4), dtype=torch.uint8)
+        rows = _max_tokens_per_scattered_source(
+            get_dp_global_num_tokens(), get_parallel().attn_tp_size
+        )
+        d.quant_config = {}
+        d._start_a2a(sp_prefill=False)
+        try:
+            rec = d.active_moe_a2a.dispatch(
+                x,
+                topk_ids.to(torch.int32),
+                topk_scores,
+                hidden_states_scale=x_sf,
+                runtime_max_tokens_per_rank=rows,
+            )
+        except Exception:
+            d._clear_active_a2a()
+            raise
+        rsf = rec.hidden_states_scale
+        out = _ptfp4_output_cls()(
+            rec.hidden_states,
+            rsf[:, : h // 16].contiguous(),
+            StandardTopKOutput(rec.topk_weights, rec.topk_ids, router_logits),
+            None,
+            torch.bfloat16,
+        )
+        out.per_token_scale = rsf[:, h // 16 :].contiguous().view(torch.float32).reshape(-1)
+        return out
+
+    def _check_dp_a2a(
+        self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
+    ) -> None:
+        """SGLANG_MUSE_DEP_A2A_CHECK=N: on the first N eager a2a forwards, run the
+        a2a branch and the gather-replicate branch on the same input and log the
+        difference on every rank (each branch picks its router GEMM by its own
+        token count, so rows near a top-k tie can differ)."""
+        a2a = self._forward_dp_a2a(hidden_states, None, forward_batch).float()
+        ref = self._forward_dp_attention(hidden_states, forward_batch).float()
+        n = hidden_states.shape[0]
+        if self._dp_ptfp4:
+            self._dp_ptfp4 = False
+            try:
+                bf16 = self._forward_dp_a2a(hidden_states, None, forward_batch).float()
+            finally:
+                self._dp_ptfp4 = True
+            if n:
+                logger.info(
+                    "B1 DEP ptfp4 vs bf16 dispatch layer %d rank %d tokens %d: max|d| %.4g, rows equal %d",
+                    self.layer_idx,
+                    torch.distributed.get_rank(),
+                    n,
+                    (a2a - bf16).abs().max().item(),
+                    int((a2a == bf16).all(dim=-1).sum().item()),
+                )
+        if n:
+            d = (a2a - ref).abs()
+            rel = d.norm(dim=-1) / ref.norm(dim=-1).clamp_min(1e-6)
+            logger.info(
+                "B1 DEP a2a check layer %d rank %d tokens %d: max|d| %.4g mean|d| %.4g "
+                "mean|ref| %.4g row-rel mean %.4g p99 %.4g max %.4g",
+                self.layer_idx,
+                torch.distributed.get_rank(),
+                n,
+                d.max().item(),
+                d.mean().item(),
+                ref.abs().mean().item(),
+                rel.mean().item(),
+                rel.quantile(0.99).item() if n > 1 else rel.max().item(),
+                rel.max().item(),
+            )
 
     def _forward_experts(
         self,
@@ -1621,6 +1943,63 @@ class MuseSpark1xModel(nn.Module):
                 )
                 for moe_layer in moe_layers:
                     moe_layer.set_sp_dispatcher(self._sp_moe_dispatcher)
+        self._dp_moe_dispatcher = None
+        parallel = get_parallel()
+        moe_layers = [layer.mlp for layer in local_layers if layer.is_moe_layer]
+        if (
+            is_cuda()
+            and moe_layers
+            and is_dp_attention_enabled()
+            and parallel.attn_dp_size > 1
+            and parallel.attn_tp_size == 1
+            and parallel.moe_tp_size == 1
+            and parallel.moe_ep_size == parallel.tp_size
+            and self.pp_group.world_size == 1
+            and os.environ.get("SGLANG_MUSE_DEP_A2A", "1") == "1"
+        ):
+            # DEP decode: each rank's own tokens go all-to-all to the expert
+            # owners (TRT-LLM's MNNVL one-sided kernels); extend keeps the gather.
+            from sglang.srt.layers.moe.token_dispatcher.flashinfer import (
+                FlashinferDispatcher,
+            )
+
+            ref = next((m for m in moe_layers if m.nvfp4_checkpoint), moe_layers[0])
+            self._dp_moe_dispatcher = FlashinferDispatcher(
+                group=parallel.tp_group.device_group,
+                router_topk=ref.top_k,
+                num_experts=ref.num_experts,
+                num_local_experts=ref.num_local_experts,
+                hidden_size=ref.expert_hidden_size,
+                moe_runner_config=ref.experts.moe_runner_config,
+            )
+            nvfp4_dispatch = os.environ.get("SGLANG_MUSE_DEP_A2A_FP4", "1") == "1"
+            if nvfp4_dispatch:
+                from sglang.srt.layers.moe.utils import FlashinferA2ADispatchType
+
+                # Per layer: FP4 layers send NVFP4 rows (their own input scale),
+                # BF16 layers 0 / 61 pass no scale and send BF16.
+                self._dp_moe_dispatcher.dispatch_type = FlashinferA2ADispatchType.NVFP4
+            stats_dir = os.environ.get("SGLANG_MUSE_DEP_STATS_DIR")
+            stats = (
+                _DepMoeStats(
+                    stats_dir, [m.layer_idx for m in moe_layers], ref.num_experts
+                )
+                if stats_dir
+                else None
+            )
+            for moe_layer in moe_layers:
+                moe_layer.set_dp_dispatcher(self._dp_moe_dispatcher, nvfp4_dispatch)
+                moe_layer.dp_stats = stats
+            moe_layers[-1].dp_stats_last = True
+            logger.info(
+                "B1 DEP a2a decode MoE on: %d MoE layers, EP %d, NVFP4 dispatch %s, "
+                "max tokens per rank %d, stats %s",
+                len(moe_layers),
+                parallel.moe_ep_size,
+                nvfp4_dispatch,
+                self._dp_moe_dispatcher.max_num_tokens,
+                stats_dir,
+            )
         self.norm = MuseSpark1xRMSNorm(
             config.hidden_size,
             eps=config.rms_norm_eps,

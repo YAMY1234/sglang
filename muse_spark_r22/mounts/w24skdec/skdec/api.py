@@ -45,8 +45,8 @@ class SkDecodeRunner:
         wsym = cute.sym_int()
         bts = cute.sym_int()
         f8 = cutlass.Float8E4M3FN
-        q = make_fake_tensor(f8, (bsym, 8, 32, 64), stride=(8 * 32 * 64, 32 * 64, 64, 1), assumed_align=16)
-        o = make_fake_tensor(cutlass.BFloat16, (bsym, 8, 32, 64), stride=(8 * 32 * 64, 32 * 64, 64, 1), assumed_align=16)
+        q = make_fake_tensor(f8, (bsym, 8, 8 * self.HKV, 64), stride=(8 * 8 * self.HKV * 64, 8 * self.HKV * 64, 64, 1), assumed_align=16)
+        o = make_fake_tensor(cutlass.BFloat16, (bsym, 8, 8 * self.HKV, 64), stride=(8 * 8 * self.HKV * 64, 8 * self.HKV * 64, 64, 1), assumed_align=16)
         k = make_fake_tensor(f8, (psym, self.HKV, 128, 64), stride=kv_strides, assumed_align=16)
         v = make_fake_tensor(f8, (psym, self.HKV, 128, 64), stride=kv_strides, assumed_align=16)
         bt = make_fake_tensor(cutlass.Int32, (bsym, wsym), stride=(bts, 1), assumed_align=4)
@@ -71,8 +71,8 @@ class SkDecodeRunner:
         # pair=1 reads a head pair's 128 B token rows: NHD pool only (head stride 64, token stride 256)
         assert not self.kw.get("pair") or (k_cache.stride(1) == 64 and k_cache.stride(2) == 64 * k_cache.shape[1])
         comp = self._compile(tuple(int(x) for x in k_cache.stride()))
-        q4 = q.view(B, 8, 32, 64)
-        o4 = out.view(B, 8, 32, 64)
+        q4 = q.view(B, 8, 8 * self.HKV, 64)
+        o4 = out.view(B, 8, 8 * self.HKV, 64)
         comp(q4, k_cache, v_cache, block_table, seq_lens, o4, self.ws_o, self.ws_ml, self.cnt,
              float(scale_s), float(scale_o))
         return out
