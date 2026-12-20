@@ -946,13 +946,14 @@ class MuseSpark1xMoE(nn.Module):
         )
         self.nvfp4_checkpoint = nvfp4_checkpoint
         self.use_megamoe = getattr(parallel, "enable_megamoe_for_layernorm_sp", False)
-        # Prefill with every expert on this rank: all local expert calls run MegaMoE
-        # on a single-rank group over the TRT-LLM weight bytes (no second copy).
+        # Prefill (or non-disaggregated) server with every expert on this rank: all
+        # local expert calls run MegaMoE on a single-rank group over the TRT-LLM
+        # weight bytes (no second copy). Decode servers keep the TRT-LLM MoE.
         self.local_megamoe = (
             nvfp4_checkpoint
             and not self.use_megamoe
             and envs.SGLANG_ENABLE_MUSE_SPARK_PREFILL_MEGAMOE.get()
-            and get_disagg().disaggregation_mode == "prefill"
+            and get_disagg().disaggregation_mode != "decode"
         )
         if self.local_megamoe:
             from sglang.srt.runtime_context import max_prefill_buffer_tokens
