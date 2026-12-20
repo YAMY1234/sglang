@@ -2646,8 +2646,9 @@ class Envs:
     SGLANG_MUSE_SPARK_HOPPER_KERNELS = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
-    # Prefill server (disaggregation prefill, TP 1, one expert rank): run the NVFP4
-    # routed experts with DeepGEMM MegaMoE instead of the TRT-LLM MoE. Selected at load.
+    # Prefill or non-disaggregated server with TP 1 and one expert rank: run the
+    # NVFP4 routed experts with DeepGEMM MegaMoE instead of the TRT-LLM MoE.
+    # Selected at load; disaggregation decode servers ignore it.
     SGLANG_ENABLE_MUSE_SPARK_PREFILL_MEGAMOE = EnvBool(False)
     # Muse Spark on MI355X (gfx950): AgentX fast paths, all on by default. Each
     # variable is the off-switch of one optimization; the paths are shape-gated, so
