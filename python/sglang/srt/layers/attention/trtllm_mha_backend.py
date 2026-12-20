@@ -1654,6 +1654,19 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 forward_batch, IdSpaceKind.SLIDING_WINDOW
             )
 
+        # K1 pmp64fmk: the FMK plan (host work, ~2.9 ms at 8192 tokens) is built here, before
+        # layer 0, under the gates forward_extend applies before it calls FMK.
+        if (
+            self._fmk_prefill is not None
+            and forward_batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
+            and metadata.mixed_prefill_reqs < 0
+            and self._draft_kv_ring is None
+            and self.data_type == torch.float8_e4m3fn
+            and not self._forward_extend_uses_native_fp4(forward_batch)
+            and not is_cp_active(forward_batch)
+        ):
+            self._fmk_prefill.plan_ahead(metadata, forward_batch)
+
         self.forward_metadata = metadata
 
     def _init_fmha_v2_batch_pages(
