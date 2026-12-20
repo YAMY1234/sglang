@@ -4,9 +4,10 @@ A CuTe DSL kernel instance is a function of its source, its compile-time inputs 
 to trace or JIT it again. With the switch on, ``cutlass.cute.compile`` is wrapped once per process:
 - key: sha256 over the callable and the compile arguments (kernel object attributes, fake tensor dtype / shape / stride /
   alignment with SymInts numbered by first use, scalars, options), the content of every non-stdlib module the callable's
-  code imports (static AST closure; a module the source-import hook redirects counts by its overlay file from
-  ARIA_SOURCE_IMPORT_EXPECTED_B64) with the values of the env names those modules spell, the CUTE_DSL_* env, the
-  toolchain versions and the device (capability, name, SM count). Computed before any trace.
+  code imports inside sglang (static AST closure; a module the source-import hook redirects counts by its overlay file from
+  ARIA_SOURCE_IMPORT_EXPECTED_B64) with the values of the env names those modules spell, the installed versions of the
+  other packages they import, the CUTE_DSL_* env, the toolchain versions and the device (capability, name, SM count).
+  Computed before any trace.
 - hit: ``$SGLANG_CACHE_DIR/cute-aot/<key>.{o,meta}`` is loaded with ``cutlass.runtime.load_module`` (JITLink of the stored
   host object, the cubin inside it): no trace, no MLIR, no LLVM codegen. Attributes the trace set on the kernel object are
   restored from the meta.
@@ -46,7 +47,7 @@ DIR = Path(os.environ["SGLANG_CACHE_DIR"]) / "cute-aot"
 ENV_NAME = re.compile(r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+")
 TOOLCHAIN = ("nvidia-cutlass-dsl", "nvidia-cutlass-dsl-libs-base", "nvidia-cutlass-dsl-libs-core",
              "nvidia-cutlass-dsl-libs-cu13", "apache-tvm-ffi", "torch", "cuda-python", "cuda-bindings")
-NOT_FOLLOWED = ("cutlass", "torch", "cuda", "tvm_ffi", "numpy", "triton")  # versions in TOOLCHAIN
+NOT_FOLLOWED = ("cutlass", "torch", "cuda", "tvm_ffi")  # versions in TOOLCHAIN
 STDLIB = (sysconfig.get_paths()["stdlib"], sysconfig.get_paths()["platstdlib"])
 STATS = dict(load=0, store=0, skip=0)
 TVM_FFI_FN = "cutlass.cutlass_dsl.tvm_ffi_provider.TVMFFIJitCompiledFunction"
@@ -170,20 +171,31 @@ def module_facts(name):
 
 
 @functools.cache
+def dists():
+    return importlib.metadata.packages_distributions()
+
+
+@functools.cache
 def closure(name):
-    """sha256 of the static import closure of a module: every followed module's content id and its env names' values."""
-    seen, todo, envs = {}, [name], set()
+    """sha256 of a module's code closure: its own content, then the static import closure inside sglang (content and the
+    values of the env names each module spells); other packages it reaches count by their installed versions."""
+    seen, todo, envs, ext = {}, [name], set(), set()
     while todo:
         n = todo.pop()
-        if n in seen or n.split(".")[0] in NOT_FOLLOWED:
+        top = n.split(".")[0]
+        if n in seen or top in NOT_FOLLOWED:
+            continue
+        if top != "sglang" and n != name:
+            ext.add(top)
             continue
         facts = module_facts(n)
         seen[n] = facts and facts[0]
         if facts:
             todo += facts[1]
             envs.update(facts[2])
+    vers = {t: sorted(f"{d}=={importlib.metadata.version(d)}" for d in set(dists().get(t, ()))) for t in sorted(ext)}
     env = {k: os.environ.get(k) for k in sorted(envs)}
-    return hashlib.sha256(json.dumps([sorted(seen.items()), env]).encode()).hexdigest()
+    return hashlib.sha256(json.dumps([sorted(seen.items()), vers, env]).encode()).hexdigest()
 
 
 @functools.cache
