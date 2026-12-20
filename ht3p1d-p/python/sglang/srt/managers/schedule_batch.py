@@ -1074,6 +1074,9 @@ class Req(ReqDllmMixin):
     wd_posted = False
     # The relayed PP-wide verdict voided the round: requeue for recompute (_wd_requeue_voided).
     wd_void = False
+    # This stage has no verdict yet (its own and its upstream's) on the load of this round: it sends
+    # nothing of the round until _wd_judge has one.
+    wd_unjudged = False
     # SGLANG_PD_MAMBA_STATE_LAST (prefill): a free before the release consensus keeps the
     # main mamba slot here, as the stage may still send its final state from it.
     disagg_hold_mamba = False

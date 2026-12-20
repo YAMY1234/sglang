@@ -171,6 +171,7 @@ from sglang.srt.managers.io_struct import (
     OpenSessionReqInput,
     PauseGenerationReqInput,
     PdRoleSwitchReqInput,
+    PPLoadVerdictReq,
     ProfileReq,
     ReleaseMemoryOccupationReqInput,
     RemoveExternalCorpusReqInput,
@@ -2160,6 +2161,7 @@ class Scheduler(
                 (DetachHiCacheStorageReqInput, self.detach_hicache_storage_wrapped),
                 (AbortReq, self.abort_request),
                 (DecodeHeadroomReq, self.handle_decode_headroom),
+                (PPLoadVerdictReq, self.handle_pp_load_verdict),
                 (OpenSessionReqInput, self.open_session),
                 (CloseSessionReqInput, self.close_session),
                 (
@@ -6596,12 +6598,13 @@ class Scheduler(
                     can_run_cuda_graph=can_run_cuda_graph,
                 )
 
-        if self.enable_unified_cache_external_linker:
+        if self._wd_on:
+            # PP PD prefill: judged once the forward passed the layer waits, settled
+            # across the stages (prefill.py _wd_*).
+            self._wd_on_launch(batch)
+        elif self.enable_unified_cache_external_linker:
             failed = self.tree_cache.finish_external_linker_loads(batch.reqs)
-            if self._wd_on:
-                # PP PD prefill: settled across the stages (prefill.py _wd_*).
-                self._wd_on_verdict(batch, failed, ret)
-            elif self.chunked_req in failed:
+            if self.chunked_req in failed:
                 # Result processing finishes the others; a chunked one is
                 # released like a client abort so its next chunk never runs.
                 self._pending_chunked_abort_req = self.chunked_req

@@ -616,16 +616,35 @@ class UnifiedCacheLinkerWrapper:
         none enter the reduction. The verdict is reduced because an MLA dedup
         peer only receives the broadcast and never sees the source's error.
         """
+        return self.finish_started_loads(*self.take_started_loads())
+
+    def take_started_loads(self) -> tuple[tuple[str, ...], int]:
+        """After the launch of the batch that started them: its loads' rids and
+        counter index, for ``finish_started_loads`` (now, or at a later point
+        of the caller's: the PP prefill loop's void recompute)."""
         rids, self.inflight_load_rids = self.inflight_load_rids, []
         self.last_load_rids = frozenset(rids)
         if not rids:
-            return []
+            return (), -1
         index, self.inflight_load_index = self.inflight_load_index, -1
+        for rid in rids:
+            self.private_load_indices.pop(rid, None)
+        return tuple(rids), index
+
+    def load_verdict_ready(self, index: int) -> bool:
+        """The linker's verdict on started loads ``index`` is final now (its reads
+        ended): ``finish_started_loads`` may run before their forward's result.
+        Never waits; False for a linker that cannot tell."""
+        ready = getattr(self.cache_linker, "load_verdict_ready", None)
+        return ready is not None and ready(index)
+
+    def finish_started_loads(self, rids: tuple[str, ...], index: int) -> list[str]:
+        """``finish_loads`` of loads taken by ``take_started_loads``."""
+        if not rids:
+            return []
         local = self.cache_linker.finish_layer_wise_loading(index)
         landed = torch.tensor([int(local)], dtype=torch.int)
         self.cache._all_reduce_attn_groups(landed, torch.distributed.ReduceOp.MIN)
-        for rid in rids:
-            self.private_load_indices.pop(rid, None)
         if landed.item():
             logger.info(
                 "External linker stage load completed: requests=%d rids=%s",

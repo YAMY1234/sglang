@@ -2308,6 +2308,12 @@ class DecodeHeadroomReq(BaseReq, kw_only=True):
     dsts: Dict[str, str] = msgspec.field(default_factory=dict)
 
 
+class PPLoadVerdictReq(BaseReq, kw_only=True):
+    # PP PD prefill void recompute (prefill.py _wd_judge): a stage's load verdicts of one pass, for
+    # the next stage, each (load batch seq, positions in batch.reqs void here or upstream).
+    verdicts: List[Tuple[int, List[int]]] = msgspec.field(default_factory=list)
+
+
 class AbortReq(BaseReq, kw_only=True):
     # Whether to abort all requests
     abort_all: bool = False

@@ -539,6 +539,10 @@ class SchedulerPPMixin:
                         SCHEDULER_STAGE_PP_OUTPUT_WAIT
                     ), pp_bubble_diag.wait("d2h"):
                         d2h_event.synchronize()
+                    if self._wd_on:
+                        # Its forward passed every layer wait: its loads are judged
+                        # here at the latest, before anything of them is sent.
+                        self._wd_judge(self.mbs[next_mb_id].forward_iter)
                     if early_send:
                         # This result must find its early sends made and ended. Forwards
                         # before the one just launched are done by now or nearly, and
@@ -584,6 +588,8 @@ class SchedulerPPMixin:
                 if diag is not None:
                     diag.phase("send")
                 if not self.pp_group.is_last_rank:
+                    if self._wd_on:
+                        recv_reqs = self._wd_relay_out(recv_reqs)
                     self.send_req_work = self._pp_send_reqs_to_next_stage(recv_reqs)
                     if not release_relay:
                         send_transfer_work = self._pp_send_pyobj_to_next_stage(
@@ -1716,8 +1722,6 @@ class SchedulerPPMixin:
                 expected_kind="proxy",
                 all_gather_group=(self.attn_tp_group),
             )
-            if self._wd_on:
-                self._wd_upstream_taint = tensor_dict.pop(self._WD_TAINT_KEY, ())
             pp_proxy_tensors = PPProxyTensors(tensor_dict)
         return pp_proxy_tensors
 
