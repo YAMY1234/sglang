@@ -1,6 +1,8 @@
 """PrefillAdder on a static Mamba pool (--max-mamba-cache-size): admission counts
 state slots, so a batch never asks HybridReqToTokenPool.alloc for more than is free."""
 
+import os
+import pickle
 import unittest
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -15,7 +17,13 @@ from sglang.srt.managers.schedule_policy import (
     _PrefillAdmission,
 )
 from sglang.srt.managers.scheduler import Scheduler
-from sglang.srt.managers.scheduler_pp_mixin import PPDiverged, SchedulerPPMixin
+from sglang.srt.managers.io_struct import PPAdmitPlanReq
+from sglang.srt.managers.scheduler_pp_mixin import (
+    PPAdmitDiag,
+    PPDiverged,
+    SchedulerPPMixin,
+    pp_admit_diag,
+)
 from sglang.srt.mem_cache.allocation import alloc_req_slots
 from sglang.srt.mem_cache.allocator.mamba import MambaSlotAllocator
 from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool, ReqToTokenPool
@@ -256,12 +264,15 @@ def pp_stage(pool, reqs, counted_less=0, state=None):
         _pp_admit_word=None,
         _pp_admit_cur=None,
         _pp_admit_cap0=None,
+        _pp_diag=pp_admit_diag(),
         _new_prefill_adder=lambda *args: adder,
         _revert_unadmitted_mamba=lambda req: None,
         _commit_new_batch_prefill=lambda adder, running: (list(adder.can_run_list), running),
     )
     sched._pp_admit_caps = lambda: SchedulerPPMixin._pp_admit_caps(sched)
-    sched._pp_admit_check = lambda cap, at, seq: SchedulerPPMixin._pp_admit_check(sched, cap, at, seq)
+    sched._pp_admit_check = lambda cap, at, seq, parts=None: SchedulerPPMixin._pp_admit_check(
+        sched, cap, at, seq, parts
+    )
     return sched, adder
 
 
@@ -590,6 +601,83 @@ class TestOneMambaCount(CustomTestCase):
         Scheduler._revert_unadmitted_mamba(SimpleNamespace(tree_cache=adder.tree_cache), c)
         self.assertEqual(state.mamba_allocator.available_size(), 3)
         self.assertIsNone(c.kv.mamba_ping_pong_track_buffer)
+
+
+def cow_at_match(state):
+    """A Mamba slot taken on one stage only (a CoW at its match, say)."""
+    return state.mamba_allocator.alloc(1)
+
+
+def diag_stages(free):
+    """PP0 and one stage, each with ``free`` Mamba slots and SGLANG_PP_ADMIT_DIAG's books."""
+    stages = []
+    for _ in range(2):
+        state = state_pool(free)
+        sched, adder = pp_stage(state.mamba_allocator, [], state=state)
+        adder.tree_cache.mamba_protected_size.return_value = 0
+        adder.tree_cache.detached_mamba_slots = 0
+        sched._pp_diag = PPAdmitDiag()
+        sched._pp_diag.bind(sched)
+        stages.append((sched, adder, state))
+    return stages
+
+
+def diag_pass(stages, p):
+    """One pass: PP0 matches a request it does not admit; the stage replays its word."""
+    (pp0, adder0, _), (pp1, _, _) = stages
+    reqs = [[loading_req(f"r{p}")] for _ in stages]
+    pp0.waiting_queue[:], pp1.waiting_queue[:] = reqs
+    pp0._pp_admit_cap0 = SchedulerPPMixin._pp_admit_caps(pp0)
+    if pp0._pp_diag is not None:
+        pp0._pp_diag.mark(pp0)
+    SchedulerPPMixin._pp_admit_note(pp0, adder0, reqs[0], None)
+    out = []
+    SchedulerPPMixin._pp_admit_emit(pp0, out)
+    SchedulerPPMixin.handle_pp_admit_plan(pp1, out[0])
+    SchedulerPPMixin._pp_admit_replay(pp1, None)
+    return out[0]
+
+
+class TestPPAdmitDiag(CustomTestCase):
+    """PPDIAG: SGLANG_PP_ADMIT_DIAG=1 makes a PPDiverged name the Mamba part that moved
+    and the call site whose count differs from PP0's; off, nothing changes."""
+
+    def test_a_stage_only_alloc_names_its_site_and_part_at_the_next_pass(self):
+        """D1: the stage takes one slot PP0 does not in pass 1; the raise at pass 2
+        prints the free list's -1 and that site's count, +1 against PP0's 0."""
+        stages = diag_stages(6)
+        word = diag_pass(stages, 0)
+        self.assertEqual(word.diag0[0][:4], (6, 0, 0, 0))  # (free, hold, tree_ev, tier_ev)
+        cow_at_match(stages[1][2])
+        with self.assertLogs("sglang.srt.managers.scheduler_pp_mixin", "ERROR") as logs, \
+                self.assertRaisesRegex(PPDiverged, r"mamba -1 \(5 here, 6 on PP0\)"):
+            diag_pass(stages, 1)
+        text = "\n".join(logs.output)
+        self.assertIn("free 5/6 (-1)", text)
+        self.assertIn("totals here/PP0 + 1/0", text)
+        self.assertRegex(text, r"\+ test_prefill_adder_state_slots\.py:\d+ cow_at_match<\w+ here 1 PP0 0 \(\+1\)")
+        first = next(l for l in logs.output if "pass 1:" in l)
+        self.assertLess(logs.output.index(first), next(i for i, l in enumerate(logs.output) if "pass 0:" in l))
+
+    def test_off_the_word_and_the_allocator_are_p5s(self):
+        """D2: without SGLANG_PP_ADMIT_DIAG the word is a plain PPAdmitPlanReq (the same
+        fields and bytes) and no allocator method is wrapped."""
+        with patch.dict(os.environ, {"SGLANG_PP_ADMIT_DIAG": "0"}):
+            self.assertIsNone(pp_admit_diag())
+            stages = []
+            for _ in range(2):
+                state = state_pool(6)
+                sched, adder = pp_stage(state.mamba_allocator, [], state=state)
+                stages.append((sched, adder, state))
+            word = diag_pass(stages, 0)
+        self.assertIs(type(word), PPAdmitPlanReq)
+        self.assertEqual(
+            [f for f in PPAdmitPlanReq.__struct_fields__ if f not in ("rid", "http_worker_ipc")],
+            ["seq", "prio", "chunk_end", "reqs", "kv_deferred", "deferred", "cap0", "cap1", "fork_skip"],
+        )
+        self.assertEqual(pickle.loads(pickle.dumps(word)), word)
+        for _, _, state in stages:
+            self.assertFalse({"alloc", "free", "_free_now"} & set(vars(state.mamba_allocator)))
 
 
 if __name__ == "__main__":

@@ -2336,6 +2336,13 @@ class PPAdmitPlanReq(BaseReq, kw_only=True):
     fork_skip: List[str] = msgspec.field(default_factory=list)
 
 
+class PPAdmitPlanDiagReq(PPAdmitPlanReq, kw_only=True):
+    # SGLANG_PP_ADMIT_DIAG=1 only (PPAdmitPlanReq's bytes are unchanged when it is off): PP0's
+    # PPAdmitDiag (parts, counts per site) at the admission's entry, and its parts before its commit.
+    diag0: Optional[Tuple[Tuple[int, ...], Dict[str, int]]] = None
+    diag1: Optional[Tuple[int, ...]] = None
+
+
 class AbortReq(BaseReq, kw_only=True):
     # Whether to abort all requests
     abort_all: bool = False

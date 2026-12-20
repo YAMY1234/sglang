@@ -5805,6 +5805,8 @@ class Scheduler(
 
         if self._pp_admit_rec:
             self._pp_admit_cap0 = self._pp_admit_caps()
+            if self._pp_diag is not None:
+                self._pp_diag.mark(self)
         with pp_bubble_diag.admit_sub("admit_adder"):
             adder = self._new_prefill_adder(
                 running_batch, chunked_prefill_size, prefill_delayer_single_pass
@@ -6079,6 +6081,8 @@ class Scheduler(
             return None, running_batch
         if word is not None:
             word.cap1 = self._pp_admit_caps()
+            if self._pp_diag is not None:
+                word.diag1 = self._pp_diag.parts(self)
         return self._commit_new_batch_prefill(adder, running_batch)
 
     def _commit_new_batch_prefill(

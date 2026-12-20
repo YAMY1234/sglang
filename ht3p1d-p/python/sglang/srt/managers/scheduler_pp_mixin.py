@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import collections
 import logging
 import os
+import sys
 import time
 from collections import defaultdict, deque
 from contextlib import nullcontext
@@ -26,7 +28,7 @@ from sglang.srt.distributed.parallel_state import P2PWork
 from sglang.srt.environ import PPEarlySendLinkerLevel, envs
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
-from sglang.srt.managers.io_struct import PPAdmitPlanReq
+from sglang.srt.managers.io_struct import PPAdmitPlanDiagReq, PPAdmitPlanReq
 from sglang.srt.managers.overlap_utils import RelayPayload
 from sglang.srt.managers.schedule_batch import FINISH_ABORT, Req, ScheduleBatch
 from sglang.srt.managers.utils import (
@@ -120,6 +122,231 @@ class PPDiverged(RuntimeError):
     """A PP stage's state differs from PP0's where every stage must have the same."""
 
 
+def pp_admit_diag() -> Optional["PPAdmitDiag"]:
+    """SGLANG_PP_ADMIT_DIAG=1: a PP prefill stage's Mamba books (a diagnostic, never scored); None when off."""
+    return PPAdmitDiag() if os.environ.get("SGLANG_PP_ADMIT_DIAG", "0") == "1" else None
+
+
+class PPAdmitDiag:
+    """One PP prefill stage's Mamba slot books under the admission relay, so a PPDiverged names its cause.
+
+    ``parts(sched)``: named ints at one point of a pass. The identity with what ``_pp_admit_caps`` compares:
+        mamba = free + hold + tree_ev + tier_ev
+    free: the allocator's free list; hold: its forward-safe held frees (FreeHold.n, counted in available_size);
+    tree_ev: the native tree's evictable states (``mamba_evictable_size()`` minus tier_ev); tier_ev: the Atrium
+    P tier's evictable states (install_reclaim adds them to ``mamba_evictable_size``). Read-only parts: group (the
+    open alloc group's unused slots), takeable / available (the allocator's), tree_prot (the native tree's locked
+    states), tier_states / tier_pinned / tier_held (all the tier's states, those of landed pinned entries, those
+    held out of the tree), detached (tree_cache.detached_mamba_slots: kv_detached states, kv_fork slots and
+    tier_held), tracks (Atrium TrackHolds end-state slots), held_disagg (disagg_held_mamba), req_state / req_pp /
+    req_fork (state, ping-pong and fork slots of the waiting, inflight, running and chunked requests), size, and
+    other = size - free - hold - group - tree_ev - tree_prot - tier_states - tracks - held_disagg - req_state
+    - req_pp - (detached - tier_held): 0 when every owner is named.
+
+    ``n``: Mamba slots moved since the last cut, by (kind, call site): "+" handed out by the allocator's alloc,
+    "-" given to its free (or _free_now from outside it); "tree.<m>" / "tier.<m>": the change the outermost call
+    of that tree or tier method made to tree_ev / tier_ev. PP0 cuts at its admission's entry and sends parts and
+    counts in its word; a stage 1..n-1 cuts at the same point of the same pass and keeps the last 32 in ``ring``."""
+
+    PARTS = ("free", "hold", "tree_ev", "tier_ev", "group", "takeable", "available", "tree_prot", "tier_states",
+             "tier_pinned", "tier_held", "detached", "tracks", "held_disagg", "req_state", "req_pp", "req_fork",
+             "size", "other")
+    TREE = ("match_prefix", "insert", "cache_finished_req", "cache_unfinished_req", "inc_lock_ref", "dec_lock_ref",
+            "evict", "_evict")
+    TIER = ("pass_", "replay", "sync", "pin", "unpin", "take")
+
+    def __init__(self):
+        self.n = collections.Counter()
+        self.ring = deque(maxlen=32)
+        self.sites: Dict[tuple, str] = {}
+        self.al = self.tree = self.tier = self.agent = None
+        self.pending = None
+        self.depth = {"tree": 0, "tier": 0}
+
+    def _site(self, kind: str, k: int) -> None:
+        f = sys._getframe(2)  # (the caller of the wrapper)
+        g = f.f_back
+        self.n[(kind, f.f_code, f.f_lineno, None if g is None else g.f_code)] += k
+
+    def _name(self, key: tuple) -> str:
+        s = self.sites.get(key)
+        if s is None:
+            kind, code, line, up = key
+            s = self.sites[key] = "%s %s:%d %s<%s" % (
+                kind, os.path.basename(code.co_filename), line, code.co_name, "-" if up is None else up.co_name)
+        return s
+
+    def _wrap_allocator(self, al) -> None:
+        alloc, free, free_now = al.alloc, al.free, al._free_now
+        own = type(al).alloc.__code__.co_filename
+        site = self._site
+
+        def counted_alloc(need_size):
+            out = alloc(need_size)
+            if out is not None and need_size > 0:
+                site("+", need_size)
+            return out
+
+        def counted_free(free_index):
+            if free_index.numel():
+                site("-", free_index.numel())
+            return free(free_index)
+
+        def counted_free_now(*free_index):
+            if sys._getframe(1).f_code.co_filename != own:  # (the allocator's own: group give-back, hold -> free)
+                site("-", sum(x.numel() for x in free_index))
+            return free_now(*free_index)
+
+        al.alloc, al.free, al._free_now = counted_alloc, counted_free, counted_free_now
+
+    def _wrap_delta(self, obj, names, what: str, measure) -> None:
+        depth, n, sites = self.depth, self.n, self.sites
+
+        def wrap(name, fn):
+            def counted(*a, **kw):
+                if depth[what]:
+                    return fn(*a, **kw)
+                before = measure()
+                depth[what] += 1
+                try:
+                    return fn(*a, **kw)
+                finally:
+                    depth[what] -= 1
+                    d = measure() - before
+                    if d:
+                        f = sys._getframe(1)
+                        n[(f"{what}.{name}", f.f_code, f.f_lineno, None if f.f_back is None else f.f_back.f_code)] += d
+
+            return counted
+
+        for name in names:
+            fn = getattr(obj, name, None)
+            if callable(fn):
+                setattr(obj, name, wrap(name, fn))
+
+    def _tier_ev(self) -> int:
+        return 0 if self.tier is None else self.tier.evictable()[1]
+
+    def _tree_ev(self) -> int:
+        return self.tree.mamba_evictable_size() - self._tier_ev()
+
+    def bind(self, sched) -> None:
+        """Wrap the allocator, the tree and (once Atrium made it) the P tier's methods: counting starts here."""
+        if self.al is None:
+            self.al = sched.req_to_token_pool.mamba_allocator
+            self._wrap_allocator(self.al)
+        if self.tree is None and sched.tree_cache.supports_mamba():
+            self.tree = sched.tree_cache
+            self._wrap_delta(self.tree, self.TREE, "tree", self._tree_ev)
+        if self.agent is None:
+            mod = sys.modules.get("atrium.adapters.sglang.prefill")
+            self.agent = None if mod is None else getattr(mod, "_AGENT", None)
+        if self.tier is None and self.agent is not None and getattr(self.agent, "tier", None) is not None:
+            self.tier = self.agent.tier
+            self._wrap_delta(self.tier, self.TIER, "tier", self._tier_ev)
+
+    def parts(self, sched) -> Tuple[int, ...]:
+        self.bind(sched)
+        al, tier = self.al, self.tier
+        free, hold, group = len(al.free_slots), 0 if al.hold is None else al.hold.n, al._group_left()
+        tier_ev = self._tier_ev()
+        tree_ev = 0 if self.tree is None else self._tree_ev()
+        tree_prot = 0 if self.tree is None else self.tree.mamba_protected_size()
+        tier_states = tier_pinned = tier_held = 0
+        if tier is not None:
+            tier_states, tier_held = tier.nstates, tier.held[1]
+            tier_pinned = sum(len(e.states) for i, e in tier.order.items() if tier.pinned[i])
+        tracks = getattr(getattr(self.agent, "tracks", None), "nslots", 0)
+        detached = getattr(sched.tree_cache, "detached_mamba_slots", 0)
+        reqs = {}
+        batches = [getattr(sched, a, None) for a in ("running_batch", "last_batch", "cur_batch")]
+        batches += list(getattr(sched, "mbs", None) or ()) + list(getattr(sched, "running_mbs", None) or ())
+        for q in [sched.waiting_queue, getattr(sched, "disagg_prefill_inflight_queue", ()), [sched.chunked_req]] + [
+            b.reqs for b in batches if b is not None
+        ]:
+            for r in q:
+                if r is not None:
+                    reqs[id(r)] = r
+        held_disagg = req_state = req_pp = req_fork = 0
+        for r in reqs.values():
+            held_disagg += len(getattr(r, "disagg_held_mamba", None) or ())
+            req_fork += getattr(r, "kv_fork", None) is not None
+            kv = r.kv
+            req_state += getattr(kv, "mamba_pool_idx", None) is not None
+            if getattr(kv, "mamba_ping_pong_track_buffer", None) is not None:
+                req_pp += sum(not e for e in getattr(kv, "mamba_ping_pong_empty", None) or ())
+        size = al.size
+        other = size - free - hold - group - tree_ev - tree_prot - tier_states - tracks - held_disagg - req_state
+        other -= req_pp + detached - tier_held
+        return (free, hold, tree_ev, tier_ev, group, al.takeable_size(), al.available_size(), tree_prot,
+                tier_states, tier_pinned, tier_held, detached, tracks, held_disagg, req_state, req_pp, req_fork,
+                size, other)
+
+    def counts(self, take_all: bool) -> Dict[str, int]:
+        out = {self._name(k): v for k, v in self.n.items() if v}
+        if take_all:
+            self.n.clear()
+        return out
+
+    def mark(self, sched) -> None:
+        """PP0 at its admission's entry: this pass's parts and counts, sent only if its word reaches a stage's check."""
+        self.pending = (self.parts(sched), dict(self.n))
+
+    def take_pending(self) -> Optional[tuple]:
+        """PP0, its word carries the mark: the counts it sends leave its books (later moves stay for the next)."""
+        if self.pending is None:
+            return None
+        (parts, raw), self.pending = self.pending, None
+        out = {}
+        for k, v in raw.items():
+            if v:
+                out[self._name(k)] = v
+                self.n[k] -= v
+                if not self.n[k]:
+                    del self.n[k]
+        return parts, out
+
+    def cut(self, sched, seq: int, pp0: tuple) -> None:
+        """Stage 1..n-1 at its admission's entry of pass ``seq``; ``pp0``: PP0's (parts, counts) of that pass."""
+        self.ring.append((seq, pp0[0], self.parts(sched), pp0[1], self.counts(True)))
+
+    def report(self, sched, at: str, seq: int, pp0_parts: Optional[tuple]) -> None:
+        """Before a PPDiverged: the parts here and on PP0, then the ring, passes whose counts differ first."""
+        rank = get_parallel().pp_rank
+        here = self.parts(sched)
+        if pp0_parts is not None:
+            logger.error(
+                "PPDIAG PP rank %d pass %d at %s: Mamba parts here/PP0 (delta): %s", rank, seq, at,
+                ", ".join(f"{k} {h}/{c} ({h - c:+d})" if h != c else f"{k} {h}"
+                          for k, h, c in zip(self.PARTS, here, pp0_parts)))
+        rows = []
+        for s, p0, p, c0, c in self.ring:
+            dc = {k: (c.get(k, 0), c0.get(k, 0)) for k in sorted(set(c) | set(c0)) if c.get(k, 0) != c0.get(k, 0)}
+            dp = [f"{k} {h - q:+d}" for k, h, q in zip(self.PARTS, p, p0) if h != q]
+            t, t0 = self._totals(c), self._totals(c0)
+            dt = [f"{k} {t.get(k, 0)}/{t0.get(k, 0)}" for k in sorted(set(t) | set(t0)) if t.get(k, 0) != t0.get(k, 0)]
+            rows.append((not dt, not dc, s, dt, dc, dp, c))
+        rows.sort(key=lambda r: r[:3])
+        logger.error(
+            "PPDIAG PP rank %d ring: %d passes; first those whose totals per kind differ from PP0's, then those whose "
+            "counts per site differ (PP0 and the stages build a batch on different paths)", rank, len(rows))
+        for _, same, s, dt, dc, dp, c in rows:
+            logger.error(
+                "PPDIAG PP rank %d pass %d: totals here/PP0 %s; counts %s; parts delta at entry %s", rank, s,
+                ", ".join(dt) or "same",
+                "same as PP0 " + (", ".join(f"{k}={v}" for k, v in sorted(c.items())) or "(none)")
+                if same else ", ".join(f"{k} here {h} PP0 {q} ({h - q:+d})" for k, (h, q) in dc.items()),
+                ", ".join(dp) or "none")
+
+    @staticmethod
+    def _totals(c: Dict[str, int]) -> Dict[str, int]:
+        """Counts summed per kind ("+", "-", "tree.<m>", "tier.<m>")."""
+        out = collections.Counter()
+        for k, v in c.items():
+            out[k.split(" ", 1)[0]] += v
+        return {k: v for k, v in out.items() if v}
+
+
 class _PPNameVote:
     """PP0's vote (0/1) to name an inflight request, reduced as a poll (MIN over ranks)."""
 
@@ -169,6 +396,8 @@ class SchedulerPPMixin:
     _pp_admit_cur: Optional[PPAdmitPlanReq] = None
     _pp_admit_word: Optional[PPAdmitPlanReq] = None
     _pp_admit_cap0: Optional[Tuple[int, int, int]] = None
+    # SGLANG_PP_ADMIT_DIAG=1 (pp_admit_diag): this stage's Mamba books; None when off.
+    _pp_diag: Optional[PPAdmitDiag] = None
     _pp_late_recv: bool = False
     # SGLANG_PP_CHECK_PROXY_BATCH: proxy messages carry their batch's identity.
     _pp_check_proxy_batch: bool = False
@@ -1792,6 +2021,9 @@ class SchedulerPPMixin:
                 "PP PD prefill: every stage admits on its own (%s).", ", ".join(off)
             )
             return None
+        self._pp_diag = pp_admit_diag()
+        if self._pp_diag is not None:
+            self._pp_diag.bind(self)  # (every stage counts from here)
         if self.pp_group.is_first_rank:
             self._pp_admit_rec = True
             self.policy.match_log = []
@@ -1839,7 +2071,8 @@ class SchedulerPPMixin:
     ) -> PPAdmitPlanReq:
         """PP0, after its admission loop: what it committed, before any undo."""
         admitted = {id(r) for r in adder.can_run_list}
-        word = self._pp_admit_cur = PPAdmitPlanReq(
+        diag = self._pp_diag
+        word = self._pp_admit_cur = (PPAdmitPlanReq if diag is None else PPAdmitPlanDiagReq)(
             chunk_end=(
                 None
                 if prior_chunked_req is None
@@ -1858,6 +2091,8 @@ class SchedulerPPMixin:
             ],
             cap0=self._pp_admit_cap0,
         )
+        if diag is not None and (word.reqs or word.chunk_end is not None):  # (a stage checks this word)
+            word.diag0 = diag.take_pending()
         return word
 
     def _pp_admit_caps(self: Scheduler) -> Tuple[int, int, int]:
@@ -1880,15 +2115,25 @@ class SchedulerPPMixin:
         )
 
     def _pp_admit_check(
-        self: Scheduler, cap0: Optional[Tuple[int, int, int]], at: str, seq: int
+        self: Scheduler,
+        cap0: Optional[Tuple[int, int, int]],
+        at: str,
+        seq: int,
+        pp0_parts: Optional[tuple] = None,
     ) -> None:
         """Stages 1..n-1: this stage's capacity equals PP0's at ``at`` of pass ``seq``,
-        before anything of the pass is allocated here."""
+        before anything of the pass is allocated here. ``pp0_parts``: PP0's
+        PPAdmitDiag parts at that point (SGLANG_PP_ADMIT_DIAG=1)."""
         if cap0 is None:
             return
         here = self._pp_admit_caps()
         if tuple(here) == tuple(cap0):
             return
+        if self._pp_diag is not None:
+            try:
+                self._pp_diag.report(self, at, seq, pp0_parts)
+            except Exception:  # (the books must not hide the divergence)
+                logger.exception("PPDIAG report failed")
         diff = ", ".join(
             f"{name} {h - c:+d} ({h} here, {c} on PP0)"
             for name, h, c in zip(("rows", "mamba", "kv"), here, cap0)
@@ -1956,7 +2201,12 @@ class SchedulerPPMixin:
                 f"PP rank {get_parallel().pp_rank}: chunked request here "
                 f"{getattr(self.chunked_req, 'rid', None)}, PP0's chunk end {word.chunk_end}"
             )
-        self._pp_admit_check(word.cap0, "the admission's entry", seq)
+        diag0 = getattr(word, "diag0", None)
+        if diag0 is not None and self._pp_diag is not None:
+            self._pp_diag.cut(self, seq, diag0)
+        self._pp_admit_check(
+            word.cap0, "the admission's entry", seq, None if diag0 is None else diag0[0]
+        )
         adder = self._new_prefill_adder(running_batch, self.chunked_prefill_size, None)
         prior_chunked_req = self.chunked_req
         prior_chunk_end = None
@@ -2000,7 +2250,7 @@ class SchedulerPPMixin:
             self.fork_skipped_no_slot += len(skip)
         if not adder.can_run_list:
             return None, running_batch
-        self._pp_admit_check(word.cap1, "the commit", seq)
+        self._pp_admit_check(word.cap1, "the commit", seq, getattr(word, "diag1", None))
         return self._commit_new_batch_prefill(adder, running_batch)
 
     def _pp_assert_proxy_batch(
