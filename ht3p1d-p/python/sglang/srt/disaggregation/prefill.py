@@ -76,7 +76,7 @@ from sglang.srt.disaggregation.utils import (
     setup_state_kv_args,
 )
 from sglang.srt.environ import PPEarlySendLinkerLevel, envs
-from sglang.srt.managers.io_struct import DecodeHeadroomReq
+from sglang.srt.managers.io_struct import DecodeHeadroomReq, PPLoadVerdictReq
 from sglang.srt.speculative.dflash_draft_ring import get_draft_kv_ring
 from sglang.srt.managers.schedule_batch import (
     FINISH_ABORT,
@@ -781,8 +781,6 @@ class SchedulerDisaggregationPrefillMixin:
     # SGLANG_ENABLE_EXTERNAL_LOAD_QUARANTINE on event_loop_pp_disagg_prefill (_wd_init): a failed
     # external load voids its request on every stage at one relayed verdict; it computes again.
     _wd_on: bool = False
-    # Proxy word from the previous stage: its load of this micro-batch, or one before it, failed.
-    _WD_TAINT_KEY = "__wd_taint__"
 
     def maybe_prefetch_staging_for_batch(self: Scheduler, batch: ScheduleBatch) -> None:
         """Pre-send STAGING_REQ so decode allocates staging during GPU forward."""
@@ -1943,7 +1941,11 @@ class SchedulerDisaggregationPrefillMixin:
         if not reqs:
             return
         if not self.pp_group.is_last_rank:
-            if self._pp_early_send_when_ready and launch_event is not None:
+            if launch_event is not None and (
+                self._pp_early_send_when_ready
+                # A load not judged here yet: sent from the flush once it is (_wd_judge).
+                or (self._wd_on and any(req.wd_unjudged for _, req in reqs))
+            ):
                 # A transfer worker is one FIFO thread: a chunk whose forward is still
                 # queued would block it, and every ready chunk behind it, until then.
                 self.disagg_prefill_early_send_pending.append(
@@ -2193,8 +2195,14 @@ class SchedulerDisaggregationPrefillMixin:
         """Send the queued last chunks whose forward (and on the last stage, first-token
         D2H) completed; wait for those launched at or before block_upto_forward_iter."""
         pending = self.disagg_prefill_early_send_pending
+        wd = self._wd_on
+        if wd:
+            self._wd_judge()
         while pending:
             forward_iter, ready, first_tokens, reqs = pending[0]
+            if wd and any(req.wd_unjudged for _, req in reqs):
+                # Its load's verdict is not here yet; its result judges it before it flushes.
+                return
             if (
                 block_upto_forward_iter is not None
                 and forward_iter <= block_upto_forward_iter
@@ -2423,15 +2431,19 @@ class SchedulerDisaggregationPrefillMixin:
         """SGLANG_ENABLE_EXTERNAL_LOAD_QUARANTINE, at event_loop_pp_disagg_prefill entry.
 
         A stage's load verdict is its own, and the stages before it have sent and
-        inserted by then, so a failed load is settled across PP: the verdict travels
-        down with the proxy (a stage after a failed one computed on bad input), the
-        last stage publishes it in the consensus store, PP0 relays it with the
-        release polls, and every stage applies it at the same pass. Until then a
-        loaded request is not inserted and not freed locally; a stage whose round is
-        void sends nothing of it. A voided request is requeued on every stage and
-        computes again without a load; the stages that sent theirs send nothing more.
-        The slots a failed load may still write go to the linker's quarantine on every
-        stage, and come back at one relayed take."""
+        inserted by then, so a failed load is settled across PP: each stage judges its
+        load batches once the forward passed their layer waits (_wd_judge: at the
+        batch's result, or earlier once the linker's verdict is final), never at the
+        launch; the verdict travels down with the request relay (a stage after a failed
+        one computed on bad input), the last stage publishes it in the consensus store,
+        PP0 relays it with the release polls, and every stage applies it at the same
+        pass. Until a stage has its verdict and its upstream's it sends nothing of the
+        round; until the PP-wide one a loaded request is not inserted and not freed
+        locally; a stage whose round is void sends nothing of it. A voided request is
+        requeued on every stage and computes again without a load; the stages that
+        sent theirs (good: judged with their upstream) send nothing more. The slots a
+        failed load may still write go to the linker's quarantine on every stage, and
+        come back at one relayed take."""
         if not (
             envs.SGLANG_ENABLE_EXTERNAL_LOAD_QUARANTINE.get()
             and self.enable_unified_cache_external_linker
@@ -2466,15 +2478,27 @@ class SchedulerDisaggregationPrefillMixin:
         self._wd_store = kv_mgr.request_status
         self._wd_last = self.pp_group.is_last_rank
         self._wd_first = self.pp_group.is_first_rank
-        self._wd_upstream_taint = ()
         # Load batches waiting for the PP-wide verdict, in launch order: (seq, reqs).
         self._wd_batches: deque = deque()
+        # Load batches this stage has not judged, in launch order:
+        # (seq, forward_iter, reqs, loaded positions, linker rids, linker index).
+        self._wd_open: deque = deque()
+        # The stage before's verdicts by seq, and this stage's of this pass to relay.
+        self._wd_up: Dict[int, List[int]] = {}
+        self._wd_out: List[Tuple[int, List[int]]] = []
+        self._wd_got = False
+        # Judged before the result once the linker's verdict is final; not where a
+        # verdict is reduced across TP ranks (each rank would reach it at its own time).
+        self._wd_early = get_parallel().tp_size == 1
         self._wd_seq = 0
         # Voided requests not requeued yet (still chunking, or not back in the queue).
         self._wd_voided: List[Req] = []
         # The quarantine horizon this stage last published.
         self._wd_published = -1
-        self._wd_stats = {"batches": 0, "voided": 0, "requeued": 0, "taken": 0, "void_unloaded": 0}
+        self._wd_stats = {
+            "batches": 0, "voided": 0, "requeued": 0, "taken": 0, "void_unloaded": 0,
+            "judged_early": 0, "upstream_missing": 0,
+        }
         if not hasattr(self, "_pp_local_release_stats"):
             self._pp_local_release_stats = {
                 "released": 0, "waited": 0, "wait_s": 0.0, "wait_max_s": 0.0,
@@ -2486,36 +2510,77 @@ class SchedulerDisaggregationPrefillMixin:
             "computes again without a load (SGLANG_ENABLE_EXTERNAL_LOAD_QUARANTINE)."
         )
 
-    def _wd_on_verdict(
-        self: Scheduler, batch: ScheduleBatch, failed: List[Req], result
-    ) -> None:
-        """run_batch, after this stage's verdict on the loads of the batch it launched."""
-        rids = self.tree_cache.linker.last_load_rids
-        upstream, self._wd_upstream_taint = self._wd_upstream_taint, ()
+    def _wd_on_launch(self: Scheduler, batch: ScheduleBatch) -> None:
+        """run_batch, after the host launch of a batch: the loads it started wait for this
+        stage's verdict (_wd_judge), taken once its forward passed their layer waits."""
+        linker = self.tree_cache.linker
+        rids, index = linker.take_started_loads()
         if not rids:
             return
         # Taint positions index batch.reqs, the one list every PP stage runs in the same order.
         reqs = list(batch.reqs)
-        loaded = [j for j, req in enumerate(reqs) if req.rid in rids]
-        taint = ()
-        if failed or upstream:
-            bad = {req.rid for req in failed}
-            taint = tuple(sorted({j for j in loaded if reqs[j].rid in bad}.union(upstream)))
+        loaded = [j for j, req in enumerate(reqs) if req.rid in linker.last_load_rids]
         for j in loaded:
-            reqs[j].wd_pending = True
-        for j in taint:
-            reqs[j].wd_taint = reqs[j].wd_hold_sends = True
+            reqs[j].wd_pending = reqs[j].wd_unjudged = True
         seq = self._wd_seq
         self._wd_seq += 1
         self._wd_batches.append((seq, reqs, loaded))
+        self._wd_open.append((seq, batch.forward_iter, reqs, loaded, rids, index))
         self._wd_stats["batches"] += 1
-        if self._wd_last:
-            # The store holds ints: the positions first, so PP0 finds them when it reads the count.
-            for i, j in enumerate(taint):
-                self._wd_store[f"wd:{seq}:{i}"] = j
-            self._wd_store[f"wd:{seq}"] = -len(taint) if taint else 1
-        else:
-            result.pp_hidden_states_proxy_tensors.tensors[self._WD_TAINT_KEY] = taint
+
+    def _wd_judge(self: Scheduler, upto: Optional[int] = None) -> None:
+        """This stage's verdicts on its load batches, in launch order: a batch is judged
+        once the stage before relayed its own and the linker's is final (its reads ended,
+        its post-read check decided), or, at the latest, at the result of the forward
+        ``upto`` or a later one (every layer wait passed; the stage before judged it in
+        this pass at the latest: its relay arrives before this stage's result). A
+        position void here or upstream is tainted: this stage sends nothing of its round.
+        The verdict goes on to the next stage (_wd_relay_out); the last stage publishes
+        it for PP0's relay."""
+        linker = self.tree_cache.linker
+        while self._wd_open:
+            seq, forward_iter, reqs, loaded, rids, index = self._wd_open[0]
+            up = () if self._wd_first else self._wd_up.get(seq)
+            if upto is None or forward_iter > upto:
+                if not (self._wd_early and up is not None and linker.load_verdict_ready(index)):
+                    return
+                self._wd_stats["judged_early"] += 1
+            self._wd_open.popleft()
+            self._wd_up.pop(seq, None)
+            if up is None:
+                logger.error("load verdict %d: none from the stage before at its result; void", seq)
+                self._wd_stats["upstream_missing"] += 1
+                up = loaded
+            bad = set(linker.finish_started_loads(rids, index))
+            taint = sorted({j for j in loaded if reqs[j].rid in bad}.union(up))
+            for j in loaded:
+                reqs[j].wd_unjudged = False
+            for j in taint:
+                reqs[j].wd_taint = reqs[j].wd_hold_sends = True
+            if self._wd_last:
+                # The store holds ints: the positions first, so PP0 finds them when it reads the count.
+                for i, j in enumerate(taint):
+                    self._wd_store[f"wd:{seq}:{i}"] = j
+                self._wd_store[f"wd:{seq}"] = -len(taint) if taint else 1
+            else:
+                self._wd_out.append((seq, taint))
+
+    def handle_pp_load_verdict(self: Scheduler, recv_req: PPLoadVerdictReq) -> None:
+        """The stage before's load verdicts of one pass (with its own upstream's), relayed
+        with the requests."""
+        self._wd_got = True
+        self._wd_up.update(recv_req.verdicts)
+
+    def _wd_relay_out(self: Scheduler, recv_reqs: List) -> List:
+        """The request relay to the next stage: this stage's verdicts of the pass replace
+        the ones it received."""
+        if self._wd_got:
+            self._wd_got = False
+            recv_reqs = [r for r in recv_reqs if not isinstance(r, PPLoadVerdictReq)]
+        if self._wd_out:
+            recv_reqs = recv_reqs + [PPLoadVerdictReq(verdicts=self._wd_out)]
+            self._wd_out = []
+        return recv_reqs
 
     def _wd_horizon(self: Scheduler) -> int:
         """Quarantine entries this stage can give back, counted from the first ever
@@ -2875,6 +2940,8 @@ class SchedulerDisaggregationPrefillMixin:
         first_output_id / send_aux: a last chunk sent before the result appends the
         first token (see _pp_pd_early_send_last_chunks).
         """
+        if req.wd_unjudged and not last_chunk:
+            return  # Its load has no verdict here yet (_wd_judge): a later send covers these rows.
         if req.wd_hold_sends:
             if last_chunk and hasattr(req.disagg_kv_sender, "hold_last_chunk"):
                 # Unsent, it still starts this round's transfer timeout here.

@@ -1,5 +1,8 @@
 """Exercise the allocation policy through production transport and queue methods."""
 
+import inspect
+import itertools
+import pickle
 import threading
 import time
 import unittest
@@ -37,6 +40,7 @@ from sglang.srt.disaggregation.mooncake.conn import (
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
 from sglang.srt.disaggregation.utils import poll_and_all_reduce_state_last
 from sglang.srt.environ import envs
+from sglang.srt.managers.io_struct import PPLoadVerdictReq
 from sglang.srt.managers.schedule_batch import FINISH_ABORT, Req, ReqKvInfo
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.mem_cache.base_prefix_cache import (
@@ -1573,32 +1577,287 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
             return tree_cache, reqs, failed
 
         finish(True, [torch.tensor([0]), torch.tensor([1, 0])])
-        tree_cache, reqs, failed = finish(
-            False, [torch.tensor([1]), torch.tensor([1, 1])]
+        tree_cache, reqs, _ = finish(False, [torch.tensor([1]), torch.tensor([1, 1])])
+        # The PP loop's void recompute: the same verdict, taken at the batch's result.
+        tree_cache.linker.inflight_load_rids = ["a", "b"]
+        tree_cache.linker.inflight_load_index = 3
+        tree_cache.linker.cache.peer = [torch.tensor([1]), torch.tensor([1, 1])]
+        tree_cache.linker.cache._all_reduce_attn_groups = lambda tensor, op: tensor.copy_(
+            torch.minimum(tensor, tree_cache.linker.cache.peer.pop(0))
         )
-
-        class Store(dict):
-            def collect(self, key):
-                return [self.get(key)]
-
-        scheduler = SchedulerDisaggregationPrefillMixin()
-        scheduler.tree_cache = tree_cache
-        scheduler._wd_first = scheduler._wd_last = True
-        scheduler._wd_store = Store()
-        scheduler._wd_upstream_taint = ()
-        scheduler._wd_batches, scheduler._wd_seq, scheduler._wd_voided = deque(), 0, []
-        scheduler._wd_stats = dict.fromkeys(("batches", "voided", "void_unloaded"), 0)
-        scheduler._wd_on_verdict(SimpleNamespace(reqs=reqs), failed, None)
+        scheduler = self._wd_stage(tree_cache.linker, first=True, last=True)
+        scheduler._wd_on_launch(SimpleNamespace(reqs=reqs, forward_iter=7))
+        scheduler._wd_judge(7)
         scheduler._wd_apply(*scheduler._wd_relay_word())
         self.assertEqual(scheduler._wd_voided, [reqs[1]])
         self.assertTrue(reqs[1].wd_void and reqs[1].wd_hold_sends)
         self.assertFalse(reqs[0].wd_pending or reqs[0].wd_void or reqs[0].wd_hold_sends)
         self.assertEqual(scheduler._wd_stats["void_unloaded"], 0)
 
+    class _WdStore(dict):
+        def collect(self, key):
+            return [self.get(key)]
+
+    def _wd_stage(self, linker, first, last, tp_size=1):
+        """A PP PD prefill stage after _wd_init, over ``linker`` (a UnifiedCacheLinkerWrapper)."""
+        scheduler = SchedulerDisaggregationPrefillMixin()
+        scheduler.tree_cache = SimpleNamespace(
+            linker=linker, use_void_recompute=Mock(), _held_failed_loads=0
+        )
+        scheduler.enable_unified_cache_external_linker = True
+        scheduler.enable_staging = False
+        scheduler.pp_group = SimpleNamespace(is_first_rank=first, is_last_rank=last)
+        store = self._WdStore()
+        scheduler.disagg_prefill_bootstrap_queue = SimpleNamespace(
+            kv_manager=SimpleNamespace(request_status=store)
+        )
+        prefill = "sglang.srt.disaggregation.prefill"
+        with (
+            envs.SGLANG_ENABLE_EXTERNAL_LOAD_QUARANTINE.override(True),
+            patch(f"{prefill}.PPConsensusStore", self._WdStore),
+            patch(
+                f"{prefill}.get_disagg",
+                lambda: SimpleNamespace(disaggregation_transfer_backend="mooncake"),
+            ),
+            patch(f"{prefill}.get_parallel", lambda: SimpleNamespace(tp_size=tp_size)),
+        ):
+            scheduler._wd_init(release_relay=True)
+        self.assertTrue(scheduler._wd_on)
+        return scheduler
+
+    @staticmethod
+    def _wd_linker(ready=False, landed=True, failed=()):
+        """A wrapper over a linker whose loads land (or ``failed`` do not); ``ready``: its
+        verdict is final before the batch's result."""
+        linker = UnifiedCacheLinkerWrapper.__new__(UnifiedCacheLinkerWrapper)
+        linker.cache = SimpleNamespace(_all_reduce_attn_groups=lambda tensor, op: None)
+        linker.cache_linker = SimpleNamespace(
+            finish_layer_wise_loading=Mock(return_value=landed),
+            failed_load_rids=Mock(return_value=set(failed)),
+            load_verdict_ready=Mock(return_value=ready),
+        )
+        linker.inflight_load_rids, linker.inflight_load_index = [], -1
+        linker.private_load_indices, linker.last_load_rids = {}, frozenset()
+        return linker
+
+    @staticmethod
+    def _wd_req(rid, **fields):
+        return SimpleNamespace(
+            rid=rid, kv=SimpleNamespace(holds_kv=True), wd_void=False, wd_taint=False,
+            wd_hold_sends=False, wd_checkpoint_due=False, wd_pending=False,
+            wd_unjudged=False, **fields,
+        )
+
+    def _wd_launch(self, scheduler, rids, loaded, forward_iter):
+        linker = scheduler.tree_cache.linker
+        reqs = [self._wd_req(rid) for rid in rids]
+        linker.inflight_load_rids = list(loaded)
+        linker.inflight_load_index = forward_iter
+        scheduler._wd_on_launch(SimpleNamespace(reqs=reqs, forward_iter=forward_iter))
+        return reqs
+
+    @unittest.skipUnless(
+        hasattr(SchedulerDisaggregationPrefillMixin, "_wd_judge"),
+        "this tree takes the load verdict at the launch (before WP-A3)",
+    )
+    def test_load_verdict_is_taken_once_the_forward_passed_its_waits_not_at_the_launch(self):
+        # A read slower than the host launch: nothing is judged at the launch (8249a41
+        # cancelled such a batch there and its requests computed again); the request
+        # sends nothing of the round, early or middle chunk, until the verdict, which
+        # comes as soon as the linker's is final, or at the batch's result.
+        linker = self._wd_linker(ready=False)
+        scheduler = self._wd_stage(linker, first=True, last=False)
+        a, c = self._wd_launch(scheduler, ["a", "c"], ["a"], forward_iter=7)
+        linker.cache_linker.finish_layer_wise_loading.assert_not_called()
+        self.assertTrue(a.wd_unjudged and a.wd_pending)
+        self.assertFalse(c.wd_unjudged or c.wd_pending)
+        self.assertEqual(linker.last_load_rids, frozenset({"a"}))
+        event = Mock()
+        event.query.return_value = True
+        scheduler.disagg_prefill_early_send_pending = deque(
+            [(7, event, None, [(0, a)]), (8, event, None, [(1, c)])]
+        )
+        scheduler.disagg_prefill_early_sent_rids = set()
+        scheduler.disagg_prefill_early_send_stats = {"early": 0, "waited": 0}
+        sent = []
+        scheduler._send_kv_chunk = lambda req, **kw: sent.append(req.rid)
+        scheduler._pp_pd_flush_early_sends()
+        self.assertEqual((sent, len(scheduler._wd_open)), ([], 1))
+        # A middle chunk of a request not judged waits too (a later send covers it).
+        sender = Mock()
+        a.disagg_kv_sender = sender
+        SchedulerDisaggregationPrefillMixin._send_kv_chunk(scheduler, a, last_chunk=False)
+        sender.send.assert_not_called()
+        # Its reads ended (the forward has not reached its result yet): judged now.
+        linker.cache_linker.load_verdict_ready.return_value = True
+        scheduler._pp_pd_flush_early_sends()
+        self.assertEqual(sent, ["a", "c"])
+        self.assertFalse(a.wd_unjudged or a.wd_hold_sends)
+        self.assertEqual(scheduler._wd_stats["judged_early"], 1)
+        self.assertEqual(scheduler._wd_out, [(0, [])])
+        linker.cache_linker.finish_layer_wise_loading.assert_called_once_with(7)
+        # The result judges what is still open, ready or not.
+        linker.cache_linker.load_verdict_ready.return_value = False
+        b, d = self._wd_launch(scheduler, ["b", "d"], ["b", "d"], forward_iter=9)
+        scheduler._wd_judge()
+        self.assertTrue(b.wd_unjudged)
+        scheduler._wd_judge(9)
+        self.assertFalse(b.wd_unjudged or d.wd_unjudged)
+        self.assertEqual(scheduler._wd_out, [(0, []), (1, [])])
+        self.assertEqual(scheduler._wd_stats["judged_early"], 1)
+        # Without SGLANG_PP_PD_EARLY_SEND_WHEN_READY a last chunk goes to the transfer
+        # worker at its launch; one whose load is not judged here goes to the flush.
+        scheduler.chunked_req = None
+        scheduler._pp_early_send_hold_loaded = False
+        scheduler._pp_early_send_when_ready = False
+        late = self._admit_req(
+            "late", extend_end=4, origin_input_ids=[0] * 4, metadata_buffer_index=0,
+            discard_output_reason=None, return_logprob=False, return_sampling_mask=False,
+            grammar=None, bootstrap_host="decode", pending_bootstrap=False,
+            disagg_kv_sender=SimpleNamespace(supports_host_tensor_indices=True),
+            wd_unjudged=True,
+        )
+        scheduler._pp_pd_early_send_last_chunks(
+            SimpleNamespace(reqs=[late], forward_iter=11), None, event
+        )
+        self.assertEqual(sent, ["a", "c"])
+        self.assertEqual(
+            list(scheduler.disagg_prefill_early_send_pending), [(11, event, None, [(0, late)])]
+        )
+
+    @unittest.skipUnless(
+        hasattr(SchedulerDisaggregationPrefillMixin, "_wd_judge"),
+        "this tree takes the load verdict at the launch (before WP-A3)",
+    )
+    def test_a_stage_judges_a_load_with_its_upstreams_verdict_and_relays_its_own(self):
+        # A stage after a failed one computed on bad input: it judges a batch only with
+        # the stage before's verdict, relayed with the requests, and relays the union.
+        linker = self._wd_linker(ready=True, landed=False, failed={"a"})
+        scheduler = self._wd_stage(linker, first=False, last=False)
+        a, b, c = self._wd_launch(scheduler, ["a", "b", "c"], ["a", "b", "c"], 4)
+        scheduler._wd_judge()
+        self.assertTrue(a.wd_unjudged and b.wd_unjudged)
+        upstream = PPLoadVerdictReq(verdicts=[(0, [1])])
+        upstream = pickle.loads(pickle.dumps(upstream))  # (the request relay pickles it)
+        scheduler.handle_pp_load_verdict(upstream)
+        scheduler._wd_judge()
+        self.assertEqual(
+            [(r.wd_unjudged, r.wd_taint, r.wd_hold_sends) for r in (a, b, c)],
+            [(False, True, True), (False, True, True), (False, False, False)],
+        )
+        other = SimpleNamespace(rid="queued")
+        out = scheduler._wd_relay_out([upstream, other])
+        self.assertEqual(out[0], other)
+        self.assertEqual(out[1].verdicts, [(0, [0, 1])])
+        self.assertEqual((scheduler._wd_out, scheduler._wd_up), ([], {}))
+        self.assertEqual(scheduler._wd_relay_out([other]), [other])
+        # At its result a batch has the stage before's verdict (it judged it in this
+        # pass at the latest); if not, the batch is void rather than guessed.
+        d, = self._wd_launch(scheduler, ["d"], ["d"], 5)
+        scheduler._wd_judge(5)
+        self.assertTrue(d.wd_taint and not d.wd_unjudged)
+        self.assertEqual(scheduler._wd_stats["upstream_missing"], 1)
+        # A verdict reduced across TP ranks is taken at the result only.
+        scheduler = self._wd_stage(self._wd_linker(ready=True), first=True, last=True, tp_size=2)
+        e, = self._wd_launch(scheduler, ["e"], ["e"], 6)
+        scheduler._wd_judge()
+        self.assertTrue(e.wd_unjudged)
+        scheduler._wd_judge(6)
+        self.assertFalse(e.wd_unjudged)
+        self.assertEqual(scheduler._wd_store, {"wd:0": 1})
+
+    @unittest.skipUnless(
+        hasattr(SchedulerDisaggregationPrefillMixin, "_wd_judge"),
+        "this tree takes the load verdict at the launch (before WP-A3)",
+    )
+    def test_every_stage_has_its_upstreams_verdict_by_its_result_in_any_order(self):
+        # Three stages, the PP loop's order per pass n: ingest the request relay of the
+        # stage before (its pass n), launch, early flush, the result of the batch
+        # launched LOOP - 1 passes before (judged there at the latest), relay on. With
+        # linker verdicts final early on some stages or none, and with the stages in
+        # lockstep or each running all its passes ahead of the next (any order the relay
+        # allows), every stage has its upstream's verdict at its result.
+        stages, loop, batches = 3, 3, 6
+        passes = range(batches + loop)
+        orders = {
+            "lockstep": [(n, k) for n in passes for k in range(stages)],
+            "lead": [(n, k) for k in range(stages) for n in passes],
+        }
+        for (name, order), early in itertools.product(
+            orders.items(), ((False,) * 3, (True, False, True), (False, True, True))
+        ):
+            with self.subTest(order=name, early=early):
+                linkers = [
+                    self._wd_linker(ready=r, landed=k != 1, failed={"r2"} if k == 1 else ())
+                    for k, r in enumerate(early)
+                ]
+                sched = [
+                    self._wd_stage(linkers[k], first=k == 0, last=k == stages - 1)
+                    for k in range(stages)
+                ]
+                relay = [dict() for _ in range(stages)]  # stage k's relay by pass
+                reqs = [[None] * batches for _ in range(stages)]
+                for n, k in order:
+                    got = relay[k - 1].pop(n, []) if k else []
+                    for r in got:
+                        if isinstance(r, PPLoadVerdictReq):
+                            sched[k].handle_pp_load_verdict(pickle.loads(pickle.dumps(r)))
+                    if n < batches:
+                        reqs[k][n] = self._wd_launch(sched[k], [f"r{n}"], [f"r{n}"], n)[0]
+                    sched[k]._wd_judge()
+                    done = n - loop + 1
+                    if 0 <= done < batches:
+                        sched[k]._wd_judge(done)
+                        self.assertFalse(reqs[k][done].wd_unjudged)
+                    if k < stages - 1:
+                        relay[k][n] = sched[k]._wd_relay_out(got)
+                for k in range(stages):
+                    self.assertEqual(sched[k]._wd_stats["upstream_missing"], 0)
+                    self.assertEqual(
+                        [r.wd_taint for r in reqs[k]], [k >= 1 and i == 2 for i in range(batches)]
+                    )
+                store = sched[-1]._wd_store
+                self.assertEqual(
+                    [store[f"wd:{s}"] for s in range(batches)], [1, 1, -1, 1, 1, 1]
+                )
+
+    @unittest.skipUnless(
+        hasattr(SchedulerDisaggregationPrefillMixin, "_wd_judge"),
+        "this tree takes the load verdict at the launch (before WP-A3)",
+    )
+    def test_the_pp_loop_judges_a_result_after_its_sync_and_before_its_sends(self):
+        # The PP prefill loop's order: run_batch only takes the loads it started; a
+        # batch's result sync, then its loads' verdict, then that result's early sends
+        # and its processing; the pass's verdicts leave with the request relay.
+        from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
+
+        loop = inspect.getsource(SchedulerPPMixin.event_loop_pp_disagg_prefill)
+        sync = loop.index("d2h_event.synchronize()")
+        judge = loop.index("self._wd_judge(self.mbs[next_mb_id].forward_iter)")
+        flush = loop.index("self._pp_pd_flush_early_sends(", sync)
+        self.assertLess(sync, judge)
+        self.assertLess(judge, flush)
+        self.assertLess(flush, loop.index("self._pp_process_batch_result("))
+        self.assertLess(
+            loop.index("recv_reqs = self._wd_relay_out(recv_reqs)"),
+            loop.index("self._pp_send_reqs_to_next_stage(recv_reqs)"),
+        )
+        run = inspect.getsource(Scheduler.run_batch)
+        self.assertLess(run.index("if self._wd_on:"), run.index("self._wd_on_launch(batch)"))
+        self.assertLess(
+            run.index("self._wd_on_launch(batch)"),
+            run.index("finish_external_linker_loads"),
+        )
+        self.assertIn(
+            "(PPLoadVerdictReq, self.handle_pp_load_verdict)",
+            inspect.getsource(Scheduler.init_request_dispatcher),
+        )
+
     def _void_round_stage(self, sender, posted):
         req = SimpleNamespace(
             rid=f"r{sender.bootstrap_room}",
             wd_posted=posted,
+            wd_unjudged=False,
             wd_hold_sends=not posted,
             grammar=None,
             output_ids=[],
