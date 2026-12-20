@@ -147,6 +147,12 @@ from sglang.srt.lora.lora_overlap_loader import LoRAOverlapLoader
 from sglang.srt.managers.decode_rows import DecodeRows
 from sglang.srt.managers.deferred_output import ResponseCompletion
 from sglang.srt.managers.disagg_service import maybe_create_ascend_config_store
+from sglang.srt.managers.dp_decode_placement import (
+    connect_rebind_send,
+    decode_landing_from_env,
+    decode_rebind_from_env,
+    rank_input_enabled,
+)
 from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
 from sglang.srt.managers.io_struct import (
     AbortReq,
@@ -545,6 +551,11 @@ class Scheduler(
     # Class-level defaults so stub schedulers built via __new__ skip the log.
     log_schedule_decisions: bool = False
     _last_empty_schedule_decision: Optional[Tuple[int, ...]] = None
+    # Decode DP re-bind (dp_decode_placement), set by init_disaggregation.
+    disagg_rebind: bool = False
+    # The DP controller's number on the last request received with one: the decode
+    # DP placement's acknowledgement (LoadSnapshot.last_dispatch_seq).
+    last_dispatch_seq: int = 0
 
     def __init__(
         self,
@@ -938,6 +949,11 @@ class Scheduler(
 
         self.load_snapshot_writer = None
         self.recv_from_tokenizer = None
+        # Decode DP re-bind: the io rank hands landing requests to the DP
+        # controller (connected for any role, as a role switch keeps the sockets).
+        self.rebind_send = None
+        if is_rank_zero and rank_input_enabled():
+            self.rebind_send = connect_rebind_send(port_args.tokenizer_ipc_name)
 
         if not is_rank_zero:
             return
@@ -1728,6 +1744,7 @@ class Scheduler(
         )
         self.disagg_decode_prealloc_queue = None
         self.disagg_decode_transfer_queue = None
+        self.disagg_rebind = False
 
         self.disaggregation_mode = DisaggregationMode(get_disagg().disaggregation_mode)
         self.transfer_backend = TransferBackend(
@@ -1829,6 +1846,17 @@ class Scheduler(
                 num_reserved_decode_tokens=get_disagg().num_reserved_decode_tokens,
                 transfer_backend=self.transfer_backend,
                 draft_kv_ring=draft_kv_ring,
+            )
+            self.disagg_decode_prealloc_queue.rebind = decode_rebind_from_env(
+                get_parallel().attn_dp_rank,
+                get_disagg().disaggregation_decode_allocation_policy,
+                get_parallel().pp_size,
+                get_parallel().attn_tp_size,
+                send=self.rebind_send,
+            )
+            self.disagg_rebind = self.disagg_decode_prealloc_queue.rebind is not None
+            self.disagg_decode_prealloc_queue.landing = decode_landing_from_env(
+                send=self.rebind_send
             )
 
         elif self.disaggregation_mode == DisaggregationMode.PREFILL:
@@ -2512,6 +2540,12 @@ class Scheduler(
             if get_mm().mm_feature_transport == "cuda_vmm":
                 vmm_errors = self._materialize_cuda_vmm_inputs(recv_req)
 
+            if (
+                isinstance(recv_req, TokenizedGenerateReqInput)
+                and recv_req.dp_dispatch_seq is not None
+            ):
+                # Received, whether admitted or rejected below (dp_decode_placement).
+                self.last_dispatch_seq = recv_req.dp_dispatch_seq
             # Skip health check when server is busy — ongoing requests already carry health info.
             if is_health_check_generate_req(recv_req) and not self.is_fully_idle(
                 for_health_check=True
@@ -3084,6 +3118,7 @@ class Scheduler(
             ),
             get_total_prefill_busy_us=lambda: self._get_total_prefill_busy_us(),
             get_decode_moment_totals=lambda: self.decode_moment_totals,
+            get_last_dispatch_seq=lambda: self.last_dispatch_seq,
             get_waiting_storage_span=self.tree_cache.waiting_storage_span,
             get_storage_metrics_collector=lambda: (
                 self.tree_cache.storage_metrics_collector
@@ -3635,6 +3670,15 @@ class Scheduler(
                 filler_seed=recv_req.filler_seed,
             )
             req.tokenizer = self.tokenizer
+            if self.disagg_rebind:
+                req.rebind_source = recv_req
+                req.disagg_rebound_from = recv_req.disagg_rebound_from
+            if recv_req.disagg_bootstrap_by is not None:
+                req.disagg_bootstrap = (
+                    recv_req.disagg_bootstrap_by,
+                    recv_req.disagg_bootstrap_age_s,
+                    recv_req.disagg_landed,
+                )
 
             if radix_native_session:
                 req.session_generation = self.tree_cache.ensure_session_generation(
