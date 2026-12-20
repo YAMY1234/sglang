@@ -3255,3 +3255,8 @@ _handle_deprecated_envs()
 # module free of non-stdlib side effects.
 if envs.SGLANG_CUDA_COREDUMP.get():
     import sglang.srt.debug_utils.cuda_coredump  # noqa: F401, E402  # isort: skip
+
+# SGLANG_K31_CUTE_AOT=1 (K3.1 D, default off): CuTe DSL instances stored under SGLANG_CACHE_DIR are loaded instead of traced
+# and JIT-built again (sglang/kernels/cute_aot.py).
+if os.environ.get("SGLANG_K31_CUTE_AOT", "0") == "1":
+    import sglang.kernels.cute_aot  # noqa: F401, E402  # isort: skip
