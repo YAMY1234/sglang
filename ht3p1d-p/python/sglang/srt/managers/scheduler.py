@@ -301,11 +301,11 @@ from sglang.srt.managers.utils import (
     validate_input_length,
 )
 from sglang.srt.mem_cache import kv_cache_builder, pmicro_hoststats
-from sglang.srt.mem_cache.allocation import ensure_mamba_capacity, paged_extend_num_tokens
+from sglang.srt.mem_cache.allocation import paged_extend_num_tokens
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
-from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome
+from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome, EvictParams
 from sglang.srt.mem_cache.common import (
     _req_radix_key,
     checkpoint_kv_cache,
@@ -4807,8 +4807,12 @@ class Scheduler(
         if not isinstance(pool, HybridReqToTokenPool):
             return False
         reqs = adder.can_run_list
-        ensure_mamba_capacity(pool, reqs, self.tree_cache)  # (what a tree holds goes first)
-        short = pool.mamba_slots_needed(reqs) - pool.mamba_allocator.takeable_size()
+        need = pool.mamba_slots_needed(reqs)
+        short = need - pool.mamba_allocator.takeable_size()
+        tree = self.tree_cache
+        if short > 0 and tree.supports_mamba() and not getattr(tree, "request_mamba_only", False):
+            tree.evict_for_alloc(EvictParams(num_tokens=0, mamba_num=short))  # (a tree's states go first)
+            short = need - pool.mamba_allocator.takeable_size()
         if short <= 0:
             return False
         kept, n = [], 0
