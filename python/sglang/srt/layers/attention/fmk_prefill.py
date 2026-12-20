@@ -28,7 +28,16 @@ Knobs (read once at import):
 - ``SGLANG_PREFILL_FMK_EXP_F16X2`` (default 1): softmax exponent as ex2.approx.f16x2 (lossy-small;
   precedent TRT-LLM 74957 ``MUSESPARK_OPEN_FMK_EXP_F16X2=1``).
 - ``SGLANG_PREFILL_FMK_DYNAMIC`` (default 0): dynamic unit fetch (see above).
+- ``SGLANG_PREFILL_FMK_SWA`` (default 0): sliding-window layers too, on a non-decode server, for
+  calls of at least ``SWA_MIN_TOKENS`` new tokens (PSWA3, below).
 Defaults reproduce the 74957 prefill config.
+
+PSWA3 (atrium-mspark-v5 12-19): the sliding-window layers' prefill runs the FMK window build PSWA2
+tuned on Muse Spark's P shape (chunk 8192 after a prefix, window 2047, 128 / 16 heads): newest key
+tile first, lazy rescale tau 4 (prescale 4.8), row sum from the E4M3 P, warp-uniform one-sided
+masks, dynamic fetch (``SWA_BUILD``; 1.24-1.27x trtllm-gen per call on real activations at
+0.55-0.96x its fp32 error). Same KV pool and SWA page table as trtllm-gen; one window plan per
+forward, built with the full-attention plan in plan_ahead and shared by every window layer.
 """
 
 from __future__ import annotations
@@ -60,6 +69,12 @@ ENABLED = _env_bool("SGLANG_PREFILL_FMK", False)
 EARLY_QK = _env_bool("SGLANG_PREFILL_FMK_EARLY_QK", True)
 EXP_F16X2 = _env_bool("SGLANG_PREFILL_FMK_EXP_F16X2", True)
 DYNAMIC = _env_bool("SGLANG_PREFILL_FMK_DYNAMIC", False)
+SWA = _env_bool("SGLANG_PREFILL_FMK_SWA", False)
+SWA_MIN_TOKENS = 4096
+SWA_BUILD = dict(
+    p_smem=False, exp_f16x2=True, lazy_tau=4.0, p_prescale=4.8, mask_or=True, mask_fast=True,
+    one_sided=True, sum_quant=3, reverse=True,
+)
 
 
 def fmk_prefill_enabled() -> bool:
@@ -127,7 +142,13 @@ class FmkPrefill:
     per forward on the backend's forward metadata."""
 
     def __init__(
-        self, device, page_size: int, early_qk: bool = EARLY_QK, exp_f16x2: bool = EXP_F16X2, dynamic: bool = DYNAMIC
+        self,
+        device,
+        page_size: int,
+        early_qk: bool = EARLY_QK,
+        exp_f16x2: bool = EXP_F16X2,
+        dynamic: bool = DYNAMIC,
+        swa: bool = SWA,
     ):
         from sglang.srt.layers.attention import fmk_context_fmha as F
         from sglang.srt.layers.attention import fmk_context_fmha_kernel as fk
@@ -141,6 +162,11 @@ class FmkPrefill:
         self.early_qk = bool(early_qk)
         self.exp_f16x2 = bool(exp_f16x2)
         self.dynamic = bool(dynamic)
+        if swa:
+            from sglang.srt.runtime_context import get_disagg
+
+            swa = get_disagg().disaggregation_mode != "decode"
+        self.swa = bool(swa)
         # w12: SGLANG_PREFILL_FMK_SM_RESERVE=N plans the persistent stream-K grid over (SMs - N) CTAs, leaving N SMs
         # free for concurrent PP NCCL SendRecv kernels (grid 1-16). With every SM holding one FMK CTA, a concurrent
         # NCCL kernel pushes FMK CTAs into a second wave (measured 1.8-1.9x per call, EA 8928). Default 0 = unchanged.
@@ -176,6 +202,8 @@ class FmkPrefill:
         self.calls = 0
         self._plan_fh = None
         self._plan_heads = None  # (q heads, kv heads) of the first FMK call: plan_ahead's key
+        self._plan_window = None  # window_left of the first window FMK call: plan_ahead's window key
+        self._swa_logged = False
         self._ahead_logged = False
         self._fallback_logged = False
         self.plans = 0
@@ -183,12 +211,13 @@ class FmkPrefill:
             install_bf16_moe_tile_pin()
         logger.info(
             "SGLANG_PREFILL_FMK on: FMK context FMHA for full-attention FP8 prefill "
-            "(%s, early QK %s, fp16 exponent %s, dynamic fetch %s, %d CTAs)",
+            "(%s, early QK %s, fp16 exponent %s, dynamic fetch %s, %d CTAs, sliding window %s)",
             fk.PagedContextFmhaFmk.arch_str,
             "on" if self.early_qk else "off",
             "on" if self.exp_f16x2 else "off",
             "on" if self.dynamic else "off",
             self.num_ctas,
+            "on (>= %d tokens)" % SWA_MIN_TOKENS if self.swa else "off",
         )
 
     # ------------------------------------------------------------------ helpers
@@ -268,12 +297,34 @@ class FmkPrefill:
                     device=self.device,
                     dynamic=self.dynamic,
                 )
-                st = {"plan": plan, "total_q": sum(q_lens), "bs": bs, "tables": {}, "heads": (num_heads, kv_heads)}
+                st = {
+                    "plan": plan,
+                    "total_q": sum(q_lens),
+                    "bs": bs,
+                    "tables": {},
+                    "heads": (num_heads, kv_heads),
+                    "lens": (q_lens, kv_lens),
+                    "wplans": {},
+                }
                 self.plans += 1
                 if PLAN_LOG:
                     self._log_plan(q_lens, kv_lens, plan)
             metadata._fmk_state = st
         return st
+
+    def _window_plan(self, st, window_left: int):
+        plan = st["wplans"].get(window_left)
+        if plan is None:
+            plan = self.F.plan_window_fmha(
+                *st["lens"],
+                window_left=window_left,
+                num_ctas=self.num_ctas,
+                num_heads=st["heads"][0],
+                dynamic=True,
+                device=self.device,
+            )
+            st["wplans"][window_left] = plan
+        return plan
 
     def _table(self, st, page_table: torch.Tensor, koff: int, voff: int) -> torch.Tensor:
         key = (koff, voff, page_table.data_ptr())
@@ -294,6 +345,8 @@ class FmkPrefill:
             return
         t0 = time.perf_counter()
         st = self._forward_state(metadata, forward_batch, *self._plan_heads)
+        if st and self._plan_window is not None and st["total_q"] >= SWA_MIN_TOKENS:
+            self._window_plan(st, self._plan_window)
         if st and not self._ahead_logged:
             self._ahead_logged = True
             logger.info(
@@ -332,10 +385,13 @@ class FmkPrefill:
             return None
         from sglang.srt.layers.radix_attention import AttentionType
 
+        window_left = getattr(layer, "sliding_window_size", -1)
+        window_left = -1 if window_left is None else int(window_left)
+        if is_window_layer or window_left >= 0:
+            if not self.swa or window_left < 0:
+                return None
         if (
             sinks is not None
-            or is_window_layer
-            or getattr(layer, "sliding_window_size", -1) not in (None, -1)
             or getattr(layer, "attn_type", AttentionType.DECODER) != AttentionType.DECODER
             or getattr(layer, "logit_cap", 0.0) not in (None, 0, 0.0)
             or q.dtype != torch.float8_e4m3fn
@@ -365,6 +421,14 @@ class FmkPrefill:
         st = self._forward_state(metadata, forward_batch, heads, kv_heads)
         if not st or st["total_q"] != q.shape[0]:
             return self._fallback("host lengths")
+        if window_left >= 0:
+            if st["total_q"] < SWA_MIN_TOKENS:
+                return None
+            if self._plan_window is None:
+                self._plan_window = window_left
+            plan, build = self._window_plan(st, window_left), SWA_BUILD
+        else:
+            plan, build = st["plan"], dict(p_smem=self.early_qk, exp_f16x2=self.exp_f16x2)
         base_t, koff, voff, nblk = pool
         table = self._table(st, page_table, koff, voff)
         if out is None:
@@ -378,23 +442,35 @@ class FmkPrefill:
                 table,
                 metadata.cu_seqlens_q,
                 metadata.cache_seqlens_int32,
-                st["plan"],
+                plan,
                 self._scale(float(bmm1_scale) * LOG2E),
                 self._scale(float(bmm2_scale)),
                 out,
                 workspace=self.workspace,
-                p_smem=self.early_qk,
-                exp_f16x2=self.exp_f16x2,
                 nhd_pool=True,
                 num_kv_heads=kv_heads,
                 num_blocks=nblk,
+                window_left=window_left,
+                **build,
             )
         except Exception:  # compile/launch setup failure: keep serving on trtllm-gen
             logger.exception("SGLANG_PREFILL_FMK: FMK call failed; falling back to trtllm-gen")
-            self._disabled = True
+            if window_left >= 0:
+                self.swa = False
+            else:
+                self._disabled = True
             return None
         self.calls += 1
-        if not self._logged:
+        if window_left >= 0 and not self._swa_logged:
+            self._swa_logged = True
+            logger.info(
+                "SGLANG_PREFILL_FMK_SWA: first sliding-window FMK prefill call (layer %d, window %d, %d tokens, %d reqs)",
+                layer.layer_id,
+                window_left,
+                q.shape[0],
+                st["bs"],
+            )
+        elif not self._logged:
             self._logged = True
             logger.info(
                 "SGLANG_PREFILL_FMK: first FMK prefill call (layer %d, %d tokens, %d reqs)",

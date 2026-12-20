@@ -361,7 +361,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         self.device = model_runner.device
 
         # SGLANG_PREFILL_FMK=1 (overlay-fmk, 2026-12-09): TRT-LLM 74957's FMK context FMHA for
-        # full-attention FP8 prefill; every other call keeps trtllm-gen (see fmk_prefill.py).
+        # full-attention FP8 prefill (and, with SGLANG_PREFILL_FMK_SWA=1, sliding-window FP8 prefill of
+        # >= 4096 new tokens on a non-decode server); every other call keeps trtllm-gen (see fmk_prefill.py).
         self._fmk_prefill = None
         from sglang.srt.layers.attention import fmk_prefill as _fmk_mod
 
