@@ -404,11 +404,13 @@ def dcp_topk_split(
     stats: Optional[torch.Tensor] = None,
     grid: int = 0,
     trace: Optional[torch.Tensor] = None,
+    version: int = 2,
 ) -> None:
     """``dcp_topk_fused`` as two kernels (``jit/csrc/dsa/dcp_topk_split.cuh``; SGLANG_K31_DCP_TOPK_FUSED=2): a select
     that streams each local row once and never waits, then a merge that holds every row at once. Same outputs and
     arguments as ``dcp_topk_fused``, except ``queue``: int32 [2]; ``row_map``: the LPT map (used when built for these
-    rows); ``trace`` (bench only): int64 [>= rows, 16]. The stage lives in each row slot's private tail."""
+    rows); ``trace`` (bench only): int64 [>= rows, 8 * version]. The stage lives in each row slot's private tail.
+    ``version`` 3 (SGLANG_K31_DCP_TOPK_FUSED=3) takes select3: separate count and stage floors, two vectors a step."""
     if logits.dtype != torch.bfloat16:
         raise ValueError("dcp_topk_split needs BF16 logits")
     module = _jit_dcp_topk_split_module(num_ranks, out_slots.shape[1], trace is not None)
@@ -431,5 +433,6 @@ def dcp_topk_split(
         span,
         slot,
         grid,
+        version,
         trace,
     )

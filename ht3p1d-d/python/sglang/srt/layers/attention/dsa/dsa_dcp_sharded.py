@@ -227,7 +227,7 @@ class DcpTopKMerge:
     owner_queue: Optional[torch.Tensor] = None  # SGLANG_K31_DCP_OWNER_QUEUE (default off): the merge's row ticket
     owner_queue_grid = 0
     fused_queue: Optional[torch.Tensor] = None  # SGLANG_K31_DCP_TOPK_FUSED (default off): the fused kernel's row ticket
-    fused_version = 0  # 1 = one fused kernel, 2 = split select + merge
+    fused_version = 0  # 1 = one fused kernel, 2 = split select + merge, 3 = 2 with select3
     fused_threads = 0
     fused_grid = 0
     fused_trace: Optional[torch.Tensor] = None  # bench only (SGLANG_K31_DCP_TOPK_FUSED_TRACE): per-row phase stamps
@@ -463,17 +463,18 @@ class DcpTopKMerge:
             # histograms, not candidates (dcp_topk_fused.cuh; BF16, DCP4 top-2048). Every call takes it, so the buffer
             # never mixes its words with the pair's. _THREADS 512 or 256; _GRID caps the blocks (tests only).
             # 2: the same exchange as a streaming select and a merge holding every row at once (dcp_topk_split.cuh).
+            # 3: 2 with select3 (separate count and stage floors, two vectors a thread a step).
             _fused = os.environ.get("SGLANG_K31_DCP_TOPK_FUSED", "0")
-            if _fused in ("1", "2") and world == 4 and topk == 2048:
+            if _fused in ("1", "2", "3") and world == 4 and topk == 2048:
                 self.fused_version = int(_fused)
-                self.fused_queue = torch.zeros(self.fused_version, dtype=torch.int32, device=group.device)
+                self.fused_queue = torch.zeros(min(self.fused_version, 2), dtype=torch.int32, device=group.device)
                 self.fused_threads = int(os.environ.get("SGLANG_K31_DCP_TOPK_FUSED_THREADS", "512"))
                 self.fused_grid = int(os.environ.get("SGLANG_K31_DCP_TOPK_FUSED_GRID", "0"))
                 if self.fused_threads not in (256, 512):
                     raise ValueError(f"SGLANG_K31_DCP_TOPK_FUSED_THREADS must be 256 or 512, got {self.fused_threads}")
                 print_info_once(
-                    "DSA DCP4 top-k: split select + merge kernels (SGLANG_K31_DCP_TOPK_FUSED=2)"
-                    if self.fused_version == 2
+                    f"DSA DCP4 top-k: split select + merge kernels (SGLANG_K31_DCP_TOPK_FUSED={self.fused_version})"
+                    if self.fused_version >= 2
                     else f"DSA DCP4 top-k: fused histogram-exchange kernel, {self.fused_threads} threads (SGLANG_K31_DCP_TOPK_FUSED=1)"
                 )
                 if os.environ.get("SGLANG_K31_DCP_TOPK_FUSED_TRACE", "0") == "1":
@@ -593,8 +594,10 @@ class DcpTopKMerge:
                 grid=self.fused_grid,
                 trace=self.fused_trace,
             )
-            if self.fused_version == 2:
-                dcp_topk_split(logits, local_lens, global_lens, page_table, row_map=self.lpt_map_for(local_lens), **kw)
+            if self.fused_version >= 2:
+                dcp_topk_split(
+                    logits, local_lens, global_lens, page_table, row_map=self.lpt_map_for(local_lens), version=self.fused_version, **kw
+                )
             else:
                 dcp_topk_fused(logits, local_lens, global_lens, page_table, threads=self.fused_threads, **kw)
             return local, lengths
