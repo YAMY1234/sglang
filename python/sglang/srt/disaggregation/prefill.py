@@ -25,7 +25,7 @@ import time
 from array import array
 from collections import deque
 from http import HTTPStatus
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -809,6 +809,11 @@ class SchedulerDisaggregationPrefillMixin:
     """
     Mixin for Scheduler to handle disaggregation prefill
     """
+
+    # SGLANG_DISAGG_PREFILL_RETRY_KEEPS_PLACE: the requests requeued after a failed
+    # KV load, in requeue order, until admitted. Every PP stage runs the same requeues
+    # in the same order. While it is empty, ranking and admission run as natively.
+    disagg_void_retries: Tuple[Req, ...] | List[Req] = ()
 
     def maybe_prefetch_staging_for_batch(self: Scheduler, batch: ScheduleBatch) -> None:
         """Pre-send STAGING_REQ so decode allocates staging during GPU forward."""
@@ -1852,18 +1857,15 @@ class SchedulerDisaggregationPrefillMixin:
             return False
 
     def _can_send_kv_on_transfer_info(self: Scheduler) -> bool:
-        """PP resolves parked requests on a cross-stage poll, unified memory may
-        move the rows a held send pins, and a DCP relayout bounds each send by
-        the pack buffer, which only decode's transfer info tells."""
+        """Unified memory may move the rows a held send pins, and a DCP relayout
+        bounds each send by the pack buffer, which only decode's transfer info
+        tells."""
         kv_manager = self.disagg_prefill_bootstrap_queue.kv_manager
+        # Under PP each stage queues its own layers' held send when decode's
+        # transfer info reaches it; only the bookkeeping waits for PP0's
+        # cross-stage poll (finish_bootstrap_after_send).
         return (
-            # Under PP each stage queues its own layers' held send when decode's
-            # transfer info reaches it, as with PP1; only the bookkeeping waits
-            # for the cross-stage poll (finish_bootstrap_after_send), which PP0
-            # decides for every stage. Without it, the send waits for that
-            # lagged poll: seconds per request when PP iterations are slow.
-            (get_parallel().pp_size == 1 or envs.SGLANG_DISAGG_PP_EAGER_SEND.get())
-            and not get_memory().enable_unified_memory
+            not get_memory().enable_unified_memory
             and kv_manager._dcp_pack_max_tokens is None
         )
 
@@ -2481,7 +2483,7 @@ class SchedulerDisaggregationPrefillMixin:
 
     def requeue_failed_load(
         self: Scheduler, req: Req, src=None, *, kept_at_decode: bool = False,
-        new_room=None,
+        new_room=None, hold_kv=None,
     ) -> None:
         """Retry a failed external read without changing the decode handshake.
 
@@ -2492,6 +2494,10 @@ class SchedulerDisaggregationPrefillMixin:
         for callers shared with the source-list queue API; this tree's move
         finds the owner directly. A stage already complete at decode keeps its
         sender's cursor and conclusion; the caller withholds its retry's sends.
+        ``hold_kv`` (opt-in, the linker's): a read of the failed load may still
+        write the row's pages, so the row is detached and handed to it instead of
+        freed; the caller gives it back with ``release_held_kv`` once nothing
+        writes it. The request retries in a fresh row either way.
         """
         if new_room is not None and kept_at_decode:
             raise ValueError("a fresh room cannot keep any old-room success")
@@ -2507,6 +2513,8 @@ class SchedulerDisaggregationPrefillMixin:
             kv_storage_of(
                 self.req_to_token_pool, self.token_to_kv_pool_allocator
             ).end_network_transfer(req)
+        elif hold_kv is not None and req.kv.holds_kv and not req.kv.holds_mamba:
+            hold_kv(self._detach_failed_load_kv(req))
         else:
             release_kv_cache(req, self.tree_cache, checkpoint=False)
         if req.output_ids:
@@ -2553,7 +2561,34 @@ class SchedulerDisaggregationPrefillMixin:
         req.storage_prefetch_last_match_len = None
         req.time_stats.set_wait_queue_entry_time()
         req.arrival_processed_tokens = self.processed_tokens_counter
+        if envs.SGLANG_DISAGG_PREFILL_RETRY_KEEPS_PLACE.get():
+            # Shortest-prefill-first would rank this forced miss by its whole
+            # prompt; it goes first instead, in requeue order, until admitted.
+            self.disagg_void_retries = [*self.disagg_void_retries, req]
         move([req], self.waiting_queue, at=0)
+
+    def _detach_failed_load_kv(self: Scheduler, req: Req) -> Req:
+        """``release_kv_cache`` without its frees: the request leaves the tree and
+        its transfers end now; its row and pages go with the returned holder."""
+        tree = self.tree_cache
+        storage = kv_storage_of(self.req_to_token_pool, self.token_to_kv_pool_allocator)
+        tree.on_release(req, checkpointed=False)
+        tree.unlock(req.lock)
+        req.lock = None
+        storage.end_network_transfer(req)
+        held = Req.__new__(Req)  # (a holder: only ``kv``, as a retained window's)
+        held.kv = req.detach_kv()
+        storage.hold_row(held)
+        tree.failed_load_rows()[id(held)] = held
+        return held
+
+    def release_held_kv(self: Scheduler, held: Req) -> None:
+        """Give back a row ``requeue_failed_load`` handed to ``hold_kv``, as a
+        streaming session's release does: its pages, then its row."""
+        kv = held.kv
+        del self.tree_cache.failed_load_rows()[id(held)]
+        self.tree_cache.free_kv_row(kv, [(kv.cache_protected_len, kv.kv_allocated_len)])
+        kv_storage_of(self.req_to_token_pool, self.token_to_kv_pool_allocator).release_row(held)
 
     def optimistic_release_and_requeue(self: Scheduler, req: Req) -> None:
         """Release KV cache and requeue an optimistic prefill request."""

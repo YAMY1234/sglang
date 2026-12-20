@@ -1031,6 +1031,9 @@ class Envs:
     # draft window), DFLASH draft ring, request rows and Mamba state, a prefill
     # HiCache with an L3 storage backend or write-through, and staging buffers.
     SGLANG_DISAGG_PREFILL_COMPLETE_HYBRID = EnvBool(False)
+    # Shortest-prefill-first on prefill: a request requeued after a failed KV load
+    # goes first in the waiting queue, in requeue order, instead of by its work.
+    SGLANG_DISAGG_PREFILL_RETRY_KEEPS_PLACE = EnvBool(False)
     SGLANG_DISAGG_STAGING_POOL_SIZE_MB = EnvInt(4096)
     # Direct store: prefill maps decode's KV pool (NVLink FABRIC handles) and
     # copies each page straight into it; decode runs without a staging ring.
