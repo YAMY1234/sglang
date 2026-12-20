@@ -1,7 +1,7 @@
 # Muse Spark x Atrium GB300: SGLang snapshot of the R22 hour
 
 This branch is the exact SGLang source tree that served the R22 hour of the Muse Spark x Atrium GB300 lane (2026-12-19,
-best R-form hour so far: 107,145 output tok/s/GPU, cache hit 94.40 %, 17 errored requests of 106,680; R form = AgentX
+best R-form hour so far: 107,145 tok/s/GPU (input + output tokens per second per GPU, AgentX scoring), cache hit 94.40 %, 17 errored requests of 106,680; R form = AgentX
 agentx-harness 1.0.14 with the warm-up state restored from a seed hour, so it is not an unmodified canonical AgentX run).
 
 ## Base
