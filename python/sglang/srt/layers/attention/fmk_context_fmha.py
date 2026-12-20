@@ -388,6 +388,134 @@ def _plan_dynamic(items, num_ctas, item_overhead, min_piece, ideal, num_inst, ti
     )
 
 
+def _window_items(q_lens, kv_lens, num_heads, num_inst, tile_n, window_left):
+    """PSWA: items ``(b, m, hg, t_start, t_end)`` of a sliding-window call, int64 ``[n, 5]``, longest
+    first (stable). Item (b, m, hg) covers key tiles from the tile of its first row's lowest key
+    (``off + 128 m - window_left``) to the tile of its last row."""
+    groups = num_heads // num_inst
+    ql = np.asarray(q_lens, dtype=np.int64)
+    kl = np.asarray(kv_lens, dtype=np.int64)
+    keep = (ql > 0) & (kl > 0)
+    ql, kl = ql[keep], kl[keep]
+    nm = -(-ql // M_TILE)
+    b = np.repeat(np.nonzero(keep)[0], nm)
+    m = np.arange(int(nm.sum()), dtype=np.int64) - np.repeat(np.cumsum(nm) - nm, nm)
+    row0 = np.repeat(kl - ql, nm) + m * M_TILE
+    t_end = np.minimum(np.repeat((kl - 1) // tile_n, nm), (row0 + M_TILE - 1) // tile_n) + 1
+    t_start = np.maximum(row0 - window_left, 0) // tile_n
+    rows = np.repeat(np.stack([b, m, t_start, t_end], axis=1), groups, axis=0)
+    hg = np.tile(np.arange(groups, dtype=np.int64), len(m))
+    items = np.stack([rows[:, 0], rows[:, 1], hg, rows[:, 2], rows[:, 3]], axis=1)
+    return items[np.argsort(items[:, 3] - items[:, 4], kind="stable")]
+
+
+def plan_window_fmha(
+    q_lens: Sequence[int],
+    kv_lens: Sequence[int],
+    *,
+    window_left: int,
+    num_ctas: int,
+    num_heads: int = 32,
+    num_inst: int = 4,
+    tile_n: int = 64,
+    dynamic: bool = True,
+    item_overhead: float = ITEM_OVERHEAD,
+    device: Optional[torch.device] = None,
+    tail_split: bool = False,
+) -> FmkPlan:
+    """PSWA: whole-item units of a sliding-window call (no cuts, no merge). Every item spans at
+    most ``(window_left + M_TILE) / tile_n + 2`` tiles, so the items are nearly equal; ``dynamic``
+    fetches them in list order (longest first), else LPT per-CTA ranges."""
+    arr = _window_items(q_lens, kv_lens, num_heads, num_inst, tile_n, window_left)
+    total = float((arr[:, 4] - arr[:, 3]).sum()) + item_overhead * len(arr)
+    if dynamic and not tail_split:
+        # Whole items in list order: one vectorised upload, no per-item host loop (the served path).
+        n = len(arr)
+        grid = max(min(num_ctas, n), 1)
+        u = np.zeros((max(n, 1), UNIT_FIELDS), dtype=np.int32)
+        u[:n, :5] = arr
+        v_units, v_cta, v_cnt = _upload([u.reshape(-1), np.zeros(grid + 1, np.int32), np.zeros(1, np.int32)], device)
+        return FmkPlan(
+            units=v_units.view(-1, UNIT_FIELDS),
+            cta_off=v_cta,
+            num_units=n,
+            num_ctas=grid,
+            num_slots=0,
+            merge_meta=None,
+            merge_slots=None,
+            max_pieces=0,
+            num_inst=num_inst,
+            tile_n=tile_n,
+            makespan=total / grid,
+            ideal=total / grid,
+            dynamic=True,
+            counter=v_cnt,
+        )
+    items = [tuple(r) for r in arr.tolist()]
+    costs = [it[4] - it[3] + item_overhead for it in items]
+    merges = []
+    num_slots = 0
+    if dynamic:
+        units = [(b, m, hg, a, e, 0, 0) for (b, m, hg, a, e) in items]
+        grid = max(min(num_ctas, len(units)), 1)
+        rest = len(items) % grid
+        if tail_split and len(items) > grid and rest:
+            # The last partial wave: its items cut into k key pieces (merged after the call), so
+            # the CTAs that finish their whole items share the tail.
+            k = max(1, min(4, round(grid / rest)))
+            if k > 1:
+                units = units[: len(items) - rest]
+                for (b, m, hg, a, e) in items[len(items) - rest :]:
+                    cuts = [a + int(round(j * (e - a) / k)) for j in range(k)] + [e]
+                    slots = list(range(num_slots, num_slots + k))
+                    num_slots += k
+                    merges.append((b, m, hg, slots))
+                    for x, y, sl in zip(cuts[:-1], cuts[1:], slots):
+                        units.append((b, m, hg, x, y, 1, sl))
+        cta_off = np.zeros(grid + 1, np.int32)
+        loads = None
+    else:
+        grid = max(min(num_ctas, len(items)), 1)
+        per_cta = [[] for _ in range(grid)]
+        heap = [(0.0, k) for k in range(grid)]
+        loads = [0.0] * grid
+        for it, c in zip(items, costs):
+            load, k = heapq.heappop(heap)
+            per_cta[k].append((it[0], it[1], it[2], it[3], it[4], 0, 0))
+            loads[k] = load + c
+            heapq.heappush(heap, (load + c, k))
+        units = [x for lst in per_cta for x in lst]
+        cta_off = np.cumsum([0] + [len(l) for l in per_cta]).astype(np.int32)
+    u = np.zeros((max(len(units), 1), UNIT_FIELDS), dtype=np.int32)
+    if units:
+        u[: len(units), :7] = np.asarray(units, dtype=np.int32)
+    max_pieces = max((len(sl) for *_, sl in merges), default=0)
+    mm = np.zeros((len(merges), 4), dtype=np.int32)
+    ms = np.full((len(merges), max(max_pieces, 1)), -1, dtype=np.int32)
+    for i, (b, m, hg, sl) in enumerate(merges):
+        mm[i] = (b, m, hg, len(sl))
+        ms[i, : len(sl)] = sl
+    v_units, v_cta, v_cnt, v_mm, v_ms = _upload(
+        [u.reshape(-1), cta_off, np.zeros(1, np.int32), mm.reshape(-1), ms.reshape(-1)], device
+    )
+    return FmkPlan(
+        units=v_units.view(-1, UNIT_FIELDS),
+        cta_off=v_cta,
+        num_units=len(units),
+        num_ctas=grid,
+        num_slots=num_slots,
+        merge_meta=v_mm.view(len(merges), 4) if merges else None,
+        merge_slots=v_ms.view(len(merges), max_pieces) if merges else None,
+        max_pieces=max_pieces,
+        num_inst=num_inst,
+        tile_n=tile_n,
+        makespan=(max(loads) if loads else total / grid),
+        ideal=total / grid,
+        dynamic=dynamic,
+        counter=v_cnt if dynamic else None,
+    )
+
+
 @functools.lru_cache(maxsize=32)
 def _compiled_kernel(
     device_index: int,
@@ -404,6 +532,17 @@ def _compiled_kernel(
     exp_f16x2: bool = False,
     nhd_pool: bool = False,
     dynamic: bool = False,
+    window_left: int = -1,
+    lazy_tau: float = 0.0,
+    p_prescale: float = 8.0,
+    ablate_rescale: bool = False,
+    ablate_mask: bool = False,
+    mask_or: bool = False,
+    mask_fast: bool = False,
+    one_sided: bool = False,
+    sum_quant: int = 0,
+    reverse: bool = False,
+    skip_zero: bool = False,
 ):
     """The compiled kernel of one build on one device (every size is a runtime argument)."""
     import cuda.bindings.driver as cuda
@@ -427,6 +566,17 @@ def _compiled_kernel(
         exp_f16x2=exp_f16x2,
         nhd_pool=nhd_pool,
         dynamic=dynamic,
+        window_left=window_left,
+        lazy_tau=lazy_tau,
+        p_prescale=p_prescale,
+        ablate_rescale=ablate_rescale,
+        ablate_mask=ablate_mask,
+        mask_or=mask_or,
+        mask_fast=mask_fast,
+        one_sided=one_sided,
+        sum_quant=sum_quant,
+        reverse=reverse,
+        skip_zero=skip_zero,
     )
     gmem = cute.AddressSpace.gmem
     ptrs = [
@@ -589,6 +739,17 @@ def paged_context_fmha_fmk(
     nhd_pool: bool = False,
     num_kv_heads: Optional[int] = None,
     num_blocks: Optional[int] = None,
+    window_left: int = -1,
+    lazy_tau: float = 0.0,
+    p_prescale: float = 8.0,
+    ablate_rescale: bool = False,
+    ablate_mask: bool = False,
+    mask_or: bool = False,
+    mask_fast: bool = False,
+    one_sided: bool = False,
+    sum_quant: int = 0,
+    reverse: bool = False,
+    skip_zero: bool = False,
 ) -> torch.Tensor:
     """Causal (bottom-right) attention of the packed new rows ``q`` over their paged contexts.
 
@@ -636,6 +797,17 @@ def paged_context_fmha_fmk(
         bool(exp_f16x2),
         bool(nhd_pool),
         bool(plan.dynamic),
+        int(window_left),
+        float(lazy_tau),
+        float(p_prescale),
+        bool(ablate_rescale),
+        bool(ablate_mask),
+        bool(mask_or),
+        bool(mask_fast),
+        bool(one_sided),
+        int(sum_quant),
+        bool(reverse),
+        bool(skip_zero),
     )
     ws = workspace if workspace is not None else _WORKSPACE
     part_o, part_ml = ws.get(plan.num_slots, plan.num_inst, dev)
