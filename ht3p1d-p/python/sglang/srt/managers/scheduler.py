@@ -301,7 +301,7 @@ from sglang.srt.managers.utils import (
     validate_input_length,
 )
 from sglang.srt.mem_cache import kv_cache_builder, pmicro_hoststats
-from sglang.srt.mem_cache.allocation import paged_extend_num_tokens
+from sglang.srt.mem_cache.allocation import ensure_mamba_capacity, paged_extend_num_tokens
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
@@ -1541,6 +1541,8 @@ class Scheduler(
         self._pending_chunked_abort_req = None
         # Built PD prefill batches undone for lack of KV pages.
         self.prefill_kv_deferrals = 0
+        # Admissions undone because the Mamba state pool could not place them.
+        self.prefill_mamba_deferrals = 0
         self.is_mixed_chunk = (
             self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
         )
@@ -4792,6 +4794,53 @@ class Scheduler(
             self._add_request_to_queue(req)
         self._note_prefill_kv_deferral()
 
+    def _defer_mamba_short_prefill(self, adder: PrefillAdder) -> bool:
+        """Undo the admissions the Mamba state pool cannot place; True if none is left.
+
+        Every slot held outside the request rows (disagg_held_mamba, detached
+        store holds, fork states) is out of the allocator already, so what it
+        can hand out now bounds the batch. Unlike the KV check this runs with an
+        external linker too. A request with a row or a planned load runs; the
+        others are undone newest first and stay queued, as the KV check does.
+        """
+        pool = self.req_to_token_pool
+        if not isinstance(pool, HybridReqToTokenPool):
+            return False
+        reqs = adder.can_run_list
+        ensure_mamba_capacity(pool, reqs, self.tree_cache)  # (what a tree holds goes first)
+        short = pool.mamba_slots_needed(reqs) - pool.mamba_allocator.takeable_size()
+        if short <= 0:
+            return False
+        kept, n = [], 0
+        for req in reversed(reqs):
+            if short <= 0 or req.kv.holds_kv or req.host_loaded_length:
+                kept.append(req)
+                continue
+            short -= pool.mamba_slots_needed([req])
+            self.tree_cache.unlock(req.lock)
+            req.lock = None
+            req.extend_end = None
+            self._revert_unadmitted_mamba(req)
+            if req is adder.new_chunked_req:
+                adder.new_chunked_req = None
+            n += 1
+        reqs[:] = kept[::-1]
+        before = self.prefill_mamba_deferrals
+        self.prefill_mamba_deferrals += n
+        if before.bit_length() < self.prefill_mamba_deferrals.bit_length():  # 1, 2, 4, ...: bounded logs
+            logger.warning(
+                "Prefill Mamba shortfall: deferred %d admission(s), mamba_deferred=%d, "
+                "short=%d; they retry once held state slots come back.",
+                n,
+                self.prefill_mamba_deferrals,
+                short,
+            )
+        if reqs:
+            return False
+        for req in adder.preempt_list:
+            self._add_request_to_queue(req)
+        return True
+
     def _revert_unadmitted_mamba(self, req: Req) -> None:
         # init_next_round_input() may stage a deferred Mamba COW/clear and take a
         # slot before the request is left unadmitted. Drop both, so a later pass
@@ -5950,9 +5999,14 @@ class Scheduler(
                 self._defer_unallocatable_prefill(
                     adder, prior_chunked_req, prior_chunk_end
                 )
+            mamba_none_left = kv_shortfall <= 0 and self._defer_mamba_short_prefill(adder)
         if kv_shortfall > 0:
             if diag is not None:
                 diag.admit_nobatch["kv_shortfall"] += 1
+            return None, running_batch
+        if mamba_none_left:
+            if diag is not None:
+                diag.admit_nobatch["mamba_short"] += 1
             return None, running_batch
 
         can_run_set = set(can_run_list)

@@ -1662,9 +1662,17 @@ class HybridReqToTokenPool(ReqToTokenPool):
     # For chunk prefill req, we do not need to allocate mamba cache,
     # We could use allocated mamba cache instead.
     def alloc(self, reqs: List[Req]) -> Optional[List[int]]:
+        # All or nothing: the batch's Mamba slots are taken at once, before any
+        # row or request is touched; None when the pool cannot place it.
+        need = self.mamba_slots_needed(reqs)
+        mamba_slots = self.mamba_allocator.alloc(need) if need else None
+        if need and mamba_slots is None:
+            return None
         fresh_req_rows = [req.kv.req_pool_idx is None for req in reqs]
         select_index = super().alloc(reqs)
         if select_index is None:
+            if mamba_slots is not None:
+                self.mamba_allocator._free_now(mamba_slots)
             return None
 
         spec_write_pos = self.mamba_pool.replayssm_spec_write_pos
@@ -1683,14 +1691,13 @@ class HybridReqToTokenPool(ReqToTokenPool):
         mamba_indices: list[torch.Tensor] = []
         fresh_mamba_indices: list[torch.Tensor] = []
         mamba_ping_pong_track_buffers: list[torch.Tensor] = []
+        taken = 0
         for req in reqs:
             if req.kv.holds_mamba:  # for radix cache / continuing chunked
                 pass
             else:
-                mid = self.mamba_allocator.alloc(1)
-                assert mid is not None, (
-                    f"Not enough space for mamba cache, try to increase --mamba-full-memory-ratio or --max-mamba-cache-size. {mid=}, {self.mamba_pool.size=}, {self.mamba_allocator.available_size()=}, {len(reqs)=}"
-                )
+                mid = mamba_slots[taken : taken + 1]
+                taken += 1
                 req.kv.mamba_pool_idx = mid[0]
                 req.kv.mamba_needs_clear = True
                 fresh_mamba_indices.append(mid[0])
@@ -1703,7 +1710,9 @@ class HybridReqToTokenPool(ReqToTokenPool):
             mamba_indices.append(req.kv.mamba_pool_idx)
             if self.enable_mamba_extra_buffer:
                 if req.kv.mamba_ping_pong_track_buffer is None:
-                    self._alloc_ping_pong_buffer(req)
+                    n = self.mamba_initial_tracking_slots
+                    self._alloc_ping_pong_buffer(req, mamba_slots[taken : taken + n])
+                    taken += n
                 mamba_ping_pong_track_buffers.append(
                     req.kv.mamba_ping_pong_track_buffer
                 )
@@ -1880,18 +1889,29 @@ class HybridReqToTokenPool(ReqToTokenPool):
         """Return the ping-pong index holding the most recent tracked state."""
         return req.kv.mamba_last_track_idx
 
-    def _alloc_ping_pong_buffer(self, req: Req):
+    def mamba_slots_needed(self, reqs: List[Req]) -> int:
+        """Mamba slots alloc() takes for ``reqs``: a state slot unless one is held,
+        plus the ping-pong buffer's initial slots for a request without one."""
+        track = self.mamba_initial_tracking_slots if self.enable_mamba_extra_buffer else 0
+        return sum(
+            int(not req.kv.holds_mamba)
+            + (track if req.kv.mamba_ping_pong_track_buffer is None else 0)
+            for req in reqs
+        )
+
+    def _alloc_ping_pong_buffer(self, req: Req, slots: Optional[torch.Tensor] = None) -> bool:
         """Allocate the ping-pong track buffer for a new request.
 
         Lazy mode allocates 1 slot with the second set to -1 (allocated
         on demand at track boundaries). Normal mode allocates all slots upfront.
+        ``slots``: taken by the caller already. False, taking nothing, when the
+        pool is short.
         """
         n = self.mamba_initial_tracking_slots
-        slots = self.mamba_allocator.alloc(n)
-        assert slots is not None, (
-            "Not enough space for mamba ping pong idx, "
-            "try to increase --mamba-full-memory-ratio."
-        )
+        if slots is None:
+            slots = self.mamba_allocator.alloc(n)
+            if slots is None:
+                return False
         buf = torch.full(
             (self.mamba_ping_pong_track_buffer_size,),
             -1,
@@ -1910,6 +1930,7 @@ class HybridReqToTokenPool(ReqToTokenPool):
             if self.enable_mamba_extra_buffer_lazy
             else self.get_mamba_ping_pong_other_idx(0)
         )
+        return True
 
     def set_mamba_ping_pong_slot(self, req: Req, idx: int, value):
         """Update a ping-pong slot value and sync the device-side mapping.

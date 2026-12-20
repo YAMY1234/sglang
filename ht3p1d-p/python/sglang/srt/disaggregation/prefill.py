@@ -2274,11 +2274,13 @@ class SchedulerDisaggregationPrefillMixin:
         )
         logger.info(
             "PD prefill idle pool: full used=%d available=%d evictable=%d capacity=%s, "
-            "mamba used=%s available=%s, inflight=%d, holding deferred frees=%d, deferred settles=%d",
+            "mamba used=%s available=%s, inflight=%d, holding deferred frees=%d, deferred settles=%d, "
+            "mamba_deferred=%d",
             ps.full_num_used, ps.full_available_size, ps.full_evictable_size,
             ps.full_capacity, ps.mamba_num_used, ps.mamba_available_size,
             len(self.disagg_prefill_inflight_queue), held,
             self.disagg_prefill_early_send_stats.get("deferred", 0),
+            self.prefill_mamba_deferrals,
         )
 
     def _log_inflight_diag(self: Scheduler, polls: List[int]) -> None:
