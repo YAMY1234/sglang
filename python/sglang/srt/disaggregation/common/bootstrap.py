@@ -13,14 +13,14 @@ import time
 import msgspec
 
 Endpoint = tuple[str, int]
-BootstrapNotification = tuple[list[Endpoint], bool] | None
+BootstrapNotification = tuple[list[Endpoint], bool | bytes] | None
 
 
 class BootstrapRoom(msgspec.Struct):
     owner: object | None = None
     endpoints: list[Endpoint] = []
     fan_in: int = 1
-    ready: bool = False
+    ready_reply: bool | bytes | None = None
     ready_notified: list[Endpoint] = []
     failed: bool = False
     expires_at: float = 0.0
@@ -61,14 +61,14 @@ class DeferredBootstrap:
             return None
         if state.failed:
             return endpoints, True
-        if state.ready:
+        if state.ready_reply is not None:
             # One readiness message per transfer and PP stage, sent before
             # that stage's Success; so none can trail the room's Success
             # and accidentally admit the next transfer using this room.
             pending = [e for e in endpoints if e not in state.ready_notified]
             if pending:
                 state.ready_notified = state.ready_notified + pending
-                return pending, False
+                return pending, state.ready_reply
         return None
 
     def open(self, room: int, owner: object) -> BootstrapRoom | None:
@@ -106,12 +106,33 @@ class DeferredBootstrap:
             state.endpoints = state.endpoints + [endpoint]
             return self._notification(state, [endpoint])
 
-    def complete(self, room: int, owner: object) -> BootstrapNotification:
+    def rebind(
+        self, room: int, old: Endpoint, new: Endpoint, *, landed: bool, fan_in: int = 1
+    ) -> BootstrapNotification:
+        """Decode moved the room from the endpoint ``old`` registered to ``new``
+        (DP controller bind at landing, decode re-bind), ahead of its TransferInfo.
+        ``landed``: ``new`` already holds the readiness ``old`` was sent."""
+        with self.lock:
+            state = self._room(room)
+            if state.concluded:
+                if old in state.next_endpoints and new not in state.next_endpoints:
+                    # The room's next request (see register).
+                    state.next_endpoints = [new if e == old else e for e in state.next_endpoints]
+                    return None
+            elif old in state.endpoints and new not in state.endpoints:
+                state.endpoints = [new if e == old else e for e in state.endpoints]
+                if landed and old in state.ready_notified:
+                    state.ready_notified = state.ready_notified + [new]
+                return self._notification(state, [new])
+        # ``old`` holds no registration here (it expired): register ``new`` natively.
+        return self.register(room, new, fan_in=fan_in)
+
+    def complete(self, room: int, owner: object, reply: bool | bytes = False) -> BootstrapNotification:
         with self.lock:
             state = self.rooms.get(room)
             if state is None or state.owner is not owner or state.failed:
                 return None
-            state.ready = True
+            state.ready_reply = reply
             return self._notification(state, state.endpoints)
 
     def conclude(self, room: int) -> bool:

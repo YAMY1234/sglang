@@ -71,6 +71,7 @@ from sglang.srt.managers.req_types import FINISH_ABORT, TokenIdRows
 from sglang.srt.managers.scheduler_components.new_token_ratio_tracker import (
     NewTokenRatioTracker,
 )
+from sglang.srt.mem_cache import hicache_miss_trace
 from sglang.srt.mem_cache.allocation import (
     alloc_for_decode,
     alloc_for_extend,
@@ -964,6 +965,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                         host_hit_is_storage=req.host_hit_is_storage,
                     )
                     req._cache_breakdown_computed = True
+                    if hicache_miss_trace.enabled():
+                        hicache_miss_trace.emit_admission(req)
 
                 req.already_computed = seq_len
             req.is_retracted = False
@@ -2068,9 +2071,11 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                         several_windows or req.decode_batch_idx >= retain_window
                     ):
                         self.tree_cache.release_swa_prefix_lock(req)
-                elif (
-                    self.forward_mode.is_extend()
-                    and not self.tree_cache.supports_prefix_sharing()
+                elif self.forward_mode.is_extend() and (
+                    not self.tree_cache.supports_prefix_sharing()
+                    # Barred from the tree, its rows are its own as without
+                    # sharing: no checkpoint retires their SWA, so retire it here.
+                    or req.skip_radix_cache_insert
                 ):
                     pre_len = self.prefix_lens[idx]
                     if get_schedule().launches_before_result:

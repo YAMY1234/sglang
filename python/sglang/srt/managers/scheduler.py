@@ -98,6 +98,7 @@ from sglang.srt.disaggregation.decode import (
     DecodePreallocQueue,
     DecodeTransferQueue,
     SchedulerDisaggregationDecodeMixin,
+    is_decode_local_prefill,
 )
 from sglang.srt.disaggregation.decode_kvcache_offload_manager import (
     DecodeKVCacheOffloadManager,
@@ -146,6 +147,12 @@ from sglang.srt.lora.lora_overlap_loader import LoRAOverlapLoader
 from sglang.srt.managers.decode_rows import DecodeRows
 from sglang.srt.managers.deferred_output import ResponseCompletion
 from sglang.srt.managers.disagg_service import maybe_create_ascend_config_store
+from sglang.srt.managers.dp_decode_placement import (
+    connect_rebind_send,
+    decode_landing_from_env,
+    decode_rebind_from_env,
+    rank_input_enabled,
+)
 from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
 from sglang.srt.managers.io_struct import (
     AbortReq,
@@ -356,6 +363,7 @@ from sglang.srt.managers.utils import (
     make_abort_req,
     validate_input_length,
 )
+from sglang.srt.mem_cache import hicache_miss_trace
 from sglang.srt.mem_cache import kv_cache_builder
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.capacity import shares_memory
@@ -543,6 +551,11 @@ class Scheduler(
     # Class-level defaults so stub schedulers built via __new__ skip the log.
     log_schedule_decisions: bool = False
     _last_empty_schedule_decision: Optional[Tuple[int, ...]] = None
+    # Decode DP re-bind (dp_decode_placement), set by init_disaggregation.
+    disagg_rebind: bool = False
+    # The DP controller's number on the last request received with one: the decode
+    # DP placement's acknowledgement (LoadSnapshot.last_dispatch_seq).
+    last_dispatch_seq: int = 0
 
     def __init__(
         self,
@@ -694,6 +707,11 @@ class Scheduler(
         self.disable_radix_cache = result.disable_radix_cache
         self.tree_cache = result.tree_cache
         self.mm_prefix_page_size = self._mm_cache_proof_page_size()
+        if os.getenv("SGLANG_HICACHE_MISS_TRACE_DIR"):
+            hicache_miss_trace.configure(
+                get_parallel().attn_tp_rank == 0 and get_parallel().pp_rank == 0,
+                tag=f"tp{get_parallel().tp_rank}_pp{get_parallel().pp_rank}",
+            )
         if self.enable_hierarchical_cache:
             cache_controller = self.tree_cache.cache_controller
             if cache_controller is not None:
@@ -834,8 +852,20 @@ class Scheduler(
 
         self.init_rank_consensus_checker()
 
+        self.init_warmup_fill()
+
         self.is_initializing = False
         self.init_startup_timing_summary()
+
+    def init_warmup_fill(self) -> None:
+        self.warmup_fill = None
+        if (
+            self.disaggregation_mode == DisaggregationMode.PREFILL
+            and envs.SGLANG_WARMUP_FILL.get()
+        ):
+            from sglang.srt.managers import warmup_fill
+
+            self.warmup_fill = warmup_fill.install(self)
 
     def init_startup_timing_begin(self) -> None:
         self.scheduler_startup_begin = time.perf_counter()
@@ -919,6 +949,11 @@ class Scheduler(
 
         self.load_snapshot_writer = None
         self.recv_from_tokenizer = None
+        # Decode DP re-bind: the io rank hands landing requests to the DP
+        # controller (connected for any role, as a role switch keeps the sockets).
+        self.rebind_send = None
+        if is_rank_zero and rank_input_enabled():
+            self.rebind_send = connect_rebind_send(port_args.tokenizer_ipc_name)
 
         if not is_rank_zero:
             return
@@ -1709,6 +1744,7 @@ class Scheduler(
         )
         self.disagg_decode_prealloc_queue = None
         self.disagg_decode_transfer_queue = None
+        self.disagg_rebind = False
 
         self.disaggregation_mode = DisaggregationMode(get_disagg().disaggregation_mode)
         self.transfer_backend = TransferBackend(
@@ -1810,6 +1846,17 @@ class Scheduler(
                 num_reserved_decode_tokens=get_disagg().num_reserved_decode_tokens,
                 transfer_backend=self.transfer_backend,
                 draft_kv_ring=draft_kv_ring,
+            )
+            self.disagg_decode_prealloc_queue.rebind = decode_rebind_from_env(
+                get_parallel().attn_dp_rank,
+                get_disagg().disaggregation_decode_allocation_policy,
+                get_parallel().pp_size,
+                get_parallel().attn_tp_size,
+                send=self.rebind_send,
+            )
+            self.disagg_rebind = self.disagg_decode_prealloc_queue.rebind is not None
+            self.disagg_decode_prealloc_queue.landing = decode_landing_from_env(
+                send=self.rebind_send
             )
 
         elif self.disaggregation_mode == DisaggregationMode.PREFILL:
@@ -2493,6 +2540,12 @@ class Scheduler(
             if get_mm().mm_feature_transport == "cuda_vmm":
                 vmm_errors = self._materialize_cuda_vmm_inputs(recv_req)
 
+            if (
+                isinstance(recv_req, TokenizedGenerateReqInput)
+                and recv_req.dp_dispatch_seq is not None
+            ):
+                # Received, whether admitted or rejected below (dp_decode_placement).
+                self.last_dispatch_seq = recv_req.dp_dispatch_seq
             # Skip health check when server is busy — ongoing requests already carry health info.
             if is_health_check_generate_req(recv_req) and not self.is_fully_idle(
                 for_health_check=True
@@ -3065,6 +3118,7 @@ class Scheduler(
             ),
             get_total_prefill_busy_us=lambda: self._get_total_prefill_busy_us(),
             get_decode_moment_totals=lambda: self.decode_moment_totals,
+            get_last_dispatch_seq=lambda: self.last_dispatch_seq,
             get_waiting_storage_span=self.tree_cache.waiting_storage_span,
             get_storage_metrics_collector=lambda: (
                 self.tree_cache.storage_metrics_collector
@@ -3616,6 +3670,15 @@ class Scheduler(
                 filler_seed=recv_req.filler_seed,
             )
             req.tokenizer = self.tokenizer
+            if self.disagg_rebind:
+                req.rebind_source = recv_req
+                req.disagg_rebound_from = recv_req.disagg_rebound_from
+            if recv_req.disagg_bootstrap_by is not None:
+                req.disagg_bootstrap = (
+                    recv_req.disagg_bootstrap_by,
+                    recv_req.disagg_bootstrap_age_s,
+                    recv_req.disagg_landed,
+                )
 
             if radix_native_session:
                 req.session_generation = self.tree_cache.ensure_session_generation(
@@ -3636,6 +3699,10 @@ class Scheduler(
                     recv_req.bootstrap_room is None
                     and self.transfer_backend != TransferBackend.FAKE
                     and not self._lacks_decode_peer(req)
+                    and not (
+                        self.disaggregation_mode == DisaggregationMode.DECODE
+                        and is_decode_local_prefill(req)
+                    )
                 ):
                     error_msg = (
                         f"Invalid request: Disaggregated request received without "
@@ -4059,11 +4126,26 @@ class Scheduler(
             memory.hicache_storage_prefetch_retry_poll_interval,
             memory.hicache_storage_prefetch_retry_max_attempts,
         ):
-            self._retry_storage_prefetch(req, storage_hit_end)
+            self._retry_storage_prefetch(
+                req,
+                storage_hit_end,
+                count_attempt=not retries.take_free_reissue(req.rid),
+            )
 
     def _retry_storage_prefetch(
-        self, req: Req, storage_hit_end: Optional[int] = None
+        self,
+        req: Req,
+        storage_hit_end: Optional[int] = None,
+        *,
+        count_attempt: bool = True,
     ) -> None:
+        if not count_attempt:
+            # The previous pass never reached L3 (limiter decline); see
+            # SGLANG_HICACHE_PREFETCH_RL_FREE_REISSUE.
+            hicache_miss_trace.note(req.rid, "reissue_free")
+            self._prefetch_kvcache(req, storage_hit_end)
+            return
+        hicache_miss_trace.note(req.rid, "reissue")
         req.storage_prefetch_retry_attempts += 1
         max_attempts = get_memory().hicache_storage_prefetch_retry_max_attempts
         if req.storage_prefetch_retry_attempts >= max_attempts:
@@ -4073,6 +4155,7 @@ class Scheduler(
                 req.rid,
                 req.storage_prefetch_retry_attempts,
             )
+            hicache_miss_trace.note(req.rid, "cap")
         else:
             logger.debug(
                 "HiCache storage prefetch re-issue req=%s attempt=%d",
@@ -4146,13 +4229,20 @@ class Scheduler(
             )
             req.time_stats.set_prefill_bootstrap_queue_entry_time()
         elif self.disaggregation_mode == DisaggregationMode.DECODE:
-            self.disagg_decode_prealloc_queue.add(req, is_retracted=is_retracted)
-            if not is_retracted:
-                req.time_stats.set_decode_prealloc_queue_entry_time()
-            else:
-                # Restart the queue wait here;
-                # move_resumed() re-queues the request without stamping it.
+            if not is_retracted and is_decode_local_prefill(req):
+                # Prefilled here (`get_new_local_prefill_batch`); no peer sends its KV.
+                req.disagg_local_prefill = True
+                move([req], self.disagg_decode_prealloc_queue.local_prefill_queue)
                 req.time_stats.set_wait_queue_entry_time()
+                req.arrival_processed_tokens = self.processed_tokens_counter
+            else:
+                self.disagg_decode_prealloc_queue.add(req, is_retracted=is_retracted)
+                if not is_retracted:
+                    req.time_stats.set_decode_prealloc_queue_entry_time()
+                else:
+                    # Restart the queue wait here;
+                    # move_resumed() re-queues the request without stamping it.
+                    req.time_stats.set_wait_queue_entry_time()
         else:
             raise ValueError(f"Invalid {self.disaggregation_mode=}")
 
@@ -4733,10 +4823,15 @@ class Scheduler(
                 **coalesce_inputs,
             )
 
+        pp_replay = getattr(self, "_pp_replay", None)
+        if pp_replay is not None:
+            pp_replay.before_schedule(self)
         ret, running_batch = self._get_new_batch_prefill_raw(
             prefill_delayer_single_pass=prefill_delayer_single_pass,
             running_batch=running_batch,
         )
+        if pp_replay is not None:
+            pp_replay.after_schedule(self, ret)
 
         if self.prefill_delayer:
             observed_prefill_bs = prefill_delayer_single_pass.finalize(
@@ -4876,23 +4971,48 @@ class Scheduler(
             return None, running_batch
 
         # After the early returns, so a full-batch pass does not scan the queue.
+        _tr = getattr(self, "_pp_trace", None)  # w11 phase trace (sub-phases)
+        if _tr is not None:
+            _t_rank = time.perf_counter_ns()
         self._ack_waiting_health_checks()
         # Get priority queue
         self.policy.poll_storage_prefetches(self.waiting_queue)
-        self.waiting_queue.reorder(
-            self.policy.calc_priority(
-                self.waiting_queue,
-                running_batch,
-                processed_tokens=self.processed_tokens_counter,
-                bootstrap_queue=(
-                    self.disagg_prefill_bootstrap_queue.queue
-                    if self.disagg_prefill_bootstrap_queue is not None
-                    else []
-                ),
-                chunked_req=self.chunked_req,
+        pp_replay = getattr(self, "_pp_replay", None)
+        if pp_replay is not None and pp_replay.replay:
+            # SGLANG_PP_REPLAY_SCHEDULE: stage 0 ranks, later stages adopt its order.
+            self.waiting_queue.reorder(
+                pp_replay.calc_priority(
+                    self,
+                    self.waiting_queue,
+                    running_batch=running_batch,
+                    processed_tokens=self.processed_tokens_counter,
+                    bootstrap_queue=(
+                        self.disagg_prefill_bootstrap_queue.queue
+                        if self.disagg_prefill_bootstrap_queue is not None
+                        else []
+                    ),
+                    chunked_req=self.chunked_req,
+                    void_retries=self.disagg_void_retries,
+                )
             )
-        )
+        else:
+            self.waiting_queue.reorder(
+                self.policy.calc_priority(
+                    self.waiting_queue,
+                    running_batch,
+                    processed_tokens=self.processed_tokens_counter,
+                    bootstrap_queue=(
+                        self.disagg_prefill_bootstrap_queue.queue
+                        if self.disagg_prefill_bootstrap_queue is not None
+                        else []
+                    ),
+                    chunked_req=self.chunked_req,
+                    void_retries=self.disagg_void_retries,
+                )
+            )
 
+        if _tr is not None:
+            _tr.sub("rank", time.perf_counter_ns() - _t_rank)
         if TEST_RETRACT and running_bs > TEST_RETRACT_NO_PREFILL_BS:
             # If we are testing retraction and the running batch size exceeds
             # TEST_RETRACT_NO_PREFILL_BS, we skip the prefill to keep the requests
@@ -5101,7 +5221,11 @@ class Scheduler(
             # it, and the slot is bound with the row. A request this pass leaves
             # queued drops the copy its match staged.
             defer_cow_slot = shares_memory(self.token_to_kv_pool_allocator)
+            if _tr is not None:
+                _t_m = time.perf_counter_ns()
             req.init_next_round_input(self.tree_cache, defer_cow_slot=defer_cow_slot)
+            if _tr is not None:
+                _tr.sub("rematch", time.perf_counter_ns() - _t_m)
             if adder.should_defer(req):
                 if defer_cow_slot:
                     self._drop_unadmitted_match(req)
@@ -5123,11 +5247,15 @@ class Scheduler(
                     if bounded_active:
                         self.policy.mark_admission_skipped(req)
                     continue
+            if _tr is not None:
+                _t_a = time.perf_counter_ns()
             res = adder.add_one_req(
                 req,
                 has_chunked_req=(self.chunked_req is not None),
                 truncation_align_size=self.truncation_align_size,
             )
+            if _tr is not None:
+                _tr.sub("adder", time.perf_counter_ns() - _t_a)
 
             if self.enable_lora:
                 running_loras.add(req.lora_id)
@@ -5199,6 +5327,12 @@ class Scheduler(
             [req for req in admitted if req is not new_chunked_req],
             self.prefill_launched_reqs,
         )
+        if self.disagg_void_retries:
+            # Admitted (or aborted) retries keep no place: a later requeue (an
+            # optimistic yield) does not inherit it.
+            self.disagg_void_retries = [
+                req for req in self.disagg_void_retries if req in self.waiting_queue
+            ]
         if adder.preempt_list:
             for req in adder.preempt_list:
                 self._add_request_to_queue(req)
@@ -5233,7 +5367,11 @@ class Scheduler(
                 self.tree_cache.ready_to_load_host_cache()
             )
 
+        if _tr is not None:
+            _t_p = time.perf_counter_ns()
         new_batch.prepare_for_extend()
+        if _tr is not None:
+            _tr.sub("prep_ext", time.perf_counter_ns() - _t_p)
         self.sampling_params_pool.admit(new_batch.reqs)
 
         if self.tp_worker.model_runner.prefill_aware_swa:
@@ -5986,11 +6124,15 @@ class Scheduler(
                 )
 
         if self.enable_unified_cache_external_linker:
-            failed = self.tree_cache.finish_external_linker_loads(batch.reqs)
-            if self.chunked_req in failed:
-                # Result processing finishes the others; a chunked one is
-                # released like a client abort so its next chunk never runs.
-                self._pending_chunked_abort_req = self.chunked_req
+            if self.tree_cache.external_linker_finishes_itself:
+                # Nothing waits for the loads here: the result reads them.
+                self.tree_cache.forget_started_external_loads()
+            else:
+                failed = self.tree_cache.finish_external_linker_loads(batch.reqs)
+                if self.chunked_req in failed:
+                    # Result processing finishes the others; a chunked one is
+                    # released like a client abort so its next chunk never runs.
+                    self._pending_chunked_abort_req = self.chunked_req
 
         self._maybe_report_active_ranks()
 

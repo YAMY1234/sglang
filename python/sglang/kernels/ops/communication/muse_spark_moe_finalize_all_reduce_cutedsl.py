@@ -30,7 +30,10 @@ is ``sglang.srt.layers.communication.muse_spark_finalize_workspace``.
 """
 
 import functools
+import logging
 import math
+import os
+import time
 
 import torch
 
@@ -754,7 +757,10 @@ if HAS_CUTEDSL:
             ar_controller_count: int = 0,
             ar_multicast: bool = False,
             ar_two_shot: bool = False,
+            dynamic_m: bool = False,
         ):
+            # w12: standalone only; grid/extents come from the runtime num_tokens.
+            self.dynamic_m = bool(dynamic_m) and ar_world_size == 0
             self.cfg = MOEFinalizeRMSNormConfig(
                 dtype, hidden_dim, hidden_dim_padded, threads_per_row, cluster_size
             )
@@ -824,7 +830,9 @@ if HAS_CUTEDSL:
             topk = self.topk
             hidden_dim_padded = self.hidden_dim_padded
             # Both paths specialize M; the runtime argument is retained for the ABI.
-            num_tokens = self.num_tokens
+            # w12 dynamic_m (standalone): keep the runtime num_tokens instead.
+            if cutlass.const_expr(not self.dynamic_m):
+                num_tokens = self.num_tokens
 
             mGemm2 = cute.make_tensor(
                 gemm2_ptr,
@@ -855,6 +863,8 @@ if HAS_CUTEDSL:
             )
 
             num_blocks = self.num_workers * self.cluster_size
+            if cutlass.const_expr(self.dynamic_m):
+                num_blocks = num_tokens * self.cluster_size
             if cutlass.const_expr(self.is_persistent):
                 num_blocks = min(self.ar_controller_count, num_blocks)
             self.kernel(mGemm2, mOut, mW, mExpW, mIdx, ar).launch(
@@ -1260,6 +1270,8 @@ if HAS_CUTEDSL:
     # =================================================================
 
     _compile_cache: dict = {}
+    # w12: SGLANG_FINALIZE_DYNAMIC_M=1 -> one standalone compile per launch config, not per M.
+    _FINALIZE_DYNAMIC_M = os.environ.get("SGLANG_FINALIZE_DYNAMIC_M", "0") == "1"
 
     def _get_compiled_kernel(
         dtype: type,
@@ -1284,6 +1296,9 @@ if HAS_CUTEDSL:
         if ar_world_size:
             if cluster_size > 1 and num_tokens * cluster_size > ar_controller_count:
                 raise ValueError("Persistent finalize AR requires cluster_size=1")
+        dynamic_m = ar_world_size == 0 and _FINALIZE_DYNAMIC_M
+        if dynamic_m:
+            num_tokens = -1  # key + ctor placeholder; launch uses the runtime count
         key = (
             dtype,
             hidden_dim,
@@ -1302,6 +1317,7 @@ if HAS_CUTEDSL:
             ar_two_shot,
         )
         if key not in _compile_cache:
+            _t0 = time.perf_counter()
             if ar_controller_count < 0 or (ar_controller_count and not ar_world_size):
                 raise ValueError(
                     "Controller count requires an AR workspace and must be nonnegative"
@@ -1321,6 +1337,19 @@ if HAS_CUTEDSL:
                 ar_controller_count=ar_controller_count,
                 ar_multicast=ar_multicast,
                 ar_two_shot=ar_two_shot,
+                dynamic_m=dynamic_m,
+            ) if not dynamic_m else MOEFinalizeRMSNormKernel(
+                dtype,
+                1,
+                hidden_dim,
+                topk,
+                hidden_dim_padded,
+                threads_per_row,
+                use_pdl=use_pdl,
+                eps=eps,
+                weight_first=weight_first,
+                cluster_size=cluster_size,
+                dynamic_m=True,
             )
             compiled = cute.compile(
                 kernel_obj,
@@ -1345,4 +1374,9 @@ if HAS_CUTEDSL:
                 options="--enable-tvm-ffi",
             )
             _compile_cache[key] = compiled
+            logging.getLogger(__name__).warning(
+                "[w12-fin] finalize compile #%d M=%s cluster=%s pdl=%s %.3fs",
+                len(_compile_cache), num_tokens, cluster_size, use_pdl,
+                time.perf_counter() - _t0,
+            )
         return _compile_cache[key]

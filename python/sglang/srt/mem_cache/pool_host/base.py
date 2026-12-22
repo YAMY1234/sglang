@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import abc
 import logging
+import os
 import threading
 from collections.abc import Iterable
 from contextlib import contextmanager
@@ -244,6 +245,12 @@ def host_memory_budget_plain_hugetlb(
             else free_hugetlb_bytes
         )
     ranks = ranks_per_host()
+    # Local PP4 experiment (not upstream): an even split starves the one PP stage
+    # that also holds the full DFLASH draft host pool. With this set, every rank
+    # budgets against the host's whole available memory; the operator sizes
+    # --hicache-size so that the sum over all ranks fits.
+    if os.environ.get("SGLANG_HICACHE_HOST_BUDGET_UNSPLIT", "0") == "1":
+        ranks = 1
     # ROCm pins host memory only up to the amdgpu TTM page limit and free GTT
     if is_hip():
         from sglang.srt.mem_cache.pool_host.rocm_budget import clamp_plain_budget

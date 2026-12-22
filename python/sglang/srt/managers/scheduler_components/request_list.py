@@ -37,6 +37,8 @@ class ListKind(enum.Enum):
     PD_RECEIVING = enum.auto()
     PD_RELEASING = enum.auto()
     PD_OFFLOADING = enum.auto()
+    # Decode: prefill-only requests this server prefills itself.
+    PD_LOCAL_PREFILL = enum.auto()
     HISPARSE_STAGING = enum.auto()
     GRAMMAR = enum.auto()
     DLLM = enum.auto()
@@ -56,6 +58,7 @@ PD_KINDS = frozenset(
         ListKind.PD_RECEIVING,
         ListKind.PD_RELEASING,
         ListKind.PD_OFFLOADING,
+        ListKind.PD_LOCAL_PREFILL,
     }
 )
 

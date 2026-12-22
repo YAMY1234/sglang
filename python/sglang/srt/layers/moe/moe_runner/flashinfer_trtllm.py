@@ -2021,6 +2021,8 @@ def fused_experts_none_to_flashinfer_trtllm_fp4(
         # the dispatcher, so pass them through unchanged.
         hs_fp4 = hidden_states
         hs_scale_linear = hidden_states_scale
+        # Per-token FP4 rows quantized at the source carry their row scales.
+        per_token_scale = getattr(dispatch_output, "per_token_scale", None)
     elif quant_info.use_per_token_activation:
         from flashinfer import SfLayout, nvfp4_quantize
 

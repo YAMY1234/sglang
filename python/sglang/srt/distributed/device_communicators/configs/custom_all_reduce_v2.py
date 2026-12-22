@@ -197,7 +197,7 @@ def _sm100_configs(num_sm: int) -> dict[int, AllReduceConfig]:
             4,
             graph=(0.625 * MB, 0.625 * MB, 128.0 * MB),
             eager=(0.625 * MB, 0.625 * MB, 32.00 * MB),
-            two_shot_push=8 * MB,
+            two_shot_push=16 * MB,
         ),
         5: config(
             5,

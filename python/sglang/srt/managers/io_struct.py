@@ -1340,6 +1340,21 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     token_ids_logprob_rows: Optional[List[List[int]]] = None
     # Internal: the scheduler overwrites it on receipt; see Req.filler_seed.
     filler_seed: Optional[int] = None
+    # Internal decode DP re-bind (dp_decode_placement): the decode DP rank that
+    # handed the request back as its KV was about to land, and every rank's load
+    # from that rank's last MLP-sync gather.
+    disagg_rebound_from: Optional[int] = None
+    disagg_rebound_loads: Optional[List[int]] = None
+    # Internal decode bind at landing / re-bind (dp_decode_placement): the
+    # endpoint the prefill registered for the room (DP controller or first
+    # rank), the seconds since its BOOTSTRAP, and whether the prefill had
+    # completed when the controller dispatched the request.
+    disagg_bootstrap_by: Optional[str] = None
+    disagg_bootstrap_age_s: Optional[float] = None
+    disagg_landed: bool = False
+    # Internal decode DP placement (dp_decode_placement): the DP controller's
+    # number for this request among those it sent its rank; None when unplaced.
+    dp_dispatch_seq: Optional[int] = None
 
     def wrap_pickle_fields(self):
         self.mm_inputs = wrap_object_fields_as_pickle(self.mm_inputs)
@@ -2623,6 +2638,18 @@ class ElasticScaleUpdateReq(BaseReq, kw_only=True):
 
 class ElasticDrainClearReq(BaseReq, kw_only=True):
     """Tell the DPC to route to the retiring slots again: the shrink is off."""
+
+
+class DecodeBootstrapEndpointsReq(BaseReq, kw_only=True):
+    """Decode rank to DP controller under bind at landing (dp_decode_placement):
+    one prefill DP rank's stage endpoints, as the rank resolved them."""
+
+    bootstrap_addr: str
+    prefill_dp_rank: int
+    endpoints: List[Tuple[str, int]]
+    fan_in: int
+    dp_size: int
+    follow_bootstrap_room: bool
 
 
 class ScaleElasticEPReqInput(BaseReq, kw_only=True):
