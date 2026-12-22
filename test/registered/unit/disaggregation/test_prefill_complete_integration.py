@@ -2174,12 +2174,35 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
     def _admit_stage(self, kv_manager=None, waiting=()):
         stage = SchedulerDisaggregationPrefillMixin()
         stage._pp_headroom_gate = True
+        stage._pp_admit_replaying = False
         stage.disagg_prefill_bootstrap_queue = self._admit_queue()
         if kv_manager is not None:
             kv_manager.decode_headroom_stamps = {}
             stage.disagg_prefill_bootstrap_queue.kv_manager = kv_manager
         stage.waiting_queue = [self._admit_req(rid, **fields) for rid, fields in waiting]
         return stage
+
+    @unittest.skipUnless(
+        hasattr(SchedulerDisaggregationPrefillMixin, "_pp_pd_note_admitted"),
+        "this tree has no ready-at-admit (P overlay)",
+    )
+    def test_replaying_stage_binds_but_does_not_retain_decode_credits(self):
+        for replay in (False, True):
+            with self.subTest(replay=replay):
+                stage = self._admit_stage()
+                stage._pp_admit_replaying = replay
+                req = self._admit_req("new")
+                batch = SimpleNamespace(reqs=[req])
+                stage._pp_pd_note_admitted(batch)
+                stage._pp_pd_note_admitted(batch)
+                req.disagg_kv_sender.mark_admitted.assert_called_once_with()
+                queue = stage.disagg_prefill_bootstrap_queue
+                self.assertEqual(queue.admit_unbound, [req])
+                self.assertEqual(queue.admit_inflight, [] if replay else [req])
+                self.assertEqual(
+                    queue.kv_manager.decode_headroom_stamps,
+                    {} if replay else {req.bootstrap_room: {}},
+                )
 
     def _admit_pass(self, stage):
         """The decode gate of get_new_batch_prefill's admission loop, over the waiting

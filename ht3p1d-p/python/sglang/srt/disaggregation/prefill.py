@@ -2041,7 +2041,9 @@ class SchedulerDisaggregationPrefillMixin:
                 continue
             req.disagg_admit_noted = True
             queue.admit_unbound.append(req)
-            if self._pp_headroom_gate:
+            # All stages bind the transfer. Only stages making admission decisions
+            # spend decode credits and retire the corresponding requests.
+            if self._pp_headroom_gate and not self._pp_admit_replaying:
                 queue.admit_inflight.append(req)
                 # Before decode can see the request: its destinations get stamped.
                 queue.kv_manager.decode_headroom_stamps[req.bootstrap_room] = {}
@@ -2051,8 +2053,7 @@ class SchedulerDisaggregationPrefillMixin:
     def _pp_pd_decode_inflight(self: Scheduler) -> Dict[Optional[str], List[int]]:
         """Per decode DP: KV tokens and requests this prefill admitted that no relayed
         decode report counts yet, bound or not: a report decode sent before allocating one
-        leaves its room in the credit. Same on every stage: the relayed reports and aborts
-        decide."""
+        leaves its room in the credit. Only admission owners maintain this ledger."""
         queue = self.disagg_prefill_bootstrap_queue
         stamps = queue.kv_manager.decode_headroom_stamps
         kept = []
