@@ -3,6 +3,7 @@ from __future__ import annotations
 import concurrent.futures
 import dataclasses
 import logging
+import json
 import os
 import struct
 import threading
@@ -180,6 +181,8 @@ class KVArgsRegisterInfo:
     staging_total_size: int = 0
     dst_aux_item_lens: Optional[List[int]] = None
     staging: Optional[StagingRegisterInfo] = None
+    nvfp4_pd: Optional[dict] = None
+    kv_row_capability: Optional[str] = None
 
     @classmethod
     def from_zmq(cls, msg: List[bytes]):
@@ -232,6 +235,10 @@ class KVArgsRegisterInfo:
                 if len(msg) > 20 and msg[20]
                 else []
             ),
+            nvfp4_pd=json.loads(msg[21]) if len(msg) > 21 and msg[21] else None,
+            kv_row_capability=(
+                msg[22].decode("ascii") if len(msg) > 22 and msg[22] else None
+            ),
             # Note: always put the staging field at the final
             staging=StagingRegisterInfo.from_zmq_fields(msg, 15, slot_ids_index=19),
         )
@@ -266,6 +273,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     AUX_DATA_HEADER = b"AUX_DATA"
     # Implements teardown() below, so runtime PD role switching is supported.
     supports_role_switch = True
+    # Its bootstrap thread applies rebinds (drain_rebinds, admit_rebound_metadata).
+    supports_rebind = True
     # Bootstrap thread defers the ABORT ack until the transfer worker drains.
     supports_deferred_decode_kv_release = True
     # Set on prefill when SGLANG_LOG_MOONCAKE_TRANSFER_STATS_INTERVAL > 0.
@@ -296,6 +305,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         # Set by teardown() to make worker threads exit (P<->D role switch).
         self._stopped = False
         self._worker_threads: List[threading.Thread] = []
+        self._nvfp4_pd_senders = {}
         # Checked in every role, so a bad value fails startup rather than a
         # later decode -> prefill role switch.
         self.enable_failed_session_probe = envs.SGLANG_ENABLE_FAILED_SESSION_PROBE.get()
@@ -991,6 +1001,23 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         Checked for MLA pools, pools that publish KV layer ids, and plain MHA
         pools at the same attn TP size; not for TP-sliced MHA.
         """
+        if getattr(self.kv_args, "nvfp4_pd_sources", None) is not None and info.nvfp4_pd is not None:
+            from sglang.srt.disaggregation.nvfp4_pd import validate_peer
+            try:
+                if info.requires_dcp_relayout:
+                    raise ValueError("H28 mixed PD does not support DCP relayout")
+                validate_peer(self.kv_args.nvfp4_pd_sources, self.kv_args.kv_item_lens,
+                              info.nvfp4_pd, info.dst_kv_ptrs, info.dst_kv_item_lens)
+                return None
+            except ValueError as error:
+                return str(error)
+        if getattr(self.kv_args, "kv_row_capability", None) is not None:
+            from sglang.srt.disaggregation.nvfp4_pd import validate_trtrow_peer
+            try:
+                validate_trtrow_peer(self.kv_args.kv_item_lens, info.kv_row_capability,
+                                     info.dst_kv_item_lens)
+            except ValueError as error:
+                return str(error)
         if (
             not self.kv_args.kv_item_lens
             or not info.dst_kv_item_lens
@@ -2722,6 +2749,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         worker_index=0,
     ):
         staging_strategy = None
+        nvfp4_sender = None
         if self.enable_trace:
             trace_set_thread_info(
                 f"mooncake transfer worker {worker_index}",
@@ -2737,6 +2765,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 # the worker: FastQueue.get() blocks indefinitely, so checking
                 # _stopped alone can never wake a parked worker during a role switch.
                 if kv_chunk is None:
+                    if nvfp4_sender is not None:
+                        nvfp4_sender.close()
                     break
                 dequeue_time = time.perf_counter()
                 if self.enable_trace:
@@ -2808,7 +2838,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 # When staging transfer is not yet ready (watermark/allocation pending),
                 # the chunk is re-enqueued and we break out of the req loop to retry later.
                 staging_deferred = False
-                sent_pages = sent_runs = 0
+                sent_pages = sent_runs = sent_kv_bytes = 0
                 for req in reqs_to_be_processed:
                     start_ts = time.perf_counter()
                     if not req.is_dummy:
@@ -2899,6 +2929,19 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             or skip_kv
                         ):
                             ret = 0
+                        elif (getattr(self.kv_args, "nvfp4_pd_sources", None) is not None
+                              and target_rank_registration_info.nvfp4_pd is not None):
+                            if is_dcp_transfer or chunked_dst_device_kv_indice is not None:
+                                raise ValueError("H28 mixed PD supports plain CP1/DCP1 device destinations only")
+                            if nvfp4_sender is None:
+                                from sglang.srt.disaggregation.nvfp4_pd import NVFP4PDSender
+                                nvfp4_sender = NVFP4PDSender(self)
+                                self._nvfp4_pd_senders[worker_index] = nvfp4_sender
+                            ret = nvfp4_sender.send(
+                                req.mooncake_session_id, kv_chunk.prefill_kv_indices,
+                                target_rank_registration_info.dst_kv_ptrs, chunked_dst_kv_indice,
+                                target_rank_registration_info.dst_kv_item_lens,
+                                target_rank_registration_info.nvfp4_pd, executor, kv_chunk.room)
                         elif is_dcp_transfer:
                             dcp_token_item_lens = (
                                 target_rank_registration_info.dcp_token_item_lens
@@ -3005,6 +3048,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             == len(kv_chunk.prefill_kv_indices)
                         ):
                             sent_pages += len(kv_chunk.prefill_kv_indices)
+                            page_bytes = sum(self.kv_args.kv_item_lens)
+                            if (getattr(self.kv_args, "nvfp4_pd_sources", None) is not None
+                                    and target_rank_registration_info.nvfp4_pd is not None):
+                                page_bytes = len(self.kv_args.kv_item_lens) * 64 * 576
+                            sent_kv_bytes += len(kv_chunk.prefill_kv_indices) * page_bytes
                             sent_runs += concurrent_contiguous_runs(
                                 kv_chunk.prefill_kv_indices, chunked_dst_kv_indice
                             )[2].size
@@ -3091,7 +3139,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         queue_s=dequeue_time - kv_chunk.enqueue_time,
                         event_s=ready_time - dequeue_time,
                         send_s=time.perf_counter() - ready_time,
-                        kv_bytes=sent_pages * sum(self.kv_args.kv_item_lens),
+                        kv_bytes=sent_kv_bytes,
                         pages=sent_pages,
                         runs=sent_runs,
                     )
@@ -3226,6 +3274,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             # KVPoll.Bootstrapping -> KVPoll.WaitingForInput
             while not self._stopped:
                 waiting_req_bytes = recv()
+                if self._rebind_queue:  # (also after a registration, which recv consumed)
+                    self.drain_rebinds()
                 if waiting_req_bytes is None:
                     continue
                 room = waiting_req_bytes[0].decode("ascii")
@@ -3278,12 +3328,20 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 else:
                     required_dst_info_num = int(waiting_req_bytes[7].decode("ascii"))
                     room = int(room)
+                    info = TransferInfo.from_zmq(waiting_req_bytes)
+                    if self.void_recompute:
+                        if not self.admit_rebound_metadata(
+                            room,
+                            mooncake_session_id,
+                            info,
+                            waiting_req_bytes,
+                            required_dst_info_num,
+                        ):
+                            continue
                     if room not in self.transfer_infos:
                         self.transfer_infos[room] = {}
 
-                    self.transfer_infos[room][mooncake_session_id] = (
-                        TransferInfo.from_zmq(waiting_req_bytes)
-                    )
+                    self.transfer_infos[room][mooncake_session_id] = info
                     # NOTE: after bootstrapping we can mark the req as waiting for input
                     if len(self.transfer_infos[room]) == required_dst_info_num:
                         self.resolve_kv_replica_factor(self.transfer_infos[room])
@@ -3300,6 +3358,18 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         t = threading.Thread(target=bootstrap_thread, daemon=True)
         t.start()
         self._worker_threads.append(t)
+
+    def complete_transfer_infos(self, room: int) -> None:
+        self.resolve_kv_replica_factor(self.transfer_infos[room])
+        self.req_to_decode_prefix_len[room] = next(
+            (
+                info.decode_prefix_len
+                for info in self.transfer_infos[room].values()
+                if info.decode_prefix_len is not None
+            ),
+            0,
+        )
+        self.update_status(room, KVPoll.WaitingForInput)
 
     def start_decode_thread(self):
         recv = self._make_worker_recv(self.server_socket)
@@ -3334,6 +3404,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     status=status,
                     prefill_rank=prefill_rank,
                     failure_reason=reason,
+                    released_prefix_len=self.parse_released_prefix_len(msg),
                 )
 
         t = threading.Thread(target=decode_thread, daemon=True)
@@ -3549,6 +3620,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 f"{len(self.kv_args.kv_item_lens)}Q",
                 *self.kv_args.kv_item_lens,
             ),
+            json.dumps(getattr(self.kv_args, "nvfp4_pd_destination", None)).encode("utf-8"),
+            (getattr(self.kv_args, "kv_row_capability", None) or "").encode("ascii"),
         ]
 
     def build_receiver_metadata_message(

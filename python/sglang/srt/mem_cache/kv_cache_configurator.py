@@ -27,6 +27,7 @@ from sglang.srt.configs.model_config import (
     get_dsa_index_head_dim,
     get_dsa_index_kpool,
     get_dsa_index_kpool_compress,
+    get_dsa_index_topk,
     get_minimax_sparse_attention_config,
     get_minimax_sparse_disable_value_layer_ids,
     get_minimax_sparse_layer_ids,
@@ -68,10 +69,13 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     DeepSeekV4TokenToKVPool,
     select_dsv4_kv_layout,
 )
+from sglang.srt.mem_cache import dsa_trtrow_d
 from sglang.srt.mem_cache.draft_kv_budget import resolve_dflash_draft_cell_size
 from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseDSATokenToKVPool
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
+    DSAFp8RopeRecordTokenToKVPool,
+    DSATRTRowNVFP4TokenToKVPool,
     HybridLinearKVPool,
     HybridReqToTokenPool,
     KVCache,
@@ -2258,6 +2262,23 @@ class KVCacheConfigurator:
             pool_kwargs["layer_shard_size"] = dsa_cp_layer_shard_size
         else:
             PoolCls = dsa_pool_class
+        if dsa_trtrow_d.d576_enabled():
+            unsupported = dsa_trtrow_d.d576_unsupported_modes(self.kv_cache_dtype_str)
+            if unsupported:
+                raise NotImplementedError(
+                    f"{dsa_trtrow_d.D576_REFUSAL} PD decode with "
+                    "SGLANG_DSA_D_NVFP4_TRTROW=1; unsupported here: "
+                    + ", ".join(unsupported)
+                )
+            PoolCls = DSAFp8RopeRecordTokenToKVPool
+        elif dsa_trtrow_d.enabled():
+            unsupported = dsa_trtrow_d.unsupported_modes(self.kv_cache_dtype_str)
+            if unsupported:
+                raise ValueError(
+                    "SGLANG_DSA_D_NVFP4_TRTROW=1 does not support: "
+                    + ", ".join(unsupported)
+                )
+            PoolCls = DSATRTRowNVFP4TokenToKVPool
         if self.loc_space_scale > 1:
             pool_kwargs["dcp_replicated"] = True
         if _should_elide_dsa_index_k(is_draft_worker=self.is_draft_worker):
@@ -2964,6 +2985,17 @@ class KVCacheConfigurator:
             mm_feature_transport=get_mm().mm_feature_transport,
         )
         rest_memory = available_gpu_memory - slack_gb - mm_reservation_gb
+        if dsa_trtrow_d.enabled():
+            trtrow_scratch_gb = dsa_trtrow_d.graph_reservation_gb(
+                get_dsa_index_topk(self.model_config.hf_config),
+                get_schedule().page_size,
+            )
+            logger.info(
+                "Reserving %.2f GB of the KV budget for the TRT-row NVFP4 decode "
+                "gather buffers.",
+                trtrow_scratch_gb,
+            )
+            rest_memory -= trtrow_scratch_gb
         if self.mambaish_config is not None and not get_memory().enable_unified_memory:
             rest_memory = self._handle_max_mamba_cache(rest_memory)
 

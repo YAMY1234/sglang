@@ -464,6 +464,8 @@ class Envs:
     SGLANG_PROFILE_WITH_STACK = EnvBool(True)
     SGLANG_PROFILE_RECORD_SHAPES = EnvBool(True)
     SGLANG_PROFILE_V2 = EnvBool(False)
+    # Capture-only: start/stop CUDA profiler in every scheduler process.
+    SGLANG_PROFILE_CUDA_ALL_RANKS = EnvBool(False)
     # profile_by_stage: do not start the decode-stage capture until a decode batch
     # reaches this many requests (0 = first decode batch). Lets a batch-size bench
     # capture steady-state full-admission decode steps instead of the ramp-up.
@@ -834,6 +836,9 @@ class Envs:
     # Decode preallocation may admit a later request past one whose KV does not
     # fit yet, at most this many times per waiting request; 0 keeps strict FIFO.
     SGLANG_DISAGG_DECODE_PREALLOC_MAX_OVERTAKES = EnvInt(0)
+    # prefill_complete: prefill frees a request's loaded hit prefix after its
+    # forward and decode lands it from its source; set on prefill and decode.
+    SGLANG_DISAGG_HIT_PREFIX_FROM_SOURCE = EnvBool(False)
 
     # ===================================================================
     # Distributed and model-parallel runtime
@@ -1376,6 +1381,15 @@ class Envs:
     # End the SM107 inference kernel with one NVLink barrier instead of two
     # (FlashInfer 0.7.3); outputs are unchanged. Every EP rank must set the same value.
     SGLANG_OPT_FLASHINFER_MEGAMOE_SM107_SINGLE_TAIL_BARRIER = EnvBool(False)
+    # SM107 inference kernel (FlashInfer 0.7.3), intermediate 2048: FC2 waits per K tile for the FC1
+    # tiles that write it, not for the whole token block. Bitwise equal. All EP ranks alike.
+    SGLANG_OPT_FLASHINFER_MEGAMOE_SM107_FC1_KBLOCK_WAIT = EnvBool(False)
+    # With FC1_KBLOCK_WAIT: read each slot's K-tile counters with one acquire v8 load instead of relaxed
+    # loads plus a GPU fence (D3b). Bitwise equal. All EP ranks alike.
+    SGLANG_OPT_FLASHINFER_MEGAMOE_SM107_FC1_KBLOCK_WAIT_ACQUIRE_V8 = EnvBool(False)
+    # MegaMoE epilogue: release PDL dependents right after griddepcontrol.wait (norm
+    # weight loaded before the wait) instead of after the stores. Arithmetic unchanged.
+    SGLANG_OPT_FLASHINFER_MEGAMOE_EPILOGUE_EARLY_PDL = EnvBool(False)
     # On that SM107 inference kernel (FlashInfer 0.7.3), send each route's dispatch
     # metadata as a tagged word without a trailing fence or ready counter, and pull
     # each row as its word lands. Bitwise equal; every EP rank must set the same value.
@@ -1508,6 +1522,8 @@ class Envs:
     # attention TP 1, measured on SM107) to split-K kernels; (M, N, K) in the SM107
     # tuned-tactic table keep that route. Needs --bf16-gemm-backend cutedsl.
     SGLANG_ENABLE_BF16_SPLITK_GEMM_HEURISTIC = EnvBool(False)
+    # With the heuristic on: also route o_proj and dense MLP down at M 129..176 to TGV (64,192,5) split-K 2.
+    SGLANG_BF16_SPLITK_GEMM_WIDE_M = EnvBool(False)
     SGLANG_DEEPGEMM_STANDARD_LAYOUT = EnvStr("auto")
     SGLANG_DEEPGEMM_MASKED_MEMORY_BUDGET_FRACTION = EnvFloat(0.25)
     # Cap the DeepGEMM masked grouped-GEMM per-expert padded capacity at
@@ -1677,6 +1693,8 @@ class Envs:
     # RMSNorms, which also sums fused_qkv_a's split-K partials when it splits K.
     # Same math in another reduction order, so default off.
     SGLANG_OPT_FUSED_MLA_QKV_A_NORM = EnvBool(False)
+    # o_proj TGV split-K partial sum fused into the post-attention fused add-RMSNorm
+    SGLANG_OPT_SPLITK_SUM_ADD_RMSNORM = EnvBool(False)
 
     # ===================================================================
     # Logits and log-probability processing
@@ -1696,6 +1714,13 @@ class Envs:
     # Deterministic inference and all-reduce
     # ===================================================================
     SGLANG_ENABLE_DETERMINISTIC_INFERENCE = EnvBool(False)
+    # Deterministic top-p renorm through the multi-CTA JIT kernel
+    # (kernels/ops/sampling/air_top_p_parallel.py), bitwise equal to flashinfer's
+    # deterministic AIR kernel; off until its bitwise GPU test passes on the target.
+    SGLANG_OPT_AIR_TOP_P_PARALLEL = EnvBool(False)
+    # If set (e.g. "10.0f"), the JIT build of that kernel must target exactly this; checked before
+    # the first build, so a worker never runs a build that was not validated.
+    SGLANG_AIR_TOP_P_REQUIRED_TARGET = EnvStr("")
     # Use 1-stage all-reduce kernel on AMD (deterministic, fixed accumulation order)
     # If not set: auto (enabled when --enable-deterministic-inference is on)
     # Set to 1: force enable (even without --enable-deterministic-inference)
@@ -1839,6 +1864,9 @@ class Envs:
     # decode node: the draft's LM head runs vocab-parallel over the DP ranks (their
     # rows all-gathered, a row slice of the full weight per rank). Target untouched.
     SGLANG_OPT_SPEC_DRAFT_TP_LM_HEAD = EnvBool(False)
+    # With it, gather those rows with the custom all-reduce's NVLink one-shot push
+    # (multicast plane) instead of NCCL; rows past its push slot keep NCCL.
+    SGLANG_OPT_SPEC_DRAFT_TP_LM_HEAD_PUSH_GATHER = EnvBool(False)
 
     # ===================================================================
     # Multimodal processing
@@ -2248,6 +2276,20 @@ class Envs:
     # DSA backend (GLM 5 and DeepSeek V3.2)
     # ===================================================================
     SGLANG_DSA_FUSE_TOPK = EnvBool(True)
+    # PD decode: store target/draft MLA KV as TensorRT-LLM's NVFP4 row (368 B stride, indexer
+    # stays FP8); attention reads it through a per-request dedup gather into FP8 scratch.
+    SGLANG_DSA_D_NVFP4_TRTROW = EnvBool(False)
+    # PD decode with SGLANG_DSA_D_NVFP4_TRTROW=1 only: store 352-byte nvfp4.fp8rope MLA records
+    # (target and MTP draft) and run sparse decode attention with FlashInfer PrimTS on them in
+    # place, instead of the dedup gather into FP8 scratch + trtllm-gen.
+    SGLANG_DSA_D576_INPLACE = EnvBool(False)
+    # PD prefill only (read on P): the MLA pool stores 352 B nvfp4.fp8rope records and sends them
+    # unconverted. A SGLANG_DSA_D576_INPLACE decode accepts such a P without any D-side flag.
+    SGLANG_DSA_P_RECORDS = EnvBool(False)
+    # Module providing PrimTS mla_decode for SGLANG_DSA_D576_INPLACE.
+    SGLANG_DSA_D576_PRIMTS_MODULE = EnvStr("flashinfer.attention.prims_ts.mla_decode")
+    # Experimental decode-shaped eight-query paged selector.
+    SGLANG_DSA_DECODE_GVR_TOPK = EnvBool(False)
     # Bound the per-replay DSA metadata kernels (decode, target verify, draft
     # extend) by a program budget that strides over each row's live kv blocks,
     # instead of one program per 128 columns of the --context-length-wide table
@@ -2259,6 +2301,8 @@ class Envs:
     # (q = [bs, next_n, H, D]), as target verify does, instead of one request per
     # row, which rereads the index-K cache next_n times (SM100, DeepGEMM backend).
     SGLANG_OPT_DSA_DRAFT_EXTEND_NATIVE_MQA_LOGITS = EnvBool(False)
+    # Experimental fixed-eight FP8 indexer score; other routes retain DeepGEMM.
+    SGLANG_DSA_DECODE_CAP8_LOGITS = EnvBool(False)
     SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC = EnvBool(False)
     SGLANG_DSA_TOPK_FLASHINFER_TIE_BREAK = EnvStr(None)
     SGLANG_DSA_PREFILL_DENSE_ATTN_KV_LEN_THRESHOLD = EnvInt(2048)
