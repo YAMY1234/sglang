@@ -545,6 +545,9 @@ class Req(ReqDllmMixin):
         # processed yet.
         self.inflight_steps = 0
 
+        # Failed external loads recompute after all launched steps retire.
+        self.external_load_recompute_pending = False
+
         # For retraction
         self.is_retracted = False
         # Indicates if the req has ever been retracted.

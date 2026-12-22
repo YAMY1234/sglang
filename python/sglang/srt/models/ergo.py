@@ -10,7 +10,7 @@ from __future__ import annotations
 import copy
 import logging
 import re
-from typing import Iterable, Optional, Union
+from typing import Callable, Iterable, Optional, Union
 
 import torch
 import torch.nn.functional as F
@@ -120,6 +120,17 @@ from sglang.srt.models.ergo_megamoe import (
 )
 from sglang.srt.runtime_context import get_parallel
 
+
+def _ergo_static_expert_map(layer_id: int):
+    """Physical->logical expert ids of this layer when a static placement is loaded
+    (--init-expert-location), else None (f27 behaviour)."""
+    from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
+
+    metadata = get_global_expert_location_metadata()
+    if metadata is None:
+        return None
+    return metadata.physical_to_logical_map_cpu[layer_id].tolist()
+
 logger = logging.getLogger(__name__)
 
 _ROUTER_GEMV = envs.SGLANG_OPT_ERGO_ROUTER_GEMV.get()
@@ -192,6 +203,94 @@ _PREFILL_SEQ_PARALLEL_MIN_TOKENS = max(
     1, envs.SGLANG_ERGO_PREFILL_SEQ_PARALLEL_MIN_TOKENS.get()
 )
 _prefill_seq_parallel_logged = False
+# SGLANG_ERGO_SP_GEMM_COMM: passes of at least MIN_TOKENS overlap the all-gather
+# with the column-parallel GEMM and fuse the wo reduce-scatter into its GEMM.
+_SP_GEMM_COMM = envs.SGLANG_ERGO_SP_GEMM_COMM.get()
+_SP_GEMM_COMM_MIN_TOKENS = envs.SGLANG_ERGO_SP_GEMM_COMM_MIN_TOKENS.get()
+# The fused GEMM-RS only for K <= this: at K 8192 (the dense layer-0 down) its
+# CUTLASS GEMM is slower than cuBLAS + the exact pull RS (3.59 vs 3.08 ms at 32K rows).
+_SP_GEMM_RS_MAX_K = 4096
+_sp_gemm_comm_logged = False
+# SGLANG_OPT_ERGO_PREFILL_DRAFT_FC_ROWS: see `set_dspark_target_hidden_projector`.
+_DRAFT_FC_ROWS = envs.SGLANG_OPT_ERGO_PREFILL_DRAFT_FC_ROWS.get()
+_draft_fc_rows_logged = False
+
+
+def _projects_draft_hidden(projector, forward_mode, capture_hidden_mode) -> bool:
+    """Whether a forward returns the DSpark draft's projected context rows in place
+    of the packed aux captures. The model and `should_project_dspark_target_hidden`
+    both decide with this."""
+    return (
+        projector is not None
+        and forward_mode == ForwardMode.EXTEND
+        and capture_hidden_mode is not None
+        and capture_hidden_mode.is_full()
+    )
+
+
+def _sp_gemm_linear_ok(linear, x: torch.Tensor) -> bool:
+    """A bias-free BF16 linear the f27 SP GEMM collectives take (N % 128, K % 8)."""
+    weight = linear.weight
+    return (
+        isinstance(linear.quant_method, UnquantizedLinearMethod)
+        and linear.bias is None
+        and x.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and weight.dim() == 2
+        and weight.is_contiguous()
+        and weight.shape[0] % 128 == 0
+        and weight.shape[1] % 8 == 0
+    )
+
+
+def _create_sp_gemm_workspaces(group, hidden_size: int, device) -> None:
+    """A collective: the AG and RS symmetric workspaces at the largest pass, made
+    before the KV cache is sized (they would otherwise grow on the first pass)."""
+    from sglang.kernels.ops.communication.sp_collective_gemm import (
+        _ag_tile,
+        _rs_tile,
+    )
+    from sglang.srt.layers.communication.sp_collective_gemm_workspace import (
+        sp_collective_gemm_workspace,
+    )
+    from sglang.srt.layers.communication.ergo_seq_parallel import _max_pass_rows
+
+    world = group.world_size
+    rows = _max_pass_rows(world) // world
+    if rows == 0:
+        return
+    x = torch.empty((1, hidden_size), dtype=torch.bfloat16, device=device)
+    ag_m = _ag_tile(hidden_size)[0]
+    sp_collective_gemm_workspace(
+        "ag", group.device_group, -(-rows // ag_m) * ag_m, hidden_size, x, ag_m
+    )
+    mma_m, mma_n, use_2cta, _ = _rs_tile(hidden_size)
+    cta_m = mma_m // (2 if use_2cta else 1)
+    sp_collective_gemm_workspace(
+        "rs",
+        group.device_group,
+        world * (-(-rows // cta_m) * cta_m),
+        hidden_size,
+        x,
+        cta_m,
+        (cta_m, mma_n),
+    )
+
+
+def _log_sp_gemm_comm(seq_shard) -> None:
+    global _sp_gemm_comm_logged
+    if not _sp_gemm_comm_logged:
+        # Once per process: the P log shows the overlapped path was taken.
+        _sp_gemm_comm_logged = True
+        if seq_shard.group.rank_in_group == 0:
+            logger.info(
+                "SGLANG_ERGO_SP_GEMM_COMM: copy-engine AG overlapped with the "
+                "column-parallel GEMMs and GEMM-fused wo reduce-scatter (K <= %d) "
+                "from %d tokens; first pass %d tokens",
+                _SP_GEMM_RS_MAX_K,
+                _SP_GEMM_COMM_MIN_TOKENS,
+                seq_shard.num_tokens,
+            )
 
 
 class _SeqShard:
@@ -230,6 +329,7 @@ class _SeqShard:
             if multimem is not None and multimem.fits(self.padded_tokens, hidden_size)
             else None
         )
+        self.gemm_comm = _SP_GEMM_COMM and self.padded_tokens >= _SP_GEMM_COMM_MIN_TOKENS
 
     def shard(self, full: torch.Tensor) -> torch.Tensor:
         """This rank's rows of [num_tokens, ...] that every rank holds whole."""
@@ -264,11 +364,55 @@ class _SeqShard:
             return self.multimem.all_gather(local)
         return layernorm_sp.all_gather_token_rows(local, group=self.group)
 
+    def gather_linear(self, linear, local: torch.Tensor) -> torch.Tensor:
+        """`linear` of every rank's rows, [padded_tokens, out] in rank order (the
+        first `num_tokens` are the pass's tokens). Under SGLANG_ERGO_SP_GEMM_COMM the
+        peer rows arrive by copy engine while the GEMMs of the shards already here
+        run (bit-identical to gather then GEMM)."""
+        if self.gemm_comm and _sp_gemm_linear_ok(linear, local):
+            from sglang.kernels.ops.communication.sp_collective_gemm import (
+                all_gather_matmul,
+            )
+            from sglang.srt.layers.communication.sp_collective_gemm_workspace import (
+                sp_collective_gemm_workspace,
+            )
+
+            _log_sp_gemm_comm(self)
+            return all_gather_matmul(
+                local.contiguous(),
+                linear.weight,
+                self.group.device_group,
+                workspace=sp_collective_gemm_workspace,
+            )
+        output, _ = linear(self.gather(local))
+        return output
+
     def row_parallel(self, linear: RowParallelLinear, x: torch.Tensor) -> torch.Tensor:
         """This rank's rows of the TP sum of `linear(x)`, where `x` holds every
         token (`num_tokens` or `padded_tokens` rows, padding zero). On the
         multimem path the GEMM writes its partial sums straight into the
-        symmetric buffer the reduce-scatter reads."""
+        symmetric buffer the reduce-scatter reads. Under SGLANG_ERGO_SP_GEMM_COMM
+        the reduce-scatter runs inside the GEMM (multicast FP32-accumulated reduce
+        of each tile's BF16 partials as the ranks finish it)."""
+        if (
+            self.gemm_comm
+            and linear.weight.shape[1] <= _SP_GEMM_RS_MAX_K
+            and _sp_gemm_linear_ok(linear, x)
+        ):
+            from sglang.kernels.ops.communication.sp_collective_gemm import (
+                matmul_reduce_scatter,
+            )
+            from sglang.srt.layers.communication.sp_collective_gemm_workspace import (
+                sp_collective_gemm_workspace,
+            )
+
+            _log_sp_gemm_comm(self)
+            return matmul_reduce_scatter(
+                self.pad(x),
+                linear.weight,
+                self.group.device_group,
+                workspace=sp_collective_gemm_workspace,
+            )
         if not (
             self.multimem is not None
             and x.dtype == torch.bfloat16
@@ -310,6 +454,34 @@ class _SeqShard:
             pack_aux_hidden_states(aux_hidden_states), group=self.group
         )
         return hidden_states, packed[: self.num_tokens]
+
+    def gather_projected_outputs(
+        self,
+        hidden_states: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor],
+        projector: Callable[[torch.Tensor], torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """`gather_outputs` with the draft's context projection run on this rank's
+        rows first: one hidden-wide gather instead of the K x hidden one, and the
+        fc on this rank's rows instead of every token on every rank."""
+        global _draft_fc_rows_logged
+        hidden_states = layernorm_sp.all_gather_token_rows(
+            hidden_states, group=self.group
+        )[: self.num_tokens]
+        projected = projector(pack_aux_hidden_states(aux_hidden_states))
+        if not _draft_fc_rows_logged:
+            _draft_fc_rows_logged = True
+            if self.group.rank_in_group == 0:
+                logger.info(
+                    "SGLANG_OPT_ERGO_PREFILL_DRAFT_FC_ROWS: first sequence-parallel "
+                    "pass %d tokens, draft fc on %d rows per rank, gathers %d-wide "
+                    "rows",
+                    self.num_tokens,
+                    projected.shape[0],
+                    projected.shape[-1],
+                )
+        gathered = layernorm_sp.all_gather_token_rows(projected, group=self.group)
+        return hidden_states, gathered[: self.num_tokens]
 
 
 def _prefill_seq_shard(
@@ -404,9 +576,17 @@ class ErgoModel(nn.Module):
             # A collective: every rank makes the multimem buffers here, before
             # the KV cache is sized and CUDA graphs are captured.
             get_multimem_plane(config.hidden_size)
+            if _SP_GEMM_COMM and get_parallel().attn_tp_size > 1:
+                group = get_parallel().attn_tp_group
+                _create_sp_gemm_workspaces(
+                    group,
+                    config.hidden_size,
+                    torch.device("cuda", torch.cuda.current_device()),
+                )
         # Set by speculative decoding (DSpark/DFlash) to the layers whose
         # outputs the draft model conditions on.
         self.aux_capture_layer_ids: tuple[int, ...] = ()
+        self.draft_projector: Optional[Callable[[torch.Tensor], torch.Tensor]] = None
 
     @torch.no_grad()
     def forward(
@@ -442,8 +622,22 @@ class ErgoModel(nn.Module):
             )
             if layer_id in self.aux_capture_layer_ids:
                 aux_hidden_states.append(residual_stream.to(self.compute_dtype))
+        project = bool(aux_hidden_states) and _projects_draft_hidden(
+            self.draft_projector,
+            forward_batch.forward_mode,
+            forward_batch.capture_hidden_mode,
+        )
         if seq_shard is not None:
+            if project:
+                return seq_shard.gather_projected_outputs(
+                    hidden_states, aux_hidden_states, self.draft_projector
+                )
             return seq_shard.gather_outputs(hidden_states, aux_hidden_states)
+        if project:
+            # A replicated extend projects every row here, as the draft would.
+            return hidden_states, self.draft_projector(
+                pack_aux_hidden_states(aux_hidden_states)
+            )
         return hidden_states, aux_hidden_states or None
 
 
@@ -465,6 +659,21 @@ class ErgoForCausalLM(nn.Module):
         )
         self.logits_processor = LogitsProcessor(config)
         self.vr_gemm_table = _register_vr_gemm_table()
+
+    @classmethod
+    def get_model_config_for_expert_location(cls, config):
+        # Static expert placement only: without --init-expert-location the model has no
+        # expert-location metadata, as in f27. Dynamic EPLB is not supported here.
+        from sglang.srt.runtime_context import get_exec
+
+        moe = get_exec().moe
+        if moe.init_expert_location == "trivial" or moe.enable_eplb:
+            return None
+        from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
+
+        return ModelConfigForExpertLocation(
+            num_layers=config.num_hidden_layers, num_logical_experts=config.num_experts
+        )
 
     def precompile_kernels_after_loading(self) -> None:
         if self.vr_gemm_table and precompile_splitk_tactics(
@@ -515,6 +724,7 @@ class ErgoForCausalLM(nn.Module):
                 _expert_stack_params(module)
             ):
                 if module.persistent_experts is not None:
+                    assert module.local_logical_expert_ids is None
                     module.persistent_experts.load_slab(
                         leaf_name=leaf_name,
                         experts=weight,
@@ -554,6 +764,20 @@ class ErgoForCausalLM(nn.Module):
             if isinstance(module, ErgoResidual):
                 module.refresh_coefficients()
             elif isinstance(module, ErgoMoEFeedForward):
+                if module.local_logical_expert_ids is not None:
+                    scale = module.expert_output_norm.scale.data
+                    module.local_expert_norm_scale_buf = scale.index_select(
+                        0, module.local_logical_expert_ids.to(scale.device)
+                    ).contiguous()
+                    if not getattr(ErgoForCausalLM, '_static_map_logged', False):
+                        ErgoForCausalLM._static_map_logged = True
+                        ids = module.local_logical_expert_ids
+                        logger.info(
+                            'Ergo static expert placement on: EP rank %d slots [%d, %d) of %d, '
+                            'first MoE layer logical ids %s',
+                            get_parallel().moe_ep_rank, module.first_local_expert_id,
+                            module.end_local_expert_id, module.experts.num_experts, ids[:8].tolist(),
+                        )
                 if module.persistent_experts is not None:
                     persistent_layers.append(module)
         if persistent_layers:
@@ -582,6 +806,43 @@ class ErgoForCausalLM(nn.Module):
     @property
     def capture_aux_hidden_states(self) -> bool:
         return bool(self.model.aux_capture_layer_ids)
+
+    def set_dspark_target_hidden_projector(
+        self,
+        projector: Callable[[torch.Tensor], torch.Tensor],
+        *,
+        num_context_features: int,
+    ) -> bool:
+        """SGLANG_OPT_ERGO_PREFILL_DRAFT_FC_ROWS: run the DSpark draft's context
+        projection inside the extend forward, on each rank's rows, and return its
+        result in place of the packed aux captures."""
+        if not _DRAFT_FC_ROWS:
+            return False
+        if is_dp_attention_enabled() or num_context_features != len(
+            self.model.aux_capture_layer_ids
+        ):
+            logger.warning(
+                "SGLANG_OPT_ERGO_PREFILL_DRAFT_FC_ROWS is set but not used: DP "
+                "attention %s, %d draft context features vs %d captured layers",
+                is_dp_attention_enabled(),
+                num_context_features,
+                len(self.model.aux_capture_layer_ids),
+            )
+            return False
+        self.model.draft_projector = projector
+        if get_parallel().tp_rank == 0:
+            logger.info(
+                "Ergo DSpark prefill context fc on each rank's rows + one NCCL gather "
+                "(SGLANG_OPT_ERGO_PREFILL_DRAFT_FC_ROWS)"
+            )
+        return True
+
+    def should_project_dspark_target_hidden(
+        self, *, forward_mode: ForwardMode, capture_hidden_mode
+    ) -> bool:
+        return _projects_draft_hidden(
+            self.model.draft_projector, forward_mode, capture_hidden_mode
+        )
 
     def set_dflash_layers_to_capture(self, layer_ids: list[int]) -> None:
         if not all(0 <= layer_id < len(self.model.layers) for layer_id in layer_ids):
@@ -730,11 +991,22 @@ _FUSE_QK_NORM = envs.SGLANG_ERGO_FUSE_QK_NORM.get()
 # applies RoPE (sliding-window layers), quantizes Q to FP8 and stores K/V into the
 # cache (replaces the norm, RoPE and fused FP8 store launches; bit-identical).
 _FUSE_QK_NORM_ROPE_KV = envs.SGLANG_ERGO_FUSE_QK_NORM_ROPE_KV.get()
+# EXTEND passes with an FP8 KV cache on trtllm_mha: the same norm, RoPE, FP8 Q quant
+# and K/V store as one token-major launch (fused_qk_rope_kv_rows, ROWS tokens a
+# program; power-of-two q and KV heads a rank). Bit-identical.
+_PREFILL_QK_ROPE_KV = envs.SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV.get()
+if _PREFILL_QK_ROPE_KV not in (0, 5):
+    raise ValueError(
+        f"SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV={_PREFILL_QK_ROPE_KV}: expected 0 or 5"
+    )
+_PREFILL_QK_ROPE_KV_ROWS = max(1, envs.SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV_ROWS.get())
 
 
 class ErgoAttention(nn.Module):
     """QK-normed attention: local layers are windowed with RoPE, every
     `global_attention_every_n_layers`-th layer is full-causal without positions."""
+
+    _prefill_qk_rope_kv_logged = False
 
     def __init__(self, config: ErgoConfig, *, layer_id: int, prefix: str) -> None:
         super().__init__()
@@ -794,14 +1066,34 @@ class ErgoAttention(nn.Module):
         if seq_shard is not None:
             # This rank's rows in, this rank's rows of the output out; the
             # heads in between see every token.
-            hidden_states = seq_shard.gather(hidden_states)[: seq_shard.num_tokens]
-        # An idle DP rank runs an empty batch, which RoPE cannot reshape. Every
-        # rank of its attention TP group is idle with it, so none waits on `wo`.
-        if hidden_states.shape[0] == 0:
-            return hidden_states
-        qkv, _ = self.wqkv(hidden_states)
+            qkv = seq_shard.gather_linear(self.wqkv, hidden_states)[
+                : seq_shard.num_tokens
+            ]
+        else:
+            # An idle DP rank runs an empty batch, which RoPE cannot reshape. Every
+            # rank of its attention TP group is idle with it, so none waits on `wo`.
+            if hidden_states.shape[0] == 0:
+                return hidden_states
+            qkv, _ = self.wqkv(hidden_states)
         q_size = self.wqkv.q_proj_shard_size
         kv_size = self.wqkv.kv_proj_shard_size
+        if (
+            _PREFILL_QK_ROPE_KV
+            and forward_batch.forward_mode == ForwardMode.EXTEND
+            # A breakable prefill graph runs attention (and its K/V store of the
+            # real rows) eagerly between captured segments; the fused store would
+            # run in the captured segment over the bucket's padded rows.
+            and not is_in_breakable_cuda_graph()
+        ):
+            q = self._prefill_norm_rope_store_kv(qkv, positions, forward_batch)
+            if q is not None:
+                attention_output = self.attn(
+                    q, None, None, forward_batch, save_kv_cache=False
+                )
+                if seq_shard is not None:
+                    return seq_shard.row_parallel(self.wo, attention_output)
+                output, _ = self.wo(attention_output)
+                return output
         if _FUSE_QK_NORM_ROPE_KV:
             q = self._norm_rope_store_kv(qkv, positions, forward_batch)
             if q is not None:
@@ -833,14 +1125,13 @@ class ErgoAttention(nn.Module):
         output, _ = self.wo(attention_output)
         return output
 
-    def _norm_rope_store_kv(
-        self, qkv: torch.Tensor, positions: torch.Tensor, forward_batch: ForwardBatch
-    ) -> Optional[torch.Tensor]:
-        """Q (FP8 for trtllm-gen) normed and rotated, with K/V already in the
-        cache; None when the backend would not store them on its fused FP8 path."""
+    def _fused_kv_write_target(self, forward_batch: ForwardBatch, extend: bool = False):
+        """The backend's fused K/V store target for this layer, or None when it has
+        none for this pass or the layer's RoPE is not the fused kernels' (GPT-J
+        pairs, full-width rotation, fp32 table, as
+        apply_rope_with_cos_sin_cache_inplace). `extend`: for an EXTEND pass
+        (SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV)."""
         rope = self.rotary_emb
-        # The kernel's RoPE is apply_rope_with_cos_sin_cache_inplace's (GPT-J pairs,
-        # full-width rotation, fp32 table).
         if rope is not None and not (
             type(rope) is RotaryEmbedding
             and not rope.is_neox_style
@@ -853,11 +1144,81 @@ class ErgoAttention(nn.Module):
         fused_kv_write_target = getattr(
             get_attn_backend(), "fused_kv_write_target", None
         )
-        target = (
-            fused_kv_write_target(self.attn, forward_batch)
-            if fused_kv_write_target is not None
-            else None
+        if fused_kv_write_target is None:
+            return None
+        if extend:
+            return fused_kv_write_target(self.attn, forward_batch, extend=True)
+        return fused_kv_write_target(self.attn, forward_batch)
+
+    def _prefill_norm_rope_store_kv(
+        self, qkv: torch.Tensor, positions: torch.Tensor, forward_batch: ForwardBatch
+    ) -> Optional[torch.Tensor]:
+        """`_norm_rope_store_kv` for an EXTEND pass as one token-major launch
+        (SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV): Q (FP8 for trtllm-gen) with K/V
+        already in the cache, or None when the backend would not take its fused
+        FP8 store path."""
+        target = self._fused_kv_write_target(forward_batch, extend=True)
+        qs = self.wqkv.q_proj_shard_size
+        kvs = self.wqkv.kv_proj_shard_size
+        rope = self.rotary_emb
+        if (
+            target is None
+            or qkv.dtype != torch.bfloat16
+            or self.head_dim != 128
+            or kvs % self.head_dim
+            or (kvs // self.head_dim) & (kvs // self.head_dim - 1)
+            or (qs // self.head_dim) & (qs // self.head_dim - 1)
+            or target.cache_loc.shape != (qkv.shape[0],)
+            or (
+                rope is not None
+                and not (
+                    positions.shape == (qkv.shape[0],) and positions.stride(0) == 1
+                )
+            )
+        ):
+            return None
+        from sglang.kernels.ops.layernorm.fused_qk_rope_kv_rows import (
+            fused_qk_rope_kv_rows,
         )
+
+        if not ErgoAttention._prefill_qk_rope_kv_logged:
+            # Once per process: the P log shows the fused extend path was taken.
+            ErgoAttention._prefill_qk_rope_kv_logged = True
+            logger.info(
+                "Ergo prefill q/k norm + RoPE + K/V store: one token-major launch "
+                "(SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV=5), %d q / %d kv heads, %d rows, "
+                "FP8 Q %s",
+                qs // self.head_dim,
+                kvs // self.head_dim,
+                _PREFILL_QK_ROPE_KV_ROWS,
+                target.quantize_q,
+            )
+        return fused_qk_rope_kv_rows(
+            qkv,
+            self.q_norm.weight,
+            self.k_norm.weight,
+            self.q_norm.eps,
+            q_size=qs,
+            k_size=kvs,
+            head_dim=self.head_dim,
+            k_cache=target.k_cache,
+            v_cache=target.v_cache,
+            cache_loc=target.cache_loc.contiguous(),
+            k_scale=target.k_scale,
+            v_scale=target.v_scale,
+            positions=positions if rope is not None else None,
+            cos_sin_cache=rope.cos_sin_cache if rope is not None else None,
+            rows=_PREFILL_QK_ROPE_KV_ROWS,
+            quantize_q=target.quantize_q,
+        )
+
+    def _norm_rope_store_kv(
+        self, qkv: torch.Tensor, positions: torch.Tensor, forward_batch: ForwardBatch
+    ) -> Optional[torch.Tensor]:
+        """Q (FP8 for trtllm-gen) normed and rotated, with K/V already in the
+        cache; None when the backend would not store them on its fused FP8 path."""
+        rope = self.rotary_emb
+        target = self._fused_kv_write_target(forward_batch)
         if target is None:
             return None
         return fused_qk_rmsnorm_rope_kv_from_qkv(
@@ -914,11 +1275,11 @@ class ErgoSwiGLUFeedForward(nn.Module):
         seq_shard: Optional[_SeqShard] = None,
     ) -> torch.Tensor:
         if seq_shard is not None:
-            hidden_states = seq_shard.gather(hidden_states)
+            up_gate = seq_shard.gather_linear(self.up_gate, hidden_states)
+            up, gate = up_gate.chunk(2, dim=-1)
+            return seq_shard.row_parallel(self.down, up * F.silu(gate))
         up_gate, _ = self.up_gate(hidden_states)
         up, gate = up_gate.chunk(2, dim=-1)
-        if seq_shard is not None:
-            return seq_shard.row_parallel(self.down, up * F.silu(gate))
         output, _ = self.down(up * F.silu(gate))
         return output
 
@@ -951,10 +1312,9 @@ class ErgoReluSquaredFeedForward(nn.Module):
         seq_shard: Optional[_SeqShard] = None,
     ) -> torch.Tensor:
         if seq_shard is not None:
-            hidden_states = seq_shard.gather(hidden_states)
-        up, _ = self.up(hidden_states)
-        if seq_shard is not None:
+            up = seq_shard.gather_linear(self.up, hidden_states)
             return seq_shard.row_parallel(self.down, relu2(up, fast_math=False))
+        up, _ = self.up(hidden_states)
         output, _ = self.down(relu2(up, fast_math=False))
         return output
 
@@ -998,9 +1358,26 @@ class ErgoMoEFeedForward(nn.Module):
         self.use_mega_moe = use_ergo_mega_moe()
         if self.use_mega_moe:
             check_ergo_mega_moe_parallelism()
-        num_local_experts = num_experts // get_parallel().moe_ep_size
+        # Static placement (--init-expert-location): physical slots hold logical experts
+        # by the map; the router, its bias and the norm scales stay logical.
+        expert_map = _ergo_static_expert_map(layer_id)
+        num_physical_experts = num_experts if expert_map is None else len(expert_map)
+        num_local_experts = num_physical_experts // get_parallel().moe_ep_size
         self.first_local_expert_id = get_parallel().moe_ep_rank * num_local_experts
         self.end_local_expert_id = self.first_local_expert_id + num_local_experts
+        self.local_logical_expert_ids = (
+            None
+            if expert_map is None
+            else torch.tensor(
+                expert_map[self.first_local_expert_id : self.end_local_expert_id],
+                dtype=torch.long,
+            )
+        )
+        self.local_expert_norm_scale_buf: Optional[torch.Tensor] = None
+        if expert_map is not None and not self.use_mega_moe:
+            raise ValueError(
+                "Ergo static expert placement is implemented for the DeepGEMM MegaMoE path only"
+            )
         # flashinfer_mxfp4 keeps the dispatcher's global expert ids (its kernel
         # takes the local offset); the route finalizer indexes local experts.
         self.global_topk_ids = (
@@ -1033,7 +1410,7 @@ class ErgoMoEFeedForward(nn.Module):
         # Experts return one unweighted row per route; `_finalize_routes`
         # normalizes each before the dispatcher sums a token's routes.
         self.experts = FusedMoE(
-            num_experts=num_experts,
+            num_experts=num_physical_experts,
             top_k=config.num_experts_per_tok,
             hidden_size=hidden_size,
             intermediate_size=config.moe_intermediate_size,
@@ -1464,6 +1841,14 @@ class ErgoMoEFeedForward(nn.Module):
             combine_input=self._finalize_routes(dispatch_output, routes, topk_output)
         )
 
+    def local_expert_norm_scale(self) -> torch.Tensor:
+        """This rank's per-slot expert norm scales: [num local slots, hidden]."""
+        if self.local_logical_expert_ids is None:
+            return self.expert_output_norm.scale[
+                self.first_local_expert_id : self.end_local_expert_id
+            ]
+        return self.local_expert_norm_scale_buf
+
     def _local_expert_ids(self, topk_ids: torch.Tensor) -> torch.Tensor:
         """The routes' expert ids on this rank as int32, -1 for another rank's."""
         if not self.global_topk_ids:
@@ -1480,9 +1865,7 @@ class ErgoMoEFeedForward(nn.Module):
     ) -> CombineInput:
         """Normalize and weight each route's expert output, in the layout the
         dispatcher combines."""
-        expert_scales = self.expert_output_norm.scale[
-            self.first_local_expert_id : self.end_local_expert_id
-        ]
+        expert_scales = self.local_expert_norm_scale()
         if isinstance(routes, PermutedRoutes):
             # flashinfer_prims_ts (all-reduce EP): rows in the runner's
             # expert-grouped order, indexed per route of the token rows.
@@ -1844,6 +2227,11 @@ def _load_experts(
         raise ValueError(
             f"Ergo expert stack {leaf_name} is {experts.dtype}, expected {param.dtype}"
         )
+    if module.local_logical_expert_ids is not None:
+        return _load_experts_by_map(
+            module, param, stack, leaf_name=leaf_name, experts=experts,
+            first_expert_id=first_expert_id,
+        )
     first_id = max(first_expert_id, module.first_local_expert_id)
     end_id = min(first_expert_id + experts.shape[0], module.end_local_expert_id)
     if first_id >= end_id:
@@ -1874,6 +2262,49 @@ def _load_experts(
     stack[local_slice].copy_(qweight.view(local_experts.shape))
     scale.data[local_slice].copy_(scale_u8.view(scale.data[local_slice].shape))
     return end_id - first_id
+
+
+def _load_experts_by_map(
+    module: ErgoMoEFeedForward,
+    param: torch.Tensor,
+    stack: torch.Tensor,
+    *,
+    leaf_name: str,
+    experts: torch.Tensor,
+    first_expert_id: int,
+) -> int:
+    """`_load_experts` under a static placement: local slot j gets logical expert
+    `local_logical_expert_ids[j]` when `experts` holds it. Returns the slots filled."""
+    # The id table lives on the model device; the checkpoint slab may be on the CPU.
+    ids = module.local_logical_expert_ids.to(experts.device)
+    held = (ids >= first_expert_id) & (ids < first_expert_id + experts.shape[0])
+    slots = held.nonzero().flatten()
+    if slots.numel() == 0:
+        return 0
+    local_experts = experts[ids[slots] - first_expert_id]
+    if module.quantize_experts_on_load or not _is_quantized_stack(param):
+        local_experts = local_experts.transpose(1, 2)
+    if not module.quantize_experts_on_load:
+        stack.index_copy_(
+            0, slots.to(stack.device), local_experts.to(stack.device, stack.dtype)
+        )
+        return slots.numel()
+    scale = (
+        module.experts.w13_weight_scale_inv
+        if leaf_name == "up_proj"
+        else module.experts.w2_weight_scale_inv
+    )
+    local_experts = local_experts.to(
+        param.device, module.experts.params_dtype
+    ).contiguous()
+    qweight, scale_u8 = mxfp8_group_quantize(
+        local_experts.view(-1, local_experts.shape[-1])
+    )
+    stack.index_copy_(0, slots.to(stack.device), qweight.view(local_experts.shape).to(stack.device))
+    scale.data.index_copy_(
+        0, slots.to(scale.device), scale_u8.view((slots.numel(),) + tuple(scale.data.shape[1:]))
+    )
+    return slots.numel()
 
 
 EntryClass = ErgoForCausalLM

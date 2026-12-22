@@ -481,9 +481,14 @@ class CommonKVManager(BaseKVManager):
         )
         self.deferred_bootstrap = None
         if self.defer_decode_allocation:
-            if any(state != StateType.DSA for state in args.state_types):
+            # Paged SWA is a completed prompt's window, sent as the final
+            # chunk's state after decode allocates that same window tail.
+            if any(
+                state not in (StateType.DSA, StateType.SWA)
+                for state in args.state_types
+            ):
                 raise ValueError(
-                    "prefill_complete currently supports full-attention and DSA KV pools only"
+                    "prefill_complete currently supports full-attention, DSA, and paged SWA KV pools only"
                 )
             if disaggregation_mode == DisaggregationMode.PREFILL:
                 self.deferred_bootstrap = DeferredBootstrap(

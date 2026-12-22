@@ -232,6 +232,8 @@ class UnifiedRadixCache(BasePrefixCache):
     # then heals: a buffer-mode Full + SWA cache, resolved in init_hicache.
     _heals_storage_swa_gap: bool = False
 
+    bind_external_load_batch = None
+
     def __init__(
         self,
         params: CacheInitParams,
@@ -4721,15 +4723,63 @@ class UnifiedRadixCache(BasePrefixCache):
         failed_rids = set(self.linker.finish_loads())
         failed = [req for req in reqs if req.rid in failed_rids]
         if failed:
-            from sglang.srt.managers.req_types import FINISH_ABORT
+            if self.linker.finish_requests is not None:
+                for req in failed:
+                    req.external_load_recompute_pending = True
+                    req.external_cache_local_only = True
+                    req.external_load_saved_skip_insert = req.skip_radix_cache_insert
+                    req.skip_radix_cache_insert = True
+            else:
+                from sglang.srt.managers.req_types import FINISH_ABORT
 
-            for req in failed:
-                req.skip_radix_cache_insert = True
-                req.request_discard(
-                    FINISH_ABORT(
-                        "External KV cache load failed", HTTPStatus.SERVICE_UNAVAILABLE
+                for req in failed:
+                    req.skip_radix_cache_insert = True
+                    req.request_discard(
+                        FINISH_ABORT(
+                            "External KV cache load failed", HTTPStatus.SERVICE_UNAVAILABLE
+                        )
                     )
-                )
+        return failed
+
+    @property
+    def external_linker_finishes_itself(self) -> bool:
+        return self.linker is not None and self.linker.finishes_itself
+
+    @property
+    def external_linker_recomputes_failed_loads(self) -> bool:
+        return self.linker is not None and self.linker.recomputes_failed_loads
+
+    def forget_started_external_loads(self) -> None:
+        """The forward is launched; a self-finishing linker is never waited on."""
+        self.linker.forget_started_loads()
+
+    def drop_failed_external_loads(self, reqs: list[Req], token=None) -> list[Req]:
+        """Read final verdicts before row effects. The opted-in main contract
+        retries after native retirement; legacy adapters retain their abort."""
+        if self.linker._load_failed_batch is not None:
+            # The provider returns this batch's failed rows or stops the process.
+            failed = self.linker._load_failed_batch(token, reqs)
+        else:
+            failed_rids = set(self.linker.failed_loads([req.rid for req in reqs]))
+            failed = [req for req in reqs if req.rid in failed_rids]
+        if failed:
+            if self.linker.recomputes_failed_loads:
+                for req in failed:
+                    if not req.external_load_recompute_pending:
+                        req.external_load_saved_skip_insert = req.skip_radix_cache_insert
+                    req.external_load_recompute_pending = True
+                    req.external_cache_local_only = True
+                    req.skip_radix_cache_insert = True
+            else:
+                from sglang.srt.managers.req_types import FINISH_ABORT
+
+                for req in failed:
+                    req.skip_radix_cache_insert = True
+                    req.request_discard(
+                        FINISH_ABORT(
+                            "External KV cache load failed", HTTPStatus.SERVICE_UNAVAILABLE
+                        )
+                    )
         return failed
 
     def _raise_if_storage_workers_died(self) -> None:

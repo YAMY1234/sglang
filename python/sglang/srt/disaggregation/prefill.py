@@ -1296,6 +1296,26 @@ class SchedulerDisaggregationPrefillMixin:
                 )
         # Transfer kv for prefill completed requests and add it into disagg_prefill_transfer_queue
         next_token_ids = result.next_token_ids.tolist()
+        if (
+            self.enable_unified_cache_external_linker
+            and self.tree_cache.external_linker_finishes_itself
+        ):
+            # copy_done / native token materialization above has completed this
+            # forward, including its layer waits. Read verdicts before any row
+            # is accepted or its KV is sent; do not add a completion wait.
+            if self.tree_cache.bind_external_load_batch is not None:
+                failed = self.tree_cache.drop_failed_external_loads(
+                    batch.reqs, batch.external_load_token
+                )
+                # Only the matching result consumes this token. Sticky request
+                # failures, not the recyclable shared slot, follow successors.
+                batch.external_load_token = None
+            else:
+                failed = self.tree_cache.drop_failed_external_loads(batch.reqs)
+            if failed and self.tree_cache.external_linker_recomputes_failed_loads:
+                self._defer_external_load_recomputes(batch, result, failed)
+            elif self.chunked_req in failed:
+                self._pending_chunked_abort_req = self.chunked_req
         self.batch_result_processor.move_logprobs_to_cpu(
             batch=batch,
             logits_output=logits_output,
@@ -1317,6 +1337,16 @@ class SchedulerDisaggregationPrefillMixin:
         for i, (req, next_token_id) in enumerate(
             zip(batch.reqs, next_token_ids, strict=True)
         ):
+            if getattr(req, "external_load_recompute_pending", False):
+                # Every already-launched successor carries this owner through
+                # its own native retirement, even after the initial marker.
+                failed = getattr(result, "external_load_failed_reqs", None)
+                if failed is None:
+                    result.external_load_failed_reqs = [req]
+                elif req not in failed:
+                    failed.append(req)
+                advance_logprob_pt(i, req)
+                continue
             if req is not batch.chunked_req:
                 req.time_stats.set_prefill_finished_time()
 
@@ -1837,7 +1867,11 @@ class SchedulerDisaggregationPrefillMixin:
         last_batch: Optional[ScheduleBatch],
         running_batch: ScheduleBatch,
     ) -> None:
-        reqs_to_exclude = set()
+        reqs_to_exclude = set(
+            getattr(last_batch, "external_load_failed_reqs", ())
+        )
+        if reqs_to_exclude:
+            last_batch.external_load_failed_reqs = ()
         if (req := self.chunked_req) is not None:
             reqs_to_exclude.add(req)
             # A parked chunk (add_chunked_req found no budget) leaves extend_end

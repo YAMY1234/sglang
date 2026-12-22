@@ -1878,11 +1878,17 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                         extra_reserved_reqs=num_device_preallocated,
                     )
             else:
-                prefix_indices = None
-                prefix_len = 0
-                total_prefix_len = 0
+                # An external keeper's prefix [0, k) of this request, held on
+                # this rank: (prefix_indices, k), or None.
+                ext = (
+                    self.atrium_prefix(decode_req, fill_len)
+                    if hasattr(self, "atrium_prefix")
+                    else None
+                )
+                prefix_indices, prefix_len = ext if ext else (None, 0)
+                total_prefix_len = prefix_len
                 required_alloc_tokens = self._required_alloc_tokens(
-                    fill_len=fill_len, prefix_len=0
+                    fill_len=fill_len, prefix_len=prefix_len
                 )
 
             full_required_for_admission = self._required_admission_tokens(

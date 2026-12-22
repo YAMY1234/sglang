@@ -189,6 +189,14 @@ class StreamingSession:
             req.session.abort_req()
             return False
 
+        if getattr(req, "external_load_recompute_pending", False):
+            # An invalid external load is not a completed/retracted session turn.
+            # Hand its private row and valid local-prefix lock back for the
+            # ordinary uncheckpointed release; keep the same turn for re-prefill.
+            del self.slots[req.session.session_id]
+            req.lock, slot.lock = slot.lock, None
+            return False
+
         finished_len = (
             req.finished_len if req.finished_len is not None else len(req.output_ids)
         )

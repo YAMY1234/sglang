@@ -358,7 +358,12 @@ from sglang.srt.managers.utils import (
 from sglang.srt.mem_cache import kv_cache_builder
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.capacity import shares_memory
-from sglang.srt.mem_cache.common import checkpoint_kv_cache, storage_prefetch_end
+from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome
+from sglang.srt.mem_cache.common import (
+    checkpoint_kv_cache,
+    release_kv_cache,
+    storage_prefetch_end,
+)
 from sglang.srt.mem_cache.events import KvEventLoraNames
 from sglang.srt.mem_cache.kv.alloc.demand import window_retirement
 from sglang.srt.mem_cache.kv.alloc.forward_steps import (
@@ -4468,6 +4473,11 @@ class Scheduler(
 
         # Merge the prefill batch into the running batch
         reqs_to_exclude = set(staged)
+        if last_batch is not None:
+            failed = getattr(last_batch, "external_load_failed_reqs", ())
+            if failed:
+                reqs_to_exclude.update(failed)
+                last_batch.external_load_failed_reqs = ()
         for req in staged:
             self.finish_dllm_forward(req)
 
@@ -5112,6 +5122,15 @@ class Scheduler(
         new_batch.hisparse_coordinator = self.hisparse_coordinator
 
         if self.enable_hierarchical_cache or self.enable_unified_cache_external_linker:
+            # The common provider reserves this full selected target batch
+            # before any local native post; even a no-read batch gets a token.
+            if (
+                self.enable_unified_cache_external_linker
+                and self.tree_cache.bind_external_load_batch is not None
+            ):
+                new_batch.external_load_token = self.tree_cache.bind_external_load_batch(
+                    new_batch.reqs
+                )
             # todo (zhiqiang): disable cuda graph execution if hicache loading triggered
             new_batch.hicache_consumer_index = (
                 self.tree_cache.ready_to_load_host_cache()
@@ -5257,7 +5276,7 @@ class Scheduler(
         chunked. A step's result commits only on the rows still in the batch; a
         request that left (finished, retracted, aborted) since the step launched is
         skipped."""
-        return (
+        return not getattr(req, "external_load_recompute_pending", False) and (
             req in self.running_reqs
             or req in self.prefill_launched_reqs
             or req in self.chunked_reqs
@@ -5875,16 +5894,76 @@ class Scheduler(
                 )
 
         if self.enable_unified_cache_external_linker:
-            failed = self.tree_cache.finish_external_linker_loads(batch.reqs)
-            if self.chunked_req in failed:
-                # Result processing finishes the others; a chunked one is
-                # released like a client abort so its next chunk never runs.
-                self._pending_chunked_abort_req = self.chunked_req
+            if self.tree_cache.external_linker_finishes_itself:
+                # Nothing waits for loads here: their result reads the verdict.
+                self.tree_cache.forget_started_external_loads()
+            else:
+                failed = self.tree_cache.finish_external_linker_loads(batch.reqs)
+                if failed and self.tree_cache.linker.finish_requests is not None:
+                    self._defer_external_load_recomputes(batch, ret, failed)
+                elif self.chunked_req in failed:
+                    # Legacy adapters keep their original client-abort contract.
+                    self._pending_chunked_abort_req = self.chunked_req
 
         self._maybe_report_active_ranks()
 
         ret.forward_launch = launch
         return ret
+
+    def _defer_external_load_recomputes(self, batch, result, failed) -> None:
+        # Never free a row here: the forward may still be in flight. Keep the
+        # original batch's exclusion list even after the request is requeued.
+        batch.external_load_failed_reqs = failed
+        result.external_load_failed_reqs = failed
+        for req in failed:
+            if req in self.chunked_reqs:
+                # The next scheduling pass cannot checkpoint or run its chunk.
+                move([req], self.prefill_launched_reqs)
+
+    def _recompute_external_loads(self, failed) -> None:
+        # Called after native result completion, not from run_batch. No output,
+        # checkpoint or PD send from these rows was accepted. Preserve the PD
+        # sender/bootstrap: no segment of the failed loaded chunk was sent.
+        recomputed = []
+        for req in failed:
+            if not req.kv.holds_kv:
+                continue
+            if self.tree_cache.external_linker_recomputes_failed_loads:
+                # A successor may already have launched before this verdict.
+                # Its pending-row branch carries this owner to that result.
+                if req.inflight_steps:
+                    continue
+            else:
+                assert req.inflight_steps == 0
+            # A client abort after the verdict still wins. Its invalid row was
+            # skipped by result processing too, so retire it here, not requeue.
+            reason = req.to_finish or req.finished_reason
+            if isinstance(reason, FINISH_ABORT):
+                if self.disaggregation_mode == DisaggregationMode.PREFILL:
+                    self.release_prefill_sender(req, abort_sender=True)
+                self.request_retirer.abort(
+                    req, reason=reason, finished_reason=reason.to_json(), checkpoint=False
+                )
+                continue
+            self.tree_cache.finish(req.cache_request_handle, CacheRequestOutcome.ABORT)
+            release_kv_cache(req, self.tree_cache, checkpoint=False)
+            req.reset_for_retract()
+            req.advance_cache_request_handle()
+            req.skip_radix_cache_insert = req.external_load_saved_skip_insert
+            req.external_load_recompute_pending = False
+            req.storage_prefetch_retry_attempts = 0
+            req.storage_prefetch_last_match_len = None
+            # Keep the sender's suffix cursor: bootstrap and any valid sends survive.
+            req.tmp_end_idx = -1
+            req.early_send_prefix_end = None
+            req.arrival_processed_tokens = self.processed_tokens_counter
+            move([req], self.waiting_queue)
+            recomputed.append(req.rid)
+        if self.tree_cache.external_linker_recomputes_failed_loads:
+            for rid in recomputed:
+                self.tree_cache.linker.load_requeued(rid)
+        else:
+            self.tree_cache.linker.cache_linker.record_recomputed_loads(recomputed)
 
     def _maybe_report_active_ranks(self) -> None:
         if not (self.attn_dp_enabled and get_exec().moe.elastic_ep_backend is not None):
@@ -6096,6 +6175,10 @@ class Scheduler(
         elif batch.forward_mode.is_idle():
             self.batch_result_processor.process_batch_result_idle(batch, result)
         self._on_step_processed(batch, result)
+        failed = getattr(result, "external_load_failed_reqs", None)
+        if failed:
+            self._recompute_external_loads(failed)
+            result.external_load_failed_reqs = None
 
         # Submit this batch's queued host backups before the next scheduler step.
         self.tree_cache.flush_pending_backups()
