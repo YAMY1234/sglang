@@ -69,10 +69,12 @@ def draft_site_epilogue(
     weight: torch.Tensor,
     eps: float,
     block_size: int,
+    out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """conv finish (side 1) + fused add-RMSNorm on the all-reduced rows ``y`` in one kernel: returns the normed rows,
-    ``residual`` updated in place (as fused_add_rmsnorm)."""
-    out = torch.empty_like(y)
+    ``residual`` updated in place (as fused_add_rmsnorm). ``out``: a view like ``y`` to write (SGLANG_K31_GRAPH_SHARED_OUT)."""
+    if out is None:
+        out = torch.empty_like(y)
     _epi_module().run(y, delta1, base1, residual, weight, out, float(eps), int(block_size))
     key = ("epi", y.shape[0])
     if key not in _ENGAGED:

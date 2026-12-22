@@ -315,6 +315,10 @@ def reduce(
     host = __import__(_ROOT + ".common.host", fromlist=["dynamic_view", "stream"])
     n = prefix.shape[0]
     pushed = _prepush_take(partial, parity)  # PREPUSH v1: its o_proj GEMM pushed this partial
+    chk = None
+    if _V17_PEND:  # PREPUSH v1.7 check: the stock partial of this pushed placeholder (one pending at most)
+        chk = _V17_PEND.pop(partial.data_ptr(), None) if pushed else None
+        _V17_PEND.clear()
     if not _fits(n) or partial.shape[0] != n * _COMM.tp:
         if pushed:
             raise RuntimeError("K3 vLLM PREPUSH: a pushed o_proj partial's reduce does not take the batch")
@@ -336,11 +340,26 @@ def reduce(
     gather = tuple(c.mx_addresses(parity)[2:]) if gather_mx else (box,)
     pre_v, blk_v, out_v, part_v = map(host.dynamic_view, (prefix, blocks, out, partial))
     tail = (cutlass.Int64(mx4_at[0]), cutlass.Int64(mx4_at[1])) if mx4_at is not None else ()  # FLATW4 piece 1 v0.1
+    snap = tuple(t.clone() for t in (prefix, blocks, out)) if chk is not None else None  # PREPUSH v1.7 check
     code(
         recv, pre_v, blk_v, *(_weight(w) for w in weights), out_v,
         *(cutlass.Float32(e) for e in eps), part_v, peers, c._rank, *gather, *tail, *(sppf or ()),  # SPPF v0.2b (wcore WCORER334.2): regions last
         host.stream(c.device),
     )  # fmt: skip
+    if chk is not None:  # PREPUSH v1.7 check: A's pair = the stock partial through this reduce with push=True
+        ref_code = sp_fused.compile_reduce(
+            nb + int(block_write), not block_write, True, c.tp, c.rows_cap, c.rows_cap // c.tp, c.device.index,
+            4 if gather_mx == 4 else bool(gather_mx), *((4,) if mx4_at is not None else ()),
+            **({"sppf": True} if sppf else {}),
+        )
+        def run(push, part, pre, blk, o):  # this reduce (push=False: code; push=True: ref_code) on any state tensors
+            (ref_code if push else code)(
+                recv, *map(host.dynamic_view, (pre, blk)), *(_weight(w) for w in weights), host.dynamic_view(o),
+                *(cutlass.Float32(e) for e in eps), host.dynamic_view(part), peers, c._rank, *gather, *tail, *(sppf or ()),
+                host.stream(c.device),
+            )  # fmt: skip
+
+        _v17_check(chk, snap, (prefix, blocks, out), run, mx4_at is None)
     if mx4_at is not None:
         _mx4_record(out, parity, n)
     return out
@@ -632,7 +651,22 @@ if PREPUSH_SWAP_PUSH == 4:  # rows R 1-192 -> 256x64 2-CTA swap, 193-384 -> 256x
 if PREPUSH_SWAP_PUSH == 4 and _os.environ.get("SGLANG_K31_OPROJ_PREPUSH_V16", "0").strip() == "1":
     PREPUSH_SWAP_PUSH = 6
 _PTMAPS: dict = {}  # (parity, rows) -> uint8 tensor-map table of form C (kept alive: its address is in the push args)
-_PREPUSH_ROWS_SPEC = _os.environ.get("SGLANG_K31_OPROJ_PREPUSH_ROWS", "64-576")
+# PREPUSH v1.7 (12-17, rig dsw2; default 0 = v1.6): R 577-768 (97-128 a DP at 6 verify rows) take tactics already compiled
+# for the lower rows: =1 the 513-576 128x256 1x1 tile; =2 that tile up to R 640, the 385-512 256x256 2-CTA tile above.
+# With it the default rows word is 64-768 (an explicit SGLANG_K31_OPROJ_PREPUSH_ROWS still wins).
+PREPUSH_V17 = _os.environ.get("SGLANG_K31_OPROJ_PREPUSH_V17", "0").strip()
+if PREPUSH_V17 not in ("0", "1", "2"):
+    raise ValueError(f"SGLANG_K31_OPROJ_PREPUSH_V17={PREPUSH_V17!r}: want 0, 1 or 2")
+_V17_ON = PREPUSH_V17 != "0"
+if _V17_ON:
+    _V17_T1, _V17_T2 = ((128, 256), (1, 1), False, 128), ((256, 256), (2, 1), False, 256)
+    PREPUSH_TACTICS += ((577, 640, _V17_T1), (641, 768, _V17_T1 if PREPUSH_V17 == "1" else _V17_T2))
+# SGLANG_K31_OPROJ_PREPUSH_V17_CHECK=1 (rig only): each eager (warm-up) push at R 577-768 also runs A's pair (stock o_proj +
+# push reduce) from the same state and compares out / prefix / blocks bit for bit; a group mismatch refuses that R for good.
+_V17_CHECK = _V17_ON and _os.environ.get("SGLANG_K31_OPROJ_PREPUSH_V17_CHECK", "0").strip() == "1"
+_V17_STAT: dict = {}  # rows -> [checks, group-mismatched checks, maxabs, closed (captured), refused]
+_V17_PEND: dict = {}  # data_ptr of a pushed placeholder -> (stock o_proj partial, rows, N, K, random-pair operands)
+_PREPUSH_ROWS_SPEC = _os.environ.get("SGLANG_K31_OPROJ_PREPUSH_ROWS", "64-768" if _V17_ON else "64-576")
 PREPUSH_CALLS = {"push": 0, "reduce_nopush": 0}
 _ARMED = None  # (parity, rows) of the port gather whose reduce has not run yet
 _PUSHED: dict = {}  # data_ptr of a pushed placeholder partial -> (placeholder, parity)
@@ -674,10 +708,119 @@ def prepush_tactic(rows: int):
     """The push tactic for ``rows`` global rows, or None (not in the rows word or the table)."""
     if not any(lo <= rows <= hi for lo, hi in _PREPUSH_ROWS):
         return None
+    if _V17_CHECK and 576 < rows <= 768 and not _v17_gate(rows):  # PREPUSH v1.7: a refused R runs the stock pair
+        return None
     for lo, hi, tac in PREPUSH_TACTICS:
         if lo <= rows <= hi:
             return tac
     return None
+
+
+def _v17_log(msg: str) -> None:
+    import logging
+
+    logging.getLogger(__name__).warning("K3 vLLM split delta: %s", msg)
+
+
+def _v17_gate(rows: int) -> bool:
+    """PREPUSH v1.7 check: whether V17 may push at ``rows``. The first call inside a capture at ``rows`` closes its checks
+    (the bucket's eager warm-up is over), logs the bucket's verdict, and refuses a bucket that was never checked."""
+    st = _V17_STAT.setdefault(rows, [0, 0, 0.0, False, False])
+    if not st[3] and torch.cuda.is_current_stream_capturing():
+        st[3] = True
+        st[4] = st[4] or st[0] == 0
+        _v17_log(f"PREPUSH_V17_CHECK bucket={rows} equal={int(st[0] > 0 and st[1] == 0)} maxabs={st[2]:g} checks={st[0]} "
+                 f"mismatched={st[1]} engaged={int(not st[4])} closed=capture")
+    return not st[4]
+
+
+def _v17_ref(o_proj, x):
+    """PREPUSH v1.7 check: A's o_proj partial for this armed eager call (the stock GEMM, quant_method.apply, on the same
+    input), or None when no check runs."""
+    if not _V17_CHECK or _ARMED is None or torch.cuda.is_current_stream_capturing():
+        return None
+    rows = _ARMED[1]
+    st = _V17_STAT.get(rows)
+    if not 576 < rows <= 768 or (st is not None and (st[3] or st[4])) or prepush_tactic(rows) is None:
+        return None
+    ref = o_proj.quant_method.apply(o_proj, x, bias=None)
+    if ref.dtype != torch.bfloat16 or ref.dim() != 2 or ref.shape[0] != rows or not ref.is_contiguous():
+        _log_once(("pp_v17_ref", rows), f"PREPUSH_V17_CHECK bucket={rows}: stock partial {ref.dtype} {tuple(ref.shape)}: no check")
+        return None
+    return ref
+
+
+def _v17_barrier() -> None:
+    """Every rank of the SP group has finished its stream work so far (a group all-reduce the host waits for)."""
+    t = torch.zeros(1, dtype=torch.int32, device=_COMM.device)
+    torch.distributed.all_reduce(t, group=_COMM.group)
+    t.item()
+
+
+def _v17_cmp(got, want):
+    """(differing words, max |difference| over them) of two tuples of same-shaped tensors, compared bit for bit."""
+    words, mx = 0, 0.0
+    for a, b in zip(got, want):
+        bits = {1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}[a.element_size()]
+        d = a.view(bits) != b.view(bits)
+        c = int(d.sum())
+        words += c
+        if c and a.is_floating_point():
+            mx = max(mx, float((a.float() - b.float())[d].abs().max()))
+    return words, mx
+
+
+def _v17_random_like(q, seed: int):
+    """Seeded random E4M3 bytes shaped like q, without the NaN codes 0x7f / 0xff."""
+    g = torch.Generator(device=q.device)
+    g.manual_seed(seed)
+    b = torch.randint(0, 256, tuple(q.shape), dtype=torch.uint8, device=q.device, generator=g)
+    return torch.where((b & 0x7F) == 0x7F, b ^ 1, b).view(torch.float8_e4m3fn)
+
+
+def _v17_check(chk, snap, live, run, random_ok: bool) -> None:
+    """PREPUSH v1.7 check, eager only. ``live`` (prefix, blocks, out) hold the push pair's result (push GEMM + reduce
+    push=False) on the warm-up's activations and ``snap`` the state before it. (1) Random MXFP8 activations (seeded bytes,
+    the call's scales) through both pairs on the same weights, on scratch copies of ``snap``. (2) Last, so that every buffer
+    this reduce writes ends with A's values: restore ``snap`` and run A's pair (stock partial + reduce push=True) in place.
+    Each pair starts after every rank's slots are re-armed (group barrier). Bit-for-bit compares of prefix / blocks / out,
+    agreed over the SP group (MAX); a group mismatch refuses ``rows`` for good."""
+    ref, rows, n, k, rnd = chk
+    got = tuple(t.clone() for t in live)
+    st = _V17_STAT.setdefault(rows, [0, 0, 0.0, False, False])
+    rwords, rmx = -1, 0.0
+    o_proj, q, s, w, ws, gemm, pa = rnd
+    if random_ok and gemm is not None and pa is not None:
+        from sglang.srt.layers.quantization.mxfp8_input import Mxfp8SwizzledInput
+
+        qr = _v17_random_like(q, 1000003 * rows + st[0])
+        pushed_state, ref_state = tuple(t.clone() for t in snap), tuple(t.clone() for t in snap)
+        _v17_barrier()
+        part = torch.empty((rows, w.shape[0]), dtype=torch.bfloat16, device=q.device)
+        gemm(qr, s, w, ws, part, push_args=pa)  # the push GEMM's epilogue fills the owners' recv[parity] slots
+        run(False, part, *pushed_state)
+        _v17_barrier()
+        run(True, o_proj.quant_method.apply(o_proj, Mxfp8SwizzledInput(qr, s), bias=None), *ref_state)
+        rwords, rmx = _v17_cmp(pushed_state, ref_state)
+    _v17_barrier()
+    for t, s0 in zip(live, snap):
+        t.copy_(s0)
+    run(True, ref, *live)
+    words, mx = _v17_cmp(got, live)
+    nz = float((ref != 0).float().mean())  # share of nonzero words of the stock partial: a degenerate warm-up input reads ~0
+    flag = torch.tensor([int(words > 0 or rwords > 0)], dtype=torch.int32, device=ref.device)
+    torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MAX, group=_COMM.group)
+    bad = int(flag.item())
+    st[0] += 1
+    st[1] += bad
+    st[2] = max(st[2], mx, rmx)
+    st[4] = st[4] or bool(bad)
+    first = ("pp_v17_chk", rows, n, k) not in _LOGGED
+    _LOGGED.add(("pp_v17_chk", rows, n, k))
+    if first or words or rwords > 0 or (bad and st[1] <= 8):
+        _v17_log(f"PREPUSH_V17_CHECK bucket={rows} equal={int(words == 0 and rwords <= 0)} maxabs={max(mx, rmx):g} "
+                 f"group_equal={int(not bad)} warmup_words={words} warmup_nonzero={nz:.3f} random_words={rwords} N={n} K={k} "
+                 f"check={st[0]}" + (" REFUSED" if bad else ""))
 
 
 def _prepush_arm(parity: int, rows: int) -> None:
@@ -778,6 +921,9 @@ def push_mx(q: torch.Tensor, s: torch.Tensor, weight: torch.Tensor, wscale: torc
     _PUSHED[out.data_ptr()] = (out, parity)
     PREPUSH_CALLS["push"] += 1
     _log_once(("pp_engaged", rows, tac), f"PREPUSH ENGAGED rows={rows} tactic={tac} N={n} K={k}")
+    if _V17_ON and rows > 576:  # PREPUSH v1.7: one line per bucket for its eager (warm-up) and its graph (capture) use
+        cap = torch.cuda.is_current_stream_capturing()
+        _log_once(("pp_v17", rows, cap), f"PREPUSH_V17 ENGAGED rows={rows} tactic={tac} graph={int(cap)} N={n} K={k}")
     return out
 
 
@@ -856,7 +1002,14 @@ def oproj_push(o_proj, x):
         out = _opw4_push(o_proj, weight.data, wscale, q, s, "mxfp8")
         if out is not None:
             return out
-    return push_mx(q, s, weight.data, wscale)
+    ref = _v17_ref(o_proj, x) if _V17_CHECK else None  # PREPUSH v1.7 check (word off: None)
+    armed = _ARMED
+    out = push_mx(q, s, weight.data, wscale)
+    if ref is not None and out is not None:
+        rows, (n, k) = out.shape[0], weight.shape
+        rnd = (o_proj, q, s, weight.data, wscale, _PRE.get((n, k, rows, prepush_tactic(rows))), _PARGS.get((armed[0], rows)))
+        _V17_PEND[out.data_ptr()] = (ref, rows, n, k, rnd)
+    return out
 
 
 def _opw4_is_mxfp4(x) -> bool:

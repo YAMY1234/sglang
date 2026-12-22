@@ -116,11 +116,11 @@ class MuseSpark1xLogitsProcessor(OSSLogitsProcessor):
         self.use_fp32_output = True
 
     def _compute_lm_head(
-        self, hidden_states, lm_head, embedding_bias=None, *, out=None
+        self, hidden_states, lm_head, embedding_bias=None, *, out=None, verify_site=False
     ):
         if not hasattr(lm_head, "weight"):
             return super()._compute_lm_head(
-                hidden_states, lm_head, embedding_bias, out=out
+                hidden_states, lm_head, embedding_bias, out=out, verify_site=verify_site
             )
         output_dtype = torch.float32 if self.use_fp32_output else lm_head.weight.dtype
         if use_intel_amx_backend(lm_head):

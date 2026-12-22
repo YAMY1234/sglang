@@ -381,7 +381,7 @@ class Pinned:
             self.ws = torch.empty(max(need, 1), dtype=torch.uint8, device=self.w.device)
         return None
 
-    def try_run(self, x, bias=None):
+    def try_run(self, x, bias=None, out=None):
         if (bias is not None or x.dim() != 2 or x.dtype is not BF16 or not x.is_contiguous() or x.shape[1] != self.k
                 or x.data_ptr() % 16):
             return None
@@ -389,7 +389,8 @@ class Pinned:
         plan = self.plans.get(rows)
         if plan is None or x.device != self.w.device:
             return None
-        out = torch.empty(rows, self.n, dtype=BF16, device=x.device)
+        if out is None:  # else a [rows, N] BF16 contiguous view (SGLANG_K31_GRAPH_SHARED_OUT)
+            out = torch.empty(rows, self.n, dtype=BF16, device=x.device)
         self.lt.gemm(plan, self.algos[rows], out, x, self.w, self.ws, self.ws_need[rows])
         if self.log_calls and rows not in self.logged:
             self.logged.add(rows)

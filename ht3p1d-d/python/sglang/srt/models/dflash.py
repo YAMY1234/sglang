@@ -43,6 +43,7 @@ from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.graph_shared_output import GraphSharedOutput
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     sharded_weight_loader,
@@ -1309,18 +1310,19 @@ class DFlashDraftModel(nn.Module):
                     return "projection all-reduce is not the plain reduce_results path"
         return None
 
-    def _k31ht_site(self, linear, partial, conv, kernel, residual, norm, lean=0):
+    def _k31ht_site(self, linear, partial, conv, kernel, residual, norm, lean=0, out=None):
         """One site: ``partial`` is the projection output, already all-reduced by the stock path, or (``lean``,
         K31HT_DRAFT_AR_LEAN) unreduced and reduced here by the stock 2shot_push kernel with ``lean`` threads per CTA; one
-        epilogue kernel then replaces conv finish + fused add-RMSNorm (same arithmetic)."""
+        epilogue kernel then replaces conv finish + fused add-RMSNorm (same arithmetic). ``out``: where to write the
+        normed rows (SGLANG_K31_GRAPH_SHARED_OUT), else a new tensor."""
         if lean and k31ht_arnorm.requested():  # K31HT_DRAFT_ARNORM (dv2): one fused kernel a site, else the chain below
-            fused = k31ht_arnorm.site(k31ht_site, linear, partial, conv, kernel, residual, norm)
+            fused = k31ht_arnorm.site(k31ht_site, linear, partial, conv, kernel, residual, norm, out=out)
             if fused is not None:
                 return fused
         if lean:
             partial = k31ht_site.lean_all_reduce(k31ht_site.stock_group_for(linear), partial, lean)
         return k31ht_site.draft_site_epilogue(
-            partial, kernel, conv.base_kernel[1], residual, norm.weight, norm.variance_epsilon, conv.block_size
+            partial, kernel, conv.base_kernel[1], residual, norm.weight, norm.variance_epsilon, conv.block_size, out=out
         )
 
     def _k31ht_forward_ar_sites(self, positions, hidden_states, forward_batch) -> Optional[torch.Tensor]:
@@ -1352,7 +1354,10 @@ class DFlashDraftModel(nn.Module):
             with k31ht_site.no_reduce(layer.mlp.down_proj) if lean else nullcontext():
                 partial = layer.mlp(x)
             norm = self.layers[i + 1].input_layernorm if i + 1 < n else self.norm
-            h = self._k31ht_site(layer.mlp.down_proj, partial, layer.mlp_conv, mlp_kernel, residual, norm, lean=lean)
+            # SGLANG_K31_GRAPH_SHARED_OUT: the model output (last site) is read only by this step's draft consumers
+            out = (GraphSharedOutput.site_output("draft_hidden", partial.shape[0], partial.shape[1], partial.dtype)
+                   if i + 1 == n and forward_batch.forward_mode.is_target_verify() else None)
+            h = self._k31ht_site(layer.mlp.down_proj, partial, layer.mlp_conv, mlp_kernel, residual, norm, lean=lean, out=out)
         return h
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):

@@ -62,6 +62,7 @@ from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
     ForwardMode,
 )
+from sglang.srt.model_executor.graph_shared_output import GraphSharedOutput
 from sglang.srt.runtime_context import (
     LoRABatchLayout,
     get_exec,
@@ -1006,7 +1007,14 @@ class LogitsProcessor(nn.Module):
         )
         with get_forward().scoped(lora_batch_layout=lora_batch_layout):
             logits = self._compute_lm_head(
-                hidden_states, lm_head, embedding_bias, out=logits_buffer
+                hidden_states,
+                lm_head,
+                embedding_bias,
+                out=logits_buffer,
+                # SGLANG_K31_GRAPH_SHARED_OUT: the verify shard, read only by this step's verify
+                verify_site=logits_buffer is None
+                and self.defer_verify_gather
+                and logits_metadata.forward_mode.is_target_verify(),
             )
         _trace_e2e_logits("lm_head_returned", logits_shape=tuple(logits.shape))
         if envs.SGLANG_TRACE_LOGITS_E2E_SYNC.get():
@@ -1230,6 +1238,7 @@ class LogitsProcessor(nn.Module):
         embedding_bias: Optional[torch.Tensor] = None,
         *,
         out: Optional[torch.Tensor] = None,
+        verify_site: bool = False,
     ) -> torch.Tensor:
         quant_method = getattr(lm_head, "quant_method", None)
         if hasattr(lm_head, "set_lora") and hasattr(lm_head, "apply_lora"):
@@ -1278,12 +1287,26 @@ class LogitsProcessor(nn.Module):
                     hidden_states.bfloat16(), lm_head.weight.T.bfloat16()
                 )
             else:
+                site_out = (
+                    GraphSharedOutput.site_output(
+                        "verify_lm_head",
+                        hidden_states.shape[0],
+                        lm_head.weight.shape[0],
+                        lm_head.weight.dtype,
+                    )
+                    if verify_site
+                    else None
+                )
                 logits = (
-                    _dv2_vhead.logits(lm_head, hidden_states) if _DV2_VHEAD else None
+                    _dv2_vhead.logits(lm_head, hidden_states, out=site_out)
+                    if _DV2_VHEAD
+                    else None
                 )
                 if logits is None:
                     logits = torch.matmul(
-                        hidden_states.to(lm_head.weight.dtype), lm_head.weight.T
+                        hidden_states.to(lm_head.weight.dtype),
+                        lm_head.weight.T,
+                        out=site_out,
                     )
         else:
             # GGUF models

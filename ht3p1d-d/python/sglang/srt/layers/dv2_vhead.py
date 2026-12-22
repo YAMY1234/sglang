@@ -121,8 +121,9 @@ def attach(lm_head):
     return p
 
 
-def logits(lm_head, hidden_states):
-    """The pinned verify-head product, or None (the caller keeps torch.matmul). Same bits as torch.matmul(hidden, W.T)."""
+def logits(lm_head, hidden_states, out=None):
+    """The pinned verify-head product, or None (the caller keeps torch.matmul). Same bits as torch.matmul(hidden, W.T).
+    ``out`` (SGLANG_K31_GRAPH_SHARED_OUT): a [rows, N] BF16 view to write instead of a new tensor."""
     if not _ON:
         return None
     d = lm_head.__dict__
@@ -136,4 +137,4 @@ def logits(lm_head, hidden_states):
     w = getattr(lm_head, "weight", None)
     if w is None or w.data_ptr() != p.w.data_ptr() or tuple(w.shape) != (p.n, p.k):
         return None  # the weight moved or was replaced after attach: keep the served path
-    return p.try_run(hidden_states)
+    return p.try_run(hidden_states, out=out)
