@@ -544,7 +544,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         elif envs.SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR.get() is not None:
             reason = "SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR is set"
         elif self.expand_encoder_only_verify:
-            # Unreachable with GenMHA + FP8 KV (the draft window is folded into
+            # Unreachable with GenMHA + FP8 KV (#15 folds the draft window into
             # the GQA group there). Kept as a conservative check: Prims-TS
             # handles only DECODER layers and has not been validated next to
             # the expanded ENCODER_ONLY verify metadata.
