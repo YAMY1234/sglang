@@ -107,6 +107,12 @@ def _k31pf_convfe_finish(entry, backend, layer, forward_batch, conv_pool, n):
     return _k31pf_convfe_mod().finish(entry, backend, layer, forward_batch, conv_pool, n)
 
 
+def _k31pf_convfe_forks() -> bool:
+    # An engaged CONVF-E pass has no raw pre-conv rows: fork windows must come from its side rows.
+    mod = _k31pf_convfe_mod()
+    return mod is None or getattr(mod, "FORKS", False)
+
+
 _P1_HOIST_LOGGED = False
 
 
@@ -955,9 +961,9 @@ class KDAAttnBackend(MambaAttnBackendBase):
         if fork is not None:
             # Atrium fork states: the SSM state comes from the FlashInfer checkpoint map, the
             # conv window is the conv_len raw input rows ending at the fork position.
-            assert self.forward_metadata.state_checkpoint_fork is not None and not _K31PF_CONVFE, (
-                "fork states need FlashInfer KDA prefill checkpoints and the plain conv path"
-            )
+            assert self.forward_metadata.state_checkpoint_fork is not None and (
+                not _K31PF_CONVFE or _k31pf_convfe_forks()
+            ), "fork states need FlashInfer KDA prefill checkpoints and a conv path that saves fork windows"
             conv_len = self.conv_states_shape[-1]
             starts = list(itertools.accumulate(forward_batch.extend_seq_lens_cpu, initial=0))
             rows = [
@@ -1357,7 +1363,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
 
         _cvf = _k31pf_convfe_take(layer, mixed_qkv) if _K31PF_CONVFE else None
         if _cvf is not None:
-            # CONVF-E: snapshot from the side rows, fix-up + conv-state write-back
+            # CONVF-E: fork windows + snapshot from the side rows, fix-up + conv-state write-back
             q, k, v = _k31pf_convfe_finish(
                 _cvf, self, layer, forward_batch, mamba_cache_params.conv[0],
                 logical_num_tokens,
