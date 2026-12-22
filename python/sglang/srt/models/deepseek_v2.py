@@ -37,6 +37,27 @@ from typing import (
 
 import torch
 import torch.nn.functional as F
+
+# SGLANG_MOE_FOLD_SHARED=1 (default off): offer the shared-expert output to the CuTe-DSL MoE finalize overlay so the
+# routed + shared add happens inside the finalize kernel (bitwise equal to the separate bf16 add). No-op without the overlay.
+import os as _os_fold
+
+_MOE_FOLD_SHARED = _os_fold.environ.get("SGLANG_MOE_FOLD_SHARED", "0") == "1"
+# proof-only: SGLANG_MOE_FOLD_VERIFY=1 compares the carried-forward result with the unfused path (needs triton + fold)
+_MOE_FOLD_VERIFY = _os_fold.environ.get("SGLANG_MOE_FOLD_VERIFY", "0") == "1"
+_moe_fold_mod = None
+
+
+def _moe_fold_module():
+    global _moe_fold_mod
+    if _moe_fold_mod is None:
+        try:
+            from flashinfer.fused_moe.cute_dsl.blackwell import moe_finalize as _mf
+
+            _moe_fold_mod = _mf if hasattr(_mf, "set_pending_add") else False
+        except ImportError:
+            _moe_fold_mod = False
+    return _moe_fold_mod
 from torch import nn
 from transformers import PretrainedConfig
 
@@ -1509,6 +1530,17 @@ class DeepseekV2MoE(nn.Module):
                 self.experts.dispatcher.register_post_combine_hook(_post_combine_hook)
             )
 
+        _fold_shared = False
+        if (
+            _MOE_FOLD_SHARED
+            and shared_output is not None
+            and not return_moe_output
+            and not leave_output_sum
+            and not self._shared_expert_tp1
+            and not self._fuse_shared_experts_inside_sbo
+            and _moe_fold_module()
+        ):
+            _fold_shared = _moe_fold_module().set_pending_add(shared_output)
         if pre_quant_input is not None:
             final_hidden_states = self.experts(
                 hidden_states,
@@ -1520,6 +1552,12 @@ class DeepseekV2MoE(nn.Module):
                 hidden_states,
                 topk_output,
             )
+        _fold_verify = False
+        if _fold_shared and _moe_fold_module().take_fold_consumed():
+            # the finalize kernel already wrote routed + shared
+            _fold_verify = _MOE_FOLD_VERIFY
+            _fold_shared_orig = shared_output
+            shared_output = None
         if self._stages_megamoe_route_quant:
             route_quant_handoff.clear()
         if (
@@ -1558,6 +1596,8 @@ class DeepseekV2MoE(nn.Module):
             None if self._shared_expert_tp1 else shared_output,
             self.routed_scaling_factor,
         )
+        if _fold_verify:
+            _moe_fold_module().verify_check(final_hidden_states, _fold_shared_orig)
         return self._finalize_normal_output(final_hidden_states, shared_output)
 
     def _adds_replicated_output(self) -> bool:

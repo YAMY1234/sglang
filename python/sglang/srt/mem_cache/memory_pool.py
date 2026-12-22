@@ -85,12 +85,13 @@ from sglang.srt.mem_cache.layout.token_major import (
 )
 from sglang.srt.mem_cache.utils import maybe_init_custom_mem_pool
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_flags, get_parallel, get_platform
+from sglang.srt.runtime_context import get_flags, get_memory, get_parallel, get_platform
 from sglang.srt.utils import (
     ceil_align,
     cpu_has_amx_support,
     is_cpu,
     is_cuda,
+    is_float4_e2m1fn_x2,
     is_gfx95_supported,
     is_hip,
     is_npu,
@@ -109,6 +110,9 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+_P_ROW_CHECK = [int(os.environ.get("SGLANG_DSA_P_ROW_CHECK", "0"))]
+# SGLANG_DSA_P_RECORDS_FUSED_Q: the first fused write in this process logs once (gates grep the line).
+_P_RECORDS_FUSED_Q_LOGGED = [False]
 
 # Debug-only invariant in the Mamba slot-donation path calls tensor.item(), which
 # forces a per-request cudaStreamSynchronize on the scheduler thread and can stall
@@ -4231,7 +4235,16 @@ class HybridLinearKVPool(KVCache):
             DSAPoolClass = (
                 full_kv_pool_class
                 if full_kv_pool_class is not None
-                else DSATokenToKVPool
+                else (
+                    DSANVFP4TokenToKVPool
+                    if is_float4_e2m1fn_x2(dtype)
+                    else DSATokenToKVPool
+                )
+            )
+            dsa_quant_kwargs = (
+                {"quant_method": quant_method}
+                if issubclass(DSAPoolClass, DSANVFP4TokenToKVPool)
+                else {}
             )
             self.full_kv_pool = DSAPoolClass(
                 size=size,
@@ -4251,6 +4264,7 @@ class HybridLinearKVPool(KVCache):
                 skip_topk_layers=skip_topk_layers,
                 kv_scale_ue8m0=kv_scale_ue8m0,
                 use_fp4_indexer=use_fp4_indexer,
+                **dsa_quant_kwargs,
             )
         else:
             MLAPoolClass = (
@@ -4439,6 +4453,11 @@ class HybridLinearKVPool(KVCache):
         self._wait_for_layer(layer_id)
         layer_id = self._transfer_full_attention_id(layer_id)
         return self.full_kv_pool.get_raw_kv_buffer(layer_id)
+
+    def get_nvfp4_mla_buffers(self, layer_id: int) -> tuple[torch.Tensor, torch.Tensor]:
+        self._wait_for_layer(layer_id)
+        layer_id = self._transfer_full_attention_id(layer_id)
+        return self.full_kv_pool.get_nvfp4_mla_buffers(layer_id)
 
     def get_dequant_workspace(self) -> tuple[torch.Tensor, torch.Tensor]:
         return self.full_kv_pool.get_dequant_workspace()
@@ -5736,6 +5755,238 @@ class DSATokenToKVPool(MLATokenToKVPool):
         for index_k_cache in self.index_k_with_scale_buffer:
             kv_size_bytes += get_tensor_size_bytes(index_k_cache)
         return kv_size_bytes
+
+
+class DSANVFP4TokenToKVPool(DSATokenToKVPool):
+    """DSA pool with NVFP4 storage for the main MLA cache, in TensorRT-LLM's default row.
+
+    The indexer cache inherited from :class:`DSATokenToKVPool` remains in its
+    existing FP8+scale format.  Each token's 576-element MLA row is one uint8 row
+    of 360 content bytes (layout in dsa/nvfp4_mla_row360_layout.cuh): E2M1 data for
+    the 512 nope values and a main + residual E2M1 pair for each 16-value RoPE
+    group, then their E4M3 block scales; the global scale is TensorRT-LLM's fixed
+    amax-100 scale on every layer.  ``kv_cache_dim`` is the row stride (368 by
+    default, zero padded to 16 bytes, or 360: SGLANG_NVFP4_MLA_ROW_STRIDE).
+    HiCache host tiers keep 324-byte rows (the row minus the RoPE residual, by a
+    byte shuffle); the PD bridge sends dequantized FP8 rows.  The
+    raw buffers are exposed to the DSA backend, which gathers selected rows and
+    dequantizes them into compact FP8 before invoking TRTLLM-GEN.
+    """
+
+    scale_block_size = 16
+
+    def __init__(self, *args, quant_method=None, **kwargs):
+        self.quant_method = quant_method
+        super().__init__(*args, **kwargs)
+
+    @property
+    def nvfp4_head_dim(self) -> int:
+        """Logical (dequantized) MLA row width."""
+        return self.kv_lora_rank + self.qk_rope_head_dim
+
+    def _create_buffers(self):
+        head_dim = self.nvfp4_head_dim
+        assert head_dim % self.scale_block_size == 0, (
+            f"NVFP4 MLA cache dim {head_dim} must be divisible by "
+            f"{self.scale_block_size}"
+        )
+        from sglang.kernels.ops.attention.dsa import nvfp4_mla_row360_layout as row360
+
+        assert head_dim == row360.HEAD_DIM, (
+            f"The NVFP4 MLA row needs a {row360.HEAD_DIM}-wide MLA row, got {head_dim}"
+        )
+        self.p_records = envs.SGLANG_DSA_P_RECORDS.get()
+        if self.p_records:
+            # 352 B nvfp4.fp8rope records (D's format, no global scale); the latent
+            # must be scaled to RMS ~1 since the record has no amax-100 global scale.
+            latent_scale = os.environ.get("SGLANG_MLA_LATENT_SCALE", "off").strip()
+            if latent_scale in ("", "off"):
+                raise ValueError(
+                    "SGLANG_DSA_P_RECORDS requires SGLANG_MLA_LATENT_SCALE=auto or a "
+                    f"positive target RMS, got {latent_scale or 'off'!r}"
+                )
+            from sglang.kernels.ops.attention.dsa.nvfp4_fp8rope_kwriter import (
+                RECORD_BYTES,
+            )
+
+            self.kv_cache_dim = RECORD_BYTES
+        else:
+            self.kv_cache_dim = row360.row_stride()
+        self.store_dtype = torch.uint8
+        with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
+            with (
+                torch.cuda.use_mem_pool(self.custom_mem_pool)
+                if self.custom_mem_pool
+                else nullcontext()
+            ):
+                rows = self.size + self.page_size
+                self.kv_buffer = [
+                    torch.zeros(
+                        (rows, 1, self.kv_cache_dim),
+                        dtype=torch.uint8,
+                        device=self.device,
+                    )
+                    for _ in range(self.layer_num)
+                ]
+                # TensorRT-LLM's fixed global scales, the same on every layer,
+                # rank and role, so they never travel with the rows.
+                # SGLANG_DSA_P_RECORDS: records have no global scale; both are 1.0
+                # and unused by the record writer (kept for callers that read them).
+                self.kv_global_scales = torch.full(
+                    (self.layer_num,),
+                    1.0 if self.p_records else row360.GLOBAL_DEQUANT_SCALE,
+                    dtype=torch.float32,
+                    device=self.device,
+                )
+                self.kv_global_quant_scale = torch.full(
+                    (1,),
+                    1.0 if self.p_records else row360.GLOBAL_QUANT_SCALE,
+                    dtype=torch.float32,
+                    device=self.device,
+                )
+        from sglang.kernels.ops.attention.dsa.nvfp4_mla_cache import (
+            register_nvfp4_mla_layers,
+        )
+
+        register_nvfp4_mla_layers(self.kv_buffer, self.start_layer)
+        if self.p_records:
+            logger.info(
+                "DSA_P_RECORDS pool rows=%d bytes_per_row=%d layers=%d latent_scale=%s",
+                self.size + self.page_size,
+                self.kv_cache_dim,
+                self.layer_num,
+                os.environ.get("SGLANG_MLA_LATENT_SCALE"),
+            )
+
+    def _clear_buffers(self):
+        if hasattr(self, "kv_global_scales"):
+            del self.kv_global_scales
+            del self.kv_global_quant_scale
+        super()._clear_buffers()
+
+    def get_device_pool_infos(self) -> tuple[DevicePoolInfo, ...]:
+        io_backend = get_memory().hicache_io_backend
+        if io_backend != "direct":
+            raise ValueError(
+                "HiCache with the NVFP4 DSA cache requires --hicache-io-backend "
+                f"direct (got {io_backend}): the packed {self.kv_cache_dim}-byte "
+                "row is not a multiple of the kernel backend's 8-byte copy unit."
+            )
+        return super().get_device_pool_infos()
+
+    def _local_layer_idx(self, layer_id: int) -> int:
+        idx = layer_id - self.start_layer
+        assert 0 <= idx < self.layer_num, (
+            f"NVFP4 MLA layer {layer_id} is outside local range "
+            f"[{self.start_layer}, {self.start_layer + self.layer_num})"
+        )
+        return idx
+
+    def set_mla_kv_buffer(
+        self,
+        layer: RadixAttention,
+        loc_info,
+        cache_k_nope: torch.Tensor,
+        cache_k_rope: torch.Tensor,
+        layer_id_override: Optional[int] = None,
+    ):
+        assert not get_parallel().dcp_enabled, (
+            "The basic NVFP4 DSA cache path does not yet support DCP-sharded writes."
+        )
+        loc, _, _ = unwrap_write_loc(loc_info)
+        self._check_physical_write_loc(loc_info, "set_mla_kv_buffer (DSA-NVFP4)")
+        maybe_detect_oob(
+            loc, 0, self.size + self.page_size, "set_mla_kv_buffer (DSA-NVFP4)"
+        )
+        layer_id = (
+            layer_id_override if layer_id_override is not None else layer.layer_id
+        )
+        idx = self._local_layer_idx(layer_id)
+        if self.p_records:
+            from sglang.kernels.ops.attention.dsa.nvfp4_fp8rope_kwriter import (
+                write_records,
+            )
+
+            # Same bytes as D's fused writer K2 for this k_nope / RoPE'd k_pe.
+            write_records(self.kv_buffer[idx], loc, cache_k_nope, cache_k_rope)
+        else:
+            from sglang.kernels.ops.attention.dsa.nvfp4_mla_row360 import (
+                quantize_write,
+            )
+
+            # One kernel: the halves are read where they are, quantized and scattered.
+            quantize_write(
+                self.kv_buffer[idx],
+                loc,
+                cache_k_nope,
+                cache_k_rope,
+                self.kv_global_quant_scale,
+            )
+        if _P_ROW_CHECK[0] > 0 and not self.p_records and not torch.cuda.is_current_stream_capturing():
+            # Proof-only (SGLANG_DSA_P_ROW_CHECK=N): the fixed global scale clips 16-blocks whose amax exceeds 100.
+            _P_ROW_CHECK[0] -= 1
+            kn = cache_k_nope.reshape(cache_k_nope.shape[0], -1).float()
+            kr = cache_k_rope.reshape(cache_k_rope.shape[0], -1).float()
+            amax = kn.view(kn.shape[0], -1, 16).abs().amax(-1)
+            logger.info(
+                "DSA_P_ROW_CHECK layer=%s tokens=%d nope_amax_max=%.4g nope_block_amax_p50=%.4g blocks_over_100=%d "
+                "rope_amax_max=%.4g",
+                layer_id, kn.shape[0], amax.max().item(), amax.median().item(), int((amax > 100).sum()),
+                kr.abs().max().item(),
+            )
+
+    def set_mla_kv_buffer_fused_q(
+        self,
+        layer: RadixAttention,
+        loc_info,
+        q_nope: torch.Tensor,
+        q_pe: torch.Tensor,
+        cache_k_nope: torch.Tensor,
+        cache_k_pe: torch.Tensor,
+        cos_sin_cache: torch.Tensor,
+        positions: torch.Tensor,
+        q_out: torch.Tensor,
+        layer_id_override: Optional[int] = None,
+    ):
+        """SGLANG_DSA_P_RECORDS_FUSED_Q: set_mla_kv_buffer for un-RoPE'd k_pe, plus q. One launch of K2's large-M
+        P variant RoPEs q_pe and k_pe (GPT-J), writes FP8 q into ``q_out`` and the same record bytes as write_records."""
+        assert self.p_records and not get_parallel().dcp_enabled
+        loc, _, _ = unwrap_write_loc(loc_info)
+        self._check_physical_write_loc(loc_info, "set_mla_kv_buffer_fused_q (DSA-NVFP4)")
+        maybe_detect_oob(
+            loc, 0, self.size + self.page_size, "set_mla_kv_buffer_fused_q (DSA-NVFP4)"
+        )
+        layer_id = (
+            layer_id_override if layer_id_override is not None else layer.layer_id
+        )
+        from sglang.kernels.ops.attention.dsa.nvfp4_fp8rope_fused2_p import (
+            HEADS_PER_WARP,
+            rope_quantize_write_record,
+        )
+
+        if not _P_RECORDS_FUSED_Q_LOGGED[0]:
+            _P_RECORDS_FUSED_Q_LOGGED[0] = True
+            logger.info(
+                "DSA_P_RECORDS_FUSED_Q engaged layer=%d tokens=%d heads_per_warp=%d",
+                layer_id, loc.shape[0], HEADS_PER_WARP,
+            )
+        # reserved_skip_index=-1 and page_size 1, as write_records is called above. The 1.0 scale is ignored by
+        # the record path; passing it avoids the wrapper's per-call torch.ones launch.
+        rope_quantize_write_record(
+            q_nope, q_pe, cache_k_nope, cache_k_pe, cos_sin_cache, positions, loc, q_out,
+            self.kv_buffer[self._local_layer_idx(layer_id)], self.kv_global_quant_scale, reserved_skip_index=-1,
+        )
+
+    def get_nvfp4_mla_buffers(self, layer_id: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Packed ``[slots, 1, kv_cache_dim]`` uint8 rows and the layer's global dequant scale.
+
+        SGLANG_DSA_P_RECORDS: ``[slots, 1, 352]`` nvfp4.fp8rope records and a 1.0 scale
+        (records carry no global scale; readers must not apply it as TRT-row numerics)."""
+        idx = self._local_layer_idx(layer_id)
+        # Same HiCache load-back barrier as get_key_buffer.
+        if self.layer_transfer_counter is not None:
+            self.layer_transfer_counter.wait_until(idx)
+        return self.kv_buffer[idx], self.kv_global_scales[idx : idx + 1]
 
 
 def move_kv_cache_native(

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
@@ -66,6 +67,9 @@ _SGLANG_EXPERIMENTAL_LORA_OPTI = envs.SGLANG_EXPERIMENTAL_LORA_OPTI.get()
 _ENABLE_DSA_Q8KV8_BORN_FP8_Q = envs.SGLANG_ENABLE_DSA_Q8KV8_BORN_FP8_Q.get()
 _ENABLE_DSA_Q8KV8_QPREP_OVERLAP = envs.SGLANG_ENABLE_DSA_Q8KV8_QPREP_OVERLAP.get()
 _ENABLE_FUSED_MLA_QKV_A_NORM = envs.SGLANG_OPT_FUSED_MLA_QKV_A_NORM.get()
+# NVFP4 DSA cache: Q takes the FP8 path's fused RoPE + quantize in the backend; K is still RoPE'd here in BF16.
+_NVFP4_FUSED_Q_ROPE = os.environ.get("SGLANG_NVFP4_FUSED_Q_ROPE", "0") == "1"
+_P_RECORDS_FUSED_Q = envs.SGLANG_DSA_P_RECORDS.get() and envs.SGLANG_DSA_P_RECORDS_FUSED_Q.get()
 
 from sglang.srt.model_executor.runner_utils.forward_batch import get_forward_batch
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
@@ -739,6 +743,13 @@ class DeepseekMLAForwardMixin:
             q_nope_out, q_pe, k_nope, k_pe = self.prepare_mla_qkv(
                 positions, q_nope_out, q_pe, k_nope, k_pe, forward_batch
             )
+        elif fuse_rope_for_trtllm_mla and self._nvfp4_fused_q_rope() and not _P_RECORDS_FUSED_Q:
+            # (SGLANG_DSA_P_RECORDS_FUSED_Q: k_pe stays raw too; the backend's K2 launch RoPEs both.)
+            # The NVFP4 pool writer takes BF16 K: RoPE k_pe with the same rotary call as prepare_mla_qkv
+            # (a one-head scratch stands in for q); q_pe stays raw for the backend's fused RoPE + FP8 quantize.
+            _, k_pe = self.rotary_emb(
+                positions, q_pe.new_empty((q_pe.shape[0], 1, q_pe.shape[-1])), k_pe
+            )
 
         if born_q_backend is not None:
             # Born-fp8 q (SGLANG_ENABLE_DSA_Q8KV8_BORN_FP8_Q): one fused
@@ -1168,7 +1179,10 @@ class DeepseekMLAForwardMixin:
             return (
                 get_exec().kernel.dsa_decode_backend == "trtllm"
                 or get_exec().kernel.dsa_prefill_backend == "trtllm"
-            ) and get_attn_backend().kv_cache_dtype == torch.float8_e4m3fn
+            ) and (
+                get_attn_backend().kv_cache_dtype == torch.float8_e4m3fn
+                or self._nvfp4_fused_q_rope()
+            )
 
         return (
             self.rotary_emb is not None
@@ -1178,6 +1192,14 @@ class DeepseekMLAForwardMixin:
                 or forward_batch.forward_mode.is_target_verify()
             )
             and get_attn_backend().data_type == torch.float8_e4m3fn
+        )
+
+    def _nvfp4_fused_q_rope(self: DeepseekV2AttentionMLA) -> bool:
+        """SGLANG_NVFP4_FUSED_Q_ROPE=1 or SGLANG_DSA_P_RECORDS_FUSED_Q=1 on a DSA trtllm backend with the NVFP4 cache."""
+        return (
+            (_NVFP4_FUSED_Q_ROPE or _P_RECORDS_FUSED_Q)
+            and self.current_attention_backend in ("dsa", "nsa")
+            and get_attn_backend().kv_cache_dtype == getattr(torch, "float4_e2m1fn_x2", None)
         )
 
     @eager_on_graph
