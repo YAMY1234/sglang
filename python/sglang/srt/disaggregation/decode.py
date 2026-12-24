@@ -156,6 +156,7 @@ _FAKE_DEFERRED_PUBLISH = os.environ.get("SGLANG_Q38_FAKE_DEFERRED_PUBLISH") == "
 # new request takes a row that forward uses. "1": on; a file path: on while the file exists.
 _ADMIT_FENCE_REUSED = os.environ.get("SGLANG_Q38_ADMIT_FENCE_REUSED", "")
 _admit_fence_stats = {"fenced": 0, "skipped": 0, "mode": None}
+from sglang.srt.disaggregation import free_quarantine
 
 
 def _batch_tensor_refs(batch) -> list:
@@ -3525,6 +3526,11 @@ class SchedulerDisaggregationDecodeMixin:
         self.result_queue = deque()
         self.last_batch: Optional[ScheduleBatch] = None
         ls = l16_loopstat.init(self)
+        fq = None
+        if free_quarantine.ENABLED:
+            fq = self._q38_free_quarantine = free_quarantine.install(
+                self.req_to_token_pool, self.token_to_kv_pool_allocator
+            )
 
         def pop_and_process():
             tmp_batch, tmp_result = self.result_queue.popleft()
@@ -3537,6 +3543,8 @@ class SchedulerDisaggregationDecodeMixin:
         while True:
             if self.gracefully_exit:
                 break
+            if fq is not None:
+                fq.drain()
 
             if ls is not None:
                 ls.begin()
@@ -3585,6 +3593,8 @@ class SchedulerDisaggregationDecodeMixin:
                     ls.gpu_a(self.forward_stream)
                 batch_result = self.run_batch(batch)
                 self._apply_war_barrier()
+                if fq is not None:
+                    fq.on_launch(self.forward_stream)
                 if _ADMIT_FENCE_REUSED and batch.reqs:
                     # The rows the now in-flight forward touches (see _admit_needs_fence).
                     self._q38_inflight_rows = {r.kv.req_pool_idx for r in batch.reqs}
@@ -3859,6 +3869,11 @@ class SchedulerDisaggregationDecodeMixin:
         new_batch.prepare_for_prebuilt()
         if not self.enable_overlap:
             pass
+        elif free_quarantine.ENABLED:
+            # No row the in-flight forward uses can be handed out (free_quarantine); only the relay flush
+            # still reads its draft-extend outputs, so order that on the forward stream.
+            with self.forward_stream_ctx:
+                self.future_map.flush_deferred_relay()
         elif not _ADMIT_FENCE_REUSED or _admit_needs_fence(self, can_run_list):
             # A finished request can still have one redundant forward in flight.
             # Drain it before a prebuilt request seeds a potentially reused row.
