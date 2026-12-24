@@ -284,7 +284,6 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         scale,
         num_pages,
         bt_width,
-        num_requests,
         k_strides,
         ks_strides,
         q_strides,
@@ -303,7 +302,7 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         #: tail mode: CTAs below `n_whole` serve whole units, the rest `splits`-way splits
         self.tail = bool(tail)
         self.scale_log2 = scale * LOG2E
-        self.num_pages, self.bt_width, self.num_requests = num_pages, bt_width, num_requests
+        self.num_pages, self.bt_width = num_pages, bt_width
         self.ks, self.kss, self.qs = k_strides, ks_strides, q_strides
         #: log2 of the unit of the table's K/V row offsets (`_roff_shift`)
         self.roff_sh = _roff_shift(k_strides)
@@ -356,6 +355,7 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         n_whole: cutlass.Int32,
         tail_row0: cutlass.Int32,
         n_ctas: cutlass.Int32,
+        n_req: cutlass.Int32,
         stream,
     ):
         def qk():
@@ -411,7 +411,7 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
 
         self.shared_storage = SharedStorage
         bt = cute.make_tensor(
-            bt_ptr, cute.make_layout((self.num_requests, self.bt_width), stride=(self.bt_width, 1))
+            bt_ptr, cute.make_layout((n_req, self.bt_width), stride=(self.bt_width, 1))
         )
         req = cute.make_tensor(req_ptr, cute.make_layout((rows,), stride=(1,)))
         gs = cute.make_tensor(gs_ptr, cute.make_layout((3,), stride=(1,)))
@@ -441,6 +441,7 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
             gate_stride,
             n_whole,
             tail_row0,
+            n_req,
         ).launch(
             grid=[n_ctas, 1, 1],
             block=[THREADS, 1, 1],
@@ -812,6 +813,7 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         gate_stride: cutlass.Int32,
         n_whole: cutlass.Int32,
         tail_row0: cutlass.Int32,
+        n_req: cutlass.Int32,
     ):
         warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         tidx, _, _ = cute.arch.thread_idx()
@@ -987,7 +989,7 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         for t in cutlass.range_constexpr(rpr):
             row = r0 + t
             xr = cutlass.Int64(mReq[cutlass.min(row, rows - 1)])
-            okr = (row < rows) & (xr >= 0) & (xr < self.num_requests)
+            okr = (row < rows) & (xr >= 0) & (xr < cutlass.Int64(n_req))
             rq[t] = cutlass.Int32(cutlass.select_(okr, cutlass.Int32(xr), cutlass.Int32(-1)))
             handled = handled | cutlass.Int32(
                 cutlass.select_(okr, cutlass.Int32(0), cutlass.Int32(1 << t))
@@ -1285,13 +1287,13 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
 # launch
 # ---------------------------------------------------------------------------------------
 
-#: Compiled kernels, also kept on disk under SGLANG_CUTE_AOT_CACHE_DIR (keyed by these sources' content): each
-#: block-table shape compiles its own plans, about 18 s a captured batch size when cold.
+#: Compiled kernels, also kept on disk under SGLANG_CUTE_AOT_CACHE_DIR (keyed by these sources' content). The
+#: request count (block-table rows) is a launch argument: one compile a plan serves every batch size.
 _COMPILED = get_jit_cache(
     "qsa_fp8_verify", source_paths=(os.path.dirname(os.path.abspath(__file__)),), enable_tvm_ffi=True
 )
-#: (floor, geometry) pairs whose every reachable launch plan is compiled.
-_PLANNED: set = set()
+#: (floor, geometry) -> the most request groups whose every reachable launch plan is compiled.
+_PLANNED: dict = {}
 
 
 @dsl_user_op
@@ -1881,7 +1883,8 @@ def fp8_sparse_gqa_verify_grouped(
     """The grouped kernel (and the merge with more than one split), whatever the row count;
     `splits` overrides the plan. `fp8_sparse_gqa_verify` is the routed entry. The first call of
     a geometry compiles the plans of `min_groups` (`MIN_GROUPS` by default) up to the block
-    table's rows groups: the floor a caller routes from (`takes_grouped(..., min_groups)`).
+    table's rows groups: the floor a caller routes from (`takes_grouped(..., min_groups)`); a
+    later call with more block-table rows compiles the plans the larger range adds.
     """
     rows, num_q_heads, head_dim = q.shape
     num_pages, num_kv_heads, tpb, packed = k_cache.shape
@@ -1948,7 +1951,7 @@ def fp8_sparse_gqa_verify_grouped(
         tail,
         float(softmax_scale),
         num_pages,
-        tuple(block_table.shape),
+        int(block_table.shape[1]),
         tuple(k_cache.stride()[:3]),
         (0, 0),
         tuple(q.stride()[:2]),
@@ -1996,6 +1999,7 @@ def fp8_sparse_gqa_verify_grouped(
         cutlass.Int32(n_whole),
         cutlass.Int32(tail_row0),
         cutlass.Int32(n_ctas),
+        cutlass.Int32(block_table.shape[0]),
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
     )
     merge_args = (
@@ -2016,7 +2020,6 @@ def fp8_sparse_gqa_verify_grouped(
         scale=float(softmax_scale),
         num_pages=num_pages,
         bt_width=block_table.shape[1],
-        num_requests=block_table.shape[0],
         k_strides=tuple(k_cache.stride()[:3]),
         ks_strides=(0, 0),
         q_strides=tuple(q.stride()[:2]),
@@ -2026,15 +2029,24 @@ def fp8_sparse_gqa_verify_grouped(
     )
     # A launch plan depends on the call's row count: an eager step (a mixed step's
     # generation rows) meeting a new one would compile mid-serving, for seconds. The first
-    # call of a geometry compiles every plan its row counts can reach from the floor instead.
+    # call of a geometry compiles every plan its row counts can reach from the floor instead,
+    # and a call with more block-table rows than any before it the plans those rows add.
     floor = _floor(min_groups)
-    if splits_given is None and (floor,) + key[:5] + key[7:] not in _PLANNED:
-        _PLANNED.add((floor,) + key[:5] + key[7:])
-        # A group is one request's rows: at most a block-table row's worth of them.
-        max_groups = block_table.shape[0]
+    # A group is one request's rows: at most a block-table row's worth of them.
+    max_groups = block_table.shape[0]
+    planned_key = (floor,) + key[:5] + key[7:]
+    planned = _PLANNED.get(planned_key)
+    if splits_given is None and (planned is None or planned < max_groups):
+        _PLANNED[planned_key] = max_groups
+        num_sms = _num_sms(q.device.index or 0)
+        done = set() if planned is None else set(
+            reachable_plans(planned, num_kv_heads, width, num_sms, floor)
+        )
         for plan_splits_, plan_tail in reachable_plans(
-            max_groups, num_kv_heads, width, _num_sms(q.device.index or 0), floor
+            max_groups, num_kv_heads, width, num_sms, floor
         ):
+            if (plan_splits_, plan_tail) in done:
+                continue
             if plan_splits_ == GREEDY:
                 if _layout(rpr, group, width, block_table.shape[1], tpb, 1) is not None:
                     _compile_verify(
@@ -2108,6 +2120,7 @@ def fp8_sparse_gqa_verify_grouped(
         n_whole,
         tail_row0,
         n_ctas,
+        block_table.shape[0],
     )
     if greedy:
         ufn(
