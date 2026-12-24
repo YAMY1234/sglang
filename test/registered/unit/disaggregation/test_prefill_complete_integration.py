@@ -3664,5 +3664,128 @@ class TestMambaStateLastDecodePool(CustomTestCase):
         self.assertEqual(sent[0], [])
         self.assertEqual([int(i) for i in sent[1]], [6])
 
+
+class _FakeEvent:
+    """CUDA event stand-in: query() is False for the first `pending` calls; records its constructor flags."""
+
+    made = []
+
+    def __init__(self, pending=0, blocking=False):
+        self.pending, self.blocking, self.queries, self.syncs, self.recorded = pending, blocking, 0, 0, []
+        _FakeEvent.made.append(self)
+
+    def query(self):
+        self.queries += 1
+        self.pending -= 1
+        return self.pending < 0
+
+    def record(self, stream):
+        self.recorded.append(stream)
+
+    def synchronize(self):
+        self.syncs += 1
+
+
+class _FakeStream:
+    def __init__(self):
+        self.waited = []
+
+    def wait_event(self, ev):
+        self.waited.append(ev)
+
+    def wait_stream(self, st):
+        self.waited.append(st)
+
+
+class TestTransferBlockingWait(CustomTestCase):
+    """SGLANG_DISAGG_TRANSFER_BLOCKING_WAIT (pp0offcpu-1224): transfer workers wait for a pending CUDA event parked in
+    the driver (GIL released) instead of query + sleep(1e-4); 0 keeps the poll, ab alternates per diag interval."""
+
+    def setUp(self):
+        _FakeEvent.made = []
+        self.kv_mgr = SimpleNamespace(
+            transfer_timeout=300.0, request_status={}, check_status=Mock(), fail_room_on_timeout=Mock()
+        )
+
+    def wait(self, tw, work):
+        from sglang.srt.disaggregation.mooncake import conn as mc
+
+        with patch.object(mc, "TRANSFER_BLOCKING_WAIT", tw), patch.object(
+            mc.time, "sleep"
+        ) as sleep, patch("torch.cuda.Stream", _FakeStream), patch(
+            "torch.cuda.Event", lambda blocking=False: _FakeEvent(blocking=blocking)
+        ):
+            mc._wait_cuda_bounded(self.kv_mgr, work, 7, "wait_event")
+        return sleep
+
+    def test_default_polls_as_before(self):
+        from sglang.srt.disaggregation.common.utils import TransferBlockingWait
+
+        tw, work = TransferBlockingWait("0"), _FakeEvent(pending=3)
+        sleep = self.wait(tw, work)
+        self.assertEqual(sleep.call_count, 3)
+        self.assertEqual(work.queries, 4)
+        self.assertEqual((tw.ready, tw.parks, tw.polled, tw.polls), (0, 0, 0, 0))
+        self.assertEqual(len(_FakeEvent.made), 1)
+
+    def test_on_parks_once_on_a_blocking_event_behind_the_work(self):
+        from sglang.srt.disaggregation.common.utils import TransferBlockingWait
+
+        tw, work = TransferBlockingWait("1"), _FakeEvent(pending=5)
+        sleep = self.wait(tw, work)
+        sleep.assert_not_called()
+        self.assertEqual(work.queries, 1)
+        park = _FakeEvent.made[-1]
+        self.assertTrue(park.blocking)
+        self.assertEqual(park.syncs, 1)
+        self.assertEqual(park.recorded[0].waited, [work])
+        self.assertEqual((tw.ready, tw.parks), (0, 1))
+        self.kv_mgr.fail_room_on_timeout.assert_not_called()
+        # A ready event returns at once; the thread's stream and event are reused.
+        self.wait(tw, _FakeEvent(pending=0))
+        self.assertEqual((tw.ready, tw.parks, len(_FakeEvent.made)), (1, 1, 3))
+
+    def test_ab_alternates_per_take_and_counts_both_modes(self):
+        from sglang.srt.disaggregation.common.utils import TransferBlockingWait
+
+        tw = TransferBlockingWait("ab")
+        self.assertFalse(tw.on)
+        self.assertEqual(self.wait(tw, _FakeEvent(pending=2)).call_count, 2)
+        got = tw.take()
+        self.assertEqual((got["mode"], got["polled"], got["polls"], got["parks"]), ("poll", 1, 2, 0))
+        self.assertTrue(tw.on)
+        self.wait(tw, _FakeEvent(pending=2))
+        got = tw.take()
+        self.assertEqual((got["mode"], got["polled"], got["parks"]), ("park", 0, 1))
+        self.assertFalse(tw.on)
+        with self.assertRaises(AssertionError):
+            TransferBlockingWait("2")
+
+    def test_diag_books_switches_per_phase_and_carries_evwait(self):
+        from sglang.srt.disaggregation.common import utils as du
+        from sglang.srt.managers import pp_bubble_diag as pbd
+
+        tw = du.TransferBlockingWait("ab")
+        with patch.object(pbd, "_THREAD_CPU", True), patch.object(pbd, "_OFFCPU", True), patch.object(
+            du, "TRANSFER_BLOCKING_WAIT", tw
+        ), patch.dict("os.environ", {"SGLANG_DISAGG_TRANSFER_BLOCKING_WAIT": "ab"}):
+            d = pbd.PPBubbleDiag(0)
+            d.phase("admit")
+            time.sleep(0.002)
+            d.phase("launch")
+            stats = d.snapshot(1.0)
+        why = stats["host_offcpu_why"]
+        self.assertGreaterEqual(why["admit"][0], 1)
+        self.assertEqual(len(why["admit"]), 4)
+        self.assertEqual(stats["evwait"]["mode"], "poll")
+        self.assertTrue(tw.on)
+        with patch.object(pbd, "_THREAD_CPU", True), patch.object(pbd, "_OFFCPU", False), patch.dict(
+            "os.environ", {"SGLANG_DISAGG_TRANSFER_BLOCKING_WAIT": "0"}
+        ):
+            stats = pbd.PPBubbleDiag(0).snapshot(1.0)
+        self.assertNotIn("host_offcpu_why", stats)
+        self.assertNotIn("evwait", stats)
+
+
 if __name__ == "__main__":
     unittest.main()
