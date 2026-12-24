@@ -18,10 +18,8 @@ from sglang.srt.utils.common import print_info_once
 from sglang.srt.environ import envs
 
 _MC_GATHER = envs.SGLANG_PERFLL_VERIFY_MC_GATHER.get()
-# SGLANG_Q38_SPEC_TAIL_FUSED: the verify keys as the drafts' (split keys, LL exchange)
-_TAIL_FUSED = envs.SGLANG_Q38_SPEC_TAIL_FUSED.get()
-_SPLIT = envs.SGLANG_PERFLL_VERIFY_KEY_SPLIT.get() or _TAIL_FUSED
-_LL_KEYS = envs.SGLANG_PERFLL_VERIFY_LL_KEYS.get() or _TAIL_FUSED
+_SPLIT = envs.SGLANG_PERFLL_VERIFY_KEY_SPLIT.get()
+_LL_KEYS = envs.SGLANG_PERFLL_VERIFY_LL_KEYS.get()
 
 
 class VocabShard(msgspec.Struct, frozen=True):
