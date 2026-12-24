@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import os
+from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
@@ -16,6 +17,7 @@ import torch
 from sglang.kernels.ops.memory.small_field_copy import SmallFieldCopyPlan
 from sglang.srt.environ import envs
 from sglang.srt.speculative import perfll_step2, post_verify_late_join
+from sglang.srt.speculative.spec_step_graph import new_cuda_graph
 from sglang.srt.utils import host_trace
 
 if TYPE_CHECKING:
@@ -157,6 +159,59 @@ class EaglePostVerifyGraphs:
         """Order the current stream after the last side-stream mamba state commit; the
         worker calls it once the draft extend is enqueued."""
         self._graphs.join()
+
+    # SGLANG_Q38_SPEC_STEP_GRAPH: a step graph embeds this round's graphs
+    @contextmanager
+    def step_capture(self, step: SimpleNamespace):
+        """While a step graph captures the decode call: the round takes the slot of
+        ``step.turn``, the injected length from the device tensor ``step.sim`` (the step graph
+        draws it), and only a slot whose graphs exist; each replay is noted in ``step.used``."""
+        self._graphs.step = step
+        try:
+            yield
+        finally:
+            self._graphs.step = None
+
+    @contextmanager
+    def forced_turn(self, turn: int):
+        """An eager round between step graphs takes the slot of the step's parity, so the slot a
+        round reads its staged draft inputs from is the same whichever way the last round ran."""
+        self._graphs.forced_turn = turn
+        try:
+            yield
+        finally:
+            self._graphs.forced_turn = None
+
+    def next_turn(self) -> int:
+        """The slot index after the last round's: rounds alternate whichever way they ran."""
+        last = self._graphs.last_turn
+        return 0 if last is None else last ^ 1
+
+    @property
+    def sim_rng(self) -> torch.Generator:
+        return self._graphs._sim_rng
+
+    def draw_sim_value(self, max_len: int) -> int:
+        return self._graphs.draw_sim_value(max_len)
+
+    def host_state(self) -> tuple:
+        g = self._graphs
+        turns = {key: state.turn for key, state in g._states.items()}
+        return turns, g.last_slot, g.last_turn, self.next_draft, g._commit_pending, g._sim_turn
+
+    def restore_host_state(self, saved: tuple) -> None:
+        g = self._graphs
+        turns, g.last_slot, g.last_turn, self.next_draft, g._commit_pending, g._sim_turn = saved
+        for key, turn in turns.items():
+            g._states[key].turn = turn
+
+    def after_step_replay(self, used: SimpleNamespace) -> None:
+        """The host state today's round leaves: the other slot next, this slot's staging, the
+        commit joined inside the step."""
+        used.state.turn = used.turn ^ 1
+        self._graphs.last_slot, self._graphs.last_turn = used.slot, used.turn
+        self.next_draft = used.slot.next_draft
+        self._graphs._commit_pending = False
 
     def enable_pool_presize(self) -> None:
         """With the late join active: presize the graph pool at its first capture."""
@@ -486,6 +541,12 @@ class _PostVerifyGraphs:
         self._sim_turn = 0
         # the slot of the last run that returned outputs
         self.last_slot: Optional[SimpleNamespace] = None
+        # SGLANG_Q38_SPEC_STEP_GRAPH: the step graph capturing this round (step_capture), and
+        # the slot an eager round takes (forced_turn)
+        self.step: Optional[SimpleNamespace] = None
+        self.forced_turn: Optional[int] = None
+        # the slot index of the last round that returned outputs
+        self.last_turn: Optional[int] = None
 
     def run(
         self, *, key: tuple, inputs: dict, make_slot: Callable, sim_max_len: int
@@ -497,13 +558,24 @@ class _PostVerifyGraphs:
             state = self._states[key] = SimpleNamespace(
                 warmups=0, turn=0, slots=[None, None]
             )
-        turn, state.turn = state.turn, state.turn ^ 1
+        step = self.step
+        if step is not None:
+            turn = step.turn
+        else:
+            turn = state.turn if self.forced_turn is None else self.forced_turn
+        state.turn = turn ^ 1
         if host_trace.ENABLED:
             host_trace.mark(host_trace.PVA)
-        sim_len, sim_turn = self._draw_sim_len(sim_max_len)
+        if step is None:
+            sim_len, sim_turn = self._draw_sim_len(sim_max_len)
+        else:
+            sim_len, sim_turn = step.sim, None
         if host_trace.ENABLED:
             host_trace.mark(host_trace.PVB)
         slot = state.slots[turn]
+        if step is not None and (slot is None or slot.graph is None):
+            # never a warm-up or a capture inside the step graph's capture
+            raise RuntimeError("the post-verify graph of this round is not captured yet")
         if _STAGED_SEQ_LENS and slot is not None and slot.graph is not None:
             _check_lengths_outlive(slot, inputs["seq_lens"])
         if slot is None:
@@ -518,11 +590,11 @@ class _PostVerifyGraphs:
                 SmallFieldCopyPlan(allow_pinned_src=True) if _ONE_LAUNCH_LOAD else None
             )
         self._load(slot, inputs, sim_len)
-        if sim_len is not None:
+        if sim_turn is not None:
             self._record_sim_done(sim_turn)
         if host_trace.ENABLED:
             host_trace.mark(host_trace.PVC)
-        self.last_slot = slot
+        self.last_slot, self.last_turn = slot, turn
         if slot.graph is None:
             if state.warmups < _NUM_WARMUP * 2:
                 state.warmups += 1
@@ -546,6 +618,8 @@ class _PostVerifyGraphs:
             slot.commit_graph.replay()
         self._commit_done.record(self._side_stream)
         self._commit_pending = True
+        if step is not None:
+            step.used.append(SimpleNamespace(state=state, slot=slot, turn=turn))
         return slot.outputs[:6]
 
     def join(self) -> None:
@@ -575,14 +649,21 @@ class _PostVerifyGraphs:
         if sim_len is not None:
             staged["sim_accept_len"].copy_(sim_len, non_blocking=True)
 
-    def _draw_sim_len(
-        self, max_len: int
-    ) -> tuple[Optional[torch.Tensor], Optional[int]]:
+    def draw_sim_value(self, max_len: int) -> int:
         from sglang.srt.speculative.spec_utils import (
             SIMULATE_ACC_LEN,
             SIMULATE_ACC_METHOD,
             sample_simulated_acc_len,
         )
+
+        return sample_simulated_acc_len(
+            SIMULATE_ACC_LEN, SIMULATE_ACC_METHOD, max_len, generator=self._sim_rng
+        )
+
+    def _draw_sim_len(
+        self, max_len: int
+    ) -> tuple[Optional[torch.Tensor], Optional[int]]:
+        from sglang.srt.speculative.spec_utils import SIMULATE_ACC_LEN
 
         if SIMULATE_ACC_LEN <= 0:
             return None, None
@@ -599,9 +680,7 @@ class _PostVerifyGraphs:
         if done is not None and not done.query():
             done.synchronize()
         host = self._sim_host[turn]
-        value = sample_simulated_acc_len(
-            SIMULATE_ACC_LEN, SIMULATE_ACC_METHOD, max_len, generator=self._sim_rng
-        )
+        value = self.draw_sim_value(max_len)
         if self._sim_np is not None:
             self._sim_np[turn][0] = value
         else:
@@ -623,7 +702,7 @@ class _PostVerifyGraphs:
             self._main_done, self._commit_done = torch.cuda.Event(), torch.cuda.Event()
             if self.presize is not None:
                 presize = self.presize(slot)
-        graph = torch.cuda.CUDAGraph()
+        graph = new_cuda_graph()
         with graph_capture(stream=torch.cuda.current_stream()) as ctx:
             with torch.cuda.graph(
                 graph,
@@ -636,7 +715,7 @@ class _PostVerifyGraphs:
                     post_verify_late_join.presize_pool(presize, device=slot.device)
                 outputs = self._body(slot)
         # Captured after the main graph in the same pool and replayed after it.
-        commit_graph = torch.cuda.CUDAGraph()
+        commit_graph = new_cuda_graph()
         self._side_stream.wait_stream(torch.cuda.current_stream())
         with (
             torch.cuda.graph(

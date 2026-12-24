@@ -127,6 +127,7 @@ from sglang.srt.speculative.eagle_worker_common import (
 )
 from sglang.srt.speculative.pp_draft_embedding import resolve_draft_embed_and_head
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+from sglang.srt.speculative.spec_step_graph import SpecStepGraphs
 from sglang.srt.speculative.spec_utils import (
     arm_side_mamba_commit,
     draft_pp_context,
@@ -175,6 +176,8 @@ _Q38_DRAFT_GLUE = os.environ.get("SGLANG_Q38_DRAFT_GLUE", "0") == "1"
 # PERF-LB: the post-verify mamba state commit (side stream) joins the forward stream before the next verify / prefill
 # instead of right after the draft extend, so it can overlap the draft extend and the next round's draft steps.
 _PLB_LATE_JOIN = envs.SGLANG_PLB_COMMIT_LATE_JOIN.get()
+# _forward_decode counts SGLANG_PERFLL_STEP2's staged draft inputs itself
+_COUNT_STEP2 = object()
 
 
 def _select_spec_graph_runner_cls(
@@ -1586,6 +1589,8 @@ class EAGLEWorkerV2(BaseSpecWorker):
     # publishes the new lengths to, and the gated comparison with the eager path
     _rs_d1_published: Optional[torch.Tensor] = None
     _rs_d1_check: Optional[DraftExtendInputsCheck] = None
+    # SGLANG_Q38_SPEC_STEP_GRAPH: the decode call as one CUDA graph
+    _step_graphs: Optional[SpecStepGraphs] = None
 
     @property
     def draft_parallel_layout(self):
@@ -1728,6 +1733,25 @@ class EAGLEWorkerV2(BaseSpecWorker):
         if self._step2_uses_staged and envs.SGLANG_PERFLL_STEP5A_DRAFT_LOCS.get():
             logger.info("PERF-LL step5a: a staged draft takes the staged draft write slots")
 
+    def _init_step_graphs(self) -> None:
+        """SGLANG_Q38_SPEC_STEP_GRAPH: it embeds the post-verify graphs, so it needs them
+        (CUDA, a chain draft, no DP attention), and one stream of graphs per round."""
+        refusal = None
+        if self._post_verify_graphs is None:
+            refusal = "no post-verify graphs"
+        elif self.adaptive_controller is not None:
+            refusal = "adaptive speculation changes the round per batch"
+        elif _Q38_DRAFT_GLUE:
+            refusal = "the eager side-stream mamba commit (SGLANG_Q38_DRAFT_GLUE)"
+        if refusal is not None:
+            logger.warning("SGLANG_Q38_SPEC_STEP_GRAPH is off: %s", refusal)
+            return
+        self._step_graphs = SpecStepGraphs(
+            post_verify_graphs=self._post_verify_graphs,
+            sim_max_len=self.speculative_num_draft_tokens,
+        )
+        logger.info("SGLANG_Q38_SPEC_STEP_GRAPH: decode calls as one CUDA graph")
+
     def take_staged_seq_lens(self, batch: ScheduleBatch) -> Optional[torch.Tensor]:
         """SGLANG_PERFLL_STEP5A_SEQ_LENS, before the scheduler resolves a decode pass's lengths:
         for a pass that takes its staged draft inputs (STEP2=3), the lengths the previous pass
@@ -1832,6 +1856,8 @@ class EAGLEWorkerV2(BaseSpecWorker):
     def init_cuda_graphs(self):
         super().init_cuda_graphs()
         self._init_step2()
+        if envs.SGLANG_Q38_SPEC_STEP_GRAPH.get():
+            self._init_step_graphs()
         # Build adaptive runtime states after target and draft backends exist.
         if self.adaptive_controller is not None:
             with (
@@ -1894,150 +1920,175 @@ class EAGLEWorkerV2(BaseSpecWorker):
                     )
         else:
             self.activate_step_by_batch(batch.seq_lens.shape[0])
-
-            if batch.spec_info is None:
-                capture_mode = (
-                    CaptureHiddenMode.NULL
-                    if self.speculative_algorithm.is_standalone()
-                    else CaptureHiddenMode.LAST
+            if self._step_graphs is not None:
+                # SGLANG_Q38_SPEC_STEP_GRAPH: the call as one graph, or today's path inside
+                batch_output = self._step_graphs.run(
+                    self, batch, on_publish, grammar_barrier, pp_proxy_tensors
                 )
-                hidden_size, hidden_dtype = get_draft_recurrent_hidden_state_spec(
-                    self.draft_worker.draft_runner
-                )
-                batch.spec_info = EagleDraftInput.create_idle_input(
-                    device=self.device,
-                    hidden_size=hidden_size,
-                    dtype=hidden_dtype,
-                    topk=self.topk,
-                    capture_hidden_mode=capture_mode,
-                    vocab_size=self.target_worker.model_config.vocab_size,
-                )
-            if batch.spec_info is not None and batch.spec_info.is_verify_input():
-                # PP+spec: the scheduler pre-built this round's verify input
-                # from relayed per-req chains — it must match what earlier
-                # stages already ran, so do not re-draft here.
-                verify_input = batch.spec_info
-            elif self.speculative_num_steps == 0:
-                # Drafting disabled (high batch size). _draft_extend below still
-                # runs, keeping draft KV warm for when the batch shrinks.
-                verify_input = self._build_trivial_verify_input(batch)
-            else:
-                with (
-                    draft_tp_context(self.draft_worker.parallel_layout),
-                    speculative_moe_backend_context(),
-                    speculative_moe_a2a_backend_context(),
-                    spec_stage_span("draft"),
-                ):
-                    if host_trace.ENABLED:
-                        host_trace.gpu_mark(host_trace.DRAFT0)
-                    if self._step2 is not None:
-                        staged = self._step2.count_draft(batch)
-                        if staged is not None and self._step2.check is not None:
-                            self.draft_worker.step2_check = (self._step2.check, staged)
-                        if staged is not None and self._step2_uses_staged:
-                            self.draft_worker.step2_staged = staged
-                    verify_input: EagleVerifyInput = self.draft_worker.draft(batch)
-                    if host_trace.ENABLED:
-                        host_trace.gpu_mark(host_trace.DRAFT1)
-            assert verify_input.is_verify_input()
-            batch.spec_info = verify_input
-            if host_trace.ENABLED:
-                host_trace.gpu_mark(host_trace.VERIFY0)
-            if _Q38_DRAFT_GLUE:
-                arm_side_mamba_commit()
-            batch_output = self.verify(
-                batch,
-                pp_proxy_tensors=pp_proxy_tensors,
-                grammar_barrier=grammar_barrier,
+                if batch_output is not None:
+                    return batch_output
+            return self._forward_decode(
+                batch, on_publish, grammar_barrier, pp_proxy_tensors
             )
-            if host_trace.ENABLED:
-                host_trace.gpu_mark(host_trace.VERIFY1)
-            # Publish before draft_extend so the fence is at verify-end.
-            written = self._rs_d1_written(batch_output)
-            if on_publish is not None and written is None:
-                on_publish(batch_output.new_seq_lens)
-            elif on_publish is not None:
-                on_publish(batch_output.new_seq_lens, written=True)
-                self._rs_d1_check_published(batch, batch_output)
-            if (
-                self.speculative_num_steps == 0
-                and envs.SGLANG_SPEC_SKIP_ZERO_STEP_DRAFT_EXTEND.get()
+
+    def _forward_decode(
+        self,
+        batch: ScheduleBatch,
+        on_publish=None,
+        grammar_barrier=None,
+        pp_proxy_tensors: Optional[PPProxyTensors] = None,
+        *,
+        step2_staged=_COUNT_STEP2,
+    ):
+        """One decode round: drafts, verify, draft extend. step2_staged: the staged draft
+        inputs SGLANG_PERFLL_STEP2 already counted for this round (default: count here)."""
+        if batch.spec_info is None:
+            capture_mode = (
+                CaptureHiddenMode.NULL
+                if self.speculative_algorithm.is_standalone()
+                else CaptureHiddenMode.LAST
+            )
+            hidden_size, hidden_dtype = get_draft_recurrent_hidden_state_spec(
+                self.draft_worker.draft_runner
+            )
+            batch.spec_info = EagleDraftInput.create_idle_input(
+                device=self.device,
+                hidden_size=hidden_size,
+                dtype=hidden_dtype,
+                topk=self.topk,
+                capture_hidden_mode=capture_mode,
+                vocab_size=self.target_worker.model_config.vocab_size,
+            )
+        if batch.spec_info is not None and batch.spec_info.is_verify_input():
+            # PP+spec: the scheduler pre-built this round's verify input
+            # from relayed per-req chains — it must match what earlier
+            # stages already ran, so do not re-draft here.
+            verify_input = batch.spec_info
+        elif self.speculative_num_steps == 0:
+            # Drafting disabled (high batch size). _draft_extend below still
+            # runs, keeping draft KV warm for when the batch shrinks.
+            verify_input = self._build_trivial_verify_input(batch)
+        else:
+            with (
+                draft_tp_context(self.draft_worker.parallel_layout),
+                speculative_moe_backend_context(),
+                speculative_moe_a2a_backend_context(),
+                spec_stage_span("draft"),
             ):
-                self._stub_skipped_draft_extend(batch, batch_output)
-            else:
-                with (
-                    draft_tp_context(self.draft_worker.parallel_layout),
-                    speculative_moe_backend_context(),
-                    speculative_moe_a2a_backend_context(),
-                    spec_stage_span("draft_extend"),
-                ):
-                    if host_trace.ENABLED:
-                        host_trace.mark(host_trace.EXT0)
-                    self.draft_worker._draft_extend_for_decode(
+                if host_trace.ENABLED:
+                    host_trace.gpu_mark(host_trace.DRAFT0)
+                if self._step2 is not None:
+                    staged = (
+                        self._step2.count_draft(batch)
+                        if step2_staged is _COUNT_STEP2
+                        else step2_staged
+                    )
+                    if staged is not None and self._step2.check is not None:
+                        self.draft_worker.step2_check = (self._step2.check, staged)
+                    if staged is not None and self._step2_uses_staged:
+                        self.draft_worker.step2_staged = staged
+                verify_input: EagleVerifyInput = self.draft_worker.draft(batch)
+                if host_trace.ENABLED:
+                    host_trace.gpu_mark(host_trace.DRAFT1)
+        assert verify_input.is_verify_input()
+        batch.spec_info = verify_input
+        if host_trace.ENABLED:
+            host_trace.gpu_mark(host_trace.VERIFY0)
+        if _Q38_DRAFT_GLUE:
+            arm_side_mamba_commit()
+        batch_output = self.verify(
+            batch,
+            pp_proxy_tensors=pp_proxy_tensors,
+            grammar_barrier=grammar_barrier,
+        )
+        if host_trace.ENABLED:
+            host_trace.gpu_mark(host_trace.VERIFY1)
+        # Publish before draft_extend so the fence is at verify-end.
+        written = self._rs_d1_written(batch_output)
+        if on_publish is not None and written is None:
+            on_publish(batch_output.new_seq_lens)
+        elif on_publish is not None:
+            on_publish(batch_output.new_seq_lens, written=True)
+            self._rs_d1_check_published(batch, batch_output)
+        if (
+            self.speculative_num_steps == 0
+            and envs.SGLANG_SPEC_SKIP_ZERO_STEP_DRAFT_EXTEND.get()
+        ):
+            self._stub_skipped_draft_extend(batch, batch_output)
+        else:
+            with (
+                draft_tp_context(self.draft_worker.parallel_layout),
+                speculative_moe_backend_context(),
+                speculative_moe_a2a_backend_context(),
+                spec_stage_span("draft_extend"),
+            ):
+                if host_trace.ENABLED:
+                    host_trace.mark(host_trace.EXT0)
+                self.draft_worker._draft_extend_for_decode(
+                    batch,
+                    batch_output,
+                    iteration_ids=verify_input.iteration_ids,
+                    staged_inputs=written,
+                    check=self._rs_d1_check,
+                )
+                if host_trace.ENABLED:
+                    host_trace.gpu_mark(host_trace.EXT1)
+                if self._step2 is not None:
+                    self._step2.note_extend(
                         batch,
-                        batch_output,
-                        iteration_ids=verify_input.iteration_ids,
-                        staged_inputs=written,
-                        check=self._rs_d1_check,
+                        next_draft=(
+                            None
+                            if self._post_verify_graphs is None
+                            else self._post_verify_graphs.next_draft
+                        ),
+                        new_seq_lens=batch_output.new_seq_lens,
                     )
-                    if host_trace.ENABLED:
-                        host_trace.gpu_mark(host_trace.EXT1)
-                    if self._step2 is not None:
-                        self._step2.note_extend(
-                            batch,
-                            next_draft=(
-                                None
-                                if self._post_verify_graphs is None
-                                else self._post_verify_graphs.next_draft
-                            ),
-                            new_seq_lens=batch_output.new_seq_lens,
-                        )
-            if self._post_verify_graphs is not None and not self._late_join:
-                # The mamba state commit may still run on a side stream.
-                self._post_verify_graphs.join()
-            if _Q38_DRAFT_GLUE:
-                join_side_mamba_commit()
+        if self._post_verify_graphs is not None and not self._late_join:
+            # The mamba state commit may still run on a side stream.
+            self._post_verify_graphs.join()
+        if _Q38_DRAFT_GLUE:
+            join_side_mamba_commit()
 
-            if (
-                get_parallel().pp_size > 1
-                and not batch.forward_mode.is_idle()
-                and self.speculative_num_steps > 0
+        if (
+            get_parallel().pp_size > 1
+            and not batch.forward_mode.is_idle()
+            and self.speculative_num_steps > 0
+        ):
+            # PP tail-draft: draft the NEXT round's chain now — earlier
+            # stages must have the tokens before running their half of the
+            # next verify forward, so drafting cannot wait for the next
+            # iteration. Mimic the head-of-iteration state draft() expects;
+            # the scheduler's forward isolation reverts these SB edits, and
+            # the chain rides out on batch_output.
+            batch.spec_info = batch_output.next_draft_input
+            batch.seq_lens = batch_output.new_seq_lens
+            batch.forward_mode = ForwardMode.DECODE
+            # eagle_prepare_for_verify left the verify tokens here; the
+            # head-of-iteration draft always sees None (the scheduler
+            # clears it), so mirror that state.
+            batch.input_ids = None
+            # Attention metadata planning reads the CPU copies; one D2H
+            # per round (TODO: async or upper-bound estimate).
+            batch.seq_lens_cpu = batch_output.new_seq_lens.to("cpu")
+            batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
+            with (
+                draft_tp_context(self.draft_worker.parallel_layout),
+                speculative_moe_backend_context(),
+                speculative_moe_a2a_backend_context(),
+                spec_stage_span("draft"),
             ):
-                # PP tail-draft: draft the NEXT round's chain now — earlier
-                # stages must have the tokens before running their half of the
-                # next verify forward, so drafting cannot wait for the next
-                # iteration. Mimic the head-of-iteration state draft() expects;
-                # the scheduler's forward isolation reverts these SB edits, and
-                # the chain rides out on batch_output.
-                batch.spec_info = batch_output.next_draft_input
-                batch.seq_lens = batch_output.new_seq_lens
-                batch.forward_mode = ForwardMode.DECODE
-                # eagle_prepare_for_verify left the verify tokens here; the
-                # head-of-iteration draft always sees None (the scheduler
-                # clears it), so mirror that state.
-                batch.input_ids = None
-                # Attention metadata planning reads the CPU copies; one D2H
-                # per round (TODO: async or upper-bound estimate).
-                batch.seq_lens_cpu = batch_output.new_seq_lens.to("cpu")
-                batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
-                with (
-                    draft_tp_context(self.draft_worker.parallel_layout),
-                    speculative_moe_backend_context(),
-                    speculative_moe_a2a_backend_context(),
-                    spec_stage_span("draft"),
-                ):
-                    next_verify_input, parent_list, top_scores_index = (
-                        self.draft_worker.draft(batch, with_topology=True)
-                    )
-                batch_output.next_verify_chain = next_verify_input.draft_token
-                # The tree shape is data-dependent once topk > 1, so the other
-                # stages cannot re-derive it; relay it alongside the tokens.
-                # clone(): both come out of cuda-graph-owned buffers under
-                # decode replay and would be overwritten before the relay.
-                batch_output.next_verify_parent_list = parent_list.clone()
-                batch_output.next_verify_top_scores_index = top_scores_index.clone()
+                next_verify_input, parent_list, top_scores_index = (
+                    self.draft_worker.draft(batch, with_topology=True)
+                )
+            batch_output.next_verify_chain = next_verify_input.draft_token
+            # The tree shape is data-dependent once topk > 1, so the other
+            # stages cannot re-derive it; relay it alongside the tokens.
+            # clone(): both come out of cuda-graph-owned buffers under
+            # decode replay and would be overwritten before the relay.
+            batch_output.next_verify_parent_list = parent_list.clone()
+            batch_output.next_verify_top_scores_index = top_scores_index.clone()
 
-            return batch_output
+        return batch_output
 
     def _forward_prefill_batch(
         self, batch, on_publish=None, pp_proxy_tensors=None, coordination_plan=None

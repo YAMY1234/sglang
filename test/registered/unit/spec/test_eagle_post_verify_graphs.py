@@ -13,6 +13,7 @@ eagle_sample's chain tail (greedy check, injected acceptance, accept lengths) mu
 leave every output bitwise as the unfused tail does, greedy, compact top-k and dense
 sampled, at batch sizes up to 64, and the graphs must still match eager sampling."""
 
+import importlib.util
 import unittest
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
@@ -22,6 +23,7 @@ import torch
 
 from sglang.kernels.ops.speculative.eagle import prepare_verify_commit_outputs
 from sglang.srt.environ import envs
+from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.runtime_context import publish, reset_context
@@ -33,6 +35,7 @@ from sglang.srt.speculative import (
     eagle_worker_v2,
     spec_utils,
 )
+from sglang.srt.speculative.eagle_info import EagleDraftInput
 from sglang.srt.speculative.eagle_post_verify_graphs import (
     EaglePostVerifyGraphs,
     simulated_acc_len_generator,
@@ -1039,6 +1042,683 @@ class TestFusedAcceptMatchesUnfused(CustomTestCase):
 
     def test_forced_acceptance_of_fixed_tokens(self):
         self._compare(sim_acc_len=4.8, token_mode="fixed", packed=True)
+
+
+# ---- SGLANG_Q38_SPEC_STEP_GRAPH: the decode call as one graph ----
+
+
+class _HostGraph:
+    """torch.cuda.CUDAGraph on a CPU host: capture runs the body eagerly, replay counts."""
+
+    replays: list = []
+
+    def __init__(self, keep_graph=False):
+        self.keep_graph = keep_graph
+
+    def instantiate(self):
+        pass
+
+    def replay(self):
+        _HostGraph.replays.append(self)
+
+
+class _StepPV:
+    """The post-verify graphs' side of the step-graph protocol, on the host: the slot index
+    alternates over the rounds, whichever way they run."""
+
+    def __init__(self):
+        self.last_turn, self.forced, self.step = None, [], None
+        self.after = []
+        self.sim_rng = SimpleNamespace(get_state=lambda: None, set_state=lambda s: None)
+
+    def next_turn(self):
+        return 0 if self.last_turn is None else self.last_turn ^ 1
+
+    @contextmanager
+    def forced_turn(self, turn):
+        self.forced.append(turn)
+        self.turn = turn
+        yield
+
+    @contextmanager
+    def step_capture(self, step):
+        self.step, self.turn = step, step.turn
+        try:
+            yield
+        finally:
+            self.step = None
+
+    def round(self):
+        # what EaglePostVerifyGraphs.run leaves on the host
+        self.last_turn = self.turn
+        slot = SimpleNamespace(next_draft=("staging", self.turn))
+        if self.step is not None:
+            self.step.used.append(SimpleNamespace(state=None, slot=slot, turn=self.turn))
+        return slot
+
+    def join(self):
+        pass
+
+    def draw_sim_value(self, max_len):
+        return 2
+
+    def host_state(self):
+        return self.last_turn
+
+    def restore_host_state(self, saved):
+        self.last_turn = saved
+
+    def after_step_replay(self, used):
+        self.after.append(used.turn)
+        self.last_turn = used.turn
+
+
+class _HostStepWorker:
+    """A decode call's host side: counts its rounds, publishes, notes step2."""
+
+    topk = 1
+    speculative_num_steps = TOKENS - 1
+    speculative_num_draft_tokens = TOKENS
+    _rs_d1_published = None
+
+    def __init__(self, pv, fail=None):
+        self.pv, self.fail, self.calls = pv, fail, []
+        self._step2 = SimpleNamespace(
+            check=None,
+            counted=0,
+            notes=[],
+            count_draft=self._count,
+            note_extend=lambda batch, next_draft, new_seq_lens: self._step2.notes.append(
+                next_draft
+            ),
+        )
+        runner = lambda: SimpleNamespace(_staged_inputs="stale", _prefilled_inputs="stale")
+        self.target_worker = SimpleNamespace(
+            model_runner=SimpleNamespace(decode_cuda_graph_runner=runner())
+        )
+        self.draft_worker = SimpleNamespace(
+            cuda_graph_runner=runner(),
+            cuda_graph_runner_for_draft_extend=runner(),
+            step2_staged=None,
+        )
+
+    def _count(self, batch):
+        self._step2.counted += 1
+        return getattr(self, "staging", None)
+
+    def _forward_decode(self, batch, on_publish, gb, pp, *, step2_staged):
+        if self.fail is not None:
+            raise self.fail
+        slot = self.pv.round()
+        self._step2.note_extend(batch, slot.next_draft, None)
+        self.calls.append(step2_staged)
+        new_seq_lens = batch.seq_lens + 1
+        if on_publish is not None:
+            on_publish(new_seq_lens)
+        return GenerationBatchResult(
+            new_seq_lens=new_seq_lens,
+            next_draft_input=SimpleNamespace(bonus_tokens=new_seq_lens),
+            extra_keep_alive_refs=[],
+        )
+
+
+def _host_step_batch():
+    return SimpleNamespace(
+        forward_mode=ForwardMode.DECODE,
+        seq_lens=torch.tensor([5, 9]),
+        spec_info=SimpleNamespace(num_tokens_per_req=TOKENS),
+        sampling_info=SimpleNamespace(vocab_size=VOCAB, is_all_greedy=True),
+    )
+
+
+@contextmanager
+def _host_step_graphs(*, eligible=True):
+    """spec_step_graph on a CPU host: the capture runs the body once, a replay only counts."""
+    from sglang.srt.speculative import spec_step_graph
+
+    _HostGraph.replays = []
+    with (
+        patch.object(spec_utils, "SIMULATE_ACC_LEN", -1.0),
+        patch.object(torch.cuda, "CUDAGraph", _HostGraph),
+        patch.object(torch.cuda, "graph", lambda *a, **kw: nullcontext()),
+        patch.object(torch.cuda, "graph_pool_handle", lambda: object()),
+        patch.object(torch.cuda, "current_stream", lambda: None),
+        patch("sglang.srt.distributed.parallel_state.graph_capture", _graph_capture),
+        patch.object(spec_step_graph, "embedding_replays", nullcontext),
+        patch.object(spec_step_graph, "host_reads", lambda graph, allowed: []),
+        patch.object(
+            spec_step_graph.SpecStepGraphs,
+            "_ineligible",
+            staticmethod(lambda worker, batch: None if eligible else "sampling"),
+        ),
+        patch.object(
+            spec_step_graph.SpecStepGraphs,
+            "_key",
+            lambda self, worker, batch, staged: (len(batch.seq_lens),),
+        ),
+    ):
+        pv = _StepPV()
+        yield spec_step_graph, pv, spec_step_graph.SpecStepGraphs(
+            post_verify_graphs=pv, sim_max_len=TOKENS
+        )
+
+
+class TestSpecStepGraphs(CustomTestCase):
+    """SGLANG_Q38_SPEC_STEP_GRAPH on a CPU host: which rounds run today's path, and the host
+    state a replayed round leaves exactly as today's round would."""
+
+    def _run(self, graphs, worker, batch, published=None):
+        on_publish = None if published is None else published.append
+        out = graphs.run(worker, batch, on_publish, None, None)
+        return out
+
+    def test_off_by_default(self):
+        from sglang.srt.speculative import spec_step_graph
+
+        self.assertFalse(envs.SGLANG_Q38_SPEC_STEP_GRAPH.get())
+        self.assertFalse(spec_step_graph.ENABLED)
+        worker = eagle_worker_v2.EAGLEWorkerV2.__new__(eagle_worker_v2.EAGLEWorkerV2)
+        self.assertIsNone(worker._step_graphs)
+
+    def test_warmup_capture_then_one_launch_per_round(self):
+        with _host_step_graphs() as (ssg, pv, graphs):
+            worker, batch = _HostStepWorker(pv), _host_step_batch()
+            published = []
+            for i in range(ssg.WARMUP_RUNS):
+                self.assertIsNotNone(self._run(graphs, worker, batch, published))
+            # every warm-up round ran today's path, on the slot of the round's parity
+            self.assertEqual(len(worker.calls), ssg.WARMUP_RUNS)
+            self.assertEqual(pv.forced, [i % 2 for i in range(ssg.WARMUP_RUNS)])
+            self.assertEqual(worker._step2.counted, ssg.WARMUP_RUNS)
+            self.assertEqual(_HostGraph.replays, [])
+            # one capture per parity: the body runs once in python, the graph runs the round
+            for parity in (0, 1):
+                out = self._run(graphs, worker, batch, published)
+                self.assertEqual(len(worker.calls), ssg.WARMUP_RUNS + 1 + parity)
+                self.assertEqual(len(_HostGraph.replays), 1 + parity)
+            # replays: no python body, the host state today's round leaves
+            for i in range(6):
+                before = len(published)
+                out = self._run(graphs, worker, batch, published)
+                self.assertEqual(len(worker.calls), ssg.WARMUP_RUNS + 2)
+                self.assertEqual(len(_HostGraph.replays), 3 + i)
+                self.assertEqual(pv.after[-1], i % 2)
+                self.assertEqual(worker._step2.notes[-1], ("staging", i % 2))
+                self.assertEqual(len(published), before + 1)
+                self.assertIs(published[-1], out.new_seq_lens)
+            self.assertEqual(worker._step2.counted, ssg.WARMUP_RUNS + 8)
+            # a replayed round's result is a copy the scheduler may annotate
+            out.extra_keep_alive_refs.append("scheduler")
+            again = self._run(graphs, worker, batch)
+            self.assertEqual(self._run(graphs, worker, batch).extra_keep_alive_refs, [])
+            self.assertIsNot(again.next_draft_input, out.next_draft_input)
+            # runner records of their last load describe rounds the graph ran: forgotten
+            self.assertIsNone(worker.draft_worker.cuda_graph_runner._staged_inputs)
+            self.assertEqual(graphs.replays, 2 + 6 + 2)
+
+    def test_an_ineligible_batch_is_not_counted(self):
+        # today's path then counts its own step2 staging, as before
+        with _host_step_graphs(eligible=False) as (ssg, pv, graphs):
+            worker = _HostStepWorker(pv)
+            self.assertIsNone(self._run(graphs, worker, _host_step_batch()))
+            self.assertEqual(worker._step2.counted, 0)
+            self.assertEqual(worker.calls, [])
+            self.assertEqual(graphs.fallbacks, {"sampling": 1})
+
+    def test_other_host_fields_or_staging_run_todays_path(self):
+        with _host_step_graphs() as (ssg, pv, graphs):
+            worker, batch = _HostStepWorker(pv), _host_step_batch()
+            for _ in range(ssg.WARMUP_RUNS + 2):
+                self._run(graphs, worker, batch)
+            calls = len(worker.calls)
+            # a host field the capture saw differs: today's path, staged inputs as counted
+            batch.sampling_info.vocab_size = VOCAB + 1
+            self._run(graphs, worker, batch)
+            self.assertEqual(len(worker.calls), calls + 1)
+            self.assertEqual(graphs.fallbacks["inputs"], 1)
+            batch.sampling_info.vocab_size = VOCAB
+            # staged draft inputs from another post-verify slot than the capture's: today's
+            # path, handed the staging step2 counted
+            worker.staging = ("staging", 9)
+            self._run(graphs, worker, batch)
+            self.assertEqual(worker.calls[-1], ("staging", 9))
+            self.assertEqual(graphs.fallbacks["staged_draft"], 1)
+            worker.staging = None
+            self._run(graphs, worker, batch)
+            self.assertEqual(len(worker.calls), calls + 2)
+
+    def test_a_refused_capture_runs_todays_path_for_the_key(self):
+        with _host_step_graphs() as (ssg, pv, graphs):
+            worker, batch = _HostStepWorker(pv), _host_step_batch()
+            for _ in range(ssg.WARMUP_RUNS):
+                self._run(graphs, worker, batch)
+            last_turn = pv.last_turn
+            worker.fail = RuntimeError("operation not permitted when stream is capturing")
+            with self.assertRaisesRegex(RuntimeError, "not permitted"):
+                # the capture is refused, then today's path runs the round (and fails here too)
+                self._run(graphs, worker, batch)
+            self.assertEqual(pv.last_turn, last_turn)
+            self.assertIsNone(worker.draft_worker.step2_staged)
+            worker.fail = None
+            for _ in range(4):
+                self._run(graphs, worker, batch)
+            self.assertEqual(_HostGraph.replays, [])
+            self.assertEqual(graphs.fallbacks["refused"], 4)
+
+    def test_post_verify_slots_follow_the_round_parity(self):
+        """The post-verify graphs under step graphs: an eager round takes the slot of the
+        round's parity, a captured round notes its slot and never warms up or captures one,
+        and a replayed round leaves the host state of today's round."""
+        outer = EaglePostVerifyGraphs(
+            target_worker=_target_worker(), simulated_acc_len_rng=None
+        )
+        outer._graphs = graphs = _staged_length_graphs("cpu")
+
+        def run():
+            return graphs.run(
+                key=0,
+                inputs={
+                    "seq_lens": torch.tensor([100, 200]),
+                    "req_pool_indices": torch.arange(2),
+                },
+                make_slot=lambda staged: SimpleNamespace(
+                    num_requests=2,
+                    tokens_per_request=TOKENS,
+                    commit_ct=torch.zeros(1, dtype=torch.int64),
+                    next_draft=object(),
+                ),
+                sim_max_len=7,
+            )
+
+        with (
+            patch.object(spec_utils, "SIMULATE_ACC_LEN", -1.0),
+            patch.object(torch.cuda, "stream", lambda stream: nullcontext()),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "not captured yet"):
+                with outer.step_capture(SimpleNamespace(turn=0, sim=None, used=[])):
+                    run()
+            for _ in range(2 * eagle_post_verify_graphs._NUM_WARMUP + 2):
+                run()
+            turns = []
+            for turn in (1, 1, 0):
+                with outer.forced_turn(turn):
+                    run()
+                turns.append(graphs.last_turn)
+            self.assertEqual(turns, [1, 1, 0])
+            self.assertEqual(outer.next_turn(), 1)
+            step = SimpleNamespace(turn=1, sim=None, used=[])
+            with outer.step_capture(step):
+                run()
+            self.assertEqual([u.turn for u in step.used], [1])
+            self.assertIs(step.used[0].slot, graphs.last_slot)
+            outer.after_step_replay(step.used[0])
+            self.assertEqual(outer.next_turn(), 0)
+            self.assertIs(outer.next_draft, step.used[0].slot.next_draft)
+            saved = outer.host_state()
+            run()
+            outer.restore_host_state(saved)
+            self.assertEqual(outer.next_turn(), 0)
+
+    def test_a_round_without_its_post_verify_graph_is_refused(self):
+        with _host_step_graphs() as (ssg, pv, graphs):
+            worker, batch = _HostStepWorker(pv), _host_step_batch()
+            for _ in range(ssg.WARMUP_RUNS):
+                self._run(graphs, worker, batch)
+            pv.round = lambda: SimpleNamespace(next_draft=None)  # an eager verify
+            self._run(graphs, worker, batch)
+            self.assertEqual(_HostGraph.replays, [])
+            self.assertEqual(len(worker.calls), ssg.WARMUP_RUNS + 2)
+
+
+class _ToyStepWorker:
+    """A decode call of today's shape on one GPU: a draft graph, glue, a verify graph,
+    SGLang's post-verify graphs (real), then an eager draft extend. The models are lookup
+    tables: the target's next token after token t at position p is argmax(table[(t + p) % V]),
+    the draft agrees with it on a random part of the vocabulary, so accept lengths vary."""
+
+    topk = 1
+    speculative_num_steps = TOKENS - 1
+    speculative_num_draft_tokens = TOKENS
+    _rs_d1_published = None
+    _step2 = None
+
+    def __init__(self, models, pv, max_bs):
+        self.table, self.draft_next, self.embed = models
+        self.pv = pv
+        self.target_worker = SimpleNamespace(
+            model_runner=SimpleNamespace(decode_cuda_graph_runner=None)
+        )
+        self.draft_worker = SimpleNamespace(
+            cuda_graph_runner=None,
+            cuda_graph_runner_for_draft_extend=None,
+            step2_staged=None,
+        )
+        dev, vocab = "cuda", self.table.shape[0]
+        rows = max_bs * TOKENS
+        self.d_bonus = torch.zeros(max_bs, dtype=torch.int64, device=dev)
+        self.d_seq = torch.zeros(max_bs, dtype=torch.int64, device=dev)
+        self.d_tokens = torch.zeros(max_bs, TOKENS, dtype=torch.int64, device=dev)
+        self.v_tokens = torch.zeros(rows, dtype=torch.int64, device=dev)
+        self.v_pos = torch.zeros(rows, dtype=torch.int64, device=dev)
+        self.logits = torch.zeros(rows, vocab, device=dev)
+        cols = torch.arange(TOKENS, device=dev)
+        next_token = torch.where(cols < TOKENS - 1, cols + 1, -1)
+        self.tree = {
+            bs: dict(
+                retrieve_index=torch.arange(bs * TOKENS, device=dev).view(bs, TOKENS),
+                retrieve_next_token=next_token.expand(bs, TOKENS).contiguous(),
+                retrieve_next_sibling=torch.full((bs, TOKENS), -1, device=dev),
+            )
+            for bs in range(1, max_bs + 1)
+        }
+        self.draft, self.verify = {}, {}
+        for bs in range(1, max_bs + 1):
+            self.draft[bs] = self._capture(lambda bs=bs: self._draft_body(bs))
+            self.verify[bs] = self._capture(lambda bs=bs: self._verify_body(bs))
+
+    @staticmethod
+    def _capture(body):
+        body()
+        graph = torch.cuda.CUDAGraph(keep_graph=True)
+        with torch.cuda.graph(graph):
+            body()
+        return graph
+
+    def _draft_body(self, bs):
+        token = self.d_bonus[:bs]
+        for j in range(TOKENS):
+            self.d_tokens[:bs, j] = token
+            token = self.draft_next[(token + self.d_seq[:bs] + j) % self.table.shape[0]]
+
+    def _verify_body(self, bs):
+        n = bs * TOKENS
+        row = (self.v_tokens[:n] + self.v_pos[:n]) % self.table.shape[0]
+        self.logits[:n].copy_(self.table[row])
+
+    def _forward_decode(self, batch, on_publish, gb, pp, *, step2_staged=None):
+        bs = len(batch.seq_lens)
+        n = bs * TOKENS
+        self.d_bonus[:bs].copy_(batch.spec_info.bonus_tokens)
+        self.d_seq[:bs].copy_(batch.seq_lens)
+        self.draft[bs].replay()
+        positions = batch.seq_lens[:, None] + torch.arange(TOKENS, device="cuda")
+        self.v_tokens[:n].copy_(self.d_tokens[:bs].flatten())
+        self.v_pos[:n].copy_(positions.flatten())
+        self.verify[bs].replay()
+        verify_input = SimpleNamespace(
+            topk=1,
+            tree_topk=1,
+            draft_probs=None,
+            draft_token=self.v_tokens[:n],
+            draft_token_num=TOKENS,
+            max_tree_depth=TOKENS,
+            prepared_out_cache_loc=None,
+            **self.tree[bs],
+        )
+        verify_batch = SimpleNamespace(
+            device="cuda",
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            seq_lens=batch.seq_lens,
+            req_pool_indices=batch.req_pool_indices,
+            sampling_info=batch.sampling_info,
+            has_grammar=False,
+            hisparse_coordinator=None,
+            mamba_track_indices=None,
+            tree_cache=SimpleNamespace(page_size=64),
+            return_logprob=False,
+        )
+        out = self.pv.run(
+            batch=verify_batch,
+            verify_input=verify_input,
+            logits_output=SimpleNamespace(
+                next_token_logits=self.logits[:n],
+                next_token_topk_ids=None,
+                next_token_logits_vocab_shard=None,
+                hidden_states=None,
+            ),
+            can_run_cuda_graph=True,
+        )
+        predict, accept_lens, accept_index, new_seq_lens, bonus = out[:5]
+        if on_publish is not None:
+            on_publish(new_seq_lens)
+        # the draft extend: the next round's draft input from the accepted tokens
+        hidden = self.embed[bonus.long()] * accept_lens[:, None].float()
+        self.pv.join()
+        return GenerationBatchResult(
+            next_token_ids=predict,
+            accept_lens=accept_lens,
+            accept_index=accept_index,
+            new_seq_lens=new_seq_lens,
+            next_draft_input=EagleDraftInput(bonus_tokens=bonus, hidden_states=hidden),
+            can_run_cuda_graph=True,
+        )
+
+
+def _toy_models(vocab, generator):
+    table = torch.randn(vocab, vocab, device="cuda", generator=generator)
+    target_next = table.argmax(-1)
+    agree = torch.rand(vocab, device="cuda", generator=generator) < 0.7
+    draft_next = torch.where(agree, target_next, (target_next + 1) % vocab)
+    embed = torch.randn(vocab, 16, device="cuda", generator=generator)
+    return table, draft_next, embed
+
+
+def _toy_batch(bs, vocab, generator, *, sampled):
+    batch, _, _ = _round(bs, generator, vocab=vocab)
+    if sampled:
+        batch = _sampled(batch, generator=generator)
+    info = SimpleNamespace(
+        **vars(batch.sampling_info), has_custom_logit_processor=False, vocab_size=vocab
+    )
+    return SimpleNamespace(
+        forward_mode=ForwardMode.DECODE,
+        is_extend_in_batch=False,
+        has_grammar=False,
+        return_logprob=False,
+        hisparse_coordinator=None,
+        multimodal_inputs=None,
+        mamba_track_indices=None,
+        seq_lens=batch.seq_lens,
+        req_pool_indices=batch.req_pool_indices,
+        sampling_info=info,
+        spec_info=EagleDraftInput(
+            bonus_tokens=torch.randint(0, vocab, (bs,), device="cuda", generator=generator),
+            hidden_states=torch.zeros(bs, 16, device="cuda"),
+        ),
+    )
+
+
+def _next_round(batch, out, *, arrival=None):
+    """What the scheduler hands the next round: fresh tensors of the round's outputs; with
+    ``arrival`` (request, seq_len, bonus, pool index), a request joined by KV transfer replaces
+    one (the composition changes, the batch size does not)."""
+    seq_lens = out.new_seq_lens.clone()
+    bonus = out.next_draft_input.bonus_tokens.long().clone()
+    hidden = out.next_draft_input.hidden_states.clone()
+    pool = batch.req_pool_indices.clone()
+    if arrival is not None:
+        r, length, token, index = arrival
+        seq_lens[r], bonus[r], pool[r], hidden[r] = length, token, index, 0.0
+    return SimpleNamespace(
+        **{
+            **vars(batch),
+            "seq_lens": seq_lens,
+            "req_pool_indices": pool,
+            "spec_info": EagleDraftInput(bonus_tokens=bonus, hidden_states=hidden),
+        }
+    )
+
+
+@unittest.skipUnless(
+    torch.cuda.is_available()
+    and importlib.util.find_spec("cuda") is not None
+    and importlib.util.find_spec("cuda.bindings") is not None,
+    "needs a GPU and cuda-python",
+)
+class TestSpecStepGraphsMatchEager(CustomTestCase):
+    """The step graph embeds today's graphs and captures the glue between them: every round,
+    captured or replayed, equals bitwise today's path run on the same inputs (a second worker
+    with its own post-verify graphs and forced-length stream), greedy, with forced acceptance
+    of real draft tokens and without, at batch sizes 1-4, with random accept lengths, and a
+    request that joins by KV transfer mid-run; the previous round's outputs stay intact. A
+    sampled batch (seeded per round) runs today's path in both workers, since an embedded
+    sub-graph's torch RNG would redraw the same numbers."""
+
+    ROUNDS = 24
+
+    def setUp(self):
+        publish(ServerArgs(model_path="dummy"), role="test")
+        self.addCleanup(reset_context)
+
+    def _world(self, models, vocab, rng_seed):
+        pv = EaglePostVerifyGraphs(
+            target_worker=SimpleNamespace(
+                model_runner=SimpleNamespace(watermark_state=None)
+            ),
+            simulated_acc_len_rng=simulated_acc_len_generator(rng_seed),
+        )
+        return _ToyStepWorker(models, pv, max_bs=4)
+
+    def _check(self, *, sim_acc_len, sampled=False):
+        from sglang.srt.speculative import spec_step_graph
+
+        vocab = SAMPLED_VOCAB if sampled else VOCAB
+        generator = torch.Generator(device="cuda").manual_seed(5)
+        models = _toy_models(vocab, generator)
+        commits = torch.zeros(1, device="cuda")
+        stream = torch.cuda.Stream()
+        with (
+            torch.cuda.stream(stream),
+            patch.object(spec_step_graph, "ENABLED", True),
+            patch.object(spec_utils, "SIMULATE_ACC_LEN", sim_acc_len),
+            patch.object(spec_utils, "SIMULATE_ACC_METHOD", "match-expected"),
+            patch.object(spec_utils, "SIMULATE_ACC_TOKEN_MODE", "real-draft-token"),
+            # the side-stream commit graph needs work of its own to capture
+            patch.object(
+                spec_utils,
+                "commit_mamba_states_after_verify",
+                lambda *a, **kw: commits.add_(1),
+            ),
+            patch(
+                "sglang.srt.distributed.parallel_state.graph_capture", _graph_capture
+            ),
+        ):
+            for bs in (1, 2, 3, 4):
+                graphed, today = self._world(models, vocab, 0), self._world(models, vocab, 0)
+                step_graphs = spec_step_graph.SpecStepGraphs(
+                    post_verify_graphs=graphed.pv, sim_max_len=TOKENS
+                )
+                batch_g = _toy_batch(bs, vocab, generator, sampled=sampled)
+                batch_t = SimpleNamespace(**vars(batch_g))
+                previous = None
+                for i in range(self.ROUNDS):
+                    torch.cuda.manual_seed(1000 + i)
+                    got = step_graphs.run(graphed, batch_g, None, None, None)
+                    if got is None:
+                        got = graphed._forward_decode(batch_g, None, None, None)
+                    torch.cuda.manual_seed(1000 + i)
+                    want = today._forward_decode(batch_t, None, None, None)
+                    rows = want.accept_index.clamp(min=0).long()
+                    with self.subTest(bs=bs, round=i):
+                        self.assertTrue(
+                            torch.equal(got.next_token_ids[rows], want.next_token_ids[rows])
+                        )
+                        for name in ("accept_lens", "accept_index", "new_seq_lens"):
+                            self.assertTrue(
+                                torch.equal(getattr(got, name), getattr(want, name)), name
+                            )
+                        for name in ("bonus_tokens", "hidden_states"):
+                            self.assertTrue(
+                                torch.equal(
+                                    getattr(got.next_draft_input, name),
+                                    getattr(want.next_draft_input, name),
+                                ),
+                                name,
+                            )
+                        # the host may still read a round's outputs in the next round
+                        if previous is not None:
+                            for kept, snapshot in zip(*previous):
+                                self.assertTrue(torch.equal(kept, snapshot))
+                    previous = (
+                        (got.accept_lens, got.new_seq_lens),
+                        (got.accept_lens.clone(), got.new_seq_lens.clone()),
+                    )
+                    arrival = None
+                    if i == self.ROUNDS - 6:
+                        arrival = (bs - 1, 300 + i, 7, 40 + i)
+                    batch_g = _next_round(batch_g, got, arrival=arrival)
+                    batch_t = _next_round(batch_t, want, arrival=arrival)
+                with self.subTest(bs=bs, check="engagement"):
+                    if sampled:
+                        self.assertEqual(step_graphs.replays, 0)
+                        self.assertEqual(
+                            step_graphs.fallbacks["rng_sampling"], self.ROUNDS
+                        )
+                    else:
+                        warm = spec_step_graph.WARMUP_RUNS
+                        self.assertEqual(step_graphs.replays, self.ROUNDS - warm)
+                        self.assertEqual(step_graphs.fallbacks["warmup"], warm)
+
+    def test_greedy(self):
+        self._check(sim_acc_len=-1.0)
+
+    def test_forced_acceptance_of_real_draft_tokens(self):
+        self._check(sim_acc_len=4.8)
+
+    def test_sampled_runs_todays_path(self):
+        self._check(sim_acc_len=-1.0, sampled=True)
+
+    def test_child_graphs_and_glue_replay_in_order(self):
+        from sglang.srt.speculative import spec_step_graph
+
+        x = torch.ones(8, device="cuda")
+        y = torch.zeros(8, device="cuda")
+        double = _ToyStepWorker._capture(lambda: x.mul_(2))
+        accumulate = _ToyStepWorker._capture(lambda: y.add_(x))
+        x.fill_(1), y.zero_()
+        step = torch.cuda.CUDAGraph(keep_graph=True)
+        with torch.cuda.graph(step), spec_step_graph.embedding_replays():
+            x.add_(1)
+            double.replay()
+            accumulate.replay()
+            x.sub_(3)
+        step.instantiate()
+        want_x, want_y = torch.ones(8, device="cuda"), torch.zeros(8, device="cuda")
+        for _ in range(5):
+            step.replay()
+            want_x.add_(1).mul_(2)
+            want_y.add_(want_x)
+            want_x.sub_(3)
+        self.assertTrue(torch.equal(x, want_x))
+        self.assertTrue(torch.equal(y, want_y))
+        self.assertEqual(spec_step_graph.host_reads(step, frozenset()), [])
+
+    def test_a_graph_without_its_template_cannot_be_embedded(self):
+        from sglang.srt.speculative import spec_step_graph
+
+        x = torch.ones(8, device="cuda")
+        x.mul_(2)
+        plain = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(plain):
+            x.mul_(2)
+        step = torch.cuda.CUDAGraph(keep_graph=True)
+        with self.assertRaises(spec_step_graph.NotEmbeddable):
+            with torch.cuda.graph(step), spec_step_graph.embedding_replays():
+                plain.replay()
+
+    def test_host_to_device_copies_are_found(self):
+        from sglang.srt.speculative import spec_step_graph
+
+        host = torch.full((4,), 3, dtype=torch.int64, pin_memory=True)
+        dev = torch.zeros(4, dtype=torch.int64, device="cuda")
+        step = torch.cuda.CUDAGraph(keep_graph=True)
+        with torch.cuda.graph(step):
+            dev.copy_(host, non_blocking=True)
+            dev.add_(1)
+        self.assertEqual(len(spec_step_graph.host_reads(step, frozenset())), 1)
+        self.assertEqual(
+            spec_step_graph.host_reads(step, frozenset((host.data_ptr(),))), []
+        )
 
 
 if __name__ == "__main__":

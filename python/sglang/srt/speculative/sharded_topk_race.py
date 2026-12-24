@@ -306,6 +306,11 @@ _gather = None  # KeyGather; False when unavailable
 _state = None
 
 
+def race_ready(rows, world):
+    """Whether the race samples a verify of ``rows`` rows over ``world`` ranks (its exchange is up)."""
+    return _gather not in (None, False) and 0 < rows <= MAX_ROWS and not world & (world - 1)
+
+
 def race_target_tokens(logits, shard, sampling_info, width, tp_group):
     """[rows] target tokens sampled with every request's T / top_k (<= 20) / top_p from the vocabulary
     shards, the same on every rank (exchanged top-20 keys, one shared device seed); None when the

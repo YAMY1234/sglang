@@ -1890,6 +1890,9 @@ class Envs:
     # greedy top_k 1 rows included) samples and chain-accepts in the race's final launch; an injected
     # acceptance then runs today's bonus argmax pass and injection unchanged. Same tokens bit for bit.
     SGLANG_Q38_SPEC_TAIL_FUSED = EnvBool(False)
+    # GB300 TEP decode: the whole decode call (drafts, verify, post-verify, draft extend) as one
+    # CUDA graph whose child nodes are today's graphs; today's path for any batch it cannot take.
+    SGLANG_Q38_SPEC_STEP_GRAPH = EnvBool(False)
     # The TRT-LLM MHA multi-step draft graph's attention metadata: one page table for every
     # step, written once at the last step's length, and the other steps' sequence lengths in
     # one launch (the steps read the same values). No SWA, no unified pool.

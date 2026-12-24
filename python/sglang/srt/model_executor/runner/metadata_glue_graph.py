@@ -39,6 +39,8 @@ from typing import Any, Dict, List
 
 import torch
 
+from sglang.srt.environ import envs
+
 logger = logging.getLogger(__name__)
 
 
@@ -112,7 +114,8 @@ class MetadataGlueGraph:
 
         if self._capture_stream is None:
             self._capture_stream = torch.cuda.Stream()
-        graph = torch.cuda.CUDAGraph()
+        # SGLANG_Q38_SPEC_STEP_GRAPH: a step graph embeds the kept template
+        graph = torch.cuda.CUDAGraph(keep_graph=envs.SGLANG_Q38_SPEC_STEP_GRAPH.get())
         try:
             # captured while serving: other threads may use CUDA meanwhile
             with torch.cuda.graph(

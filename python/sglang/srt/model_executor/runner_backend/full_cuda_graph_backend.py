@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 import torch
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH
+from sglang.srt.environ import envs
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     set_graph_pool_id,
 )
@@ -189,7 +190,9 @@ class FullCudaGraphBackend(BaseCudaGraphBackend):
             self._reuse_output_buffer = self._output_buffer is not None
         del warmup_output
 
-        graph = torch.cuda.CUDAGraph(keep_graph=True) if lowm else torch.cuda.CUDAGraph()
+        # SGLANG_Q38_SPEC_STEP_GRAPH: a step graph embeds the kept template
+        keep = lowm or envs.SGLANG_Q38_SPEC_STEP_GRAPH.get()
+        graph = torch.cuda.CUDAGraph(keep_graph=True) if keep else torch.cuda.CUDAGraph()
 
         graph_ctx: Callable[..., AbstractContextManager]
         if (
