@@ -26,7 +26,7 @@ from sglang.srt.environ import envs
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
-from sglang.srt.runtime_context import publish, reset_context
+from sglang.srt.runtime_context import get_parallel, publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative import (
     eagle_post_verify_graphs,
@@ -150,6 +150,7 @@ def _round(bs, generator, vocab=VOCAB):
         retrieve_index=torch.arange(bs * TOKENS, device="cuda").view(bs, TOKENS),
         retrieve_next_token=next_token.expand(bs, TOKENS).contiguous(),
         retrieve_next_sibling=torch.full((bs, TOKENS), -1, device="cuda"),
+        prepared_out_cache_loc=None,
     )
     batch = SimpleNamespace(
         device="cuda",
@@ -183,7 +184,7 @@ def _eager(batch, verify_input, logits, sim_rng):
     predict, accept_lens, accept_index = eagle_sample(
         verify_input,
         batch,
-        SimpleNamespace(next_token_logits=logits.clone()),
+        SimpleNamespace(next_token_logits=logits.clone(), next_token_topk_ids=None),
         simulated_acc_len_rng=sim_rng,
     )
     new_seq_lens, bonus_tokens, _, _ = prepare_verify_commit_outputs(
@@ -280,7 +281,9 @@ class TestPostVerifyGraphs(CustomTestCase):
             target_worker=_target_worker(),
             simulated_acc_len_rng=simulated_acc_len_generator(0),
         )
-        logits_output = SimpleNamespace(next_token_logits=torch.zeros((7, 8)))
+        logits_output = SimpleNamespace(
+            next_token_logits=torch.zeros((7, 8)), next_token_topk_ids=None
+        )
 
         def key(can_run_cuda_graph=True, topk=1, **changes):
             info = dict(
@@ -305,7 +308,11 @@ class TestPostVerifyGraphs(CustomTestCase):
                 **fields,
             )
             verify_input = SimpleNamespace(
-                topk=topk, draft_probs=None, draft_token_num=7, max_tree_depth=7
+                topk=topk,
+                draft_probs=None,
+                draft_token_num=7,
+                max_tree_depth=7,
+                prepared_out_cache_loc=None,
             )
             return graphs._key(batch, verify_input, logits_output, can_run_cuda_graph)
 
@@ -429,9 +436,15 @@ class TestPostVerifyGraphs(CustomTestCase):
             hisparse_coordinator=None,
         )
         verify_input = SimpleNamespace(
-            topk=1, draft_probs=None, draft_token_num=7, max_tree_depth=7
+            topk=1,
+            draft_probs=None,
+            draft_token_num=7,
+            max_tree_depth=7,
+            prepared_out_cache_loc=None,
         )
-        logits = SimpleNamespace(next_token_logits=torch.zeros((7, 8)))
+        logits = SimpleNamespace(
+            next_token_logits=torch.zeros((7, 8)), next_token_topk_ids=None
+        )
         keys = {
             graphs._key(verify_batch, verify_input, logits, True, max_top_k)
             for max_top_k in (20, None)
@@ -542,7 +555,13 @@ def _staged_length_graphs(device):
     that keeps the first outputs and rewrites them in place on each replay."""
 
     def body(slot):
-        new_seq_lens = slot.staged["seq_lens"] + 3
+        seq_lens = slot.staged["seq_lens"]
+        # the output before a scratch the graph frees: in a pool both slots shared, the
+        # other slot's capture would place its output in this scratch
+        new_seq_lens = torch.empty_like(seq_lens)
+        scratch = seq_lens * 5
+        torch.add(seq_lens, 3, out=new_seq_lens)
+        del scratch
         return (None, None, None, new_seq_lens, None, None, None)
 
     def commit(slot, outputs):
@@ -581,6 +600,7 @@ def _check_staged_lengths(test, graphs, *, device):
             inputs=inputs,
             make_slot=lambda staged: SimpleNamespace(
                 num_requests=2,
+                tokens_per_request=TOKENS,
                 commit_ct=torch.zeros(1, dtype=torch.int64, device=device),
             ),
             sim_max_len=7,
@@ -594,7 +614,12 @@ def _check_staged_lengths(test, graphs, *, device):
         # eager warm-ups, then each slot's capture: every round takes the last one's lengths
         for _ in range(2 * eagle_post_verify_graphs._NUM_WARMUP + 2):
             lengths = run(lengths)[3]
+        # the second slot's capture's lengths, through the first slot's replay
+        want_capture = lengths.clone()
         round_n = run(lengths)[3]
+        test.assertTrue(
+            torch.equal(lengths, want_capture), "round N-1's lengths changed in N"
+        )
         want_n = round_n.clone()
         round_n1 = run(round_n)[3]
         test.assertTrue(
@@ -726,7 +751,9 @@ class TestPostVerifyGraphsMatchEager(CustomTestCase):
                     got = graphs.run(
                         batch=batch,
                         verify_input=verify_input,
-                        logits_output=SimpleNamespace(next_token_logits=logits_buf),
+                        logits_output=SimpleNamespace(
+                            next_token_logits=logits_buf, next_token_topk_ids=None
+                        ),
                         can_run_cuda_graph=graphed,
                     )
                     graphs.join()
@@ -843,7 +870,7 @@ class TestPostVerifyGraphsMatchEager(CustomTestCase):
                     extend_mrope=mrope,
                     runner_inputs=views,
                     req_pool_indices=batch.req_pool_indices,
-                    req_to_token=req_to_token,
+                    runner_write_window=_window(batch, req_to_token),
                 )
                 with self.subTest(bs=bs, mrope=mrope):
                     _check_extend_inputs(
@@ -905,13 +932,17 @@ class TestPostVerifyGraphsMatchEager(CustomTestCase):
                 )
                 for i in range(ROUNDS):
                     batch, verify_input, logits = _round(bs, generator)
+                    # the round's write window, as the verify's KV location plan prepares it
+                    verify_input.prepared_out_cache_loc = _window(batch, req_to_token)
                     logits_buf.copy_(logits)
                     hidden_buf.copy_(torch.randn(bs * TOKENS, HIDDEN, device="cuda"))
                     got = graphs.run(
                         batch=batch,
                         verify_input=verify_input,
                         logits_output=SimpleNamespace(
-                            next_token_logits=logits_buf, hidden_states=hidden_buf
+                            next_token_logits=logits_buf,
+                            next_token_topk_ids=None,
+                            hidden_states=hidden_buf,
                         ),
                         can_run_cuda_graph=True,
                     )
@@ -1513,6 +1544,7 @@ def _toy_batch(bs, vocab, generator, *, sampled):
         **vars(batch.sampling_info), has_custom_logit_processor=False, vocab_size=vocab
     )
     return SimpleNamespace(
+        device="cuda",
         forward_mode=ForwardMode.DECODE,
         is_extend_in_batch=False,
         has_grammar=False,
@@ -1604,6 +1636,8 @@ class TestSpecStepGraphsMatchEager(CustomTestCase):
             patch(
                 "sglang.srt.distributed.parallel_state.graph_capture", _graph_capture
             ),
+            # one rank: today's sampled verify broadcasts its result over the TP group
+            get_parallel().override(tp_group=SimpleNamespace(world_size=1)),
         ):
             for bs in (1, 2, 3, 4):
                 graphed, today = self._world(models, vocab, 0), self._world(models, vocab, 0)
@@ -1645,12 +1679,17 @@ class TestSpecStepGraphsMatchEager(CustomTestCase):
                             )
                         # the host may still read a round's outputs in the next round
                         if previous is not None:
-                            for kept, snapshot in zip(*previous):
-                                self.assertTrue(torch.equal(kept, snapshot))
-                    previous = (
-                        (got.accept_lens, got.new_seq_lens),
-                        (got.accept_lens.clone(), got.new_seq_lens.clone()),
-                    )
+                            for name, kept, snapshot in previous:
+                                self.assertTrue(torch.equal(kept, snapshot), name)
+                    previous = [
+                        (name, t, t.clone())
+                        for name, t in (
+                            ("accept_lens", got.accept_lens),
+                            ("new_seq_lens", got.new_seq_lens),
+                            ("next_token_ids", got.next_token_ids),
+                            ("bonus_tokens", got.next_draft_input.bonus_tokens),
+                        )
+                    ]
                     arrival = None
                     if i == self.ROUNDS - 6:
                         arrival = (bs - 1, 300 + i, 7, 40 + i)
