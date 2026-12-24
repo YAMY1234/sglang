@@ -277,6 +277,29 @@ _BF16_WARP_SPLITK_TUNED_TACTICS = {
 }
 
 
+def register_fused_n_tactics(n_src: int, n_dst: int, k: int) -> list:
+    """TRTGAP P1223/H (SGLANG_Q38H_IDXQK_FUSED): the fused [qkv | index] GEMM (N n_dst) takes the qkv GEMM's split-K
+    tactic at every tuned M; M 12 / 16 take the gemmtac qkv warp tactic (32, 16, 256, 8, 2), M 20 the warp kernel's
+    default (a 32-token tile: one CTA row instead of two)."""
+    import dataclasses
+
+    from sglang.kernels.ops.gemm.dense_bf16_gemm_warp_splitk import default_tactic
+
+    added = []
+    for table in (_BF16_SPLITK_TUNED_TACTICS, _BF16_WARP_SPLITK_TUNED_TACTICS):
+        for (m, n, kk), tactic in list(table.items()):
+            if n == n_src and kk == k and (m, n_dst, k) not in _BF16_SPLITK_TUNED_TACTICS \
+                    and (m, n_dst, k) not in _BF16_WARP_SPLITK_TUNED_TACTICS:
+                table[(m, n_dst, k)] = tactic
+                added.append(m)
+    for m in (12, 16, 20):
+        if not use_bf16_splitk_gemm(m, n_dst, k) and n_dst % 32 == 0:
+            _BF16_WARP_SPLITK_TUNED_TACTICS[(m, n_dst, k)] = (
+                (32, 16, 256, 8, 2) if m <= 16 else dataclasses.astuple(default_tactic(m, n_dst, k)))
+            added.append(m)
+    return sorted(added)
+
+
 def use_bf16_splitk_gemm(m: int, n: int, k: int) -> bool:
     key = (m, n, k)
     return key in _BF16_SPLITK_TUNED_TACTICS or key in _BF16_WARP_SPLITK_TUNED_TACTICS
@@ -474,6 +497,11 @@ _HC_FOLD = None
 if os.environ.get("SGLANG_Q38_HC_OUT_PROJ_FOLD", "0") == "1":
     from sglang.srt.layers.q38_dp import hc_fold as _HC_FOLD
 
+# TRTGAP gemmtac: per-(M, N, K) kernels from SGLANG_Q38_GEMMTAC_FILE (q38_gemmtac.py); the GB300 hook sets it for TEP4 decode.
+_GEMMTAC = None
+if os.environ.get("SGLANG_Q38_GEMMTAC_FILE") or os.environ.get("SGLANG_Q38_GEMMTAC_LOG", "0") == "1":
+    from sglang.srt.layers import q38_gemmtac as _GEMMTAC
+
 
 def _bf16_gemm_dispatch_impl(
     x: torch.Tensor,
@@ -483,6 +511,10 @@ def _bf16_gemm_dispatch_impl(
 ) -> torch.Tensor:
     if _HC_FOLD is not None and weight is _HC_FOLD.weight and bias is None and addend is None:
         return _HC_FOLD.gemm(x, weight)
+    if _GEMMTAC is not None and bias is None and addend is None:
+        output = _GEMMTAC.gemm(x, weight)
+        if output is not None:
+            return output
     if _MID_ROWS_GEMM and bias is None and addend is None and x.dim() == 2:
         mp_plan = mid_plan(x.shape[0], weight.shape[0], weight.shape[1])
         if mp_plan is not None:
@@ -730,6 +762,10 @@ class UnquantizedLinearMethod(LinearMethodBase):
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Run an inference-only BF16 linear into caller-owned storage."""
+        if _GEMMTAC is not None and bias is None and output.is_contiguous() and output.dtype == torch.bfloat16:
+            done = _GEMMTAC.gemm_into(x, layer.weight, output)
+            if done is not None:
+                return done
         if (
             _enable_bf16_splitk_gemm
             and bias is None

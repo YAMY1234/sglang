@@ -1724,6 +1724,9 @@ _L57_K21_MIN_REQUESTS = int(os.environ.get("SGLANG_Q38_QSA_K21_MIN_REQUESTS", ""
 # SGLANG_Q38_QSA_K21_DRAFT_EXTEND=1: draft extend at 1..16 requests (>= K21_MIN_REQUESTS when set) also takes
 # K21 instead of the per-row scorer; logged as "L57 k21 low-request verify engaged rows=-<rows>".
 _L57_K21_DRAFT_EXTEND = os.environ.get("SGLANG_Q38_QSA_K21_DRAFT_EXTEND", "0") == "1"
+# GB300 TEP verify from this many requests takes K21 with PDL (bitwise equal to rows4; c140k QB 12-14:
+# -3.9 us/layer at 4 requests, -5.6 at 5, 98k context).
+_TEP_K21_MIN_REQUESTS = 3
 
 
 @functools.lru_cache(maxsize=None)
@@ -1937,6 +1940,20 @@ def tilelang_qsa_mqa_decode(
         from sglang.srt.layers.attention.qsa import verify_score_rows4
         from sglang.srt.layers.dp_attention import is_sm103_tep
 
+        if (
+            is_sm103_tep()
+            and rows // 4 >= _TEP_K21_MIN_REQUESTS
+            and _QSA_K21_VSCORE
+            and scoring_dtype == torch.float8_e4m3fn
+        ):
+            from sglang.srt.layers.attention.qsa import verify_score_k21
+
+            if verify_score_k21.applies(q_kernel, k_cache, rows_per_group, page_size):
+                _log_l57_k21_low_once(rows)
+                return verify_score_k21.score(
+                    q_kernel, k_cache, page_table, context_lens, logits,
+                    float(score_scale or math.sqrt(head_dim)), min_scored_len, pdl=True,
+                )
         if is_sm103_tep() and verify_score_rows4.applies(
             q_kernel, k_cache, rows_per_group, page_size,
             query_heads if num_query_heads is None else num_query_heads,

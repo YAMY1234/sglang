@@ -661,7 +661,7 @@ def applies(q: torch.Tensor, k_cache: torch.Tensor, rows_per_group: int, page_si
 
 
 def score(q, k_cache, page_table, context_lens, logits, scale, min_scored_len, ctas=None, k_stages=None, epi=None,
-          quota=None, persist=None):
+          quota=None, persist=None, pdl=None):
     """Writes logits[row, :length] for rows longer than min_scored_len (fp32 / scale, see module doc)."""
     rows = q.shape[0]
     if rows == 0:
@@ -678,7 +678,7 @@ def score(q, k_cache, page_table, context_lens, logits, scale, min_scored_len, c
         qrows = q.contiguous().view(torch.uint8).view(rows * 8, _D)
         grid = persist * torch.cuda.get_device_properties(q.device).multi_processor_count
         # PDL only when no conversion kernel runs between the prologue and this launch (its pre-wait reads).
-        pdl = (K21_PDL and q.is_contiguous() and page_table.dtype == torch.int32 and page_table.is_contiguous()
+        pdl = ((K21_PDL if pdl is None else pdl) and q.is_contiguous() and page_table.dtype == torch.int32 and page_table.is_contiguous()
                and context_lens.dtype == torch.int32 and context_lens.is_contiguous())
         key = ("p", q.device.index, k_stages, epi) + (("pdl",) if pdl else ())
         if pdl:

@@ -126,7 +126,8 @@ class _TopkExpandClusterKernel:
         cls=0,
         lim=0,
     ):
-        #: Row class split: 0 = every row; 1 = only rows with n <= lim; 2 = only rows with n > lim (others return at once).
+        #: Row class split: 0 = every row; 1 = only rows with n <= lim; 2 = only rows with n > lim (others return at once);
+        #: 3 = both classes in one launch, rows with n <= lim on the `lim`-wide kernel's code path (`narrow`).
         self.cls, self.lim = int(cls), int(lim)
         self.width, self.key_stride, self.k, self.cr, self.token_topk, self.pdl = (
             width,
@@ -152,6 +153,19 @@ class _TopkExpandClusterKernel:
         #: histogram, free once the passes are done.
         self.cowrite = bool(cowrite)
         assert not self.cowrite or block_topk <= _HIST, block_topk
+        self.narrow = None
+        if self.cls == 3:
+            self.narrow = _TopkExpandClusterKernel(
+                width=self.lim,
+                key_stride=key_stride,
+                block_topk=block_topk,
+                compress=compress,
+                token_topk=token_topk,
+                pdl=pdl,
+                cluster=cluster,
+                cowrite=cowrite,
+            )
+            assert self.narrow.threads == self.threads, (width, self.lim, cluster)
 
     def smem_bytes(self) -> int:
         words = _HIST + sum(1 << bits for _, bits in _PASSES) + 32 + 32 + 32 * self.groups + 16
@@ -390,10 +404,15 @@ class _TopkExpandClusterKernel:
                 self._select_row(args, bufs, tidx, warp, lane, rank, row, False)
             else:
                 n_row = mEnd[row]
+                if const_expr(self.cls == 3):
+                    if n_row <= self.lim:
+                        self.narrow._select_row(args, bufs, tidx, warp, lane, rank, row, False)
+                    else:
+                        self._select_row(args, bufs, tidx, warp, lane, rank, row, False)
                 if const_expr(self.cls == 1):
                     if n_row <= self.lim:
                         self._select_row(args, bufs, tidx, warp, lane, rank, row, False)
-                else:
+                if const_expr(self.cls == 2):
                     if n_row > self.lim:
                         self._select_row(args, bufs, tidx, warp, lane, rank, row, False)
         else:
