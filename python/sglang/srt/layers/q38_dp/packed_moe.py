@@ -73,7 +73,8 @@ def _ready(group, mlp, rows):
             rs._fn(spp, True, _VAR)
         _S["pack"] = _pg.PackGather(trip, trip.hidden, mlp.num_experts, ownk=OWNK)
         logger.warning(f"L47_PACK_BUILT ownk={OWNK} vpr={_S['pack'].vpr} max_rows={MAX_ROWS} "
-                       f"split={_S['pack'].split} poll_all={_S['pack'].poll_all}")
+                       f"split={_S['pack'].split} poll_all={_S['pack'].poll_all} ctas_per_sm={_S['pack'].ctas_per_sm} "
+                       f"split_any={_S['pack'].split_any} group_counts={sorted(_S['pack'].fns)}")
     if id(mlp) not in _S["full"] and cap:
         return None
     _full_shared(mlp, group)

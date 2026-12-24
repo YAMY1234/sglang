@@ -616,16 +616,33 @@ _COMPILED: dict = {}
 #: must stay one resident wave: G halves until rows * G <= 2 CTAs an SM (the 7b6b75e grid already
 #: runs 2 a SM at 228 rows).
 PEER_SPLIT = int(__import__("os").environ.get("SGLANG_Q38_DP_PACK_PEER_SPLIT", "1"))
-_CTAS_PER_SM = 2
+#: TRTGAP-S5 (default 2 = 6e83fac9c5a): CTAs an SM the split grid may use. 3 lets 80 rows take G = 4 (320 CTAs,
+#: 160 threads each); a CTA that does not fit still drains in dispatch order (`recv_peers_of`).
+_CTAS_PER_SM = int(__import__("os").environ.get("SGLANG_Q38_DP_PACK_CTAS_PER_SM", "2"))
+#: TRTGAP-S5 `SGLANG_Q38_DP_PACK_SPLIT_ANY=1`: any G (not only powers of two), e.g. G = 3 at 80 rows within 2 an SM.
+SPLIT_ANY = __import__("os").environ.get("SGLANG_Q38_DP_PACK_SPLIT_ANY", "0") == "1"
 
 
-def split_groups(rows: int, world: int, split: int, sm_count: int) -> int:
-    """CTAs a row at `rows` rows: the largest power of two <= `split` and <= world - 1 whose grid is
-    one resident wave (host arithmetic, the same on every rank)."""
+def split_groups(rows: int, world: int, split: int, sm_count: int, ctas_per_sm: int | None = None,
+                 any_g: bool | None = None) -> int:
+    """CTAs a row at `rows` rows: the largest power of two (any count with `any_g`) <= `split` and
+    <= world - 1 whose grid is one resident wave (host arithmetic, the same on every rank)."""
+    cap = min(split, world - 1)
+    limit = (_CTAS_PER_SM if ctas_per_sm is None else ctas_per_sm) * sm_count
+    if SPLIT_ANY if any_g is None else any_g:
+        return max(1, min(cap, limit // rows))
     g = 1
-    while g * 2 <= min(split, world - 1) and rows * g * 2 <= _CTAS_PER_SM * sm_count:
+    while g * 2 <= cap and rows * g * 2 <= limit:
         g *= 2
     return g
+
+
+def group_counts(world: int, split: int, any_g: bool | None = None) -> tuple:
+    """Every G `split_groups` can return for this world and split (the launches to compile)."""
+    cap = max(1, min(split, world - 1))
+    if SPLIT_ANY if any_g is None else any_g:
+        return tuple(range(1, cap + 1))
+    return tuple(1 << i for i in range(cap.bit_length()))
 
 
 def transported_codes(codes: torch.Tensor) -> torch.Tensor:
@@ -648,7 +665,8 @@ class PackGather:
     build; outside graph capture."""
 
     def __init__(self, trip, hidden: int, experts: int, ownk: bool = False, packed: bool = True,
-                 poll_all: bool | None = None, peer_split: int | None = None) -> None:
+                 poll_all: bool | None = None, peer_split: int | None = None, ctas_per_sm: int | None = None,
+                 split_any: bool | None = None) -> None:
         assert trip.steps is not None, "the packed gather serves the host-index workspace"
         assert hidden % 256 == 0 and experts % 8 == 0, (hidden, experts)
         assert not ownk or experts == 512, "the owner's top-k is the route front's (512 experts)"
@@ -657,21 +675,17 @@ class PackGather:
         self.vpr = vectors_a_row(hidden, experts, ownk)
         self.poll_all = _rt.POLL_ALL if poll_all is None else bool(poll_all)
         self.split = max(1, PEER_SPLIT if peer_split is None else int(peer_split))
+        self.ctas_per_sm = _CTAS_PER_SM if ctas_per_sm is None else int(ctas_per_sm)
+        self.split_any = SPLIT_ANY if split_any is None else bool(split_any)
         dev = trip.buffer.device.index
         self.sms = torch.cuda.get_device_properties(dev).multi_processor_count
-        self.fns = {}
-        g = 1
-        while True:
-            self.fns[g] = self._compile(dev, g)
-            if g * 2 > min(self.split, trip.world - 1):
-                break
-            g *= 2
+        self.fns = {g: self._compile(dev, g) for g in group_counts(trip.world, self.split, self.split_any)}
         self.fn = self.fns[1]
         self.buffers = [b.view(torch.int32) for b in trip.peer_buffers]
 
     def groups(self, rows: int) -> int:
         """CTAs a row of the launch at `rows` rows (`split_groups`)."""
-        return split_groups(rows, self.trip.world, self.split, self.sms)
+        return split_groups(rows, self.trip.world, self.split, self.sms, self.ctas_per_sm, self.split_any)
 
     def _compile(self, dev: int, groups: int):
         trip, hidden, experts = self.trip, self.hidden, self.experts
