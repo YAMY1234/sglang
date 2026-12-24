@@ -6,7 +6,11 @@ Temperature rows: the Gumbel-max sample has the distribution softmax(logits / T)
 whole or split into shards (chi-square against the exact probabilities). The
 fallback gather rebuilds the stock gathered FP32 logits exactly. The LL key exchange
 (SGLANG_PERFLL_VERIFY_LL_KEYS) returns every row's max over all ranks' keys, launch after
-launch, whether the other ranks' words are already there or land while it polls."""
+launch, whether the other ranks' words are already there or land while it polls.
+The race's fused tail (SGLANG_Q38_SPEC_TAIL_FUSED) writes exactly what today's race
+target -> chain_accept -> sharded argmax -> chain_accept (injected acceptance) writes,
+and so the same commit outputs; greedy top_k 1 rows in a sampled batch take the
+argmax, sampled rows the exact top-k / top-p distribution."""
 
 import unittest
 from unittest.mock import patch
@@ -274,6 +278,159 @@ class TestShardedGumbel(CustomTestCase):
             for tp in (1, 8):
                 with self.subTest(temperature=temperature, tp=tp):
                     self._check(logits, temperature, tp)
+
+
+def _race_keys(full, tp, state):
+    """The race's exchanged keys [rows, tp * KP] of `full` split into tp vocabulary shards."""
+    from sglang.srt.speculative import sharded_topk_race as race
+
+    width = -(-full.shape[1] // tp)
+    keys = [
+        race.shard_top20(full[:, r * width : (r + 1) * width].contiguous(), r * width, state)
+        for r in range(tp)
+    ]
+    return torch.stack(keys, dim=1).reshape(full.shape[0], tp * race.KP)
+
+
+def _race_state(seed):
+    from sglang.srt.speculative import sharded_topk_race as race
+
+    state = race.new_state("cuda", 64)
+    state["seed"].fill_(seed)
+    return state
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")
+class TestRaceTailFused(CustomTestCase):
+    """SGLANG_Q38_SPEC_TAIL_FUSED against eagle_sample's race branch of today, step by step."""
+
+    TP, WIDTH, VOCAB = 4, 4, 62080 * 4
+
+    def _today(self, full, keys, temps, topks, topps, cand, sim_len, real_draft, seed):
+        from sglang.kernels.ops.speculative.eagle import chain_accept
+        from sglang.srt.speculative import sharded_topk_race as race
+
+        bs, width = cand.shape
+        rows = bs * width
+        state = _race_state(seed)
+        target = race.final(rows, temps, topks, topps, state, keys=keys, G=self.TP, W=width)
+        tree = self._chain_tree(bs, width)
+        predict = torch.empty(rows, dtype=torch.int32, device="cuda")
+        accept_index = torch.empty((bs, width), dtype=torch.int32, device="cuda")
+        num = torch.empty(bs, dtype=torch.int32, device="cuda")
+        common = dict(predict=predict, accept_index=accept_index, num_correct_drafts=num, candidates=cand, **tree)
+        chain_accept(**common, target_predict=target, bonus_target=None, simulated_acc_len=None,
+                     real_draft_tokens=False, verify=True, finish=False)
+        if sim_len is None:
+            return predict, num + 1, accept_index, state["seed"]
+        bonus = torch.argmax(full.float(), dim=-1) if real_draft else target
+        accept_lens, accept_index = chain_accept(
+            **common, target_predict=None, bonus_target=bonus, simulated_acc_len=sim_len,
+            real_draft_tokens=real_draft, verify=False, finish=True,
+        )
+        return predict, accept_lens, accept_index, state["seed"]
+
+    @staticmethod
+    def _chain_tree(bs, width):
+        col = torch.arange(width, device="cuda").expand(bs, width)
+        return dict(
+            retrieve_index=torch.arange(bs * width, device="cuda").view(bs, width),
+            retrieve_next_token=torch.where(col < width - 1, col + 1, -1),
+            retrieve_next_sibling=torch.full((bs, width), -1, device="cuda", dtype=torch.int64),
+        )
+
+    def test_matches_today_and_commit(self):
+        from sglang.kernels.ops.speculative.eagle import prepare_verify_commit_outputs
+        from sglang.srt.speculative import sharded_topk_race as race
+
+        gen = torch.Generator(device="cuda").manual_seed(1224)
+        W = self.WIDTH
+        for bs in (1, 2, 3, 4):
+            for sim in (None, "real-draft-token", "fixed"):
+                for trial in range(8):
+                    rows = bs * W
+                    full = (torch.randn(rows, self.VOCAB, device="cuda", generator=gen) * 3).bfloat16()
+                    topks = torch.randint(1, 21, (bs,), device="cuda", generator=gen, dtype=torch.int32)
+                    if trial % 2:
+                        topks[0] = 1  # a greedy request in a sampled batch
+                    temps = torch.ones(bs, device="cuda")
+                    topps = torch.full((bs,), 0.95, device="cuda")
+                    keys = _race_keys(full, self.TP, _race_state(0))
+                    seed = 100 * trial + bs
+                    target = race.final(rows, temps, topks, topps, _race_state(seed), keys=keys, G=self.TP, W=W)
+                    target = target.view(bs, W)
+                    # drafts 1..k match the previous node's target: every accept length occurs
+                    cand = torch.randint(0, self.VOCAB, (bs, W), device="cuda", generator=gen)
+                    for b in range(bs):
+                        k = (trial + b) % W
+                        cand[b, 1 : k + 1] = target[b, :k]
+                        if k + 1 < W:
+                            cand[b, k + 1] = (target[b, k] + 1) % self.VOCAB
+                    sim_len = None if sim is None else torch.tensor(
+                        [1 + (trial + bs) % W], dtype=torch.int64, device="cuda"
+                    )
+                    real = sim == "real-draft-token"
+                    want = self._today(full, keys, temps, topks, topps, cand, sim_len, real, seed)
+                    state = _race_state(seed)
+                    predict = torch.full((rows,), -9, dtype=torch.int32, device="cuda")
+                    accept_index = torch.full((bs, W), -9, dtype=torch.int32, device="cuda")
+                    num = torch.full((bs,), -9, dtype=torch.int32, device="cuda")
+                    accept_lens = torch.full((bs,), -9, dtype=torch.int32, device="cuda")
+                    race.final(rows, temps, topks, topps, state, keys=keys, G=self.TP, cand=cand,
+                               outs=(predict, accept_index, num, accept_lens), W=W, sim_len=sim_len, real_draft=real)
+                    got = (predict, accept_lens, accept_index, state["seed"])
+                    with self.subTest(bs=bs, sim=sim, trial=trial):
+                        for name, a, b in zip(("predict", "accept_lens", "accept_index", "seed"), want, got):
+                            self.assertTrue(torch.equal(a.to(b.dtype), b), name)
+                        seq_lens = torch.randint(100, 9000, (bs,), device="cuda", generator=gen)
+                        commit_want = prepare_verify_commit_outputs(
+                            want[0], want[2], want[1].to(torch.int32), seq_lens, num_draft_tokens=W, mamba_track_interval=64
+                        )
+                        commit_got = prepare_verify_commit_outputs(
+                            predict, accept_index, accept_lens, seq_lens, num_draft_tokens=W, mamba_track_interval=64
+                        )
+                        flat = lambda t: [x for y in t for x in (flat(y) if isinstance(y, tuple) else [y])]
+                        for a, b in zip(flat(commit_want), flat(commit_got)):
+                            self.assertTrue(a is None and b is None or torch.equal(a, b))
+                        greedy = (topks == 1).repeat_interleave(W)
+                        argmax = torch.argmax(full.float(), dim=-1)
+                        self.assertTrue(torch.equal(target.view(-1)[greedy], argmax[greedy]))
+
+    def test_sampled_distribution(self):
+        # mixed greedy + sampled batches move from the gathered dense sampler to the race: the
+        # race's sample must follow softmax(x / T) over the top_k, cut where the mass before a
+        # token exceeds top_p (chi-square p > 1e-4, as TestShardedGumbel)
+        from scipy.stats import chi2
+
+        from sglang.srt.speculative import sharded_topk_race as race
+
+        gen = torch.Generator(device="cuda").manual_seed(7)
+        vocab, rows, launches = 4096, 4096, 50
+        logits = torch.randn(vocab, device="cuda", generator=gen) * 2
+        logits[:20] += 4  # a heavy head so the top-k / top-p cut matters
+        for topk, topp, temp in ((20, 0.95, 1.0), (8, 1.0, 0.7), (20, 0.6, 1.0)):
+            full = logits.view(1, -1).expand(rows, -1).contiguous()
+            state = _race_state(1)
+            keys = _race_keys(full, self.TP, state)
+            temps = torch.full((rows,), temp, device="cuda")
+            topks = torch.full((rows,), topk, device="cuda", dtype=torch.int32)
+            topps = torch.full((rows,), topp, device="cuda")
+            counts = torch.zeros(vocab, dtype=torch.float64, device="cuda")
+            for _ in range(launches):
+                tokens = race.final(rows, temps, topks, topps, state, keys=keys, G=self.TP, W=1)
+                counts += torch.bincount(tokens, minlength=vocab).double()
+            top = torch.topk(logits.double() / temp, topk)
+            p = torch.softmax(top.values, dim=-1)
+            keep = (torch.cumsum(p, dim=-1) - p) <= topp
+            probs = torch.zeros(vocab, dtype=torch.float64, device="cuda")
+            probs[top.indices[keep]] = p[keep] / p[keep].sum()
+            samples = rows * launches
+            with self.subTest(topk=topk, topp=topp, temp=temp):
+                self.assertEqual(counts[probs == 0].sum().item(), 0)
+                obs, exp = counts[probs > 0], probs[probs > 0] * samples
+                stat = ((obs - exp) ** 2 / exp).sum().item()
+                p_value = chi2.sf(stat, obs.numel() - 1)
+                self.assertGreater(p_value, 1e-4, f"chi2 {stat:.1f} over {obs.numel()} bins")
 
 
 if __name__ == "__main__":

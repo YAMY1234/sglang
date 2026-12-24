@@ -64,6 +64,7 @@ _COMPACT_VERIFY_SAMPLING = envs.SGLANG_Q35MF_EDGE_SPARSE_VERIFY_SAMPLING.get()
 _PACKED_VERIFY_BCAST = envs.SGLANG_Q35MF_EDGE_PACKED_VERIFY_BCAST.get()
 _FUSED_ACCEPT = envs.SGLANG_Q35MF_FUSED_ACCEPT.get()
 _SHARDED_VERIFY = envs.SGLANG_Q35MF_SHARDED_VERIFY.get()
+_SPEC_TAIL_FUSED = envs.SGLANG_Q38_SPEC_TAIL_FUSED.get()
 
 logger = logging.getLogger(__name__)
 
@@ -581,9 +582,11 @@ def compact_verify_max_top_k(batch: ScheduleBatch) -> Optional[int]:
     if not top_ks or any(k > _SPARSE_TOP_K_LIMIT for k in top_ks):
         return None
     # SGLANG_Q38_HEAD_SHARD: a top_k 1 row samples column 0 of the merged top-K, the
-    # greedy argmax, so greedy rows share the compact branch with sampled rows
+    # greedy argmax, so greedy rows share the compact branch with sampled rows;
+    # SGLANG_Q38_SPEC_TAIL_FUSED: likewise in the TEP race (top_k 1 keeps sorted key 0)
     if any(k <= 1 for k in top_ks):
-        if not _HEAD_SHARD or all(k <= 1 for k in top_ks):
+        race = _SPEC_TAIL_FUSED and _SHARDED_VERIFY and max(top_ks) <= 20
+        if not (_HEAD_SHARD or race) or all(k <= 1 for k in top_ks):
             return None
     return max(top_ks)
 
@@ -646,6 +649,16 @@ def _race_sampling_on() -> bool:
     from sglang.srt.layers.dp_attention import is_sm103_tep
 
     return is_sm103_tep()
+
+
+_TAIL_FUSED_SEEN: set = set()
+
+
+def _note_tail_fused(bs: int, simulated: bool) -> None:
+    # the engagement line the bench greps, once per batch size and acceptance mode
+    if (bs, simulated) not in _TAIL_FUSED_SEEN:
+        _TAIL_FUSED_SEEN.add((bs, simulated))
+        logger.info("SPEC_TAIL_FUSED_ENGAGED bs=%d sim=%d", bs, int(simulated))
 
 
 def _race_sampling_applies(
@@ -742,8 +755,35 @@ def eagle_sample(
             and sampling_info.has_watermark_candidates,
         )
     ):
-        from sglang.srt.speculative.sharded_topk_race import race_target_tokens
+        from sglang.srt.speculative.sharded_topk_race import (
+            race_accept,
+            race_target_tokens,
+        )
 
+        if (
+            _SPEC_TAIL_FUSED
+            and logits_output.next_token_topk_ids is None
+            and _chain_accept_applies(
+                verify_input=verify_input,
+                logits=next_token_logits,
+                simulated_acc_len=simulated_acc_len,
+                simulate_acc_len=SIMULATE_ACC_LEN,
+                simulate_acc_token_mode=SIMULATE_ACC_TOKEN_MODE,
+                watermark=False,
+            )
+        ):
+            fused = race_accept(
+                next_token_logits,
+                vocab_shard,
+                sampling_info,
+                verify_input.draft_token.reshape(bs, verify_input.draft_token_num),
+                get_parallel().tp_group,
+                sim_len=simulated_acc_len if SIMULATE_ACC_LEN > 0 else None,
+                real_draft=SIMULATE_ACC_TOKEN_MODE == "real-draft-token",
+            )
+            if fused is not None:
+                _note_tail_fused(bs, SIMULATE_ACC_LEN > 0)
+                return fused
         race_target = race_target_tokens(
             next_token_logits,
             vocab_shard,
