@@ -27,6 +27,11 @@ _ugrel_seen = set()
 # dependents as the unfolded read does (L65). Pair with SGLANG_Q38_HC_FOLD_EPI_PRE=1 (mid_mm_inject's preload).
 _L49R = os.environ.get("SGLANG_Q38_HC_FOLD_L49R", "0") == "1"
 _L65 = os.environ.get("SGLANG_Q38_HC_PDL_CHAIN", "0") == "1"
+# TRTGAP R2 (SGLANG_Q38_HC_FOLD_UP_SWAP=1, default off): the FFN read's up/mean at 65..96 rows on HC5's operand-swapped
+# kernel (rows on the MMA N; weights in TMEM before the wait) on rstd. On 152-SM GB300 the served tm64 form runs 160
+# tiles on 152 CTAs. Same per-element statements: bitwise the tm64 rstd form when the swapped MMA sums are.
+_FOLD_UP_SWAP = os.environ.get("SGLANG_Q38_HC_FOLD_UP_SWAP", "0") == "1"
+_fold_swap_seen = set()
 
 
 def arm(w_out, hc, gate, norm_w):
@@ -79,7 +84,15 @@ def mix(normed, mlp_hc):
         plan = _tf.ss_plan(rows, 64 if rows <= 64 else 128, False, False)
         low, gate, rstd = _tf.hc_first_ss(y, ss, w_cat, w_down.shape[0], c, mlp_hc.hc_norm.variance_epsilon, plan, inject_logit=True)
         rel = _UGREL and 1 <= rows <= 512
-        mixed = _ug.hc_up_gate_mean(low, mlp_hc.input_mix_weight_up.weight, y, c, _ug._BLOCK_H, tm=64, rstd=rstd, release_early=rel)
+        if _FOLD_UP_SWAP and _tm64.LO_X2 <= rows <= _tm64._swap.MAX_ROWS:
+            mixed = _tm64._swap.hc_up_gate_swap(low, mlp_hc.input_mix_weight_up.weight, y, c, release_early=rel,
+                                                rstd=rstd)
+            if rows not in _fold_swap_seen:
+                _fold_swap_seen.add(rows)
+                print(f"R2_FOLD_UPSWAP_ENGAGED rows={rows} n={_tm64._swap.n_for(rows)}", flush=True)
+        else:
+            mixed = _ug.hc_up_gate_mean(low, mlp_hc.input_mix_weight_up.weight, y, c, _ug._BLOCK_H, tm=64, rstd=rstd,
+                                        release_early=rel)
     if rel and rows not in _ugrel_seen:
         _ugrel_seen.add(rows)
         rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0

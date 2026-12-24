@@ -58,6 +58,11 @@ _MIDW_TILE = (48, 8)
 # HCF (SGLANG_Q38_HC_MIDW_T64=1, with MIDW): TC first on 64-row M tiles, same 8-way K split and order (bitwise):
 # 48x8 at 129..192 rows (3 tiles, 168 CTAs), 80x8 at 193..256 (4 tiles, 160 CTAs; 48x8 would need 224 = two waves).
 MIDW_T64 = os.environ.get("SGLANG_Q38_HC_MIDW_T64", "0") == "1"
+# TRTGAP R2 (SGLANG_Q38_HC_MIDW_TILE=BN,TM, with MIDW; default unset): the MIDW TC first on a BN-column, TM-row tile at
+# the same 8-way K split and order (bitwise). MIDW_T64's 80x8 tm64 is 160 CTAs at 193..256 rows: two waves on 152-SM
+# GB300; e.g. 96,64 is 128 CTAs with the activation re-read 4x instead of 7x.
+MIDW_TILE = tuple(int(v) for v in os.environ.get("SGLANG_Q38_HC_MIDW_TILE", "").split(",") if v)
+assert not MIDW_TILE or (len(MIDW_TILE) == 2 and MIDW_TILE[1] in (64, 128) and MIDW_TILE[0] % 16 == 0), MIDW_TILE
 
 
 # HCK3 (SGLANG_Q38_HC_K3=1, default off; acts where TM64 / TM64X2 run, 5..128 rows): TC first as the push form of
@@ -189,7 +194,10 @@ def midw_tc_first(normed, w_cat, rank, hc_count, inject_logit=True):
     low = torch.empty((rows, rank), dtype=normed.dtype, device=normed.device)
     inject = torch.empty((rows, hc_count), dtype=normed.dtype, device=normed.device)
     ptrs = (normed.data_ptr(), w_cat.t().data_ptr(), low, inject.data_ptr())
-    tile, tm = (((48, 8) if rows <= 192 else (80, 8)), 64) if MIDW_T64 else (_MIDW_TILE, 128)
+    if MIDW_TILE:
+        tile, tm = (MIDW_TILE[0], _MIDW_TILE[1]), MIDW_TILE[1]
+    else:
+        tile, tm = (((48, 8) if rows <= 192 else (80, 8)), 64) if MIDW_T64 else (_MIDW_TILE, 128)
     _launcher(hc_count, rank, rank + hc_count, k, inject_logit, ptrs, tile, tm=tm, push=True)(
         rows, *ptrs, ptrs[1], ptrs[1])
     if rows not in _logged:

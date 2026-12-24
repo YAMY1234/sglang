@@ -366,7 +366,6 @@ def _hc_inject_norm_kernel(
 
 _INJECT_PDL_TRIGGER = os.environ.get("SGLANG_Q38_INJECT_PDL_TRIGGER", "0") == "1"
 _HC_PDL_CHAIN = os.environ.get("SGLANG_Q38_HC_PDL_CHAIN", "0") == "1"
-_INJ2 = os.environ.get("SGLANG_Q38_HC_INJ2", "0") == "1"  # HC1: norm weight before the wait (bitwise)
 
 
 def hc_inject_norm(hc, block, gate_logits, weight, eps, hc_count=4, num_warps=4, shared=None, pdl_trigger=None):
@@ -382,8 +381,7 @@ def hc_inject_norm(hc, block, gate_logits, weight, eps, hc_count=4, num_warps=4,
         hid, sgw, sh,
         HC_COUNT=hc_count, HIDDEN=hidden, BLOCK=triton.next_power_of_2(hidden),
         PDL_TRIGGER=_INJECT_PDL_TRIGGER if pdl_trigger is None else pdl_trigger, HAS_SHARED=shared is not None,
-        num_warps=num_warps, **({"PDL_WAIT": True, "launch_pdl": True} if _HC_PDL_CHAIN else {}),
-        **({"PREFETCH_W": True} if _INJ2 else {}))
+        num_warps=num_warps, **({"PDL_WAIT": True, "launch_pdl": True} if _HC_PDL_CHAIN else {}))
     return hc_out, normed
 
 
