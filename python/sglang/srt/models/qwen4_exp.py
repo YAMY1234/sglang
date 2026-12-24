@@ -139,6 +139,8 @@ _L41_FOLD_LOGGED = set()  # row counts already logged (per-row engage gate)
 # TRTGAP P1223/H: graph verify / draft extend runs the L41 [qkv | index] weights as one GEMM (N = qkv + 640) on the
 # main stream and forks the indexer on the fused GEMM's index columns (row-strided). Needs SGLANG_L41_IDXQK_FOLD=1.
 _H_IDXQK_FUSED = get_bool_env_var("SGLANG_Q38H_IDXQK_FUSED", "False")
+# Comma list of row counts that take the fused GEMM (empty = all). 12-23 LHR: 16 rows -0.072 ms/step, 20 rows +0.053.
+_H_IDXQK_FUSED_ROWS = frozenset(int(r) for r in os.environ.get("SGLANG_Q38H_IDXQK_FUSED_ROWS", "").split(",") if r)
 # L38: TRT-style attention prologue (q/k norm+rope, gate, index fold, K/V append) on the side stream.
 _QSA_TRT_PROLOGUE = get_bool_env_var("SGLANG_Q38_QSA_TRT_PROLOGUE", "False")
 _L38_PRO_LOGGED: set = set()
@@ -2803,7 +2805,7 @@ class Qwen4ExpAttentionDecoderLayer(
         """SGLANG_Q38H_IDXQK_FUSED: (qkv, index qk) as row-strided views of one [qkv | index] GEMM, or (None, None)
         when the rows do not qualify (every row must be an indexer row and the fused N must have a tuned tactic)."""
         rows = self._l41_fold_rows(hidden_states, forward_batch)
-        if rows == 0 or rows != hidden_states.shape[0]:
+        if rows == 0 or rows != hidden_states.shape[0] or (_H_IDXQK_FUSED_ROWS and rows not in _H_IDXQK_FUSED_ROWS):
             return None, None
         from sglang.srt.layers.quantization.unquant import (
             _bf16_splitk_gemm,
