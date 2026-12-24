@@ -247,10 +247,11 @@ def _exchange(
     xq_ptr, xsf_ptr, lgo_ptr, rows, row,
     WORLD_SIZE: cutlass.Constexpr, PEER_ORDER: cutlass.Constexpr, HIDDEN: cutlass.Constexpr,
     EXPERTS: cutlass.Constexpr, OWNK: cutlass.Constexpr, PACKED: cutlass.Constexpr,
-    PEERS: cutlass.Constexpr, OWN: cutlass.Constexpr, POLL_ALL: cutlass.Constexpr,
+    PEERS: cutlass.Constexpr, OWN: cutlass.Constexpr, POLL_ALL: cutlass.Constexpr, RPEERS: cutlass.Constexpr = None,
 ):
-    """Publish this row's vectors to `PEERS` (peer ordinals) and receive theirs; `OWN`: also store the
-    own row's outputs. The 7b6b75e statements, over `PEERS` instead of every peer."""
+    """Publish this row's vectors to `PEERS` (peer ordinals) and receive those of `RPEERS` (default `PEERS`);
+    `OWN`: also store the own row's outputs. The 7b6b75e statements, over these peers instead of every peer."""
+    RECV: cutlass.Constexpr = PEERS if RPEERS is None else RPEERS
     cv: cutlass.Constexpr = HIDDEN // 32
     sv: cutlass.Constexpr = HIDDEN // 256
     lv: cutlass.Constexpr = 3 if OWNK else EXPERTS // 8
@@ -310,7 +311,7 @@ def _exchange(
             PEER_ORDER,
             0,
             False,
-            PEERS,
+            RECV,
             POLL_ALL,
         )
     elif (u >= Int32(s0)) & (u < Int32(s0 + sv)):
@@ -330,7 +331,7 @@ def _exchange(
             PEER_ORDER,
             0,
             False,
-            PEERS,
+            RECV,
             POLL_ALL,
         )
     elif (u >= Int32(l0)) & (u < Int32(l0 + lv)):
@@ -367,14 +368,21 @@ def _exchange(
             PEER_ORDER,
             kk,
             OWNK and PACKED,
-            PEERS,
+            RECV,
             POLL_ALL,
         )
 
 
 def peers_of(group: int, groups: int, world: int) -> tuple:
-    """Peer ordinals (1 .. world - 1) CTA `group` of a row exchanges with, of `groups` CTAs a row."""
+    """Peer ordinals (1 .. world - 1) CTA `group` of a row publishes to, of `groups` CTAs a row."""
     return tuple(k for k in range(1, world) if (k - 1) % groups == group)
+
+
+def recv_peers_of(group: int, groups: int, world: int) -> tuple:
+    """Peer ordinals CTA `group` of a row receives from: those whose own CTA `group` publishes to this rank
+    (this rank is their ordinal world - k), so a CTA waits only on the same CTA of every peer and a grid
+    that is not all resident still progresses in dispatch order."""
+    return tuple(k for k in range(1, world) if (world - k - 1) % groups == group)
 
 
 @cute.kernel
@@ -537,7 +545,7 @@ def _pack_kernel(
                     buffer_arrays, local, nz_vec, ping_base, ws, mine, rbase, own_row,
                     xq_ptr, xsf_ptr, lgo_ptr, rows, row,
                     WORLD_SIZE, PEER_ORDER, HIDDEN, EXPERTS, OWNK, PACKED,
-                    peers_of(c, GROUPS, WORLD_SIZE), c == 0, POLL_ALL,
+                    peers_of(c, GROUPS, WORLD_SIZE), c == 0, POLL_ALL, recv_peers_of(c, GROUPS, WORLD_SIZE),
                 )
     # Every vector was re-armed by its reader: the slot's count is 0 (CTA 0, a plain store).
     if bidx + grp + tidx == 0:

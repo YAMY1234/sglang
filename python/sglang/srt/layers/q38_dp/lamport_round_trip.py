@@ -99,7 +99,7 @@ _THREADS = 256
 #: TRTGAP-C (`SGLANG_Q38_DP_LAMPORT_POLL_ALL=1`): a host-index receive first spins until every peer's
 #: vector is ready, re-probing all peers in one batch a pass, then takes them. The peer-by-peer wait
 #: pays one load round trip a peer once the first probes saw the marker; the batched form pays about two
-#: after the last arrival, so it is used above 4 peers only. Same bytes, slots, re-arm and sum order.
+#: after the last arrival, so it is used at 4 or more peers only. Same bytes, slots, re-arm and sum order.
 POLL_ALL = __import__("os").environ.get("SGLANG_Q38_DP_LAMPORT_POLL_ALL", "0") == "1"
 #: Rows a rank up to which a round trip runs here. A CTA publishes and then waits for the same
 #: CTA of every peer, so every CTA of a launch has to be resident at once on every rank: 512
