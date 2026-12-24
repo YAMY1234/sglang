@@ -1241,7 +1241,7 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
         self.assertEqual(grant[2:], [b"200", b"1", b"2", b"77", b"601"])
         # The first stage keeps the latest report per decode DP.
         for mgr_stage in self.stages:
-            mgr_stage.decode_headroom = {}
+            mgr_stage.decode_headroom, mgr_stage.decode_headroom_at = {}, {}
         self.stages[0]._handle_bootstrap_message(msg)
         self.assertEqual(self.stages[0].decode_headroom, {b"decode:20": (1, 200, 2)})
         self.stages[0]._handle_bootstrap_message(grant)
@@ -1596,19 +1596,32 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
             _num_pages_to_send=lambda r, prefix: 3,
             park_waits=[0] * 6,
             park_wait_sum=0.0,
+            pp_rank=0,
         )
         queue.bind_destinations = MethodType(PrefillBootstrapQueue.bind_destinations, queue)
+        now = time.monotonic()
         parked = SimpleNamespace(
             pending_bootstrap=True,
             disagg_kv_sender=Mock(),
             metadata_buffer_index=8,
             time_stats=Mock(),
             disagg_parked_at=time.perf_counter() - 2,
+            # (admitted 3 s ago on its bound grant, from report 41, 10 ms old then)
+            disagg_headroom_charge=(now - 3, 41, now - 3.01, True),
+            rid="r",
+            bootstrap_room=5,
+            disagg_dst_dp="decode:20",
+            origin_input_ids=[0] * 9,
         )
-        self.assertTrue(queue.bind_destinations(parked))
-        self.assertTrue(queue.bind_destinations(parked))
+        with self.assertLogs("sglang.srt.disaggregation.prefill", "INFO") as logs:
+            self.assertTrue(queue.bind_destinations(parked))
+            self.assertTrue(queue.bind_destinations(parked))
         self.assertEqual(queue.park_waits, [0, 0, 0, 1, 0, 0])
         self.assertGreaterEqual(queue.park_wait_sum, 2)
+        # One line per admission, at its destinations.
+        [line] = logs.output
+        self.assertIn("room 5 decode DP decode:20 need 9 tokens, bound grant", line)
+        self.assertIn("report seq 41, 10.0 ms old at admission", line)
 
     def test_relayed_consensus_sends_parked_request_without_placeholder_aux(self):
         for placeholder in (True, False):
@@ -1675,6 +1688,7 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
             park_wait_sum=0.0,
             kv_manager=SimpleNamespace(
                 decode_headroom={} if headroom is None else headroom,
+                decode_headroom_at={},
                 decode_headroom_stamps={},
                 deferred_bootstrap=DeferredBootstrap(8),
             ),
@@ -2080,7 +2094,7 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
     def test_request_waits_until_pp0_relays_its_decode_dp_from_the_registration(self):
         # Decode ranks 20-21 are DP A (first rank 20), 22-23 DP B (first rank 22).
         for mgr in self.stages:
-            mgr.decode_headroom = {}
+            mgr.decode_headroom, mgr.decode_headroom_at = {}, {}
         waiting = [("x", dict(bootstrap_room=1, origin_input_ids=[0] * 10))]
         stages = [self._admit_stage(mgr, waiting) for mgr in self.stages]
         for stage in stages:

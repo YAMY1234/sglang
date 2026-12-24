@@ -587,10 +587,28 @@ class PrefillBootstrapQueue:
         req.disagg_kv_sender.init(num_pages, req.metadata_buffer_index)
         req.disagg_dst_bound = True
         parked_at = getattr(req, "disagg_parked_at", None)
+        wait = 0.0
         if parked_at is not None:
             wait = time.perf_counter() - parked_at
             self.park_waits[bisect.bisect_left(PARK_WAIT_BOUNDS, wait)] += 1
             self.park_wait_sum += wait
+        charge = getattr(req, "disagg_headroom_charge", None)
+        if charge is not None and self.pp_rank == 0:
+            admitted_at, seq, arrived, bound = charge
+            logger.info(
+                "PP PD headroom admission: rid %s room %s decode DP %s need %d tokens, "
+                "%s; report seq %s, %s ms old at admission; destinations %.1f ms after "
+                "admission, P waited %.1f ms",
+                req.rid,
+                req.bootstrap_room,
+                req.disagg_dst_dp,
+                len(req.origin_input_ids),
+                "bound grant" if bound else "even share",
+                seq,
+                "?" if arrived is None else f"{(admitted_at - arrived) * 1000:.1f}",
+                (time.monotonic() - admitted_at) * 1000,
+                wait * 1000,
+            )
         return True
 
     def _num_pages_to_send(self, req: Req, decode_prefix_len: int) -> int:
@@ -769,8 +787,10 @@ class SchedulerDisaggregationPrefillMixin:
     # a DP's credit less its admitted requests no report counts yet. None until the
     # first report.
     _decode_credits: Optional[Dict[str, Tuple[int, ...]]] = None
-    # PP0's first rank: sequence sum of the reports it last relayed.
+    # PP0's first rank: sequence sum of the reports it last relayed, and per DP the
+    # sequence and arrival time of the report behind each credit (logging only).
     _headroom_seq_sum: int = -1
+    _decode_credit_src: Dict[str, Tuple[int, Optional[float]]] = {}
     # Logged with the early-send counts: passes in which the credit closed a decode DP
     # (in all, and per DP; set at the first report), candidates checked before their DP
     # was known, and admitted requests whose result came before decode's destinations.
@@ -2049,6 +2069,13 @@ class SchedulerDisaggregationPrefillMixin:
             return None
         return room
 
+    def _pp_pd_note_charge(self: Scheduler, req: Req, room: List) -> None:
+        """Logging only: when req's admission spent its decode DP's credit, the report
+        behind it (PP0: sequence, arrival) and whether it took its bound grant."""
+        seq, arrived = self._decode_credit_src.get(req.disagg_dst_dp, (None, None))
+        bound = len(room) > 2 and req.bootstrap_room in room[2]
+        req.disagg_headroom_charge = (time.monotonic(), seq, arrived, bound)
+
     def _pp_pd_log_admit_stats(self: Scheduler) -> None:
         now = time.monotonic()
         if now - self._pp_admit_stats_logged < 60:
@@ -2096,6 +2123,7 @@ class SchedulerDisaggregationPrefillMixin:
         queued requests whose decode DP is newly known, relayed with the requests so every
         stage admits against them in the same pass."""
         queue = self.disagg_prefill_bootstrap_queue
+        arrived = dict(queue.kv_manager.decode_headroom_at)
         headroom = dict(queue.kv_manager.decode_headroom)
         if not headroom:
             return []
@@ -2105,6 +2133,10 @@ class SchedulerDisaggregationPrefillMixin:
         if seq_sum == self._headroom_seq_sum and not dsts:
             return []
         self._headroom_seq_sum = seq_sum
+        self._decode_credit_src = {
+            key.decode("ascii"): (entry[0], arrived.get(key))
+            for key, entry in headroom.items()
+        }
         # A request is counted once its decode rank reported after its destinations
         # (stamps read after the copy: a later stamp only holds a request back).
         stamps = queue.kv_manager.decode_headroom_stamps

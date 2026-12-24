@@ -5824,6 +5824,7 @@ class Scheduler(
                 running_loras.add(req.lora_id)
 
             if decode_room is not None:
+                self._pp_pd_note_charge(req, decode_room)
                 credit_spend(decode_room, req.bootstrap_room, admission_tokens(req))
             if res != AddReqResult.CONTINUE:
                 if res == AddReqResult.NO_TOKEN:

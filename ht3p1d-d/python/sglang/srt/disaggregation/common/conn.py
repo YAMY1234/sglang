@@ -333,6 +333,8 @@ class CommonKVManager(BaseKVManager):
     # then bootstrap room, tokens of each grant bound to a request)
     # (SGLANG_PD_DECODE_HEADROOM).
     decode_headroom: Optional[Dict[bytes, Tuple[int, ...]]] = None
+    # ... and when each DP's last report arrived (time.monotonic; logging only).
+    decode_headroom_at: Optional[Dict[bytes, float]] = None
     _headroom_seq: int = 0
     HEADROOM_HEADER = b"HEADROOM"
     _staging_ctx = None
@@ -501,6 +503,7 @@ class CommonKVManager(BaseKVManager):
             if disaggregation_mode == DisaggregationMode.PREFILL:
                 self.deferred_bootstrap = DeferredBootstrap(room_timeout)
                 self.decode_headroom = {}
+                self.decode_headroom_at = {}
             else:
                 self.closing_rooms = ClosingRooms(room_timeout)
 
@@ -834,6 +837,7 @@ class CommonKVManager(BaseKVManager):
                 self.decode_headroom[msg[1]] = (int(msg[3]), int(msg[2])) + tuple(
                     int(x) for x in msg[4:]
                 )
+                self.decode_headroom_at[msg[1]] = time.monotonic()
             except (IndexError, ValueError):
                 logger.warning("Dropping malformed decode headroom message")
             return True
