@@ -12,10 +12,13 @@
 // all win, and the boundary bin's keys are ranked by (key descending, index
 // ascending), which is fast_topk's tie rule.
 //
+// Rows of 513 to 4096 keys run select_short in the same launch: an exact radix
+// select over keys in registers, emitted in fast_topk's short-row order.
+//
 // A row whose candidates or boundary keys do not fit (heavy ties) is flagged,
 // and the second launch runs qsa_prefill_topk_half.cuh's 1024-thread code (the
 // sampled select, then fast_topk's own device function) on exactly those rows,
-// as on rows of 4096 or fewer keys and rows past one 131072-key tile.
+// as on rows past one 131072-key tile.
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
@@ -53,6 +56,9 @@ constexpr int kSample = 2048;
 constexpr int kTile = 8192 * 16;  // deterministic_topk's single-tile limit
 constexpr int kWords = kTile / 32;
 constexpr int kWordRounds = kWords / kStockThreads;
+constexpr int kShortKeys = 4096;  // deterministic_topk's short-row limit
+constexpr int kShortItems = kShortKeys / kStockThreads;  // keys per stock thread
+static_assert(kStockThreads == 2 * kThreads);
 
 // Bins of 1/64 octave over positive keys in [2^-16, 2^16); zero and negative keys
 // share bin 0, larger keys bin kBins - 1. Arbitrary: any monotone map is exact,
@@ -76,6 +82,9 @@ struct Scratch {
   int warp_total[kWarps];
   uint32_t warp_sel[kStockWarps];
   int bin, count, n_above, n_bnd;
+  int remain, bcount;              // find_digit
+  uint32_t tie_warp[2][kWarps];    // select_short's tie ranks: two rounds per word, 16 bits each
+  uint32_t tie_total[2];
 };
 
 SGL_DEVICE int hist_bin(uint32_t key) {
@@ -271,6 +280,163 @@ SGL_DEVICE void emit(int length, int32_t* __restrict__ output, const Smem& m, Sc
   }
 }
 
+// find_bin's walk, also leaving s.remain = k minus the keys of higher bins and
+// s.bcount = bins[s.bin]. The counts total at least k.
+SGL_DEVICE void find_digit(const int* bins, int k, Scratch& s) {
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid / 32;
+  const int4 v = reinterpret_cast<const int4*>(bins)[tid];
+  const int c[4] = {v.x, v.y, v.z, v.w};
+  const int mine = c[0] + c[1] + c[2] + c[3];
+  int suffix = mine;
+#pragma unroll
+  for (int off = 1; off < 32; off *= 2) {
+    const int other = __shfl_down_sync(0xffffffffu, suffix, off);
+    if (lane + off < 32) suffix += other;
+  }
+  if (lane == 0) s.warp_total[warp] = suffix;
+  __syncthreads();
+  int higher = suffix - mine;
+  for (int w = warp + 1; w < kWarps; ++w) higher += s.warp_total[w];
+  if (higher < k && k <= higher + mine) {
+#pragma unroll
+    for (int j = 3; j >= 0; --j) {
+      if (higher < k && k <= higher + c[j]) {
+        s.bin = 4 * tid + j;
+        s.remain = k - higher;
+        s.bcount = c[j];
+      }
+      higher += c[j];
+    }
+  }
+  __syncthreads();
+}
+
+// A row with kTopK < length <= kShortKeys. fast_topk takes it on its short-row path
+// (deterministic_topk.cuh, 1024 threads): the kTopK largest keys, ties by smallest
+// index, emitted thread by thread, each stock thread t its ids t + 1024 i in order of
+// i. Here thread t plays stock threads 2t and 2t + 1 with their keys in registers,
+// and an 11 / 11 / 10-bit radix select finds the kTopK-th key exactly.
+SGL_DEVICE void select_short(const float* __restrict__ row, int32_t* __restrict__ output, int length, Smem& m,
+                             Scratch& s) {
+  using deterministic_topk_detail::histogram_add_short;
+  using deterministic_topk_detail::ordered_key;
+  using deterministic_topk_detail::warp_exclusive;
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid / 32;
+  int* bins = reinterpret_cast<int*>(m.bitmap);
+  // keys[j][i]: id i * kStockThreads + 2 * tid + j; bit j * kShortItems + i of a mask.
+  uint32_t keys[2][kShortItems];
+  unsigned valid = 0;
+#pragma unroll
+  for (int i = 0; i < kShortItems; ++i) {
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      const int id = i * kStockThreads + 2 * tid + j;
+      keys[j][i] = id < length ? ordered_key(row[id]) : 0u;
+      if (id < length) valid |= 1u << (j * kShortItems + i);
+    }
+  }
+  // Bits [top, 32) of prefix are the kTopK-th key's; need counts the keys that share
+  // them still to take.
+  uint32_t prefix = 0;
+  int need = kTopK, top = 32;
+  bool whole_bin = false;
+#pragma unroll 1
+  for (int pass = 0; pass < 3 && !whole_bin; ++pass) {
+    const int shift = pass == 2 ? 0 : top - 11;
+    const uint32_t digit_mask = (1u << (top - shift)) - 1u;
+    zero_bins(bins);
+#pragma unroll
+    for (int i = 0; i < kShortItems; ++i) {
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        const uint32_t key = keys[j][i];
+        if (((valid >> (j * kShortItems + i)) & 1u) && (top == 32 || (key >> top) == (prefix >> top))) {
+          histogram_add_short(bins, (key >> shift) & digit_mask);
+        }
+      }
+    }
+    __syncthreads();
+    find_digit(bins, need, s);
+    prefix |= uint32_t(s.bin) << shift;
+    whole_bin = s.bcount == s.remain;  // every key of the boundary bin wins
+    need = s.remain;
+    top = shift;
+  }
+  unsigned chosen = 0, equal = 0;
+#pragma unroll
+  for (int i = 0; i < kShortItems; ++i) {
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      const int b = j * kShortItems + i;
+      if ((valid >> b) & 1u) {
+        // prefix is zero below top: key >= prefix is "in the boundary bin or above".
+        if (whole_bin ? keys[j][i] >= prefix : keys[j][i] > prefix) chosen |= 1u << b;
+        if (!whole_bin && keys[j][i] == prefix) equal |= 1u << b;
+      }
+    }
+  }
+  if (!whole_bin) {
+    // The 32-bit cutoff: the first `need` equal keys by index win. Index order is
+    // (i, tid, j); counts of rounds 0 / 1 and 2 / 3 share a word, 16 bits each.
+    uint32_t cnt[kShortItems];
+#pragma unroll
+    for (int i = 0; i < kShortItems; ++i) cnt[i] = ((equal >> i) & 1u) + ((equal >> (kShortItems + i)) & 1u);
+    const uint32_t a = cnt[0] | (cnt[1] << 16), b = cnt[2] | (cnt[3] << 16);
+    const uint32_t pa = warp_exclusive(a), pb = warp_exclusive(b);
+    if (lane == 31) {
+      s.tie_warp[0][warp] = pa + a;
+      s.tie_warp[1][warp] = pb + b;
+    }
+    __syncthreads();
+    if (tid < 32) {
+      const uint32_t wa = lane < kWarps ? s.tie_warp[0][lane] : 0u, wb = lane < kWarps ? s.tie_warp[1][lane] : 0u;
+      const uint32_t xa = warp_exclusive(wa), xb = warp_exclusive(wb);
+      if (lane < kWarps) {
+        s.tie_warp[0][lane] = xa;
+        s.tie_warp[1][lane] = xb;
+      }
+      if (lane == kWarps - 1) {
+        s.tie_total[0] = xa + wa;
+        s.tie_total[1] = xb + wb;
+      }
+    }
+    __syncthreads();
+    const uint32_t ta = s.tie_total[0], tb = s.tie_total[1];
+    const uint32_t ba = s.tie_warp[0][warp] + pa, bb = s.tie_warp[1][warp] + pb;
+    const uint32_t t0 = ta & 0xffffu, t1 = ta >> 16, t2 = tb & 0xffffu;
+    const uint32_t base[kShortItems] = {ba & 0xffffu, t0 + (ba >> 16), t0 + t1 + (bb & 0xffffu), t0 + t1 + t2 + (bb >> 16)};
+#pragma unroll
+    for (int i = 0; i < kShortItems; ++i) {
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        const int bit = j * kShortItems + i;
+        const uint32_t rank = base[i] + (j == 1 ? ((equal >> i) & 1u) : 0u);
+        if (((equal >> bit) & 1u) && rank < uint32_t(need)) chosen |= 1u << bit;
+      }
+    }
+  }
+  // Stock thread order: thread t's slots follow threads below it; stock thread 2t's ids,
+  // then 2t + 1's, each by i.
+  const uint32_t count = __popc(chosen);
+  const uint32_t lane_base = warp_exclusive(count);
+  if (lane == 31) s.warp_sel[warp] = lane_base + count;
+  __syncthreads();
+  if (tid < 32) {
+    const uint32_t c = lane < kWarps ? s.warp_sel[lane] : 0u;
+    const uint32_t x = warp_exclusive(c);
+    if (lane < kWarps) s.warp_sel[lane] = x;
+  }
+  __syncthreads();
+  uint32_t slot = s.warp_sel[warp] + lane_base;
+#pragma unroll
+  for (int j = 0; j < 2; ++j) {
+#pragma unroll
+    for (int i = 0; i < kShortItems; ++i) {
+      if ((chosen >> (j * kShortItems + i)) & 1u) output[slot++] = i * kStockThreads + 2 * tid + j;
+    }
+  }
+}
+
 // One row with 4096 < length <= kTile; false (CTA-uniform, output untouched) when
 // the row needs the 1024-thread pass.
 SGL_DEVICE bool select_row(const float* __restrict__ row, int32_t* __restrict__ output, int length, Smem& m,
@@ -319,7 +485,9 @@ __global__ __launch_bounds__(kThreads, kMinBlocks) void qsa_topk_onepass_kernel(
   bool rest = false;
   if (length <= kTopK) {
     for (int i = threadIdx.x; i < kTopK; i += kThreads) indice[i] = (i < length) ? i : -1;
-  } else if (length <= 4096 || length > kTile) {
+  } else if (length <= kShortKeys) {
+    select_short(p.input + bid * p.input_stride + row_start, indice, length, *reinterpret_cast<Smem*>(smem), scratch);
+  } else if (length > kTile) {
     rest = true;
   } else {
     rest = !select_row(p.input + bid * p.input_stride + row_start, indice, length, *reinterpret_cast<Smem*>(smem),
@@ -333,8 +501,8 @@ __global__ __launch_bounds__(kThreads, kMinBlocks) void qsa_topk_onepass_kernel(
 
 /**
  * \brief fast_topk<512>'s output (same indices, same slots) from one pass over each row
- * longer than 4096 keys, plus a 1024-thread pass over the rows it leaves (flagged in
- * fallback[b], which is scratch).
+ * of up to 131072 keys, plus a 1024-thread pass over the rows it leaves (flagged in
+ * fallback[b], which is scratch: heavy ties and longer rows).
  *
  * Row b selects from score[b, row_starts[b] : row_starts[b] + lengths[b]) and writes
  * indices relative to row_starts[b] into indices[b] (-1 past lengths[b] < 512).

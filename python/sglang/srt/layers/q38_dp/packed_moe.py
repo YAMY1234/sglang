@@ -15,6 +15,8 @@ import torch.nn.functional as F
 
 from sglang.srt.layers.q38_dp import lamport_rs_inject as _rsi
 from sglang.srt.layers.q38_dp import lamport as _l42
+from sglang.srt.layers.q38_dp import xlayer_pf as _xlpf
+from sglang.srt.layers.q38_dp import fc1_l2pf as _fc1pf
 
 from . import pack_gather as _pg
 
@@ -94,6 +96,7 @@ def install():
                 and (pack := _ready(self, mlp, rows)) is not None and pack.takes(rows, input)):
             _l42.flush()
             _l42.materialize()
+            _fc1pf.issue(mlp, rows, self.world_size)  # S1 pf64: before the shared fork, router and pack
             if SHARED_FIRST:
                 cur, alt = torch.cuda.current_stream(), mlp.alt_stream
                 alt.wait_stream(cur)
@@ -132,6 +135,7 @@ def moe(mlp, hs, st):
     topk = PackedTopKOutput(lg, None) if OWNK else mlp.topk(hs, lg)
     out = mlp.experts.forward_deferred_finalize(hs, topk, pre_quant_input=Nvfp4RouterInput(xq, xsf))
     cur.wait_stream(alt)
+    _fc1pf.join()
     _S["shared"] = (x, mlp.shared_expert_gate.weight.view(-1), sh)
     return MoeDeferredFinalize.from_flashinfer(out, gated_shared_output=None, m=hs.shape[0], reduce=lambda t: t)
 
@@ -151,7 +155,8 @@ def _fused_combine(orig):
             if why is None:
                 _l42._STATE["pending"] = None
                 _once(("fin", rows), f"L47_FIN_ENGAGED rows={rows} w={w.dtype}")
-                return rs.run_fin(g2, w, e2p, hc, inject_logits, norm_weight, eps, sh=sh, hid=x, sgw=sgw)
+                return rs.run_fin(g2, w, e2p, hc, inject_logits, norm_weight, eps, sh=sh, hid=x, sgw=sgw,
+                                  pf=_xlpf.spans(norm_weight, rows))
             _once(("finref", why), f"L47_FIN_REFUSED {why}")
         _once(("late", hc.shape[0], torch.cuda.is_current_stream_capturing()), f"L47_SHARED_UNFUSED rows={hc.shape[0]} block={tuple(block.shape)} pend={_l42.pending_for(block)} "
               f"fin={p is not None and p[2] is not None} cap={torch.cuda.is_current_stream_capturing()}")

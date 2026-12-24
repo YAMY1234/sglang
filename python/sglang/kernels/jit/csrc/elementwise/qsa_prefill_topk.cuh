@@ -10,12 +10,19 @@
 // same bitmap walk. Rows of 4096 or fewer, rows past one 131072-key tile, and rows
 // whose candidates or ties do not fit (heavy ties) run fast_topk's own device
 // function, so they are fast_topk by construction.
+//
+// When every row fits in one wave of two-CTA clusters (decode verify), the candidate
+// scan of the longest rows is split over both CTAs of a cluster: one CTA streams
+// about 12 bytes per clock whatever its unroll, so a 2.5x longer row takes 2.5x the
+// scan time while other SMs idle. Both CTAs take the same sampled floor, each scans
+// half the row, and rank 0 adds rank 1's candidates and finishes the row as above.
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
 #include <sgl_kernel/utils.cuh>
 #include "deterministic_topk.cuh"
 
+#include <cooperative_groups.h>
 #include <tvm/ffi/container/tensor.h>
 #include <tvm/ffi/optional.h>
 
@@ -38,6 +45,9 @@ constexpr int kWordRounds = kWords / kThreads;
 constexpr size_t kSmemBytes = 2 * kCap * sizeof(uint32_t) + kWords * sizeof(uint32_t);
 static_assert(kSmemBytes == 8 * 1024 * sizeof(uint32_t));
 static_assert(kSample <= kWords);
+// Shared memory reserved by each CTA of the split kernel: over half an SM's, so the two
+// CTAs of a cluster run on two SMs (on one SM they would share its load bandwidth).
+constexpr size_t kSplitSmemBytes = 120 * 1024;
 
 struct Params {
   const float* __restrict__ input;         // [B, input_stride]
@@ -94,16 +104,11 @@ SGL_DEVICE uint32_t kth_largest(const uint32_t* keys, int n, int k, Scratch& s) 
   return prefix;
 }
 
-// Returns false (CTA-uniform, output untouched) when the row needs the stock select.
-SGL_DEVICE bool sampled_select(const float* __restrict__ input, int32_t* __restrict__ output, int length,
-                               uint8_t* smem, Scratch& s) {
+// The key of the sampled floor of a row (a function of the row only); zeroes s.count.
+SGL_DEVICE uint32_t sample_floor(const float* __restrict__ input, int length, uint8_t* smem, Scratch& s) {
   using deterministic_topk_detail::ordered_key;
-  using deterministic_topk_detail::warp_exclusive;
-  const int tid = threadIdx.x, lane = tid & 31, warp = tid / 32;
-  auto* cand_keys = reinterpret_cast<uint32_t*>(smem);
-  auto* cand_ids = cand_keys + kCap;
-  auto* bitmap = cand_ids + kCap;
-  auto* sample = bitmap;
+  const int tid = threadIdx.x;
+  auto* sample = reinterpret_cast<uint32_t*>(smem) + 2 * kCap;  // the bitmap's space
 
   for (int i = tid; i < kSample; i += kThreads) {
     sample[i] = ordered_key(input[static_cast<int64_t>(i) * length / kSample]);
@@ -112,17 +117,25 @@ SGL_DEVICE bool sampled_select(const float* __restrict__ input, int32_t* __restr
   __syncthreads();
   // Twice the expected sample rank of the 512th key, plus slack: about 2x512 candidates.
   const int rank = min(kSample, static_cast<int>((2LL * kTopK * kSample) / length) + 9);
-  const uint32_t floor_key = kth_largest(sample, kSample, rank, s);
+  return kth_largest(sample, kSample, rank, s);
+}
 
-  for (int base = 0; base < length; base += 4 * kThreads) {
+// Appends the keys >= floor_key of input[lo, hi) and their ids to the candidates;
+// s.count counts all of them, including those past kCap.
+SGL_DEVICE void collect(const float* __restrict__ input, int lo, int hi, uint32_t floor_key, uint8_t* smem, Scratch& s) {
+  using deterministic_topk_detail::ordered_key;
+  const int tid = threadIdx.x, lane = tid & 31;
+  auto* cand_keys = reinterpret_cast<uint32_t*>(smem);
+  auto* cand_ids = cand_keys + kCap;
+  for (int base = lo; base < hi; base += 4 * kThreads) {
     uint32_t keys[4];
     unsigned masks[4];
     int total = 0;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       const int id = base + i * kThreads + tid;
-      keys[i] = id < length ? ordered_key(input[id]) : 0u;
-      masks[i] = __ballot_sync(0xffffffffu, id < length && keys[i] >= floor_key);
+      keys[i] = id < hi ? ordered_key(input[id]) : 0u;
+      masks[i] = __ballot_sync(0xffffffffu, id < hi && keys[i] >= floor_key);
       total += __popc(masks[i]);
     }
     int slot = 0;
@@ -140,9 +153,16 @@ SGL_DEVICE bool sampled_select(const float* __restrict__ input, int32_t* __restr
       slot += __popc(masks[i]);
     }
   }
-  __syncthreads();
-  const int found = s.count;
-  if (found < kTopK || found > kCap) return false;
+}
+
+// The row's winners from its `found` candidates, emitted as fast_topk does. Returns
+// false (CTA-uniform, output untouched) when the ties do not fit.
+SGL_DEVICE bool select_candidates(int found, int length, int32_t* __restrict__ output, uint8_t* smem, Scratch& s) {
+  using deterministic_topk_detail::warp_exclusive;
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid / 32;
+  auto* cand_keys = reinterpret_cast<uint32_t*>(smem);
+  auto* cand_ids = cand_keys + kCap;
+  auto* bitmap = cand_ids + kCap;
 
   const uint32_t cutoff = kth_largest(cand_keys, found, kTopK, s);
   const int words = (length + 31) / 32;
@@ -204,26 +224,137 @@ SGL_DEVICE bool sampled_select(const float* __restrict__ input, int32_t* __restr
   return true;
 }
 
+// Returns false (CTA-uniform, output untouched) when the row needs the stock select.
+SGL_DEVICE bool sampled_select(const float* __restrict__ input, int32_t* __restrict__ output, int length,
+                               uint8_t* smem, Scratch& s) {
+  const uint32_t floor_key = sample_floor(input, length, smem, s);
+  collect(input, 0, length, floor_key, smem, s);
+  __syncthreads();
+  const int found = s.count;
+  if (found < kTopK || found > kCap) return false;
+  return select_candidates(found, length, output, smem, s);
+}
+
+// One row on one CTA.
+SGL_DEVICE void select_row(const float* score, int32_t* indice, int row_start, int length, uint8_t* smem, Scratch& s) {
+  if (length <= kTopK) {
+    for (int i = threadIdx.x; i < kTopK; i += kThreads) indice[i] = (i < length) ? i : -1;
+  } else if (length <= 4096 || length > kTile || !sampled_select(score + row_start, indice, length, smem, s)) {
+    __syncthreads();
+    deterministic_topk_detail::radix_select<kTopK, kThreads, false, true>(score, indice, row_start, length);
+  }
+}
+
+// One sampled row (4096 < length <= kTile) on a cluster of two CTAs, rank 0 writing it.
+// The candidates of both halves are the row's: the same set, so the same winners and
+// the same fallbacks as sampled_select.
+SGL_DEVICE void select_row_split(
+    const float* score, int32_t* indice, int row_start, int length, uint8_t* smem, Scratch& s) {
+  const auto cluster = cooperative_groups::this_cluster();
+  const bool lead = cluster.block_rank() == 0;
+  const float* input = score + row_start;
+  const uint32_t floor_key = sample_floor(input, length, smem, s);
+  const int half = (length / 2) & ~31;
+  collect(input, lead ? 0 : half, lead ? half : length, floor_key, smem, s);
+  cluster.sync();
+  int found = 0;
+  if (lead) {
+    const int own = s.count, other = cluster.map_shared_rank(&s, 1)->count;
+    found = own + other;
+    if (found >= kTopK && found <= kCap) {
+      auto* keys = reinterpret_cast<uint32_t*>(smem);
+      const uint32_t* peer_keys = cluster.map_shared_rank(keys, 1);
+      for (int i = threadIdx.x; i < other; i += kThreads) {
+        keys[own + i] = peer_keys[i];
+        keys[kCap + own + i] = peer_keys[kCap + i];
+      }
+    }
+  }
+  cluster.sync();  // rank 1's shared memory stays alive until rank 0 has read it
+  if (lead && (found < kTopK || found > kCap || !select_candidates(found, length, indice, smem, s))) {
+    __syncthreads();
+    deterministic_topk_detail::radix_select<kTopK, kThreads, false, true>(score, indice, row_start, length);
+  }
+}
+
 template <bool kUsePDL>
 __global__ __launch_bounds__(kThreads, 2) void qsa_prefill_topk_kernel(const Params __grid_constant__ params) {
   extern __shared__ __align__(16) uint8_t smem[];
   __shared__ Scratch scratch;
   device::PDLWaitPrimary<kUsePDL>();
   const auto bid = static_cast<uint64_t>(blockIdx.x);
-  const int row_start = params.row_starts[bid];
-  const int length = params.lengths[bid];
-  int32_t* indice = params.indices + bid * kTopK;
-  const float* score = params.input + bid * params.input_stride;
-  if (length <= kTopK) {
-    for (int i = threadIdx.x; i < kTopK; i += kThreads) indice[i] = (i < length) ? i : -1;
-  } else if (length <= 4096 || length > kTile || !sampled_select(score + row_start, indice, length, smem, scratch)) {
-    __syncthreads();
-    deterministic_topk_detail::radix_select<kTopK, kThreads, false, true>(score, indice, row_start, length);
+  select_row(params.input + bid * params.input_stride, params.indices + bid * kTopK, params.row_starts[bid],
+             params.lengths[bid], smem, scratch);
+  device::PDLTriggerSecondary<kUsePDL>();
+}
+
+// num_rows <= kThreads rows on gridDim.x / 2 clusters of two CTAs. Ranked by length
+// (longest first, then by index), the first 2 * clusters - num_rows rows take a whole
+// cluster each; the rest pair up, one row per CTA.
+template <bool kUsePDL>
+__global__ __cluster_dims__(2, 1, 1) __launch_bounds__(kThreads, 2) void qsa_prefill_topk_split_kernel(
+    const Params __grid_constant__ params, const int num_rows) {
+  extern __shared__ __align__(16) uint8_t smem[];
+  __shared__ Scratch scratch;
+  device::PDLWaitPrimary<kUsePDL>();
+  const int tid = threadIdx.x;
+  // The row table lives in the candidates' space until the row is picked.
+  auto* lens = reinterpret_cast<int*>(smem);
+  auto* order = lens + kThreads;
+  auto* starts = lens + kCap;
+  if (tid < num_rows) {
+    lens[tid] = params.lengths[tid];
+    starts[tid] = params.row_starts[tid];
+  }
+  __syncthreads();
+  if (tid < num_rows) {
+    const int mine = lens[tid];
+    int rank = 0;
+    for (int u = 0; u < num_rows; ++u) rank += lens[u] > mine || (lens[u] == mine && u < tid);
+    order[rank] = tid;
+  }
+  __syncthreads();
+  const int cluster_id = blockIdx.x / 2, split_rows = gridDim.x - num_rows;
+  const bool split = cluster_id < split_rows;
+  const int row = order[split ? cluster_id : 2 * cluster_id - split_rows + (blockIdx.x & 1)];
+  const int length = lens[row], row_start = starts[row];
+  __syncthreads();
+  const float* score = params.input + static_cast<int64_t>(row) * params.input_stride;
+  int32_t* indice = params.indices + static_cast<int64_t>(row) * kTopK;
+  if (split && length > 4096 && length <= kTile) {
+    select_row_split(score, indice, row_start, length, smem, scratch);
+  } else if (!split || (blockIdx.x & 1) == 0) {
+    select_row(score, indice, row_start, length, smem, scratch);
   }
   device::PDLTriggerSecondary<kUsePDL>();
 }
 
 }  // namespace qsa_prefill_topk_detail
+
+namespace {
+
+// Clusters of the split kernel that run at once on the current device (one CTA per SM). Internal
+// linkage: a module built from another copy of this file keeps its own copy (and sets its own
+// kernel's attribute) instead of sharing one process-wide static.
+template <bool kUsePDL>
+int max_split_clusters(int device_id) {
+  static int clusters[64] = {};
+  static bool known[64] = {};
+  if (!known[device_id]) {
+    const auto* func = reinterpret_cast<const void*>(qsa_prefill_topk_detail::qsa_prefill_topk_split_kernel<kUsePDL>);
+    constexpr int bytes = qsa_prefill_topk_detail::kSplitSmemBytes;
+    host::RuntimeDeviceCheck(cudaFuncSetAttribute(func, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+    cudaLaunchConfig_t config = {};
+    config.gridDim = dim3(2);
+    config.blockDim = dim3(qsa_prefill_topk_detail::kThreads);
+    config.dynamicSmemBytes = bytes;
+    host::RuntimeDeviceCheck(cudaOccupancyMaxActiveClusters(&clusters[device_id], func, &config));
+    known[device_id] = true;
+  }
+  return clusters[device_id];
+}
+
+}  // namespace
 
 /**
  * \brief fast_topk<512>'s output (same indices, same slots) for prefill rows.
@@ -235,6 +366,8 @@ __global__ __launch_bounds__(kThreads, 2) void qsa_prefill_topk_kernel(const Par
 template <bool kUsePDL>
 struct QsaPrefillTopKKernel {
   static constexpr auto kernel = qsa_prefill_topk_detail::qsa_prefill_topk_kernel<kUsePDL>;
+  static constexpr auto split_kernel = qsa_prefill_topk_detail::qsa_prefill_topk_split_kernel<kUsePDL>;
+
 
   static void
   run(const tvm::ffi::TensorView score,
@@ -274,6 +407,14 @@ struct QsaPrefillTopKKernel {
         .input_stride = S.unwrap(),
     };
     const auto num_rows = static_cast<uint32_t>(B.unwrap());
+    const auto max_clusters = static_cast<uint32_t>(max_split_clusters<kUsePDL>(device.unwrap().device_id));
+    if (num_rows > 0 && num_rows <= qsa_prefill_topk_detail::kThreads && (num_rows + 1) / 2 <= max_clusters) {
+      // One wave, at least one CTA per row: the longest rows get two.
+      const uint32_t clusters = num_rows < max_clusters ? num_rows : max_clusters;
+      LaunchKernel(2 * clusters, qsa_prefill_topk_detail::kThreads, device.unwrap(), qsa_prefill_topk_detail::kSplitSmemBytes)
+          .enable_pdl(kUsePDL)(split_kernel, params, static_cast<int>(num_rows));
+      return;
+    }
     LaunchKernel(num_rows, qsa_prefill_topk_detail::kThreads, device.unwrap(), qsa_prefill_topk_detail::kSmemBytes)
         .enable_pdl(kUsePDL)(kernel, params);
   }
