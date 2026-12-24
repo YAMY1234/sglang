@@ -82,6 +82,7 @@ import torch
 from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
 from cutlass.cutlass_dsl import T, dsl_user_op
 
+from sglang.kernels.jit.cute_aot_cache import get_jit_cache
 from sglang.srt.layers.q38_dp.cute_ptr import make_ptr
 from sglang.srt.layers.q38_dp.cute_shim import Arch, Cell, OpWrapper
 from sglang.srt.layers.q38_dp import lamport_inject_norm as _hn
@@ -730,15 +731,21 @@ def _rs_inject(
     kernel.launch(grid=(rows, HC // SPP, 1), block=(N // _VEC, 1, 1), stream=stream, use_pdl=PDL)
 
 
-#: Compiled launches by `(rank, world, device, hidden, hc, sum order, spp, step, fin, topk, pdl, sh, dot, sp, spg, pf)`.
-_COMPILED: dict = {}
+#: Compiled launches by `(rank, world, device, hidden, hc, sum order, spp, step, fin, topk, pdl, sh, dot, sp, spg, pf)`
+#: + `_INJ_LOGIT` (traced, read from env), kept across processes (`SGLANG_CUTE_AOT_CACHE_DIR`). Rank, world
+#: and peer order are compile-time; no address is (every buffer and pointer is a launch argument).
+_COMPILED = get_jit_cache(
+    "q38_dp_rs_inject",
+    source_paths=(__import__("os").path.dirname(__import__("os").path.abspath(__file__)),),
+    enable_tvm_ffi=True,
+)
 
 
 def _compile(key):
     rank, world, device_index, hidden, hc, order, spp, step, fin, topk, pdl, sh, dot, sp, spg, pf = key
-    fn = _COMPILED.get(key)
-    if fn is not None:
-        return fn
+    key = (*key, _INJ_LOGIT)
+    if key in _COMPILED:
+        return _COMPILED[key]
     cutlass.cuda.initialize_cuda_context(device_index)
     fake_in = make_fake_compact_tensor(
         cutlass.BFloat16, (cute.sym_int32(), hidden), stride_order=(1, 0), assumed_align=_ALIGN
