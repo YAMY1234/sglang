@@ -26,6 +26,8 @@ from cutlass.cutlass_dsl import dsl_user_op
 
 from cutlass.cute.runtime import make_ptr
 
+from sglang.kernels.jit.cute_aot_cache import get_jit_cache
+
 
 def get_env_enable_pdl():
     return True
@@ -734,6 +736,8 @@ class _TopkExpandClusterKernel:
 
 #: Compiled launches; the row count is a runtime argument.
 _COMPILED: dict = {}
+#: The same launches kept across processes (`SGLANG_CUTE_AOT_CACHE_DIR`), dtypes in the key by name.
+_AOT = get_jit_cache("qsa_verify_topk_expand", source_paths=(__file__,), enable_tvm_ffi=True)
 _INDEX_TYPES = {torch.int32: cutlass.Int32, torch.int64: cutlass.Int64}
 
 
@@ -795,6 +799,10 @@ def launch(
     )
     fn = _COMPILED.get(key)
     if fn is None:
+        aot_key = tuple(str(v) if isinstance(v, torch.dtype) else v for v in key)
+        if aot_key in _AOT:
+            fn = _COMPILED[key] = _AOT[aot_key]
+    if fn is None:
         gm = cute.AddressSpace.gmem
         kernel = _TopkExpandClusterKernel(
             width=width,
@@ -832,6 +840,7 @@ def launch(
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
             options="--enable-tvm-ffi",
         )
+        _AOT[aot_key] = fn
     fn(keys, *ptrs, rows)
     return sel
 
