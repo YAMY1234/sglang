@@ -522,6 +522,9 @@ class Req(ReqDllmMixin):
         self.host_loaded_length = 0
         # Buffer-mode host memory is transport staging, not an L2 cache tier.
         self.host_hit_is_storage = False
+        # First position whose draft KV this request computed (or a cache restored
+        # with it); an external load without draft KV moves it to the load's end.
+        self.draft_valid_from = 0
         self.storage_prefetch_retry_attempts = 0
         self.staged_prefetch_plan: Optional[StagedPrefetchPlan] = None
         # The tree lock this request holds; None while it runs on a session
@@ -1426,6 +1429,7 @@ class Req(ReqDllmMixin):
         self.temp_input_token_ids_logprobs_idx = None
         self.mamba_branching_seqlen = None
         self.already_computed = 0
+        self.draft_valid_from = 0
         self.kv.reset_for_retract()
         self.prefill_weight_versions = None
         self.extend_batch_idx = 0

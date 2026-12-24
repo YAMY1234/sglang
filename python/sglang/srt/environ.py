@@ -2030,6 +2030,10 @@ class Envs:
     # Measurement only: send at most this many draft rows per request (0 = the
     # whole window). Lowers real acceptance; set the same on both roles.
     SGLANG_DSPARK_DRAFT_KV_TAIL_RING_CONTEXT = EnvInt(0)
+    # With the tail ring: prefill sends each request's first position whose draft
+    # KV is its own (not left by another request in slots an external cache
+    # restored), and the decode draft reads only from there. Set on both roles.
+    SGLANG_DSPARK_DRAFT_VALID_FROM = EnvBool(False)
     # Disable the compact-slot SWA window lookup for compact MLA drafts.
     SGLANG_DISABLE_DFLASH_COMPACT_SWA_WINDOW = EnvBool(False)
     # Gather DFLASH candidate top-k in one multicast all-gather.

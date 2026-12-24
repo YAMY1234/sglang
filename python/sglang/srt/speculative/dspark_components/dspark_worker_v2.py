@@ -715,12 +715,19 @@ class DSparkWorkerV2(BaseSpecWorker):
         from sglang.srt.speculative.dspark_components.dspark_draft_tail_ring import (
             DSparkDraftTailRing,
             DSparkDraftTailSender,
+            DSparkDraftValidFromRing,
         )
 
         pool = self.draft_model_runner.token_to_kv_pool
         draft_hf_config = self.draft_model_runner.model_config.hf_config
         window_left = get_dflash_attention_sliding_window_size(draft_hf_config)
         context_cap = envs.SGLANG_DSPARK_DRAFT_KV_TAIL_RING_CONTEXT.get()
+        valid_from = envs.SGLANG_DSPARK_DRAFT_VALID_FROM.get()
+        if valid_from and get_parallel().tp_rank == 0:
+            logger.info(
+                "DSpark draft valid-from: on (the decode draft reads a request's "
+                "draft rows only from its first own position)."
+            )
         if not get_spec().speculative_dflash_draft_kv_ring:
             # Prefill: the per-token draft pool stays; only the send changes.
             self.draft_kv_tail_sender = DSparkDraftTailSender(
@@ -735,7 +742,8 @@ class DSparkWorkerV2(BaseSpecWorker):
                 f"{type(self.draft_model).__name__} folds the static verify commit"
             )
         req_to_token_rows = self.model_runner.req_to_token_pool.req_to_token.shape[0]
-        self.draft_kv_ring = DSparkDraftTailRing(
+        ring_cls = DSparkDraftValidFromRing if valid_from else DSparkDraftTailRing
+        self.draft_kv_ring = ring_cls(
             context_cap=context_cap,
             rows_per_req=draft_kv_ring_rows_per_req_from_config(draft_hf_config),
             dcp_size=1,

@@ -1246,6 +1246,11 @@ def _resolve_dspark_draft_kv_tail_ring(server_args: ServerArgs) -> None:
     """SGLANG_DSPARK_DRAFT_KV_TAIL_RING: the decode server's draft KV becomes a
     per-request ring; the prefill server keeps its per-token draft pool."""
     if not envs.SGLANG_DSPARK_DRAFT_KV_TAIL_RING.get():
+        if envs.SGLANG_DSPARK_DRAFT_VALID_FROM.get():
+            raise ValueError(
+                "SGLANG_DSPARK_DRAFT_VALID_FROM=1 needs "
+                "SGLANG_DSPARK_DRAFT_KV_TAIL_RING=1."
+            )
         return
     from sglang.srt.speculative.dspark_components.dspark_config import (
         read_draft_checkpoint_hf_config,

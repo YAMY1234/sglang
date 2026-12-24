@@ -1,3 +1,4 @@
+import random
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -13,8 +14,12 @@ from sglang.srt.disaggregation.common.conn import (
     CommonKVSender,
     check_deferred_allocation_state_types,
 )
-from sglang.srt.disaggregation.utils import draft_kv_ring_row_pairs
+from sglang.srt.disaggregation.utils import MetadataBuffers, draft_kv_ring_row_pairs
 from sglang.srt.environ import envs
+from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
+    UnifiedCacheLinker,
+    UnifiedCacheLinkerWrapper,
+)
 from sglang.srt.platforms import current_platform
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.dflash_draft_ring import (
@@ -24,6 +29,7 @@ from sglang.srt.speculative.dflash_draft_ring import (
 from sglang.srt.speculative.dspark_components.dspark_draft_tail_ring import (
     DSparkDraftTailRing,
     DSparkDraftTailSender,
+    DSparkDraftValidFromRing,
     draft_kv_tail_ring_unsupported_reason,
     draft_tail_floor,
 )
@@ -63,6 +69,27 @@ def _ring(context_cap=0) -> DSparkDraftTailRing:
         dcp_rank=0,
         pool=_pool(),
         page_size=PAGE,
+    )
+
+
+# A small ring for brute-force checks: a 24-position window, 4-row pages.
+V_PAGE = 4
+V_WINDOW_LEFT = 23
+V_BLOCK = 3
+
+
+def _small_ring(cls=DSparkDraftValidFromRing) -> DSparkDraftTailRing:
+    return cls(
+        rows_per_req=draft_kv_ring_paged_rows_per_req(
+            window_left=V_WINDOW_LEFT, block_size=V_BLOCK, page_size=V_PAGE
+        ),
+        dcp_size=1,
+        req_to_token_rows=REQ_ROWS,
+        device=torch.device("cpu"),
+        window_left=V_WINDOW_LEFT,
+        dcp_rank=0,
+        pool=SimpleNamespace(page_size=V_PAGE, maybe_get_custom_mem_pool=lambda: None),
+        page_size=V_PAGE,
     )
 
 
@@ -371,6 +398,155 @@ class TestDSparkDraftKVTailRing(CustomTestCase):
             check_deferred_allocation_state_types(states)
             with self.assertRaises(ValueError):
                 check_deferred_allocation_state_types(states + [StateType.MAMBA])
+
+    def _run_valid_from(self, ring, req, seq_len, valid_from, steps=100):
+        """Brute-force model of one request: the transfer writes the sent pages
+        (another request's rows before valid_from), then draft steps write their
+        blocks; every key a step's queries read must be the request's own row of
+        that position, and the last query sees exactly the expected window."""
+        page, window = V_PAGE, V_WINDOW_LEFT + 1
+        holds = {}  # ring row -> (owner, position)
+        pages = ring.transfer_rows(req, seq_len)
+        floor = draft_tail_floor(seq_len, V_WINDOW_LEFT, page)
+        for p in range(floor, floor + len(pages) * page):
+            row = int(pages[(p - floor) // page]) * page + (p - floor) % page
+            holds[row] = ("own" if valid_from <= p < seq_len else "other", p)
+        ring.set_valid_from(req, seq_len, valid_from)
+        start = -(-valid_from // page) * page
+        want_v = floor if start <= floor else seq_len if start > seq_len else start
+        self.assertEqual(int(ring.min_pos[req]), want_v)
+
+        reqs = torch.tensor([req])
+        width = -(-(seq_len + (steps + 1) * V_BLOCK) // page) + 1
+        page_cols = (torch.arange(width) % ring.pages_per_req).to(torch.int32)
+        table = torch.empty((1, width), dtype=torch.int32)
+        rng = random.Random(seq_len * 7 + valid_from)
+        s = seq_len
+        for _ in range(steps):
+            positions_2d = s + torch.arange(V_BLOCK)[None, :]
+            for p, row in zip(
+                positions_2d[0].tolist(), ring.window_rows(reqs, positions_2d)[0]
+            ):
+                holds[int(row)] = ("own", p)
+            kv_len = int(ring.relative_seq_lens(reqs, torch.tensor([s]))[0]) + V_BLOCK
+            ring.fill_page_table(reqs, page_cols, table)
+            v = int(ring.min_pos[req])
+            # Keys of every query of the block, the first one's reaching furthest.
+            for k in range(max(0, kv_len - V_BLOCK - V_WINDOW_LEFT), kv_len):
+                row = int(table[0, k // page]) * page + k % page
+                self.assertEqual(holds.get(row), ("own", v + k), (seq_len, s, k))
+            last_query = [v + k for k in range(max(0, kv_len - window), kv_len)]
+            self.assertEqual(
+                last_query,
+                list(range(max(want_v, s + V_BLOCK - window), s + V_BLOCK)),
+            )
+            s += rng.randint(1, V_BLOCK)
+        self.assertGreater(s - seq_len, 3 * ring.rows_per_req)
+
+    def test_valid_from_window_matches_a_brute_force_model(self):
+        ring = _small_ring()
+        cases = (
+            (100, 0),  # floor 76: all sent rows are the request's own
+            (100, 50),  # below the floor
+            (100, 76),  # at the floor
+            (100, 84),  # inside the window, on a page boundary
+            (100, 85),  # off a boundary: up to 88
+            (100, 97),  # rounds to the (aligned) prompt end: empty window
+            (102, 99),  # rounds to 100: the last partial page only
+            (102, 101),  # in the last partial page: empty window at 102
+            (102, 102),  # the whole prompt restored
+            (10, 8),  # a prompt shorter than the window
+            (3, 2),  # shorter than a page
+            (1001, 990),
+        )
+        # Slots are reused, so a request also starts from the previous one's shift.
+        for i, (seq_len, valid_from) in enumerate(cases):
+            self._run_valid_from(ring, i % REQ_ROWS, seq_len, valid_from)
+
+    def test_valid_from_off_keeps_the_ring(self):
+        plain, shifted = _small_ring(DSparkDraftTailRing), _small_ring()
+        self.assertFalse(hasattr(plain, "_page_shift"))
+        self.assertFalse(getattr(plain, "takes_valid_from", False))
+        shifted.transfer_rows(1, 100)
+        shifted.set_valid_from(1, 100, 85)
+        for req, seq_len in ((0, 5), (1, 100), (3, 1001)):
+            plain.transfer_rows(req, seq_len)
+            shifted.transfer_rows(req, seq_len)
+            shifted.set_valid_from(req, seq_len, 0)
+        plain.reset_floor(4, 77)
+        shifted.reset_floor(4, 77)
+        self.assertTrue(torch.equal(plain.min_pos, shifted.min_pos))
+        self.assertTrue(torch.equal(plain._floor_base, shifted._floor_base))
+        reqs = torch.tensor([3, 1, 4, 0])
+        cols = (torch.arange(40) % plain.pages_per_req).to(torch.int32)
+        a = torch.empty((4, 40), dtype=torch.int32)
+        b = torch.empty((4, 40), dtype=torch.int32)
+        plain.fill_page_table(reqs, cols, a)
+        shifted.fill_page_table(reqs, cols, b)
+        self.assertTrue(torch.equal(a, b))
+        self.assertTrue(
+            torch.equal(a, cols[None, :] + (reqs * plain.pages_per_req + 1)[:, None])
+        )
+
+    def test_metadata_slot_round_trip(self):
+        req = SimpleNamespace(
+            metadata_buffer_index=1,
+            output_ids=[7],
+            cached_tokens=11,
+            cached_tokens_device=5,
+            cached_tokens_host=3,
+            cached_tokens_storage=3,
+            get_mm_token_counts=lambda: (1, 2, 4),
+            return_logprob=False,
+            return_sampling_mask=False,
+            hidden_states_tensor=None,
+            bootstrap_room=9,
+            customized_info=None,
+            draft_valid_from=4096,
+        )
+        for on in (True, False):
+            with envs.SGLANG_DSPARK_DRAFT_VALID_FROM.override(on):
+                bufs = MetadataBuffers(
+                    size=2,
+                    hidden_size=4,
+                    hidden_states_dtype=torch.float32,
+                    max_sampling_mask_tokens=0,
+                )
+            bufs.set_buf(req)
+            cached = bufs.get_buf(1)[1]
+            self.assertEqual(cached[:7].tolist(), [11, 5, 3, 3, 1, 2, 4])
+            self.assertEqual(
+                int(cached[MetadataBuffers.DRAFT_VALID_FROM_SLOT]), 4096 if on else 0
+            )
+
+    def test_valid_from_needs_the_ring(self):
+        with (
+            envs.SGLANG_DSPARK_DRAFT_VALID_FROM.override(True),
+            envs.SGLANG_DSPARK_DRAFT_KV_TAIL_RING.override(False),
+        ):
+            with self.assertRaisesRegex(ValueError, "TAIL_RING=1"):
+                _resolve_dspark_draft_kv_tail_ring(
+                    _dspark_args(attention_backend="trtllm_mha")
+                )
+
+    def test_linker_load_sets_the_first_own_draft_position(self):
+        self.assertFalse(UnifiedCacheLinker.restores_draft_kv)
+        wrapper = UnifiedCacheLinkerWrapper.__new__(UnifiedCacheLinkerWrapper)
+        # Restores no draft KV: the request's own rows start after the load.
+        wrapper.restores_draft_kv = False
+        self.assertEqual(wrapper._draft_valid_from("r", 128, 640), 640)
+        wrapper.restores_draft_kv = True
+        wrapper.cache_linker = SimpleNamespace(
+            draft_kv_valid_from=lambda rid, start, end: (
+                UnifiedCacheLinker.draft_kv_valid_from(None, rid, start, end)
+            )
+        )
+        self.assertEqual(wrapper._draft_valid_from("r", 128, 640), 0)
+        # Restores only the last part of the load.
+        wrapper.cache_linker = SimpleNamespace(
+            draft_kv_valid_from=lambda rid, start, end: 512
+        )
+        self.assertEqual(wrapper._draft_valid_from("r", 128, 640), 512)
 
 
 if __name__ == "__main__":

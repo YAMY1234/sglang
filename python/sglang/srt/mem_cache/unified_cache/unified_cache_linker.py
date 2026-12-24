@@ -210,6 +210,9 @@ class UnifiedCacheLinker(ABC):
     # load_failed_batch(token, reqs) returns this batch's failed rows or stops the process.
     recomputes_failed_loads = False
     load_failed_is_common = False
+    # Whether a load also restores the draft KV at the slots it fills; if not,
+    # the slots keep whatever draft KV an earlier request left there.
+    restores_draft_kv = False
     # None when the current stream is the only one using the pages.
     forward_stream: Optional[torch.cuda.Stream] = None
 
@@ -288,6 +291,11 @@ class UnifiedCacheLinker(ABC):
 
         Preserve the request's no-second-lookup state; this is not admission.
         """
+
+    def draft_kv_valid_from(self, rid: str, start: int, end: int) -> int:
+        """With ``restores_draft_kv``: the first position of a load of
+        ``[start, end)`` from which it restored the draft KV (``start``: all)."""
+        return start
 
     @abstractmethod
     def offload(
@@ -372,6 +380,7 @@ class UnifiedCacheLinkerWrapper:
 
         self.cache = cache
         self.cache_linker = cache_linker
+        self.restores_draft_kv = cache_linker.restores_draft_kv
         self.recomputes_failed_loads = bool(
             cache_linker.finishes_itself and cache_linker.recomputes_failed_loads
         )
@@ -703,6 +712,7 @@ class UnifiedCacheLinkerWrapper:
                 storage.free_state_slots(sub_pool, mamba.device_indices)
             self.cache.prefetch_loaded_tokens_by_reqid[request] = len(full)
             self.cache.prefetch_loaded_storage_start_by_reqid[request] = start
+            state.req.draft_valid_from = self._draft_valid_from(request.rid, start, end)
             # Otherwise the published KV holds no session ref until the request
             # finishes, and session-aware eviction drops it first while queued.
             self.cache.session_refs.register_session_ref(
@@ -712,6 +722,14 @@ class UnifiedCacheLinkerWrapper:
                 self.metrics.increment_linker_load_tokens(len(full), "prefetch")
         finally:
             self.cache.dec_lock_ref(state.anchor_node_id, state.anchor_lock)
+
+    def _draft_valid_from(self, rid: str, start: int, end: int) -> int:
+        """A request's first own draft position after loading ``[start, end)``
+        behind a device hit of ``start`` tokens."""
+        if not self.restores_draft_kv:
+            return end
+        valid_from = self.cache_linker.draft_kv_valid_from(rid, start, end)
+        return 0 if valid_from <= start else valid_from
 
     def _record_lookup(self, lookup_tokens: int, hit_tokens: int) -> None:
         if self.metrics is not None:
@@ -841,6 +859,10 @@ class UnifiedCacheLinkerWrapper:
         self.inflight_load_rids.append(req.rid)
         # The tail comes from the external store, not a host tier.
         req.host_hit_is_storage = True
+        # A failed load recomputes from reset_for_retract, which resets this.
+        req.draft_valid_from = self._draft_valid_from(
+            req.rid, device_hit_len, prefix_len
+        )
         return len(full_transfer.device_indices), req.last_node
 
     def _update_load(

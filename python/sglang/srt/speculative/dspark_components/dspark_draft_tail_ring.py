@@ -171,6 +171,56 @@ class DSparkDraftTailRing(DFlashDraftKVRing):
         return [], [], []
 
 
+class DSparkDraftValidFromRing(DSparkDraftTailRing):
+    """The ring with ``SGLANG_DSPARK_DRAFT_VALID_FROM=1``: the draft attends from
+    ``min_pos``, a page boundary at or after the floor, while the rows stay where
+    the floor put them; a per-slot page shift starts the page table there."""
+
+    takes_valid_from = True
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        # (min_pos - floor) / page: the ring page holding position min_pos.
+        self._page_shift = torch.zeros(
+            self.min_pos.shape[0], dtype=torch.int32, device=self.min_pos.device
+        )
+
+    def _set_floor(self, req_pool_idx: int, floor: int) -> None:
+        super()._set_floor(req_pool_idx, floor)
+        self._page_shift[req_pool_idx].fill_(0)
+
+    def set_valid_from(self, req_pool_idx: int, seq_len: int, valid_from: int) -> None:
+        """After the transfer of ``seq_len`` tokens, before the first step:
+        ``valid_from`` is the first position whose transferred row is the
+        request's own."""
+        page = self.sink_rows
+        floor = draft_tail_floor(seq_len, self.window_left, page, self.context_cap)
+        # A page table starts at a page boundary, and no page may show a row
+        # before valid_from: round it up, dropping fewer than a page of own rows.
+        start = -(-valid_from // page) * page
+        if start <= floor:
+            return
+        if start > seq_len:
+            # valid_from is in the prompt's last, partial page: no page shows only
+            # own rows, so start empty at seq_len as a request with no transfer.
+            self.reset_floor(req_pool_idx, seq_len)
+            return
+        self.min_pos[req_pool_idx].fill_(start)
+        self._page_shift[req_pool_idx].fill_((start - floor) // page)
+
+    def fill_page_table(
+        self,
+        req_pool_indices: torch.Tensor,
+        page_cols: torch.Tensor,
+        out: torch.Tensor,
+    ) -> None:
+        # Column j holds the ring page of position min_pos + j * page.
+        shift = self._page_shift.index_select(0, req_pool_indices)
+        torch.add(page_cols, shift[:, None], out=out)
+        out.remainder_(self.pages_per_req)
+        out.add_((req_pool_indices.to(torch.int32) * self.pages_per_req + 1)[:, None])
+
+
 class DSparkDraftTailSender:
     """The prefill server's side: the per-token draft pool, registered with one
     item per page, and a request's last window of pages."""

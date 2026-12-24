@@ -3516,6 +3516,25 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
 
         self._commit_hicache_local_restore_to_req(decode_req)
 
+        ring = self.scheduler.disagg_decode_prealloc_queue.draft_kv_ring
+        if getattr(ring, "takes_valid_from", False) and not _is_fake_transfer(
+            decode_req.req
+        ):
+            # Before the first step; the transfer laid the rows out from the
+            # floor of this same length.
+            valid_from = cached_tokens[MetadataBuffers.DRAFT_VALID_FROM_SLOT].item()
+            ring.set_valid_from(
+                int(decode_req.req.kv.req_pool_idx),
+                pre_alloc_fill_len(decode_req.req),
+                valid_from,
+            )
+            if valid_from > 0:
+                logger.debug(
+                    "DSpark draft valid-from %d for request %s",
+                    valid_from,
+                    decode_req.req.rid,
+                )
+
         # Case 3: Success - commit the transfer
         # A rebootstrap resumes from its last output id, already committed; the
         # prefill's sampled token is dropped.

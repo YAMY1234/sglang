@@ -739,6 +739,8 @@ class CustomizedInfoError(ValueError):
 class MetadataBuffers:
     CUSTOMIZED_INFO_SLOTS = slice(6, 8)
     DEFAULT_TOP_LOGPROBS_NUM = 128
+    # cached_tokens slot of Req.draft_valid_from (SGLANG_DSPARK_DRAFT_VALID_FROM).
+    DRAFT_VALID_FROM_SLOT = 7
 
     def __init__(
         self,
@@ -755,6 +757,7 @@ class MetadataBuffers:
         self.custom_mem_pool = custom_mem_pool
         self.output_dsa_topk_indices_dim = output_dsa_topk_indices_dim
         self.enable_sampling_mask = envs.SGLANG_ENABLE_DISAGG_SAMPLING_MASK.get()
+        self.sends_draft_valid_from = envs.SGLANG_DSPARK_DRAFT_VALID_FROM.get()
         customized_info_capacity_env = envs.SGLANG_DISAGG_CUSTOMIZED_INFO_MAX_BYTES
         customized_info_capacity = (
             customized_info_capacity_env.parse(
@@ -1011,8 +1014,9 @@ class MetadataBuffers:
         self.output_ids[req.metadata_buffer_index][0] = req.output_ids[0]
         # The cached_tokens buffer is (size, 16); slots 0-3 hold cached token
         # counts and slots 4-6 are reused for multimodal prompt token counts
-        # (slots 7-15 remain spare). This avoids adding new RDMA buffers.
-        # Slot map: 0=cached 1=device 2=host 3=storage 4=image 5=audio 6=video.
+        # (slots 8-15 remain spare). This avoids adding new RDMA buffers.
+        # Slot map: 0=cached 1=device 2=host 3=storage 4=image 5=audio 6=video
+        # 7=draft_valid_from.
         self.cached_tokens[req.metadata_buffer_index][0] = req.cached_tokens
         self.cached_tokens[req.metadata_buffer_index][1] = req.cached_tokens_device
         self.cached_tokens[req.metadata_buffer_index][2] = req.cached_tokens_host
@@ -1024,6 +1028,10 @@ class MetadataBuffers:
         self.cached_tokens[req.metadata_buffer_index][4] = image_t
         self.cached_tokens[req.metadata_buffer_index][5] = audio_t
         self.cached_tokens[req.metadata_buffer_index][6] = video_t
+        if self.sends_draft_valid_from:
+            self.cached_tokens[req.metadata_buffer_index][
+                self.DRAFT_VALID_FROM_SLOT
+            ] = req.draft_valid_from
         if req.return_logprob:
             if req.logprob.output_token_logprobs_val:  # not none or empty list
                 self.output_token_logprobs_val[req.metadata_buffer_index][0] = (
