@@ -104,7 +104,10 @@ MAX_ROWS = _hn._FEW_WARPS_MIN_ROWS - 1
 #: reduce-scatter + inject: 4 CTAs a row pays to 48 rows a rank and equals 2 a row from 48 to 96; past
 #: 608 CTAs the launch runs in two waves. dep4 kept `(1, 192)`; dep8 measured `(1, 304)` (4 CTAs a row
 #: up to 76 rows) at -0.098 / -0.058 / -0.048 ms a step at 14 / 16 / 18 requests a rank.
-LAYOUTS = {4: ((1, 192), (2, 608)), 8: ((1, 304), (2, 608))}
+LAYOUTS = {4: ((1, 192), (2, 608)), 8: ((1, 304), (2, 608)), 16: ((1, 152), (2, 152))}
+#: TRTGAP-C W = 16 (12-14 LHR microbench, `L5/deplayout` B): the `fin` CTA holds `WORLD_SIZE * 8` bf16 partials, so
+#: one 320-thread CTA fits an SM; spp 1 at 64 rows (256 CTAs) hung, spp 2 (128) was the best that completed.
+#: The table keeps the grid <= 152 CTAs: spp 1 to 38 rows, spp 2 to 76, then every stream in one CTA.
 _raw_stream = torch._C._cuda_getCurrentRawStream
 #: L42: read the inject operand as a logit (2 * sigmoid in the kernel). Read once at import.
 _INJ_LOGIT = __import__("os").environ.get("SGLANG_Q38_DP_RS_INJECT_LOGIT", "0") == "1"
@@ -269,6 +272,7 @@ def _rs_inject_kernel(
     DOT: cutlass.Constexpr[bool],
     SP: cutlass.Constexpr[bool],
     SPG: cutlass.Constexpr[bool],
+    POLL_ALL: cutlass.Constexpr[bool] = False,
 ):
     """Grid `(rows, HC / SPP)`, N / 8 threads a CTA: CTA `(row, c)` holds streams
     `[c * SPP, (c + 1) * SPP)` of the row."""
@@ -467,6 +471,12 @@ def _rs_inject_kernel(
         first = _rt._first_probes(
             local_buffer, ping_base, workspace_numel_i64, base_idx_i64, PEER_ORDER, WORLD_SIZE
         )
+    if cutlass.const_expr(STEP and POLL_ALL):
+        # TRTGAP-C: wait for every peer in batched passes, then take them (`_rt._wait_all`).
+        _rt._wait_all(local_buffer, ping_base, workspace_numel_i64, base_idx_i64, PEER_ORDER, WORLD_SIZE, first)
+        first = _rt._first_probes(
+            local_buffer, ping_base, workspace_numel_i64, base_idx_i64, PEER_ORDER, WORLD_SIZE
+        )
     for peer_ordinal in cutlass.range_constexpr(1, WORLD_SIZE):
         source_rank = PEER_ORDER[peer_ordinal]
         offset = ping_base + cutlass.Int64(source_rank) * workspace_numel_i64 + base_idx_i64
@@ -629,6 +639,7 @@ def _rs_inject(
     DOT: cutlass.Constexpr[bool],
     SP: cutlass.Constexpr[bool],
     SPG: cutlass.Constexpr[bool],
+    POLL_ALL: cutlass.Constexpr[bool] = False,
 ) -> None:
     inj = cute.make_tensor(inj_ptr, cute.make_layout((rows, HC), stride=(s_inj, 1)))
     gate = cute.make_tensor(gate_ptr, cute.make_layout((rows,), stride=(s_gate,)))
@@ -670,16 +681,18 @@ def _rs_inject(
         DOT,
         SP,
         SPG,
+        POLL_ALL,
     )
     kernel.launch(grid=(rows, HC // SPP, 1), block=(N // _VEC, 1, 1), stream=stream, use_pdl=PDL)
 
 
-#: Compiled launches by `(rank, world, device, hidden, hc, sum order, spp, step, fin, topk, pdl, sh, dot, sp, spg)`.
+#: Compiled launches by `(rank, world, device, hidden, hc, sum order, spp, step, fin, topk, pdl, sh, dot, sp, spg,
+#: poll_all)`.
 _COMPILED: dict = {}
 
 
 def _compile(key):
-    rank, world, device_index, hidden, hc, order, spp, step, fin, topk, pdl, sh, dot, sp, spg = key
+    rank, world, device_index, hidden, hc, order, spp, step, fin, topk, pdl, sh, dot, sp, spg, poll_all = key
     fn = _COMPILED.get(key)
     if fn is not None:
         return fn
@@ -745,6 +758,7 @@ def _compile(key):
         bool(dot),
         bool(sp),
         bool(spg),
+        bool(poll_all),
         options="--enable-tvm-ffi",
     )
     _COMPILED[key] = fn
@@ -776,13 +790,18 @@ def streams_per_cta(rows: int, hc_count: int, layouts) -> int:
 FIN_CTAS_PER_SM = 2
 
 
-def fin_resident(rows: int, hc_count: int, layouts, sm_count: int) -> bool:
+def fin_ctas_per_sm(world: int = 8) -> int:
+    """`FIN_CTAS_PER_SM` at `world` ranks: at W = 16 the partials array doubles and one CTA fits an SM."""
+    return FIN_CTAS_PER_SM if world <= 8 else 1
+
+
+def fin_resident(rows: int, hc_count: int, layouts, sm_count: int, world: int = 8) -> bool:
     """Whether the `fin` launch at `rows` rows is one resident wave on `sm_count` SMs. Every CTA of
     a `fin` row publishes to some peers (peer ordinal `j` goes to CTA `(j - 1) % (C / SPP)`), so a
     CTA that is not resident holds up its row on every peer; the plain launch publishes from the
     `c == 0` CTAs only, which the hardware dispatches first. Host arithmetic on the row count."""
-    spp = fin_spp(rows, hc_count, layouts, sm_count)
-    return rows * (hc_count // spp) <= FIN_CTAS_PER_SM * sm_count
+    spp = fin_spp(rows, hc_count, layouts, sm_count, world)
+    return rows * (hc_count // spp) <= fin_ctas_per_sm(world) * sm_count
 
 
 #: L42 FIT (`SGLANG_Q38_DP_RS_FINALIZE_FIT=1`): where the layout's `fin` grid is not one resident wave, put every
@@ -791,9 +810,9 @@ _FIN_FIT = __import__("os").environ.get("SGLANG_Q38_DP_RS_FINALIZE_FIT", "0") ==
 _SMS = []
 
 
-def fin_spp(rows: int, hc_count: int, layouts, sm_count: int) -> int:
+def fin_spp(rows: int, hc_count: int, layouts, sm_count: int, world: int = 8) -> int:
     spp = streams_per_cta(rows, hc_count, layouts)
-    if _FIN_FIT and rows * (hc_count // spp) > FIN_CTAS_PER_SM * sm_count:
+    if _FIN_FIT and rows * (hc_count // spp) > fin_ctas_per_sm(world) * sm_count:
         return hc_count
     return spp
 
@@ -821,6 +840,8 @@ class RsInject:
     base: tuple = ()
     step: bool = False
     fin: bool = False
+    #: TRTGAP-C: the receive waits for every peer in batched passes (`_rt.POLL_ALL`).
+    poll_all: bool = False
 
     def _fn(self, spp: int, fin: bool, var: tuple):
         """The launch for `(spp, fin, variant)`, compiled on first use (outside graph capture)."""
@@ -829,7 +850,8 @@ class RsInject:
         fn = cache.get(key)
         if fn is None:
             assert not torch.cuda.is_current_stream_capturing(), f"rs_inject variant {var} fin={fin} not built before capture"
-            fn = cache[key] = _compile((*self.base, spp, self.step, fin, self.topk, self.pdl if fin else False, *var))
+            fn = cache[key] = _compile((*self.base, spp, self.step, fin, self.topk, self.pdl if fin else False, *var,
+                                        self.poll_all))
         return fn
 
     def spp(self, rows: int) -> int:
@@ -1006,7 +1028,7 @@ class RsInject:
         var = (sh is not None, hid is not None, sp is not None, sp_gate is not None)
         if not _SMS:
             _SMS.append(torch.cuda.get_device_properties(self.trip.buffer.device).multi_processor_count)
-        fn = self._fn(fin_spp(rows, self.hc_count, self.layouts, _SMS[0]), True, var)
+        fn = self._fn(fin_spp(rows, self.hc_count, self.layouts, _SMS[0], self.trip.world), True, var)
         g_in = hid[:, 0] if hid is not None else gate
         return self._launch(fn, g2, hc, inject, norm_weight, eps, sh, g_in, e2p, w, sp,
                             hid=hid, sgw=sgw, spg=sp_gate)
@@ -1017,7 +1039,7 @@ _ENV_FIN_VARIANT = (True, False, True, False) if _FIN_SP else (True, False, Fals
 
 
 def build(trip, hc_count: int, layouts, fin: bool = False, topk: int = 10, pdl: bool = False,
-          fin_variants=None):
+          fin_variants=None, poll_all: bool | None = None):
     """Compile this rank's fused launches over `trip` (a `dep_lamport_round_trip.DepRoundTrip`):
     one a layout `streams_per_cta` can pick, and with `fin` the finalize forms too (`pdl`: those
     launch with programmatic dependent launch). Rank-local: it allocates nothing shared and
@@ -1037,6 +1059,7 @@ def build(trip, hc_count: int, layouts, fin: bool = False, topk: int = 10, pdl: 
         base=base,
         step=step,
         fin=bool(fin),
+        poll_all=_rt.POLL_ALL if poll_all is None else bool(poll_all),
     )
     # Every layout's plain launch, and with `fin` the listed variants (default: the env's), up front:
     # a variant first asked for inside graph capture fails rather than compiling there.

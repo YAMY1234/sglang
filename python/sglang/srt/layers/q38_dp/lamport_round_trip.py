@@ -96,6 +96,10 @@ _SIGNAL_SLOT_COUNTS_INDEX = 2
 _SIGNAL_STATE_SIZE = _SIGNAL_SLOT_COUNTS_INDEX + _PING_PONG + 1
 _STATE_ALIGN = 4
 _THREADS = 256
+#: TRTGAP-C (`SGLANG_Q38_DP_LAMPORT_POLL_ALL=1`): a host-index receive first spins until every peer's
+#: vector is ready, re-probing all peers in one batch a pass, then takes them. The peer-by-peer wait
+#: pays one load round trip a peer once the first probes saw the marker. Same bytes, slots, order.
+POLL_ALL = __import__("os").environ.get("SGLANG_Q38_DP_LAMPORT_POLL_ALL", "0") == "1"
 #: Rows a rank up to which a round trip runs here. A CTA publishes and then waits for the same
 #: CTA of every peer, so every CTA of a launch has to be resident at once on every rank: 512
 #: rows of 2560 are 640 CTAs. Above it the caller keeps NCCL.
@@ -192,6 +196,23 @@ def _first_probes(
     ]
 
 
+@cute.jit
+def _wait_all(local_buffer, ping_base, workspace_numel_i64, base_idx_i64, PEER_ORDER, WORLD_SIZE, first):
+    """Spin until no peer's vector at `base_idx_i64` holds the marker; each pass re-probes every peer
+    in one batch (`first`: the already-issued first probes). The caller then probes once more and
+    takes the vectors: once ready, a vector changes only when its reader re-arms it."""
+    ready = cutlass.Boolean(True)
+    for k in cutlass.range_constexpr(1, WORLD_SIZE):
+        ready = ready & _all_lanes_ready(first[k - 1])
+    while not ready:
+        again = _first_probes(
+            local_buffer, ping_base, workspace_numel_i64, base_idx_i64, PEER_ORDER, WORLD_SIZE
+        )
+        ready = cutlass.Boolean(True)
+        for j in cutlass.range_constexpr(1, WORLD_SIZE):
+            ready = ready & _all_lanes_ready(again[j - 1])
+
+
 def _receive(local_buffer, offset, first, neg_zero_vec, STEP: bool):
     """A peer's vector at `offset` of this rank's slot (traced inline): the host-index form polls
     from its first probe and re-arms the vector (this thread is its one reader); the
@@ -226,6 +247,7 @@ def _round_trip_kernel(
     STEP: cutlass.Constexpr[bool],
     RELEASE: cutlass.Constexpr[bool],
     PDL: cutlass.Constexpr[bool] = False,
+    POLL_ALL_: cutlass.Constexpr[bool] = False,
 ):
     if cutlass.const_expr(RELEASE and not REDUCE):
         # The releasing gather: its programmatic dependents (the router behind it, which reads
@@ -349,6 +371,11 @@ def _round_trip_kernel(
                     PEER_ORDER,
                     WORLD_SIZE,
                 )
+            if cutlass.const_expr(STEP and POLL_ALL_):
+                _wait_all(local_buffer, ping_base, workspace_numel_i64, base_idx_i64, PEER_ORDER, WORLD_SIZE, first)
+                first = _first_probes(
+                    local_buffer, ping_base, workspace_numel_i64, base_idx_i64, PEER_ORDER, WORLD_SIZE
+                )
             for peer_ordinal in cutlass.range_constexpr(WORLD_SIZE):
                 source_rank = PEER_ORDER[peer_ordinal]
                 if source_rank != LOCAL_RANK:
@@ -402,6 +429,11 @@ def _round_trip_kernel(
                     base_idx_i64,
                     PEER_ORDER,
                     WORLD_SIZE,
+                )
+            if cutlass.const_expr(STEP and POLL_ALL_):
+                _wait_all(local_buffer, ping_base, workspace_numel_i64, base_idx_i64, PEER_ORDER, WORLD_SIZE, first)
+                first = _first_probes(
+                    local_buffer, ping_base, workspace_numel_i64, base_idx_i64, PEER_ORDER, WORLD_SIZE
                 )
             for peer_ordinal in cutlass.range_constexpr(WORLD_SIZE):
                 source_rank = PEER_ORDER[peer_ordinal]
@@ -461,6 +493,7 @@ def _round_trip(
     STEP: cutlass.Constexpr[bool],
     RELEASE: cutlass.Constexpr[bool],
     PDL: cutlass.Constexpr[bool] = False,
+    POLL_ALL_: cutlass.Constexpr[bool] = False,
 ) -> None:
     if cutlass.const_expr(REDUCE):
         rows = output_tensor.shape[0]
@@ -482,6 +515,7 @@ def _round_trip(
         STEP,
         RELEASE,
         PDL,
+        POLL_ALL_,
     ).launch(grid=(num_blocks, 1, 1), block=(_THREADS, 1, 1), stream=stream, use_pdl=PDL)
 
 
@@ -500,9 +534,11 @@ def _compile(
     sum_order,
     step: bool = False,
     release: bool = False,
+    poll_all: bool | None = None,
 ):
     pdl = _HC_PDL_CHAIN and not reduce
-    key = (rank, world, device_id, hidden, reduce, tuple(sum_order), bool(step), bool(release), pdl)
+    poll_all = POLL_ALL if poll_all is None else bool(poll_all)
+    key = (rank, world, device_id, hidden, reduce, tuple(sum_order), bool(step), bool(release), pdl, poll_all)
     if key not in _COMPILED:
         _COMPILED[key] = _compile_new(*key)
     return _COMPILED[key]
@@ -518,6 +554,7 @@ def _compile_new(
     step: bool,
     release: bool,
     pdl: bool = False,
+    poll_all: bool = False,
 ):
     cutlass.cuda.initialize_cuda_context(device_id)
     rows_in, rows_out = cute.sym_int32(), cute.sym_int32()
@@ -557,6 +594,7 @@ def _compile_new(
         step,
         release,
         pdl,
+        poll_all,
         options="--enable-tvm-ffi",
     )
 
@@ -718,6 +756,19 @@ class DepRoundTrip:
         out = torch.empty((rows, self.hidden), dtype=y.dtype, device=y.device)
         self._launch(self.reduce_fn, y, out)
         return out
+
+
+def with_poll_all(trip: DepRoundTrip, poll_all: bool) -> DepRoundTrip:
+    """`trip` on the same workspace with its gather / reduce-scatter compiled with `poll_all` (A/B in
+    one process; the slot protocol and bytes are the same, so both forms may share the workspace)."""
+    import dataclasses
+
+    dev, step = trip.buffer.device.index, trip.steps is not None
+    return dataclasses.replace(
+        trip,
+        gather_fn=_compile(trip.rank, trip.world, dev, trip.hidden, False, trip.order, step, poll_all=poll_all),
+        reduce_fn=_compile(trip.rank, trip.world, dev, trip.hidden, True, trip.order, step, poll_all=poll_all),
+    )
 
 
 def workspace_shape(hidden: int, max_rows: int, world: int) -> tuple:
