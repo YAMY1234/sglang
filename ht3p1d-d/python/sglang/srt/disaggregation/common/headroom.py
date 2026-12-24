@@ -19,30 +19,38 @@ def split_decode_headroom(
     tokens: int, slots: int, peers: Iterable[Hashable], wants: Iterable[Want]
 ) -> Tuple[Dict[Hashable, Tuple[int, int, Tuple[Tuple[int, int], ...]]], int]:
     """Per prefill peer (tokens, slots, ((bootstrap room, tokens), ...)), and the head's
-    shortfall: decode's not-yet-admitted requests, in queue order, get their need (and
-    a slot) bound to them at their prefill while the total fits; the first one gets its
-    need capped at ``tokens`` (held for it until decode frees what it lacks, the
-    shortfall); whatever is left is split evenly for requests decode has not heard of. The
-    credits sum to at most ``tokens`` and ``slots``. An even split alone admits no
-    request above tokens / peers and strands an idle prefill's share."""
+    shortfall. Decode's not-yet-admitted requests, in queue order: one the even share
+    (tokens // peers) admits stays with its prefill's own order; one it cannot admit
+    gets its need and a slot bound to it at its prefill while that leaves the even share
+    at least the largest request ahead of it and a slot for those. The first one gets
+    its need capped at ``tokens`` (held for it until decode frees what it lacks, the
+    shortfall). The rest is split evenly, slots rounded up as before. Token credits sum
+    to at most ``tokens``. (An even split alone admits nothing above tokens / peers.)"""
     peers = tuple(peers)
+    n = len(peers)
     bound = {p: [] for p in peers}
-    short = 0
+    short = keep = 0
     for i, (peer, room, need) in enumerate(wants):
         if i == 0:
             short = max(0, need - tokens)
         elif i >= WALK or need > tokens:
-            break  # (queue order: the next requests wait behind this one)
+            break
         if slots < 1:
             break
+        if n and not short and need <= tokens // n:
+            keep = max(keep, need)  # its prefill admits it from the even share
+            continue
+        if i and slots < 2:
+            break  # the last slot stays with the requests ahead
+        if n and not short and (tokens - need) // n < keep:
+            break  # never push the even share below a request ahead
         if peer in bound:
             bound[peer].append((room, need - short))
             tokens, slots = tokens - need + short, slots - 1
         if short:
             tokens = 0  # (all held for the first one, even before its prefill is known)
             break
-    n = len(peers)
-    even, each = (tokens // n, slots // n) if n else (0, 0)
+    even, each = (tokens // n, -(-slots // n)) if n else (0, 0)
     return {p: (even, each, tuple(bound[p])) for p in peers}, short
 
 

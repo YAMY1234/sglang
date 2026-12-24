@@ -164,6 +164,7 @@ class TestAllocationIntegration(CustomTestCase):
         mgr.addr_to_rooms_tracker = defaultdict(set)
         mgr.defer_decode_allocation = True
         mgr.deferred_bootstrap = DeferredBootstrap(8) if ip == "prefill" else None
+        mgr.decode_headroom_at = {}
         mgr.closing_rooms = ClosingRooms(8) if ip == "decode" else None
         mgr.enable_trace = False
         mgr.enable_staging = False
@@ -1700,6 +1701,7 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
         stage.disagg_prefill_bootstrap_queue = self._admit_queue()
         if kv_manager is not None:
             kv_manager.decode_headroom_stamps = {}
+            kv_manager.decode_headroom_at = {}
             stage.disagg_prefill_bootstrap_queue.kv_manager = kv_manager
         stage.waiting_queue = [self._admit_req(rid, **fields) for rid, fields in waiting]
         return stage
@@ -1786,6 +1788,10 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
             admitted += rids
         return admitted
 
+    @unittest.skipUnless(
+        hasattr(SchedulerDisaggregationPrefillMixin, "_pp_pd_decode_room"),
+        "this tree has no per-DP decode credit (P overlay)",
+    )
     def test_decode_headroom_grant_admits_a_head_between_share_and_headroom(self):
         """LHR 1326114.34 (5 prefills): a decode DP published 3,254,784 // 5 = 650,956
         tokens to each, its queue head needed 670,945, and decode, seeing it fit its free
@@ -1802,24 +1808,27 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
         self.assertEqual(self._split_pass(queue, stages, 1000), ["head"])
         self.assertEqual(queue.headroom_shortfall, 0)
         self.assertEqual(
-            stages["p2"]._decode_credits["d"], (60, 12, head.bootstrap_room, 700)
+            stages["p2"]._decode_credits["d"], (60, 13, head.bootstrap_room, 700)
         )
-        self.assertEqual(stages["p0"]._decode_credits["d"], (60, 12))
+        self.assertEqual(stages["p0"]._decode_credits["d"], (60, 13))
         # Decode sees it ready: the next request is the head, past the headroom left.
         queue.queue[0].waiting_for_input = True
         self.assertEqual(self._split_pass(queue, stages, 1000), [])
         self.assertEqual(queue.headroom_shortfall, 650 - 300)
-        self.assertEqual(stages["p1"]._decode_credits["d"], (0, 12))  # (held for it)
+        self.assertEqual(stages["p1"]._decode_credits["d"], (0, 13))  # (held for it)
         # Decode frees that much (Atrium's keeper asks for it): admitted.
         self.assertEqual(self._split_pass(queue, stages, 1000 + 350), ["next"])
         self.assertEqual(queue.headroom_shortfall, 0)
 
+    @unittest.skipUnless(
+        hasattr(SchedulerDisaggregationPrefillMixin, "_pp_pd_decode_room"),
+        "this tree has no per-DP decode credit (P overlay)",
+    )
     def test_decode_headroom_head_grant_is_spent_only_by_the_head(self):
         """The head's prefill keeps getting smaller requests for the same decode DP and
-        admits shortest first. Grants are bound to bootstrap rooms in decode's queue
-        order, so the small ones never take the big one's and it is admitted in the
-        first pass; a grant any request of that prefill could spend would go to the
-        small ones first."""
+        admits shortest first. The big one's grant is bound to its bootstrap room, so
+        the small ones spend only the even share and it is admitted in the first pass;
+        a grant any request of that prefill could spend would go to the small ones."""
         queue, stages = self._split_rig(["p0", "p1"])
         free, admitted = 1000, []
         self._split_req(queue, stages["p0"], "p0", "big", 600)
@@ -1845,10 +1854,13 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
                     free -= len(e.req.origin_input_ids) * (rid == "big")
             for r in stages["p0"].disagg_prefill_bootstrap_queue.admit_inflight:
                 r.disagg_headroom_counted = True
-        # Behind it, the small ones queued with it got theirs: 600 + 3 x 100 <= 1000.
-        self.assertEqual(sorted(admitted[0]), ["big", "s0.0", "s0.1", "s0.2"])
-        self.assertEqual([len(a) for a in admitted[1:]], [3] * 5)
+        # The small ones, which the even share admits, got it: (1000 - 600) // 2 = 200.
+        self.assertEqual(sorted(admitted[0]), ["big", "s0.0", "s0.1"])
 
+    @unittest.skipUnless(
+        hasattr(SchedulerDisaggregationPrefillMixin, "_pp_pd_decode_room"),
+        "this tree has no per-DP decode credit (P overlay)",
+    )
     def test_decode_headroom_credits_and_admitted_stay_within_free(self):
         """The head moves from prefill to prefill while admitted requests land late:
         decode hears of an admission (readiness at admit) before its next report and
@@ -1905,21 +1917,27 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
         self.assertEqual(queue.queue, [])
         self.assertEqual(set(heads), set(peers))
 
-    def test_decode_headroom_goes_to_the_prefill_whose_requests_wait(self):
-        """K2 timing (10N, 3 prefills): with the even split a busy prefill's queue
-        waited on its third of a decode DP while the two idle prefills' thirds went
-        unused. Decode knows whose requests it holds: the busy prefill gets their tokens
-        and request slots, the idle ones only what is left."""
+    @unittest.skipUnless(
+        hasattr(SchedulerDisaggregationPrefillMixin, "_pp_pd_decode_room"),
+        "this tree has no per-DP decode credit (P overlay)",
+    )
+    def test_decode_headroom_keeps_each_prefills_order_when_slots_are_scarce(self):
+        """Review F1 (10N, 3 prefills): with D's request slots nearly full, binding
+        them to D's first requests turned each prefill's shortest-first order into
+        D's arrival order (modelled TTFT p50 0.8 -> 18 s). Requests the even share
+        admits get no grant: the prefill admits them in its own order."""
         peers = ["p0", "p1", "p2"]
-        queue, stages = self._split_rig(peers, rows=8)
-        for i in range(12):
-            self._split_req(queue, stages["p0"], "p0", f"q{i}", 100)
-        old, _ = split_decode_headroom(1000, 8, [(p, 0) for p in peers], [])
-        self.assertEqual({c[:2] for c in old.values()}, {(333, 2)})  # (2 of 12 in)
-        got = self._split_pass(queue, stages, 1000)
-        self.assertEqual(sorted(got), sorted(f"q{i}" for i in range(8)))  # (8 slots)
-        self.assertEqual(stages["p1"]._decode_credits["d"], (66, 0))
-        self.assertEqual(stages["p2"]._decode_credits["d"], (66, 0))
+        queue, stages = self._split_rig(peers, rows=2)
+        for rid, tokens in (("a", 300), ("b", 100), ("c", 200)):
+            self._split_req(queue, stages["p0"], "p0", rid, tokens)
+        self.assertEqual(self._split_pass(queue, stages, 1000), ["b"])
+        self.assertEqual(stages["p0"]._decode_credits["d"], (333, 1))
+        # One the even share cannot admit still gets its grant.
+        big = self._split_req(queue, stages["p1"], "p1", "big", 900)
+        queue.queue.insert(0, queue.queue.pop())
+        self._split_pass(queue, stages, 1000)
+        grants = stages["p1"]._decode_credits["d"][2:]
+        self.assertEqual(grants, (big.bootstrap_room, 900))
 
     @unittest.skipUnless(
         hasattr(SchedulerDisaggregationPrefillMixin, "_pp_pd_note_admitted"),
@@ -2199,7 +2217,7 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
     def test_decode_report_counts_a_request_only_after_its_destinations(self):
         mgr = MooncakeKVManager.__new__(MooncakeKVManager)
         mgr.decode_headroom = {b"10.0.0.1:7000": (3, 400, 4)}
-        mgr.decode_headroom_stamps = {}
+        mgr.decode_headroom_stamps, mgr.decode_headroom_at = {}, {}
         mgr.deferred_bootstrap = DeferredBootstrap(8)
         info = lambda port: SimpleNamespace(endpoint="10.0.0.1", dst_port=port)
         # Only admitted rooms are stamped, each decode rank with its last report.
