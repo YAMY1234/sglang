@@ -24,6 +24,7 @@ from sglang.srt.distributed.parallel_state import P2PWork
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.managers import pp_bubble_diag
 from sglang.srt.managers.mm_utils import strip_mm_features_for_pp_relay
 from sglang.srt.managers.overlap_utils import RelayPayload
 from sglang.srt.managers.req_types import FINISH_ABORT
@@ -399,6 +400,7 @@ class SchedulerPPMixin:
         """
         self.init_pp_loop_state()
         self._pp_init_pd_async_options()
+        pp_bubble_diag.install(self)
         pick_ahead = self.pp_pick_ahead
         if pick_ahead:
             logger.info(
