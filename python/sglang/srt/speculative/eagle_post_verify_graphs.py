@@ -196,19 +196,15 @@ class EaglePostVerifyGraphs:
 
     def host_state(self) -> tuple:
         g = self._graphs
-        turns = {key: state.turn for key, state in g._states.items()}
-        return turns, g.last_slot, g.last_turn, self.next_draft, g._commit_pending, g._sim_turn
+        return g.last_slot, g.last_turn, self.next_draft, g._commit_pending, g._sim_turn
 
     def restore_host_state(self, saved: tuple) -> None:
         g = self._graphs
-        turns, g.last_slot, g.last_turn, self.next_draft, g._commit_pending, g._sim_turn = saved
-        for key, turn in turns.items():
-            g._states[key].turn = turn
+        g.last_slot, g.last_turn, self.next_draft, g._commit_pending, g._sim_turn = saved
 
     def after_step_replay(self, used: SimpleNamespace) -> None:
         """The host state today's round leaves: the other slot next, this slot's staging, the
         commit joined inside the step."""
-        used.state.turn = used.turn ^ 1
         self._graphs.last_slot, self._graphs.last_turn = used.slot, used.turn
         self.next_draft = used.slot.next_draft
         self._graphs._commit_pending = False
@@ -218,7 +214,7 @@ class EaglePostVerifyGraphs:
         self._graphs.presize = self._pool_presize_bytes
 
     def _pool_presize_bytes(self, slot: SimpleNamespace) -> int:
-        """The scratch of the largest batch a verify graph replays; runs once, before the pool's first capture."""
+        """The scratch of the largest batch a verify graph replays; runs before each pool's first capture."""
         post_verify_late_join.release_cached_blocks()
         graph_sizes = self._target_worker.model_runner.decode_cuda_graph_capture_bs
         return post_verify_late_join.presize_bytes(
@@ -519,8 +515,9 @@ def _sample(slot: SimpleNamespace) -> tuple:
 
 class _PostVerifyGraphs:
     """SGLang-owned post-verify graphs: per key, two slots of fixed staging buffers
-    and outputs alternate, so one round's outputs stay valid while the host consumes
-    them; the mamba state commit replays on a side stream until join()."""
+    and outputs; rounds alternate the slot index whatever their key, so one round's
+    outputs stay valid while the host consumes them; the mamba state commit replays on a
+    side stream until join()."""
 
     def __init__(self, *, body: Callable, commit: Callable, sim_rng: torch.Generator):
         self._body, self._commit = body, commit
@@ -528,8 +525,11 @@ class _PostVerifyGraphs:
         # verify draws too; once per round, whatever else uses the global RNG
         self._sim_rng = sim_rng
         self._states: dict[tuple, SimpleNamespace] = {}
-        self._pool = None
-        # slot -> bytes the pool's first capture takes and frees (with the late join)
+        # one graph pool per slot index: a replay writes only its own index's memory. In one
+        # shared pool a capture places its outputs in scratch the other index's capture freed,
+        # which that index's next replay (the next round) overwrites.
+        self._pools: list = [None, None]
+        # slot -> bytes each pool's first capture takes and frees (with the late join)
         self.presize: Optional[Callable] = None
         self._side_stream = self._main_done = self._commit_done = None
         self._commit_pending = False
@@ -555,15 +555,14 @@ class _PostVerifyGraphs:
         if state is None:
             if len(self._states) >= _MAX_POST_VERIFY_STATES:
                 return None
-            state = self._states[key] = SimpleNamespace(
-                warmups=0, turn=0, slots=[None, None]
-            )
+            state = self._states[key] = SimpleNamespace(warmups=0, slots=[None, None])
         step = self.step
         if step is not None:
             turn = step.turn
+        elif self.forced_turn is not None:
+            turn = self.forced_turn
         else:
-            turn = state.turn if self.forced_turn is None else self.forced_turn
-        state.turn = turn ^ 1
+            turn = 0 if self.last_turn is None else self.last_turn ^ 1
         if host_trace.ENABLED:
             host_trace.mark(host_trace.PVA)
         if step is None:
@@ -586,6 +585,7 @@ class _PostVerifyGraphs:
                 )
             slot = state.slots[turn] = make_slot(staged)
             slot.staged, slot.graph, slot.commit_graph = staged, None, None
+            slot.turn = turn
             slot.load_plan = (
                 SmallFieldCopyPlan(allow_pinned_src=True) if _ONE_LAUNCH_LOAD else None
             )
@@ -696,17 +696,19 @@ class _PostVerifyGraphs:
         from sglang.srt.distributed.parallel_state import graph_capture
 
         presize = 0
-        if self._pool is None:
-            self._pool = torch.cuda.graph_pool_handle()
+        if self._side_stream is None:
             self._side_stream = torch.cuda.Stream()
             self._main_done, self._commit_done = torch.cuda.Event(), torch.cuda.Event()
+        pool = self._pools[slot.turn]
+        if pool is None:
+            pool = self._pools[slot.turn] = torch.cuda.graph_pool_handle()
             if self.presize is not None:
                 presize = self.presize(slot)
         graph = new_cuda_graph()
         with graph_capture(stream=torch.cuda.current_stream()) as ctx:
             with torch.cuda.graph(
                 graph,
-                pool=self._pool,
+                pool=pool,
                 stream=ctx.stream,
                 capture_error_mode="thread_local",
             ):
@@ -720,7 +722,7 @@ class _PostVerifyGraphs:
         with (
             torch.cuda.graph(
                 commit_graph,
-                pool=self._pool,
+                pool=pool,
                 stream=self._side_stream,
                 capture_error_mode="thread_local",
             ),
