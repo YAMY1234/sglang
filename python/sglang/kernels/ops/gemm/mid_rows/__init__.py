@@ -14,6 +14,22 @@ _INPROJ = ((64, "op", Plan(1, 8, 5, 2, 16)), (96, "fine", Plan(1, 4, 8, 4, 16)),
 _OUT = ((17, 28, 32, Plan(12, 2, 8, 2)), (29, 32, 32, Plan(6, 4, 10, 1)), (33, 36, 48, Plan(6, 4, 10, 1)), (37, 40, 48, Plan(6, 4, 8, 2)),
         (41, 48, 48, Plan(6, 4, 10, 1)), (49, 64, 64, Plan(6, 4, 8, 2)), (65, 80, 80, Plan(6, 4, 4, 2)), (81, 96, 96, Plan(6, 4, 8, 2)),
         (97, 112, 112, Plan(6, 4, 8, 2)), (113, 128, 128, Plan(6, 4, 6, 2)), (129, 144, 144, Plan(6, 4, 6, 2)))
+# TRTGAP 1223 A: out_proj plans past TRT's 144-row table (DEP4 at 37..64 requests a rank, 148..256 verify rows), so the
+# L49 HC out_proj fold (SGLANG_Q38_HC_OUT_PROJ_FOLD_ROWS up to 256) and the plain out_proj take mid_rows there.
+# SGLANG_Q38_MID_ROWS_OUT_MAX_ROWS (default 144 = off); stages clamp to what fits (_MidMm._stages).
+_OUT_MAX = int(os.environ.get("SGLANG_Q38_MID_ROWS_OUT_MAX_ROWS", "144"))
+if _OUT_MAX > 144:
+    _OUT = _OUT + tuple(e for e in ((145, 160, 160, Plan(6, 4, 8, 2)), (161, 192, 192, Plan(6, 4, 8, 2)),
+                                    (193, 224, 224, Plan(6, 4, 8, 2)), (225, 256, 256, Plan(6, 4, 8, 2))) if e[0] <= _OUT_MAX)
+_seen = set()
+
+
+def _eng(tag, m, n):
+    if (tag, m, n) not in _seen:  # once a (path, rows, N): the engagement proof of the package-A switches
+        _seen.add((tag, m, n))
+        print(f"A_ENG {tag} rows={m} n={n} pid={os.getpid()}", flush=True)
+
+
 _INPROJ_N = (16480, 14080, 13312)  # GDN in; TRT attn in (qkv + index qk); SGLang attn qkv (index qk is separate)
 # in_proj rows up to which mid_rows runs (and the up kernel in front releases early).
 INPROJ_MAX_ROWS = int(os.environ.get("SGLANG_Q38_MID_ROWS_INPROJ_MAX_ROWS", "256"))
@@ -37,9 +53,13 @@ def mid_plan(m: int, n: int, k: int):
         for hi, rule, p in _INPROJ:
             if m <= hi:
                 return (mma_rows(m) if rule == "op" else -(-m // 16) * 16), p
+    if k == 2560 and n in _INPROJ_N and INPROJ_MAX_ROWS < 256:
+        _eng("inproj_cublas", m, n)
     if n == 2560 and k == 6144:
         for lo, hi, mp, p in _OUT:
             if lo <= m <= hi:
+                if m > 144:
+                    _eng("out_ext", m, n)
                 return mp, p
     return None
 
