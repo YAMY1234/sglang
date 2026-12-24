@@ -731,7 +731,10 @@ class DSparkWorkerV2(BaseSpecWorker):
         if not get_spec().speculative_dflash_draft_kv_ring:
             # Prefill: the per-token draft pool stays; only the send changes.
             self.draft_kv_tail_sender = DSparkDraftTailSender(
-                pool=pool, window_left=window_left, context_cap=context_cap
+                pool=pool,
+                window_left=window_left,
+                context_cap=context_cap,
+                skip_before_valid_from=envs.SGLANG_DSPARK_DRAFT_TAIL_EXTERNAL.get(),
             )
             return
         if self._static_epilogue_needs_draft_fold:
@@ -745,6 +748,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         ring_cls = DSparkDraftValidFromRing if valid_from else DSparkDraftTailRing
         self.draft_kv_ring = ring_cls(
             context_cap=context_cap,
+            block_size=int(get_spec().speculative_num_draft_tokens),
             rows_per_req=draft_kv_ring_rows_per_req_from_config(draft_hf_config),
             dcp_size=1,
             req_to_token_rows=req_to_token_rows,

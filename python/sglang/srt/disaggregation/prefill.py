@@ -296,6 +296,11 @@ class PrefillBootstrapQueue:
         self.token_to_kv_pool = token_to_kv_pool
         self.draft_token_to_kv_pool = draft_token_to_kv_pool
         self.draft_kv_ring = draft_kv_ring
+        # Readiness carries the external linker's draft-window payload.
+        self.sends_draft_tail = (
+            envs.SGLANG_DSPARK_DRAFT_TAIL_EXTERNAL.get()
+            and scheduler.enable_unified_cache_external_linker
+        )
         self.is_mla_backend = is_mla_backend(token_to_kv_pool)
         self.metadata_buffers = metadata_buffers
         self.req_to_metadata_buffer_idx_allocator = req_to_metadata_buffer_idx_allocator
@@ -1450,7 +1455,13 @@ class SchedulerDisaggregationPrefillMixin:
                     get_disagg().disaggregation_decode_allocation_policy
                     == "prefill_complete"
                 ):
-                    req.disagg_kv_sender.mark_prefill_complete()
+                    draft_tail = (
+                        self.tree_cache.linker.cache_linker.draft_tail_payload(req)
+                        if self.disagg_prefill_bootstrap_queue.sends_draft_tail
+                        and self.tree_cache.linker is not None
+                        else None
+                    )
+                    req.disagg_kv_sender.mark_prefill_complete(draft_tail)
                 if not req.pending_bootstrap:
                     self.send_kv_chunk(req, last_chunk=True)
                 req.time_stats.set_prefill_transfer_queue_entry_time()
@@ -2174,6 +2185,7 @@ class SchedulerDisaggregationPrefillMixin:
                         self.req_to_token_pool.req_to_token,
                         int(req.kv.req_pool_idx),
                         seq_len,
+                        req.draft_valid_from,
                     )
                     return _DeviceRows(rows) if host_indices else rows.cpu().numpy()
                 return ring.transfer_rows(int(req.kv.req_pool_idx), seq_len)

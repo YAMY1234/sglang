@@ -297,6 +297,12 @@ class UnifiedCacheLinker(ABC):
         ``[start, end)`` from which it restored the draft KV (``start``: all)."""
         return start
 
+    def draft_tail_payload(self, req: Req) -> Optional[bytes]:
+        """Prefill, with ``SGLANG_DSPARK_DRAFT_TAIL_EXTERNAL``, once ``req`` has
+        prefilled: where its draft window is, for the decode reader; sent with
+        the readiness message to the same decode rank."""
+        return None
+
     @abstractmethod
     def offload(
         self, transfers: list[PoolTransfer], session_id: Optional[str] = None

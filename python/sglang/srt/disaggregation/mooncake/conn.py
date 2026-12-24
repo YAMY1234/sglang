@@ -3980,12 +3980,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 parsed = self.parse_kv_status_message(msg)
                 if parsed is None:
                     continue
-                room, status, prefill_rank, reason = parsed
+                room, status, prefill_rank, reason, draft_tail_payload = parsed
                 self.apply_prefill_status(
                     bootstrap_room=room,
                     status=status,
                     prefill_rank=prefill_rank,
                     failure_reason=reason,
+                    draft_tail_payload=draft_tail_payload,
                 )
 
         t = threading.Thread(target=decode_thread, daemon=True)

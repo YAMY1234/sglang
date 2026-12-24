@@ -110,11 +110,12 @@ class DSparkDraftTailRing(DFlashDraftKVRing):
 
     sends_floor = False
 
-    def __init__(self, *, context_cap: int = 0, **kwargs):
+    def __init__(self, *, context_cap: int = 0, block_size: int = 0, **kwargs):
         super().__init__(**kwargs)
         if not self.paged:
             raise ValueError("The DSpark draft tail ring is a paged (MHA) ring.")
         self.context_cap = int(context_cap)
+        self.block_size = int(block_size)
         # Per slot (floor, first ring row) in int64: a step's rows are one
         # gather and three small ops, with no kernel launch.
         rows = self.min_pos.shape[0]
@@ -126,10 +127,13 @@ class DSparkDraftTailRing(DFlashDraftKVRing):
         # The last step's (positions_2d, rows): the draft block and the commit
         # of one step ask for the same window.
         self._step_rows: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+        # The floors set here, on the CPU: an external writer reads them unsynced.
+        self.floors = np.zeros(rows, dtype=np.int64)
 
     def _set_floor(self, req_pool_idx: int, floor: int) -> None:
         self.min_pos[req_pool_idx].fill_(floor)
         self._floor_base[req_pool_idx, 0].fill_(floor)
+        self.floors[req_pool_idx] = floor
 
     def reset_floor(self, req_pool_idx: int, seq_len: int) -> None:
         self._set_floor(req_pool_idx, seq_len)
@@ -162,6 +166,24 @@ class DSparkDraftTailRing(DFlashDraftKVRing):
         num_pages = -(-(seq_len - floor) // page)
         first = 1 + req_pool_idx * self.pages_per_req
         return np.arange(first, first + num_pages, dtype=np.int32)
+
+    def pages_of(self, req_pool_idx: int, start: int, end: int) -> np.ndarray:
+        """Ring pages of the positions ``[start, end)``, one per page in position
+        order, for a slot whose floor ``transfer_rows`` or ``reset_floor`` set."""
+        page = self.sink_rows
+        floor_page = self.floors[req_pool_idx] // page
+        cols = np.arange(start // page, -(-end // page)) - floor_page
+        first = 1 + req_pool_idx * self.pages_per_req
+        return (first + cols % self.pages_per_req).astype(np.int32)
+
+    def rows_intact(self, req_pool_idx: int, start: int, length: int) -> bool:
+        """Whether the row of position ``start`` still holds it once the request
+        is ``length`` tokens long and a step in flight writes ``block_size``
+        more: the next position on that row is ``start + rows_per_req``."""
+        return (
+            int(self.floors[req_pool_idx]) <= start
+            and start + self.rows_per_req >= length + self.block_size
+        )
 
     def ring_buf_infos(self) -> Tuple[List[int], List[int], List[int]]:
         """The draft pool's buffers with one item per ring page."""
@@ -229,10 +251,18 @@ class DSparkDraftTailSender:
     sends_floor = False
     sends_target_rows = True
 
-    def __init__(self, *, pool, window_left: int, context_cap: int = 0):
+    def __init__(
+        self,
+        *,
+        pool,
+        window_left: int,
+        context_cap: int = 0,
+        skip_before_valid_from: bool = False,
+    ):
         self.pool = pool
         self.window_left = int(window_left)
         self.context_cap = int(context_cap)
+        self.skip_before_valid_from = skip_before_valid_from
 
     def ring_buf_infos(self) -> Tuple[List[int], List[int], List[int]]:
         return self.pool.get_contiguous_buf_infos()
@@ -241,10 +271,19 @@ class DSparkDraftTailSender:
         return [], [], []
 
     def target_rows(
-        self, req_to_token: torch.Tensor, req_pool_idx: int, seq_len: int
+        self,
+        req_to_token: torch.Tensor,
+        req_pool_idx: int,
+        seq_len: int,
+        valid_from: int = 0,
     ) -> torch.Tensor:
         """Draft pool pages of positions ``[floor, seq_len)``: the draft KV of a
         token lives at the target's slot id."""
         page = self.pool.page_size
         floor = draft_tail_floor(seq_len, self.window_left, page, self.context_cap)
-        return (req_to_token[req_pool_idx, floor:seq_len:page] // page).to(torch.int32)
+        rows = (req_to_token[req_pool_idx, floor:seq_len:page] // page).to(torch.int32)
+        if self.skip_before_valid_from and valid_from > floor:
+            # Pages wholly before valid_from hold another request's rows: not
+            # sent (the transfer skips page 0).
+            rows[: (valid_from - floor) // page] = 0
+        return rows

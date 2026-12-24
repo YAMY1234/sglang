@@ -2034,6 +2034,10 @@ class Envs:
     # KV is its own (not left by another request in slots an external cache
     # restored), and the decode draft reads only from there. Set on both roles.
     SGLANG_DSPARK_DRAFT_VALID_FROM = EnvBool(False)
+    # With valid-from and prefill_complete: prefill sends an external cache's
+    # draft-window payload with its readiness message, and decode lets the
+    # cache's reader fill the ring before the request starts. Set on both roles.
+    SGLANG_DSPARK_DRAFT_TAIL_EXTERNAL = EnvBool(False)
     # Disable the compact-slot SWA window lookup for compact MLA drafts.
     SGLANG_DISABLE_DFLASH_COMPACT_SWA_WINDOW = EnvBool(False)
     # Gather DFLASH candidate top-k in one multicast all-gather.

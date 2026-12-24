@@ -1245,6 +1245,15 @@ def _resolve_dflash_draft_kv_ring(server_args: ServerArgs) -> None:
 def _resolve_dspark_draft_kv_tail_ring(server_args: ServerArgs) -> None:
     """SGLANG_DSPARK_DRAFT_KV_TAIL_RING: the decode server's draft KV becomes a
     per-request ring; the prefill server keeps its per-token draft pool."""
+    if envs.SGLANG_DSPARK_DRAFT_TAIL_EXTERNAL.get() and not (
+        envs.SGLANG_DSPARK_DRAFT_VALID_FROM.get()
+        and resolving_view(server_args).disaggregation_decode_allocation_policy
+        == "prefill_complete"
+    ):
+        raise ValueError(
+            "SGLANG_DSPARK_DRAFT_TAIL_EXTERNAL=1 needs SGLANG_DSPARK_DRAFT_VALID_FROM=1 "
+            "and --disaggregation-decode-allocation-policy prefill_complete."
+        )
     if not envs.SGLANG_DSPARK_DRAFT_KV_TAIL_RING.get():
         if envs.SGLANG_DSPARK_DRAFT_VALID_FROM.get():
             raise ValueError(

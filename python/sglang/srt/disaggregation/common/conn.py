@@ -330,6 +330,9 @@ def check_deferred_allocation_state_types(state_types) -> None:
 class CommonKVManager(BaseKVManager):
     defer_decode_allocation: bool = False
     deferred_bootstrap: Optional[DeferredBootstrap] = None
+    # Decode, SGLANG_DSPARK_DRAFT_TAIL_EXTERNAL: each room's readiness payload
+    # until its allocation takes it or the room is cleared.
+    draft_tail_payloads: Optional[Dict[int, bytes]] = None
     _staging_ctx = None
     _status_lock = threading.Lock()
 
@@ -587,6 +590,8 @@ class CommonKVManager(BaseKVManager):
             ] = None
             self._prefill_recompute_executor_lock = threading.Lock()
             self._prefill_recompute_sessions = threading.local()
+            if envs.SGLANG_DSPARK_DRAFT_TAIL_EXTERNAL.get():
+                self.draft_tail_payloads = {}
         else:
             raise ValueError(
                 f"Unsupported DisaggregationMode: {self.disaggregation_mode}"
@@ -918,6 +923,8 @@ class CommonKVManager(BaseKVManager):
                     self._deferred_ack_poisoned_rooms.discard(bootstrap_room)
                     self._pop_staging_outstanding(bootstrap_room)
                     self._forget_sends(bootstrap_room)
+                    if self.draft_tail_payloads is not None:
+                        self.draft_tail_payloads.pop(bootstrap_room, None)
                     if isinstance(self.request_status, PPConsensusStore):
                         self.request_status.pop(_pp_held_key(bootstrap_room), None)
                     self.request_status[bootstrap_room] = status
@@ -969,7 +976,7 @@ class CommonKVManager(BaseKVManager):
     def _notify_bootstrap(self, room: int, notification: BootstrapNotification) -> None:
         if notification is None:
             return
-        endpoints, failed = notification
+        endpoints, failed, draft_tail_payload = notification
         # Use the normal status channel; readiness does not authorize writes.
         # No room-table lock is held while sending to a potentially dead peer.
         self.send_kv_status_message(
@@ -977,6 +984,7 @@ class CommonKVManager(BaseKVManager):
             bootstrap_room=room,
             status=KVPoll.Failed if failed else KVPoll.WaitingForInput,
             failure_reason="Prefill bootstrap failed" if failed else None,
+            draft_tail_payload=draft_tail_payload,
         )
 
     def _handle_bootstrap_message(self, msg: List[bytes]) -> bool:
@@ -1030,21 +1038,25 @@ class CommonKVManager(BaseKVManager):
         bootstrap_room: int,
         status: KVPoll,
         failure_reason: Optional[str],
+        draft_tail_payload: Optional[bytes] = None,
     ) -> List[bytes]:
         parts = [
             str(bootstrap_room).encode("ascii"),
             str(int(status)).encode("ascii"),
             str(self._prefill_unique_rank()).encode("ascii"),
         ]
-        if self.kv_status_msg_carries_reason:
+        if self.kv_status_msg_carries_reason or draft_tail_payload is not None:
             parts.append((failure_reason or "").encode("utf-8"))
+        if draft_tail_payload is not None:
+            # Last, after a reason frame (empty where the layout has none).
+            parts.append(draft_tail_payload)
         if self.kv_status_msg_tag is not None:
             parts.insert(0, self.kv_status_msg_tag)
         return parts
 
     def parse_kv_status_message(
         self, msg: List[bytes]
-    ) -> Optional[Tuple[int, int, int, Optional[str]]]:
+    ) -> Optional[Tuple[int, int, int, Optional[str], Optional[bytes]]]:
         """Decode a prefill status message, or None when it is not one."""
         if self.kv_status_msg_tag is not None:
             if not msg or msg[0] != self.kv_status_msg_tag:
@@ -1067,7 +1079,8 @@ class CommonKVManager(BaseKVManager):
             if len(msg) > 3 and msg[3]
             else None
         )
-        return bootstrap_room, status, prefill_rank, failure_reason
+        draft_tail_payload = msg[4] if len(msg) > 4 else None
+        return bootstrap_room, status, prefill_rank, failure_reason, draft_tail_payload
 
     def send_kv_status_message(
         self,
@@ -1076,6 +1089,7 @@ class CommonKVManager(BaseKVManager):
         bootstrap_room: int,
         status: KVPoll,
         failure_reason: Optional[str] = None,
+        draft_tail_payload: Optional[bytes] = None,
     ) -> None:
         """Push bootstrap readiness or transfer status to decode endpoints."""
         if not targets:
@@ -1084,6 +1098,7 @@ class CommonKVManager(BaseKVManager):
             bootstrap_room=bootstrap_room,
             status=status,
             failure_reason=failure_reason,
+            draft_tail_payload=draft_tail_payload,
         )
         for endpoint, dst_port in targets:
             na = NetworkAddress(endpoint, dst_port)
@@ -1221,6 +1236,7 @@ class CommonKVManager(BaseKVManager):
         status: int,
         prefill_rank: int,
         failure_reason: Optional[str] = None,
+        draft_tail_payload: Optional[bytes] = None,
     ) -> None:
         """Decode-side handling of one prefill rank's bootstrap/transfer status."""
         if bootstrap_room not in self.request_status:
@@ -1233,6 +1249,10 @@ class CommonKVManager(BaseKVManager):
             # Any prefill rank's readiness admits the room: each PP stage sends
             # its readiness before its own Success on the same socket.
             # Do not mix this notification into the transfer-success counter.
+            if draft_tail_payload is not None and self.draft_tail_payloads is not None:
+                # Kept before the status admits the room; the room's clear, or
+                # a new room under this id, drops it.
+                self.draft_tail_payloads[bootstrap_room] = draft_tail_payload
             self.update_status(bootstrap_room, KVPoll.WaitingForInput)
             return
         if status == KVPoll.Success:
@@ -2569,7 +2589,7 @@ class CommonKVSender(BaseKVSender):
             f"CommonKVSender init with num_kv_indices: {num_kv_indices} and aux_index: {aux_index}"
         )
 
-    def mark_prefill_complete(self) -> None:
+    def mark_prefill_complete(self, draft_tail_payload: Optional[bytes] = None) -> None:
         if self.kv_mgr.deferred_bootstrap is None:
             return
         # Give decode admission a fresh budget, excluding prefill queue/compute.
@@ -2577,7 +2597,9 @@ class CommonKVSender(BaseKVSender):
             self._prefill_complete_time = time.time()
             self.kv_mgr._notify_bootstrap(
                 self.bootstrap_room,
-                self.kv_mgr.deferred_bootstrap.complete(self.bootstrap_room, self),
+                self.kv_mgr.deferred_bootstrap.complete(
+                    self.bootstrap_room, self, draft_tail_payload
+                ),
             )
 
     def pop_decode_prefix_len(self) -> int:
@@ -3378,6 +3400,8 @@ class CommonKVReceiver(BaseKVReceiver):
             )
         with self.kv_mgr._status_lock:
             self.kv_mgr.request_status.pop(self.bootstrap_room, None)
+            if self.kv_mgr.draft_tail_payloads is not None:
+                self.kv_mgr.draft_tail_payloads.pop(self.bootstrap_room, None)
         self.kv_mgr.required_prefill_response_num_table.pop(self.bootstrap_room, None)
         self.kv_mgr.prefill_response_tracker.pop(self.bootstrap_room, None)
         self.kv_mgr.addr_to_rooms_tracker[self.bootstrap_addr].discard(

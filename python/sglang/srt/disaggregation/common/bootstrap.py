@@ -13,7 +13,8 @@ import time
 import msgspec
 
 Endpoint = tuple[str, int]
-BootstrapNotification = tuple[list[Endpoint], bool] | None
+# (endpoints, failed, the readiness payload); None: nothing to send.
+BootstrapNotification = tuple[list[Endpoint], bool, bytes | None] | None
 
 
 class BootstrapRoom(msgspec.Struct):
@@ -21,6 +22,8 @@ class BootstrapRoom(msgspec.Struct):
     endpoints: list[Endpoint] = []
     fan_in: int = 1
     ready: bool = False
+    # Sent with each readiness message (SGLANG_DSPARK_DRAFT_TAIL_EXTERNAL).
+    draft_tail_payload: bytes | None = None
     ready_notified: list[Endpoint] = []
     failed: bool = False
     expires_at: float = 0.0
@@ -60,7 +63,7 @@ class DeferredBootstrap:
         if not endpoints:
             return None
         if state.failed:
-            return endpoints, True
+            return endpoints, True, None
         if state.ready:
             # One readiness message per transfer and PP stage, sent before
             # that stage's Success; so none can trail the room's Success
@@ -68,7 +71,7 @@ class DeferredBootstrap:
             pending = [e for e in endpoints if e not in state.ready_notified]
             if pending:
                 state.ready_notified = state.ready_notified + pending
-                return pending, False
+                return pending, False, state.draft_tail_payload
         return None
 
     def open(self, room: int, owner: object) -> BootstrapRoom | None:
@@ -102,16 +105,19 @@ class DeferredBootstrap:
             if fan_in != state.fan_in or len(state.endpoints) >= state.fan_in:
                 # A room identifies one request, not a reusable allocation slot.
                 # Reject another receiver without replacing the registered ones.
-                return [endpoint], True
+                return [endpoint], True, None
             state.endpoints = state.endpoints + [endpoint]
             return self._notification(state, [endpoint])
 
-    def complete(self, room: int, owner: object) -> BootstrapNotification:
+    def complete(
+        self, room: int, owner: object, draft_tail_payload: bytes | None = None
+    ) -> BootstrapNotification:
         with self.lock:
             state = self.rooms.get(room)
             if state is None or state.owner is not owner or state.failed:
                 return None
             state.ready = True
+            state.draft_tail_payload = draft_tail_payload
             return self._notification(state, state.endpoints)
 
     def conclude(self, room: int) -> bool:

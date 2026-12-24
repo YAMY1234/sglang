@@ -463,6 +463,39 @@ class DecodeRequest:
     hicache_load_consumer_index: int = -1
     hicache_restore_status: HiCacheRestoreResult = HiCacheRestoreResult.PENDING
 
+    # SGLANG_DSPARK_DRAFT_TAIL_EXTERNAL: the external read into its draft ring
+    # (`DecodePreallocQueue.draft_tail_reader`), and since when the transfer's
+    # Success waits for it.
+    draft_tail_read: Optional[Any] = None
+    draft_tail_waited_from: Optional[float] = None
+
+
+class DraftTailReadGatedKVReceiver:
+    """Wraps a poller so a concluded transfer reads Transferring while the
+    request's draft-tail read may still write its ring slot."""
+
+    def __init__(self, decode_req: DecodeRequest, poller, stats):
+        self.decode_req = decode_req
+        self.poller = poller
+        self.stats = stats
+
+    def poll(self) -> KVPoll:
+        poll = self.poller.poll()
+        if poll not in (KVPoll.Success, KVPoll.Failed):
+            return poll
+        dr = self.decode_req
+        if not dr.draft_tail_read.done():
+            if poll == KVPoll.Success and dr.draft_tail_waited_from is None:
+                dr.draft_tail_waited_from = time.monotonic()
+            return KVPoll.Transferring
+        if dr.draft_tail_waited_from is not None:
+            self.stats.draft_tail_reads_last += 1
+            self.stats.draft_tail_read_wait_ms += (
+                time.monotonic() - dr.draft_tail_waited_from
+            ) * 1e3
+            dr.draft_tail_waited_from = None
+        return poll
+
 
 class _PendingPublish(msgspec.Struct, frozen=True):
     allocated: torch.cuda.Event
@@ -490,6 +523,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     """
 
     _defer_publish: bool = False
+    # SGLANG_DSPARK_DRAFT_TAIL_EXTERNAL: set by an external cache at startup.
+    # start(req, payload, floor=, first_page=, seq_len=) begins reading the draft
+    # window into the request's ring pages; None or a handle with done() and
+    # valid_from() (the first position it filled correctly up to the
+    # request's own rows, or None).
+    draft_tail_reader: Optional[Any] = None
 
     def __init__(
         self,
@@ -2255,6 +2294,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             rows = self.draft_kv_ring.transfer_rows(
                 int(decode_req.req.kv.req_pool_idx), seq_len
             )
+            if self.kv_manager.draft_tail_payloads is not None:
+                self._start_draft_tail_read(decode_req, rows, seq_len)
             if _is_fake_transfer(decode_req.req) and not getattr(
                 self.draft_kv_ring, "sends_floor", True
             ):
@@ -2365,6 +2406,29 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             refresh=refresh,
             **metadata_kwargs,
         )
+
+    def _start_draft_tail_read(
+        self, decode_req: DecodeRequest, rows: np.ndarray, seq_len: int
+    ) -> None:
+        """Takes the room's readiness payload, once (a page move's refresh builds
+        the ring pages ``rows`` again), and starts the external read into them."""
+        if _is_fake_transfer(decode_req.req):
+            return
+        payload = self.kv_manager.draft_tail_payloads.pop(
+            decode_req.req.bootstrap_room, None
+        )
+        if payload is None or self.draft_tail_reader is None:
+            return
+        slot = int(decode_req.req.kv.req_pool_idx)
+        decode_req.draft_tail_read = self.draft_tail_reader.start(
+            decode_req.req,
+            payload,
+            floor=int(self.draft_kv_ring.floors[slot]),
+            first_page=int(rows[0]),
+            seq_len=seq_len,
+        )
+        if decode_req.draft_tail_read is not None:
+            self.transfer_queue.draft_tail_reads += 1
 
     def _record_receive(
         self, decode_req, page_indices, page_size, state_indices
@@ -3379,6 +3443,12 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         self.enable_deferred_kv_release = (
             envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE.get()
         )
+        # SGLANG_DSPARK_DRAFT_TAIL_EXTERNAL: requests that started a draft-tail
+        # read, those whose Success then waited for it, and that wait's total.
+        self.draft_tail_external = envs.SGLANG_DSPARK_DRAFT_TAIL_EXTERNAL.get()
+        self.draft_tail_reads = 0
+        self.draft_tail_reads_last = 0
+        self.draft_tail_read_wait_ms = 0.0
         self.deferred_kv_release_timeout = (
             envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE_TIMEOUT.get()
         )
@@ -3523,6 +3593,12 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             # Before the first step; the transfer laid the rows out from the
             # floor of this same length.
             valid_from = cached_tokens[MetadataBuffers.DRAFT_VALID_FROM_SLOT].item()
+            if decode_req.draft_tail_read is not None:
+                # This rank's own read: ranks may start their heads' windows
+                # apart, the all-reduced draft hidden states stay equal.
+                read_from = decode_req.draft_tail_read.valid_from()
+                if read_from is not None and read_from < valid_from:
+                    valid_from = read_from
             ring.set_valid_from(
                 int(decode_req.req.kv.req_pool_idx),
                 pre_alloc_fill_len(decode_req.req),
@@ -3624,8 +3700,19 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
 
     def _pollers(self) -> list:
         if self.scheduler.enable_decode_hicache:
-            return [HiCacheRestoreGatedKVReceiver(dr) for dr in self.queue.items()]
-        return [dr.kv_receiver for dr in self.queue.items()]
+            pollers = [HiCacheRestoreGatedKVReceiver(dr) for dr in self.queue.items()]
+        else:
+            pollers = [dr.kv_receiver for dr in self.queue.items()]
+        if self.draft_tail_external:
+            pollers = [
+                (
+                    poller
+                    if dr.draft_tail_read is None
+                    else DraftTailReadGatedKVReceiver(dr, poller, self)
+                )
+                for dr, poller in zip(self.queue.items(), pollers)
+            ]
+        return pollers
 
     def _poll_with_metadata_gate(self) -> List[int]:
         return poll_and_all_reduce(

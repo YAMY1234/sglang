@@ -1028,6 +1028,13 @@ class SchedulerMetricsReporter:
             if get_disagg().disaggregation_decode_host_receive_threshold < 1:
                 msg += f"#host-receive-req: {self.stats.num_decode_host_receive_queue_reqs.total}, "
             msg += f"#retracted-req: {len(self.scheduler.disagg_decode_prealloc_queue.retracted_queue)}, "
+            transfer_queue = self.scheduler.disagg_decode_transfer_queue
+            if transfer_queue.draft_tail_external:
+                msg += (
+                    f"#draft-tail-read: {transfer_queue.draft_tail_reads}, "
+                    f"#draft-tail-read-last: {transfer_queue.draft_tail_reads_last}, "
+                    f"draft-tail-read-wait-ms: {transfer_queue.draft_tail_read_wait_ms:.0f}, "
+                )
 
         if (
             get_disagg().language_only
