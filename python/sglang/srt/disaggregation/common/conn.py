@@ -312,6 +312,21 @@ class SendRecord:
         self.finished = 0
 
 
+def check_deferred_allocation_state_types(state_types) -> None:
+    """Auxiliary states a decode worker can place once prefill has finished."""
+    # Paged SWA is a completed prompt's window, sent as the final chunk's state
+    # after decode allocates that same window tail.
+    allowed = {StateType.DSA, StateType.SWA}
+    if envs.SGLANG_DSPARK_DRAFT_KV_TAIL_RING.get():
+        # The DSpark draft tail ring is addressed by the request row, which a
+        # late reservation takes together with the KV rows; its floor slot is empty.
+        allowed |= {StateType.DRAFT_RING, StateType.REQUEST_ROW}
+    if any(state not in allowed for state in state_types):
+        raise ValueError(
+            "prefill_complete currently supports full-attention, DSA, and paged SWA KV pools only"
+        )
+
+
 class CommonKVManager(BaseKVManager):
     defer_decode_allocation: bool = False
     deferred_bootstrap: Optional[DeferredBootstrap] = None
@@ -341,6 +356,10 @@ class CommonKVManager(BaseKVManager):
     # shard group. Each rank owns a subset of logical KV pages.
     kv_shard_rank: int = 0
     kv_shard_size: int = 1
+    # Bytes of one row of the draft KV ring's state entry, and its position in
+    # the state list; a transfer counts ring rows at this size.
+    draft_ring_state_index: Optional[int] = None
+    draft_ring_row_bytes: int = 0
     # QSA prefill KV sharding under CP-TP group sharing: decode pulls KV pages from
     # every CP rank, but GDN/QSA/PLE state and aux only from its rank-matched
     # one (see _is_request_peer).
@@ -377,6 +396,15 @@ class CommonKVManager(BaseKVManager):
         self.spec_kv_layout = get_spec_kv_layout(args)
         self.kv_item_lens_sum = sum(args.kv_item_lens)
         self.state_item_lens_sum = sum(x for comp in args.state_item_lens for x in comp)
+        state_types = getattr(args, "state_types", [])
+        if StateType.DRAFT_RING in state_types:
+            # A draft KV ring's entry is counted by its own rows (see
+            # `_record_transfer_indices`), not once per row of every other state.
+            self.draft_ring_state_index = state_types.index(StateType.DRAFT_RING)
+            self.draft_ring_row_bytes = sum(
+                args.state_item_lens[self.draft_ring_state_index]
+            )
+            self.state_item_lens_sum -= self.draft_ring_row_bytes
         self.is_mla_backend = is_mla_backend
         # Per-sender fan-out of a KV copy onto N decode destinations
         # (MLA under Prefill-CP + Decode-TP, or decode_tp > prefill_tp).
@@ -481,15 +509,7 @@ class CommonKVManager(BaseKVManager):
         )
         self.deferred_bootstrap = None
         if self.defer_decode_allocation:
-            # Paged SWA is a completed prompt's window, sent as the final
-            # chunk's state after decode allocates that same window tail.
-            if any(
-                state not in (StateType.DSA, StateType.SWA)
-                for state in args.state_types
-            ):
-                raise ValueError(
-                    "prefill_complete currently supports full-attention, DSA, and paged SWA KV pools only"
-                )
+            check_deferred_allocation_state_types(args.state_types)
             if disaggregation_mode == DisaggregationMode.PREFILL:
                 self.deferred_bootstrap = DeferredBootstrap(
                     envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT.get()
@@ -2448,6 +2468,8 @@ class CommonKVManager(BaseKVManager):
 
 
 class CommonKVSender(BaseKVSender):
+    _transfer_ring_bytes = 0
+
     def __init__(
         self,
         mgr: CommonKVManager,
@@ -2463,6 +2485,7 @@ class CommonKVSender(BaseKVSender):
         self._transfer_metric = KVTransferMetric()
         self._transfer_num_kv_indices = 0
         self._transfer_num_state_indices = 0
+        self._transfer_ring_bytes = 0
         self._transfer_start_time: Optional[float] = None
         self._early_send_wait_event: Optional[object] = None
         self.trace_ctx = TraceNullContext()
@@ -2583,6 +2606,7 @@ class CommonKVSender(BaseKVSender):
         )
         # Pinned to 1 for MHA (disjoint slices); only MLA replication makes it > 1.
         total_bytes *= self.kv_mgr.get_kv_replica_factor()
+        total_bytes += self._transfer_ring_bytes
         self._transfer_metric.transfer_total_bytes = total_bytes
         return self._transfer_metric
 
@@ -2596,7 +2620,13 @@ class CommonKVSender(BaseKVSender):
             for i, indices in enumerate(state_indices):
                 if indices is None:
                     continue
-                if (
+                if i == self.kv_mgr.draft_ring_state_index:
+                    # Ring rows belong to one entry: count their own bytes,
+                    # not every state entry's.
+                    self._transfer_ring_bytes += (
+                        len(indices) * self.kv_mgr.draft_ring_row_bytes
+                    )
+                elif (
                     self.kv_mgr.kv_shard_size > 1
                     and self.kv_mgr.kv_args.state_types[i] == StateType.DSA
                 ):
