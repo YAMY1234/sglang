@@ -79,6 +79,8 @@ _K46_ROPE_LOGGED = [False]
 # SGLANG_Q38_QSA_GROUP_ATTN_TP=1: gate the grouped verify scorer on attention TP, not
 # whole-model TP, so attention-DP (DEP) ranks with attn_tp_size 1 take the grouped path.
 _Q38_QSA_GROUP_ATTN_TP = os.environ.get("SGLANG_Q38_QSA_GROUP_ATTN_TP", "0") == "1"
+# TRTGAP P1223/H SGLANG_Q38H_IDXQK_FUSED: the index qk arrives row-strided off the fused [qkv | index] GEMM.
+_H_QK_STRIDED = os.environ.get("SGLANG_Q38H_IDXQK_FUSED", "0") == "1"
 
 
 @functools.lru_cache(maxsize=None)
@@ -476,8 +478,8 @@ class QSAIndexer(MultiPlatformOp):
             return "empty_projected_rows"
         if not self._use_fused_prep(qk):
             return "fused_prep_ineligible"
-        if (qk.stride(-1) != 1 if _Q38_QSA_GROUP_ATTN_TP else not qk.is_contiguous()):
-            return "qk_last_dim_not_contiguous" if _Q38_QSA_GROUP_ATTN_TP else "qk_not_contiguous"
+        if (qk.stride(-1) != 1 if (_Q38_QSA_GROUP_ATTN_TP or _H_QK_STRIDED) else not qk.is_contiguous()):
+            return "qk_last_dim_not_contiguous" if (_Q38_QSA_GROUP_ATTN_TP or _H_QK_STRIDED) else "qk_not_contiguous"
         if ring.dtype != qk.dtype or pool.index_state_dtype != qk.dtype:
             return "ring_dtype_mismatch"
         if not ring.is_contiguous():
@@ -543,7 +545,7 @@ class QSAIndexer(MultiPlatformOp):
         if (
             qk.shape[0] == 0
             or not self._use_fused_prep(qk)
-            or (qk.stride(-1) != 1 if _Q38_QSA_GROUP_ATTN_TP else not qk.is_contiguous())
+            or (qk.stride(-1) != 1 if (_Q38_QSA_GROUP_ATTN_TP or _H_QK_STRIDED) else not qk.is_contiguous())
             or ring.dtype != qk.dtype
             or pool.index_state_dtype != qk.dtype
             or not ring.is_contiguous()

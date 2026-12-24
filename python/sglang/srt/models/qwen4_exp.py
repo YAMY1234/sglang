@@ -51,6 +51,8 @@ from sglang.srt.layers.hyperconnection import (
     GatedResidual,
     GroupedGemmaRMSNorm,
     HyperConnectionConfig,
+    hc_first2_mode as _hc_first2_mode,
+    hc_tep_pdl as _hc_tep_pdl,
 )
 from sglang.srt.layers.layer_boundary import (
     GatedResidualState,
@@ -134,6 +136,11 @@ _L41_IDXQK_FOLD = get_bool_env_var("SGLANG_L41_IDXQK_FOLD", "False")
 # fused GEMM only wins at <=16 indexer rows (fold-mb: +1.1-1.3 us/layer at 24-32 rows under overlap)
 _L41_IDXQK_FOLD_MAXROWS = int(os.environ.get("SGLANG_L41_IDXQK_FOLD_MAXROWS", "16"))
 _L41_FOLD_LOGGED = set()  # row counts already logged (per-row engage gate)
+# TRTGAP P1223/H: graph verify / draft extend runs the L41 [qkv | index] weights as one GEMM (N = qkv + 640) on the
+# main stream and forks the indexer on the fused GEMM's index columns (row-strided). Needs SGLANG_L41_IDXQK_FOLD=1.
+_H_IDXQK_FUSED = get_bool_env_var("SGLANG_Q38H_IDXQK_FUSED", "False")
+# Comma list of row counts that take the fused GEMM (empty = all). 12-23 LHR: 16 rows -0.072 ms/step, 20 rows +0.053.
+_H_IDXQK_FUSED_ROWS = frozenset(int(r) for r in os.environ.get("SGLANG_Q38H_IDXQK_FUSED_ROWS", "").split(",") if r)
 # L38: TRT-style attention prologue (q/k norm+rope, gate, index fold, K/V append) on the side stream.
 _QSA_TRT_PROLOGUE = get_bool_env_var("SGLANG_Q38_QSA_TRT_PROLOGUE", "False")
 _L38_PRO_LOGGED: set = set()
@@ -1879,6 +1886,8 @@ if os.environ.get("SGLANG_Q38_HC_OUT_PROJ_FOLD", "0") == "1":  # L49: GDN out_pr
 _L42_QSA_FOLD = _HC_FOLD is not None and os.environ.get("SGLANG_Q38_HC_QSA_FOLD", "0") == "1"
 _l42_qsa_seen = set()
 _L42_RSD = _RS_INJECT and os.environ.get("SGLANG_Q38_DP_RS_FINALIZE", "0") == "1"  # arm D: MoE finalize folded into the fused RS
+# TEP decode MoE (fused finalize + shared gate + TP4 push all-reduce) row cap; the kernel takes up to 512.
+_TEP_DECODE_MOE_MAX_ROWS = int(os.environ.get("SGLANG_Q38_TEP_WIDE_ROWS", "16"))
 _L47_PACK = _L42_RSD and os.environ.get("SGLANG_Q38_DP_PACKED_GATHER", "0") == "1"  # L47: TRT packed gather (+ OWNK) on D2
 if _L47_PACK:
     from sglang.srt.layers.q38_dp import packed_moe as _packed_moe
@@ -1909,6 +1918,8 @@ class _HCNorms:
     output_partials: Optional[torch.Tensor] = None
     # The next read's module: with the one-launch HC boundary its mix runs inside this layer's FFN write-back.
     next_mix: Optional[GatedResidual] = None
+    # L3 first2: this forward may run TRT's two-launch HC site at the write-backs (hc_first2_mode).
+    first2: bool = False
 
 
 def _has_ple(layer_id, config) -> bool:
@@ -2077,7 +2088,8 @@ class Qwen4ExpLayerExtensionMixin:
 
     @contextmanager
     def hc_norms(
-        self, normalized_input, next_norm, partials=None, next_inject_weight=None, next_mix=None, rows=None
+        self, normalized_input, next_norm, partials=None, next_inject_weight=None, next_mix=None, rows=None,
+        first2=False,
     ):
         norms = _HCNorms(
             attn_input=normalized_input,
@@ -2085,6 +2097,7 @@ class Qwen4ExpLayerExtensionMixin:
             attn_partials=partials if normalized_input is not None else None,
             next_inject_weight=next_inject_weight if next_norm is not None else None,
             next_mix=next_mix if next_norm is not None else None,
+            first2=first2,
         )
         # A prepared norm can only follow its residual without row movement.
         # SGLANG_Q38_HC_INJECT_NORM: under attention-DP with attn_tp 1 the a2a hands each rank back its own rows,
@@ -2136,7 +2149,10 @@ class Qwen4ExpLayerExtensionMixin:
             normalized_input=self._hc_norms.attn_input if prepared else None,
             partials=self._hc_norms.attn_partials if prepared else None,
             # L48: the mixer's in_proj is a mid_rows GEMM at 17..256 rows; let it stream its weight early.
-            release=_MID_ROWS_GEMM and 17 <= residual.shape[0] <= _L48_INPROJ_MAX_ROWS,
+            release=(_MID_ROWS_GEMM and 17 <= residual.shape[0] <= _L48_INPROJ_MAX_ROWS)
+            or _hc_tep_pdl(residual.shape[0]),  # TEP: the in-proj / QKV GEMMs wait before reading the mix
+            # L3 draftfix b: the same condition as _attn_combine's first2 (this read's write-back asks for First2)
+            first2_lead=self._hc_norms is not None and self._hc_norms.first2 and self._hc_norms.next_norm is not None,
         )
         # L49: the FFN write-back must take the L1B route (next_norm carried), as the fold's read state is (hc', None, gate).
         qsa_fold = _L42_QSA_FOLD and "o_proj" in self._modules and not getattr(self, "_q38_mtp_is_nextn", False)
@@ -2174,6 +2190,9 @@ class Qwen4ExpLayerExtensionMixin:
             mlp_hc.hc_norm,
             mlp_hc.block_inject_weight.weight,
             next_mix=mlp_hc,
+            # L3 first2 hands mlp_hc a zero-size normalized stand-in: only when the FFN write-back carries a next norm
+            # (L1B route); before a PLE layer it recomputes the gate from the normalized streams.
+            **({"first2": True} if self._hc_norms.first2 and self._hc_norms.next_norm is not None else {}),
         )
         return hidden_states
 
@@ -2242,7 +2261,9 @@ class Qwen4ExpLayerExtensionMixin:
             normalized_input=self._hc_norms.ffn_input if prepared else None,
             partials=self._hc_norms.ffn_partials if prepared else None,
             # L65: the next launch is the Lamport gather (PDL, waits first) up to its 512 rows.
-            **({"release": True} if _HC_PDL_CHAIN and 1 <= residual.shape[0] <= 512 else {}),
+            # TEP: the decode MoE front and shared-expert gate wait before reading the mix.
+            **({"release": True} if (_HC_PDL_CHAIN and 1 <= residual.shape[0] <= 512)
+               or _hc_tep_pdl(residual.shape[0]) else {}),
         )
 
     def _ffn_combine(self, hidden_states, residuals):
@@ -2310,6 +2331,8 @@ class Qwen4ExpLayerExtensionMixin:
             hidden_states, residuals, self._hc_norms.next_norm,
             self._hc_norms.next_inject_weight,
             next_mix=self._hc_norms.next_mix,
+            # The read First2 feeds here (next layer's attention) writes back with its FFN norm: L1B or First2.
+            **({"first2": True} if self._hc_norms.first2 else {}),
         )
         return hidden_states
 
@@ -2362,7 +2385,7 @@ class Qwen4ExpLayerExtensionMixin:
             self._decode_moe_comm is not None
             and (
                 hidden_states.shape[0] == 1
-                or (is_sm103_tep() and 1 <= hidden_states.shape[0] <= 16)
+                or (is_sm103_tep() and 1 <= hidden_states.shape[0] <= _TEP_DECODE_MOE_MAX_ROWS)
             )
             and hidden_states.dtype == torch.bfloat16
             and not get_attn_tp_context().input_scattered
@@ -2732,6 +2755,12 @@ class Qwen4ExpAttentionDecoderLayer(
         wq.data = fused[:n_qkv]
         wi.data = fused[n_qkv:]
         self._l41_fold = (types.SimpleNamespace(weight=fused), n_qkv)
+        if _H_IDXQK_FUSED:
+            from sglang.srt.layers.quantization.unquant import register_fused_n_tactics
+
+            added = register_fused_n_tactics(n_qkv, fused.shape[0], fused.shape[1])
+            if added:  # the first folded layer registers the keys; later layers find them present
+                logger.info("Q38H_IDXQK_FUSED tactics n=%d k=%d from n=%d: m=%s", fused.shape[0], fused.shape[1], n_qkv, added)
         return True
 
     def _l41_fold_rows(self, hidden_states, forward_batch) -> int:
@@ -2772,6 +2801,30 @@ class Qwen4ExpAttentionDecoderLayer(
             return 0
         return rows
 
+    def _h_fused_qkv_index(self, hidden_states, forward_batch):
+        """SGLANG_Q38H_IDXQK_FUSED: (qkv, index qk) as row-strided views of one [qkv | index] GEMM, or (None, None)
+        when the rows do not qualify (every row must be an indexer row and the fused N must have a tuned tactic)."""
+        rows = self._l41_fold_rows(hidden_states, forward_batch)
+        if rows == 0 or rows != hidden_states.shape[0] or (_H_IDXQK_FUSED_ROWS and rows not in _H_IDXQK_FUSED_ROWS):
+            return None, None
+        from sglang.srt.layers.quantization.unquant import (
+            _bf16_splitk_gemm,
+            get_bf16_gemm_backend,
+            should_enable_bf16_splitk_gemm,
+            use_bf16_splitk_gemm,
+        )
+
+        weight, n_qkv = self._l41_fold[0].weight, self._l41_fold[1]
+        if not (should_enable_bf16_splitk_gemm(get_bf16_gemm_backend())
+                and use_bf16_splitk_gemm(rows, weight.shape[0], weight.shape[1])):
+            return None, None
+        fused = _bf16_splitk_gemm(hidden_states, weight, None)
+        key = (rows, str(forward_batch.forward_mode))
+        if key not in _L41_FOLD_LOGGED and torch.cuda.is_current_stream_capturing():
+            _L41_FOLD_LOGGED.add(key)
+            logger.info("Q38H_IDXQK_FUSED_ENGAGED layer=%s rows=%d n=%d mode=%s", self.layer_id, rows, weight.shape[0], key[1])
+        return fused[:, :n_qkv], fused[:, n_qkv:]
+
     def self_attention(
         self,
         positions: torch.Tensor,
@@ -2805,12 +2858,25 @@ class Qwen4ExpAttentionDecoderLayer(
         l38_pro = None
         if _QSA_TRT_PROLOGUE and overlap_indexer and not early_indexer:
             l38_pro = self._l38_prologue_inputs(positions, hidden_states, forward_batch)
+        h_qkv = None
         if overlap_indexer:
             # Safe to overlap: the indexer reads only hidden_states/positions,
             # and writes QSA-private pool buffers.
             current_stream = torch.cuda.current_stream()
+            if _H_IDXQK_FUSED and l38_pro is None and not early_indexer:
+                h_qkv, projected_qk = self._h_fused_qkv_index(hidden_states, forward_batch)
+                if h_qkv is not None:
+                    # The indexer needs only the fused GEMM: fork it now, before the q/k norm-rope.
+                    self.alt_stream.wait_stream(current_stream)
+                    with torch.cuda.stream(self.alt_stream):
+                        topk_indices = self._compute_qsa_topk_indices(
+                            hidden_states, positions, forward_batch,
+                            projected_qk=projected_qk,
+                        )
+                    projected_qk.record_stream(self.alt_stream)
             if (
-                _Q38_QSA_PDL_INDEX
+                h_qkv is None
+                and _Q38_QSA_PDL_INDEX
                 and self.attn_output_gate
                 and hidden_states.is_cuda
                 and hidden_states.dtype == torch.bfloat16
@@ -2908,6 +2974,10 @@ class Qwen4ExpAttentionDecoderLayer(
                 _L38_PRO_LOGGED.add(key)
                 logger.info("L57 L38 prologue engaged layer=%s mode=%s rows=%d kv_store=%s",
                             self.layer_id, key[0], key[2], key[1])
+        elif h_qkv is not None:
+            q, k, v, gate = self.forward_prepare_cuda_fused(
+                positions=positions, hidden_states=hidden_states, kv_fold=kv_fold, qkv=h_qkv,
+            )
         else:
             q, k, v, gate = self._prepare_qkv_gate(
                 positions=positions,
@@ -2929,7 +2999,7 @@ class Qwen4ExpAttentionDecoderLayer(
                 )
 
         if overlap_indexer:
-            if projected_qk is not None and l38_pro is None:
+            if projected_qk is not None and l38_pro is None and h_qkv is None:
                 # There is no ordinary event between native index projection
                 # and QKV: their same-stream PDL chain stays intact. Join the
                 # capture here, then give the side stream a full projection
@@ -3300,6 +3370,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         aux_hidden_states = AuxHiddenStateList()
         normalized_input = None
         gate_partials = None
+        first2 = _hc_first2_mode(forward_batch.forward_mode)  # L3 first2: decode / target-verify / draft-extend
         for i in range(self.start_layer, self.end_layer):
             layer = self.layers[i]
             if i + 1 < self.end_layer:
@@ -3334,6 +3405,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                     next_inject_weight=next_inject_weight,
                     next_mix=next_mix,
                     rows=hidden_states.shape[0],
+                    first2=first2,
                 ) as norms,
             ):
                 hidden_states = layer(
