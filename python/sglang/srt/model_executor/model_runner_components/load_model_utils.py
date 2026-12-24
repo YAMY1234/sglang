@@ -294,9 +294,13 @@ def load_model_with_memory_saver(
                     get_exec().offload.ple_offload_shared_name
                     or default_ple_shared_name(get_model().model_path)
                 )
-                model_config.hf_text_config.ple_offload_shared_role = (
-                    get_exec().offload.ple_offload_shared_role
-                )
+                role = get_exec().offload.ple_offload_shared_role
+                creator_gpu = os.environ.get("SGLANG_PLE_SHARED_CREATOR_GPU")
+                if role == "auto" and creator_gpu is not None:
+                    # srtctl gives every single-GPU prefill worker the same args: role by GPU index.
+                    first = os.environ.get("CUDA_VISIBLE_DEVICES", "0").split(",")[0]
+                    role = "creator" if first == creator_gpu else "attacher"
+                model_config.hf_text_config.ple_offload_shared_role = role
             if get_exec().offload.ple_offload_backend != "file":
                 model_config.hf_text_config.ple_offload_dir = (
                     get_exec().offload.ple_offload_dir

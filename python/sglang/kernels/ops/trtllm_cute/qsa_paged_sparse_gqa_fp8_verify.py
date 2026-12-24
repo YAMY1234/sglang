@@ -28,7 +28,9 @@ differs:
   own wait (the family's top-k launches do), so that every earlier kernel has completed when a
   CTA starts;
 * the routed floor is a caller's (`min_groups`, `SMALL_MIN_GROUPS` up to `MIN_GROUPS`), and a
-  launch whose units fill more than half of the SMs takes `TWO_WAVE_SPLITS` splits a unit.
+  launch whose units fill more than half of the SMs but not all of them is planned on the device
+  (`GREEDY`): a pre-pass counts each request group's union tiles, the spare CTAs go to the
+  widest units in one wave, and only the split units are merged.
 
 Not bitwise the per-row kernel (`qsa_paged_sparse_gqa`) nor the hash-union grouped op
 (`qsa_sparse_gqa_grouped_cute__decode`): tiles hold the group's union and the softmax reference
@@ -37,6 +39,7 @@ max moves differently. A target has to call it.
 
 from __future__ import annotations
 
+import os
 from typing import NamedTuple, Optional
 
 import cutlass
@@ -50,6 +53,7 @@ from cutlass.cute.runtime import from_dlpack
 from cutlass.cute.typing import Float32, Int32, Int64
 from cutlass.cutlass_dsl import T, dsl_user_op
 
+from sglang.kernels.jit.cute_aot_cache import get_jit_cache
 from sglang.kernels.ops.trtllm_cute.flashinfer_utils import get_env_enable_pdl
 from sglang.kernels.ops.gemm.mid_rows._op import Arch, Cell, OpWrapper
 from sglang.kernels.ops.gemm.mid_rows import archs
@@ -73,8 +77,23 @@ from sglang.kernels.ops.trtllm_cute.qsa_paged_sparse_gqa_nvfp4_decode import (  
     _sts4,
 )
 
-from .qsa_nvfp4_verify_ptx import ctz, groups8, popc, red_or_shared, spread4
-from .qsa_paged_sparse_gqa_nvfp4_verify import _compile_merge, _num_sms, _phase
+from .qsa_nvfp4_verify_ptx import ctz, groups8, ldg2, popc, red_or_shared, spread4, stg2
+from .qsa_paged_sparse_gqa_nvfp4_verify import (
+    MERGE_THREADS,
+    _bf2_hi,
+    _bf2_lo,
+    _bf2_pack,
+    _bits_f32,
+    _compile_merge,
+    _ldg4,
+    _num_sms,
+    _phase,
+    _round_bf16,
+    _sigmoid_fast,
+    _stg1,
+    _tree_fmax,
+    _tree_sum,
+)
 from .qsa_paged_sparse_gqa_nvfp4_verify import _VerifyKernel as _Nvfp4VerifyKernel
 
 try:
@@ -150,6 +169,19 @@ SMALL_MIN_GROUPS = 2
 #: widest union (39-76 request groups at 2 KV heads on 148-152 SMs): two waves of split units
 #: and a merge. GB300, 45 requests a rank: -0.15 ms a step.
 TWO_WAVE_SPLITS = 2
+#: A `plan_launch` splits value: planned on the device. A pre-pass (`_UnionPlanKernel`) counts
+#: each request group's union tiles; each unit takes min(`GREEDY_MAX_SPLITS`, ceil(tiles / M))
+#: CTAs for the smallest M whose CTAs fit one wave, so the spare CTAs go to the widest units;
+#: `_UnitMergeKernel` merges the split units only. The plan is device data: a captured graph
+#: keeps one launch shape. GB300 DEP4, ISL 98k, in-situ union spread: best of greedy / one / two
+#: splits a unit at every captured batch of 40-64 requests (-0.4..-10 us a call against two).
+GREEDY = 0
+#: Most CTAs a unit of a greedy launch (the merge's partial slots).
+GREEDY_MAX_SPLITS = 4
+#: Threads of the greedy pre-pass CTA (one CTA a request group); at least the SM count.
+PLAN_THREADS = 256
+#: Merge CTAs a split unit of a greedy launch.
+UNIT_MERGE_PARTS = 4
 
 
 def _roff_shift(k_strides) -> int:
@@ -265,8 +297,11 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         self.T = rpr
         self.group, self.kvh, self.width, self.tpb = group, kv_heads, width, tpb
         self.splits = splits
+        #: greedy mode (`GREEDY`, `tail == "greedy"`): each CTA's unit, split and split count
+        #: come from the pre-pass's map; partials as in tail mode from row 0
+        self.greedy = tail == "greedy"
         #: tail mode: CTAs below `n_whole` serve whole units, the rest `splits`-way splits
-        self.tail = tail
+        self.tail = bool(tail)
         self.scale_log2 = scale * LOG2E
         self.num_pages, self.bt_width, self.num_requests = num_pages, bt_width, num_requests
         self.ks, self.kss, self.qs = k_strides, ks_strides, q_strides
@@ -315,6 +350,7 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         part_ptr: cute.Pointer,
         lse_ptr: cute.Pointer,
         gate_ptr: cute.Pointer,
+        cmap_ptr: cute.Pointer,
         rows: cutlass.Int32,
         gate_stride: cutlass.Int32,
         n_whole: cutlass.Int32,
@@ -400,6 +436,7 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
             part_ptr.toint(),
             lse_ptr.toint(),
             gate_ptr.toint(),
+            cmap_ptr.toint(),
             rows,
             gate_stride,
             n_whole,
@@ -770,6 +807,7 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         part_base: cutlass.Int64,
         lse_base: cutlass.Int64,
         gate_base: cutlass.Int64,
+        cmap_base: cutlass.Int64,
         rows: cutlass.Int32,
         gate_stride: cutlass.Int32,
         n_whole: cutlass.Int32,
@@ -786,7 +824,19 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         group: cutlass.Constexpr = self.group
         kvh_n: cutlass.Constexpr = self.kvh
         splits: cutlass.Constexpr = self.splits
-        if const_expr(self.tail):
+        if const_expr(self.greedy):
+            # the pre-pass's map (written by the launch in front: wait first); -1 = idle, which
+            # serves the group past the last (no live row, no pass, no store)
+            if const_expr(self.pdl):
+                cute.arch.griddepcontrol_wait()
+            cm = _ldg1(cmap_base + cutlass.Int64(bidx) * 4)
+            idle = cm < 0
+            unit = cutlass.Int32(
+                cutlass.select_(idle, ((rows + rpr - 1) // rpr) * kvh_n, cm & 0x3FF)
+            )
+            split = cutlass.Int32(cutlass.select_(idle, cutlass.Int32(0), (cm >> 10) & 0x3FF))
+            nsplit = cutlass.Int32(cutlass.select_(idle, cutlass.Int32(1), (cm >> 20) & 0x3FF))
+        elif const_expr(self.tail):
             # units (group, KV head) below n_whole: one CTA each; the rest: `splits` CTAs each
             is_whole = bidx < n_whole
             t_cta = bidx - n_whole
@@ -959,7 +1009,7 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
                 idx_pw = tidx + i_pw * THREADS
                 if idx_pw < rpr * self.nw:
                     _sts1(s_raw + self.u_bm + idx_pw * 4, cutlass.Int32(0))
-        if const_expr(self.pdl):
+        if const_expr(self.pdl and not self.greedy):
             cute.arch.griddepcontrol_wait()
         n_done_pw = cutlass.Int32(0)
         neg_inf = -Float32.inf
@@ -1235,9 +1285,379 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
 # launch
 # ---------------------------------------------------------------------------------------
 
-_COMPILED: dict = {}
+#: Compiled kernels, also kept on disk under SGLANG_CUTE_AOT_CACHE_DIR (keyed by these sources' content): each
+#: block-table shape compiles its own plans, about 18 s a captured batch size when cold.
+_COMPILED = get_jit_cache(
+    "qsa_fp8_verify", source_paths=(os.path.dirname(os.path.abspath(__file__)),), enable_tvm_ffi=True
+)
 #: (floor, geometry) pairs whose every reachable launch plan is compiled.
 _PLANNED: set = set()
+
+
+@dsl_user_op
+def _atom_add_gpu(gaddr, v, *, loc=None, ip=None):
+    return cutlass.Int32(
+        _asm(
+            T.i32(),
+            [_ir(gaddr, cutlass.Int64, loc, ip), _ir(v, cutlass.Int32, loc, ip)],
+            "atom.acq_rel.gpu.global.add.u32 $0, [$1], $2;",
+            "=r,l,r",
+            loc,
+            ip,
+            side=True,
+        )
+    )
+
+
+@dsl_user_op
+def _ldg_gpu(gaddr, *, loc=None, ip=None):
+    return cutlass.Int32(
+        _asm(
+            T.i32(),
+            [_ir(gaddr, cutlass.Int64, loc, ip)],
+            "ld.relaxed.gpu.global.b32 $0, [$1];",
+            "=r,l",
+            loc,
+            ip,
+            side=True,
+        )
+    )
+
+
+@dsl_user_op
+def _fence_gpu(*, loc=None, ip=None):
+    _asm(T.i32(), [], "{ fence.acq_rel.gpu; mov.u32 $0, 0; }", "=r", loc, ip, side=True)
+
+
+@dsl_user_op
+def _red_add_shared(saddr, v, *, loc=None, ip=None):
+    _asm(
+        T.i32(),
+        [_ir(saddr, cutlass.Int32, loc, ip), _ir(v, cutlass.Int32, loc, ip)],
+        "{ red.shared.add.u32 [$1], $2; mov.u32 $0, 0; }",
+        "=r,r,r",
+        loc,
+        ip,
+        side=True,
+    )
+
+
+class _UnionPlanKernel:
+    """A greedy launch's plan (`GREEDY`), on the device. One CTA a request group counts the
+    four-token groups its rows select (one bitmap over the plane's tokens: the verify CTA's union
+    of all the group's rows) and stores the group's tiles. The last CTA to finish gives each unit
+    (group x KV head) min(`GREEDY_MAX_SPLITS`, ceil(tiles / M)) CTAs for the smallest M whose
+    CTAs fit `num_ctas` (one wave), then writes the CTA map (unit | split << 10 | splits << 20;
+    -1 idle) and the split units (unit | first CTA << 10 | splits << 20; -1 empty), and resets
+    the ticket for the next launch. The counts only plan: every split count gives the same
+    attention, each verify CTA builds its own union."""
+
+    def __init__(self, *, rpr, width, kv_heads, ngw, tile_cap, num_ctas, pdl):
+        assert num_ctas <= PLAN_THREADS
+        self.rpr, self.width, self.kvh, self.ngw = rpr, width, kv_heads, ngw
+        self.tile_cap, self.num_ctas, self.pdl = tile_cap, num_ctas, pdl
+
+    @cute.jit
+    def __call__(
+        self,
+        sel_t: cute.Tensor,
+        cnt_ptr: cute.Pointer,
+        cmap_ptr: cute.Pointer,
+        slist_ptr: cute.Pointer,
+        ticket_ptr: cute.Pointer,
+        rows: cutlass.Int32,
+        n_groups: cutlass.Int32,
+        stream,
+    ):
+        @cute.struct
+        class SharedStorage:
+            bm: cute.struct.Align[cute.struct.MemRange[Int32, self.ngw], 16]
+            red: cute.struct.MemRange[Int32, 96]
+
+        self.shared_storage = SharedStorage
+        self.kernel(
+            sel_t.iterator.toint(),
+            cnt_ptr.toint(),
+            cmap_ptr.toint(),
+            slist_ptr.toint(),
+            ticket_ptr.toint(),
+            rows,
+        ).launch(
+            grid=[n_groups, 1, 1],
+            block=[PLAN_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=self.pdl,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        sel_base: cutlass.Int64,
+        cnt_base: cutlass.Int64,
+        cmap_base: cutlass.Int64,
+        slist_base: cutlass.Int64,
+        ticket_base: cutlass.Int64,
+        rows: cutlass.Int32,
+    ):
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+        lane = cute.arch.lane_idx()
+        rpr: cutlass.Constexpr = self.rpr
+        width: cutlass.Constexpr = self.width
+        ngw: cutlass.Constexpr = self.ngw
+        kvh: cutlass.Constexpr = self.kvh
+        n_cta: cutlass.Constexpr = self.num_ctas
+        nwarps: cutlass.Constexpr = PLAN_THREADS // 32
+        n_i: cutlass.Constexpr = -(-width // PLAN_THREADS)
+        n_b: cutlass.Constexpr = -(-ngw // PLAN_THREADS)
+        smem = SmemAllocator()
+        storage = smem.allocate(self.shared_storage)
+        s_bm = cutlass.Int32(storage.bm.data_ptr().toint())
+        s_red = cutlass.Int32(storage.red.data_ptr().toint())
+        for i in cutlass.range_constexpr(n_b):
+            idx = tidx + i * PLAN_THREADS
+            if idx < ngw:
+                _sts1(s_bm + idx * 4, cutlass.Int32(0))
+        if tidx < 96:
+            _sts1(s_red + tidx * 4, cutlass.Int32(0))
+        # dependents start only once every earlier kernel is complete (the verify CTAs wait
+        # for this grid before reading the map)
+        if const_expr(self.pdl):
+            cute.arch.griddepcontrol_wait()
+            cute.arch.griddepcontrol_launch_dependents()
+        n_groups = (rows + rpr - 1) // rpr
+        units = n_groups * kvh
+        g = bidx
+        toks = []
+        for t in cutlass.range_constexpr(rpr):
+            row = cutlass.min(g * rpr + t, rows - 1)
+            for i in cutlass.range_constexpr(n_i):
+                col = cutlass.min(tidx + i * PLAN_THREADS, width - 1)
+                toks.append(_ldg1(sel_base + (cutlass.Int64(row) * width + cutlass.Int64(col)) * 4))
+        cute.arch.sync_threads()
+        for t in cutlass.range_constexpr(rpr):
+            for i in cutlass.range_constexpr(n_i):
+                tok = toks[t * n_i + i]
+                ok = (
+                    (g * rpr + t < rows)
+                    & (tidx + i * PLAN_THREADS < width)
+                    & (tok >= 0)
+                    & (tok < 128 * ngw)
+                )
+                if ok:
+                    red_or_shared(s_bm + (tok >> 7) * 4, cutlass.Int32(1) << ((tok >> 2) & 31))
+        cute.arch.sync_threads()
+        c = cutlass.Int32(0)
+        for i in cutlass.range_constexpr(n_b):
+            idx = tidx + i * PLAN_THREADS
+            if idx < ngw:
+                c = c + popc(_lds1(s_bm + idx * 4))
+        c = cute.arch.warp_reduction_sum(c)
+        if lane == 0:
+            _red_add_shared(s_red, c)
+        cute.arch.sync_threads()
+        n_ug = cutlass.min(_lds1(s_red), cutlass.Int32(self.tile_cap * GPT))
+        tiles = cutlass.max((n_ug + GPT - 1) // GPT, cutlass.Int32(1))
+        if tidx == 0:
+            _stg1(cnt_base + cutlass.Int64(g) * 4, tiles)
+            _fence_gpu()
+            _sts1(s_red + 4, _atom_add_gpu(ticket_base, cutlass.Int32(1)))
+        cute.arch.sync_threads()
+        if _lds1(s_red + 4) == n_groups - 1:
+            # the last group counted: plan every unit (one thread a unit)
+            _fence_gpu()
+            u = tidx
+            valid = u < units
+            t_u = _ldg_gpu(cnt_base + cutlass.Int64(cutlass.min(u, units - 1) // kvh) * 4)
+            t_u = cutlass.Int32(cutlass.select_(valid, t_u, cutlass.Int32(0)))
+            # smallest M (tiles a CTA) whose split counts fit one wave: M = tile_cap always fits
+            lo = cutlass.Int32(1)
+            hi = cutlass.Int32(self.tile_cap)
+            for it in cutlass.range_constexpr(8):
+                mid = (lo + hi) // 2
+                p = cutlass.min(cutlass.Int32(GREEDY_MAX_SPLITS), (t_u + mid - 1) // mid)
+                p = cutlass.Int32(cutlass.select_(valid, p, cutlass.Int32(0)))
+                ps = cute.arch.warp_reduction_sum(p)
+                if lane == 0:
+                    _sts1(s_red + (8 + it * nwarps + warp) * 4, ps)
+                cute.arch.sync_threads()
+                tot = cutlass.Int32(0)
+                for w_ in cutlass.range_constexpr(nwarps):
+                    tot = tot + _lds1(s_red + (8 + it * nwarps + w_) * 4)
+                fits = tot <= n_cta
+                hi = cutlass.Int32(cutlass.select_(fits, mid, hi))
+                lo = cutlass.Int32(cutlass.select_(fits, lo, mid + 1))
+            p_u = cutlass.min(cutlass.Int32(GREEDY_MAX_SPLITS), (t_u + lo - 1) // lo)
+            p_u = cutlass.Int32(cutlass.select_(valid, p_u, cutlass.Int32(0)))
+            # first CTA (low half) and split-list slot (high half): one exclusive scan
+            v = p_u | cutlass.Int32(cutlass.select_(p_u > 1, cutlass.Int32(1 << 16), cutlass.Int32(0)))
+            incl = v
+            for o in (1, 2, 4, 8, 16):
+                up = cute.arch.shuffle_sync_up(incl, offset=o)
+                if lane >= o:
+                    incl = incl + up
+            if lane == 31:
+                _sts1(s_red + (80 + warp) * 4, incl)
+            cute.arch.sync_threads()
+            before = cutlass.Int32(0)
+            total = cutlass.Int32(0)
+            for w_ in cutlass.range_constexpr(nwarps):
+                wv = _lds1(s_red + (80 + w_) * 4)
+                total = total + wv
+                before = before + cutlass.Int32(cutlass.select_(warp > w_, wv, cutlass.Int32(0)))
+            excl = before + incl - v
+            first = excl & 0xFFFF
+            n_used = total & 0xFFFF
+            n_split = total >> 16
+            for s_ in cutlass.range(p_u):
+                _stg1(cmap_base + cutlass.Int64(first + s_) * 4, u | (s_ << 10) | (p_u << 20))
+            if p_u > 1:
+                _stg1(
+                    slist_base + cutlass.Int64(excl >> 16) * 4, u | (first << 10) | (p_u << 20)
+                )
+            if (tidx >= n_used) & (tidx < n_cta):
+                _stg1(cmap_base + cutlass.Int64(tidx) * 4, cutlass.Int32(-1))
+            if (tidx >= n_split) & (tidx < n_cta - units):
+                _stg1(slist_base + cutlass.Int64(tidx) * 4, cutlass.Int32(-1))
+            if tidx == 0:
+                _stg1(ticket_base, cutlass.Int32(0))
+
+
+class _UnitMergeKernel:
+    """A greedy launch's merge: each split unit's partials (the pre-pass's list) merged as
+    `_RowMergeKernel` merges a row's (log2-sum-exp weights, fp32; the gate applied to the
+    bf16-rounded result), `parts` CTAs a unit; empty list slots store nothing."""
+
+    def __init__(self, *, heads, group, kv_heads, rpr, gated, pdl, parts):
+        self.heads, self.group, self.kvh, self.rpr = heads, group, kv_heads, rpr
+        self.gated, self.pdl, self.parts = gated, pdl, parts
+
+    @cute.jit
+    def __call__(
+        self,
+        gate_t: cute.Tensor,
+        part_ptr: cute.Pointer,
+        lse_ptr: cute.Pointer,
+        out_ptr: cute.Pointer,
+        slist_ptr: cute.Pointer,
+        rows: cutlass.Int32,
+        gate_stride: cutlass.Int32,
+        n_slots: cutlass.Int32,
+        stream,
+    ):
+        self.kernel(
+            part_ptr.toint(),
+            lse_ptr.toint(),
+            out_ptr.toint(),
+            gate_t.iterator.toint(),
+            slist_ptr.toint(),
+            rows,
+            gate_stride,
+        ).launch(
+            grid=[n_slots * self.parts, 1, 1],
+            block=[MERGE_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=self.pdl,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        part_base: cutlass.Int64,
+        lse_base: cutlass.Int64,
+        out_base: cutlass.Int64,
+        gate_base: cutlass.Int64,
+        slist_base: cutlass.Int64,
+        rows: cutlass.Int32,
+        gate_stride: cutlass.Int32,
+    ):
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        heads: cutlass.Constexpr = self.heads
+        group: cutlass.Constexpr = self.group
+        kvh: cutlass.Constexpr = self.kvh
+        rpr: cutlass.Constexpr = self.rpr
+        parts: cutlass.Constexpr = self.parts
+        sp: cutlass.Constexpr = GREEDY_MAX_SPLITS
+        q4: cutlass.Constexpr = HEAD_DIM // 4
+        n_all: cutlass.Constexpr = rpr * group * q4
+        n_c: cutlass.Constexpr = -(-n_all // parts)
+        per: cutlass.Constexpr = -(-n_c // MERGE_THREADS)
+        neg_inf = -Float32.inf
+        if const_expr(self.pdl):
+            cute.arch.griddepcontrol_launch_dependents()
+            cute.arch.griddepcontrol_wait()
+        e = _ldg1(slist_base + cutlass.Int64(bidx // parts) * 4)
+        live_u = e >= 0
+        unit = e & 0x3FF
+        nsp = (e >> 20) & 0x3FF
+        r0 = (unit // kvh) * rpr
+        c0 = (bidx % parts) * n_c
+        ks = []
+        for j in cutlass.range_constexpr(per):
+            k = c0 + cutlass.min(tidx + MERGE_THREADS * j, n_c - 1)
+            kk = cutlass.min(k, n_all - 1)
+            mrow = kk // q4
+            row = r0 + mrow // group
+            ok = live_u & (tidx + MERGE_THREADS * j < n_c) & (k < n_all) & (row < rows)
+            ks.append(
+                (
+                    ok,
+                    cutlass.Int64(cutlass.max(cutlass.min(row, rows - 1), 0)),
+                    (unit % kvh) * group + mrow % group,
+                    kk % q4,
+                )
+            )
+        gws = []
+        lss = []
+        pss = []
+        for j in cutlass.range_constexpr(per):
+            ok, r64, head, d4 = ks[j]
+            if const_expr(self.gated):
+                gws.append(ldg2(gate_base + (r64 * gate_stride + head * HEAD_DIM + 4 * d4) * 2))
+            ls = []
+            ps = []
+            for s_ in cutlass.range_constexpr(sp):
+                sc = cutlass.Int64(cutlass.min(cutlass.Int32(s_), cutlass.max(nsp - 1, 0)))
+                ls.append(_bits_f32(_ldg1(lse_base + ((sc * rows + r64) * heads + head) * 4)))
+                ps.append(
+                    _ldg4(part_base + (((sc * rows + r64) * heads + head) * HEAD_DIM + 4 * d4) * 4)
+                )
+            lss.append(ls)
+            pss.append(ps)
+        for j in cutlass.range_constexpr(per):
+            ok, r64, head, d4 = ks[j]
+            ls = lss[j]
+            mx = _tree_fmax(ls)
+            ws = [
+                Float32(
+                    cutlass.select_(
+                        (mx > neg_inf) & (nsp > s_), cute.math.exp2(ls[s_] - mx), Float32(0.0)
+                    )
+                )
+                for s_ in range(sp)
+            ]
+            den = _tree_sum(ws)
+            res = []
+            for e4 in cutlass.range_constexpr(4):
+                acc = _tree_sum([ws[s_] * _bits_f32(pss[j][s_][e4]) for s_ in range(sp)])
+                merged = Float32(0.0)
+                if den > Float32(0.0):
+                    merged = acc / den
+                if const_expr(self.gated):
+                    if const_expr(e4 % 2 == 0):
+                        gx = _bf2_lo(gws[j][e4 // 2])
+                    else:
+                        gx = _bf2_hi(gws[j][e4 // 2])
+                    merged = _round_bf16(merged) * _sigmoid_fast(gx)
+                res.append(merged)
+            if ok:
+                stg2(
+                    out_base + ((r64 * heads + head) * HEAD_DIM + 4 * d4) * 2,
+                    _bf2_pack(res[0], res[1]),
+                    _bf2_pack(res[2], res[3]),
+                )
 
 
 def plan_splits(n_groups: int, kv_heads: int, width: int, num_sms: int) -> int:
@@ -1256,8 +1676,11 @@ def plan_splits(n_groups: int, kv_heads: int, width: int, num_sms: int) -> int:
 def plan_launch(n_groups: int, kv_heads: int, width: int, num_sms: int):
     """(splits, n_whole) of a launch: n_whole None = every unit (group, KV head) takes `splits`
     CTAs (one wave: `plan_splits`); else units below n_whole take one CTA and the units of the
-    last, partial wave (whole groups) `splits` CTAs each, merged afterwards."""
+    last, partial wave (whole groups) `splits` CTAs each, merged afterwards; `(GREEDY, None)`
+    where the units fill more than half of the SMs but not all of them (planned on the device)."""
     units = n_groups * kv_heads
+    if num_sms // 2 < units < num_sms:
+        return GREEDY, None
     if units <= num_sms:
         return plan_splits(n_groups, kv_heads, width, num_sms), None
     waves = -(-units // num_sms)
@@ -1287,6 +1710,9 @@ def reachable_plans(
     plans = set()
     for n_groups in range(floor, max(floor, max_groups) + 1):
         splits, n_whole = plan_launch(n_groups, kv_heads, width, num_sms)
+        if splits == GREEDY:
+            plans.add((GREEDY, True))
+            continue
         plans.add((max(1, min(MAX_SPLITS, int(splits))), n_whole is not None))
     return sorted(plans)
 
@@ -1358,15 +1784,75 @@ def takes_grouped(
 def _compile_verify(key: tuple, kern_kw: dict, compile_args: tuple):
     """The grouped kernel of `key` (its `splits` and `tail` at positions 5 and 6), compiled
     once."""
-    fn = _COMPILED.get(key)
-    if fn is None:
+    if key not in _COMPILED:
         kern = _VerifyKernel(splits=key[5], tail=key[6], **kern_kw)
-        fn = cute.compile(kern, *compile_args, options="--opt-level 2 --enable-tvm-ffi")
-        _COMPILED[key] = fn
-    return fn
+        _COMPILED[key] = cute.compile(kern, *compile_args, options="--opt-level 2 --enable-tvm-ffi")
+    return _COMPILED[key]
 
 
 _UNIT: dict = {}
+_TICKET: dict = {}
+
+
+def _ticket(device) -> torch.Tensor:
+    """The greedy pre-pass's arrival counter on `device` (zero; its last CTA resets it)."""
+    t = _TICKET.get(device)
+    if t is None:
+        t = _TICKET[device] = torch.zeros(4, dtype=torch.int32, device=device)
+    return t
+
+
+def _compile_greedy(rpr, group, kv_heads, width, bt_width, tpb, num_sms, gated, pdl, sel, gate_t):
+    """The greedy launch's pre-pass and unit merge (`GREEDY`) of a geometry, compiled once."""
+    lay = _layout(rpr, group, width, bt_width, tpb, 1)
+    tile_cap = -(-lay.ug_max // GPT)
+    pkey = ("unionplan", rpr, width, kv_heads, lay.ngw, tile_cap, num_sms, pdl)
+    i32 = torch.empty(4, dtype=torch.int32, device=sel.device)
+    if pkey not in _COMPILED:
+        _COMPILED[pkey] = cute.compile(
+            _UnionPlanKernel(
+                rpr=rpr,
+                width=width,
+                kv_heads=kv_heads,
+                ngw=lay.ngw,
+                tile_cap=tile_cap,
+                num_ctas=num_sms,
+                pdl=pdl,
+            ),
+            from_dlpack(sel, assumed_align=4).mark_layout_dynamic(leading_dim=1),
+            *(_ptr(i32, cutlass.Int32, 4) for _ in range(4)),
+            cutlass.Int32(1),
+            cutlass.Int32(1),
+            cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+            options="--opt-level 2 --enable-tvm-ffi",
+        )
+    pfn = _COMPILED[pkey]
+    heads = group * kv_heads
+    mkey = ("unitmerge", heads, group, kv_heads, rpr, gated, pdl, UNIT_MERGE_PARTS)
+    if mkey not in _COMPILED:
+        f32 = torch.empty(4, dtype=torch.float32, device=sel.device)
+        _COMPILED[mkey] = cute.compile(
+            _UnitMergeKernel(
+                heads=heads,
+                group=group,
+                kv_heads=kv_heads,
+                rpr=rpr,
+                gated=gated,
+                pdl=pdl,
+                parts=UNIT_MERGE_PARTS,
+            ),
+            from_dlpack(gate_t, assumed_align=16).mark_layout_dynamic(leading_dim=gate_t.dim() - 1),
+            _ptr(f32, cutlass.Float32),
+            _ptr(f32, cutlass.Float32, 4),
+            _ptr(gate_t, cutlass.BFloat16, 8),
+            _ptr(i32, cutlass.Int32, 4),
+            cutlass.Int32(1),
+            cutlass.Int32(0),
+            cutlass.Int32(1),
+            cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+            options="--opt-level 2 --enable-tvm-ffi",
+        )
+    return pfn, _COMPILED[mkey]
 
 
 def _unit_scales(device) -> torch.Tensor:
@@ -1426,8 +1912,11 @@ def fp8_sparse_gqa_verify_grouped(
     splits_given = splits
     if splits is None:
         splits, n_whole = plan_launch(n_groups, num_kv_heads, width, _num_sms(q.device.index or 0))
-    n_splits = max(1, min(MAX_SPLITS, int(splits)))
-    tail = n_whole is not None
+    greedy = splits_given is None and splits == GREEDY
+    if greedy and _layout(rpr, group, width, block_table.shape[1], tpb, 1) is None:
+        splits, greedy = TWO_WAVE_SPLITS, False
+    n_splits = GREEDY_MAX_SPLITS if greedy else max(1, min(MAX_SPLITS, int(splits)))
+    tail = "greedy" if greedy else n_whole is not None
     assert (
         _layout(rpr, group, width, block_table.shape[1], tpb, 1 if tail else n_splits) is not None
     ), "no shared-memory plan for this geometry: route through fp8_sparse_gqa_verify"
@@ -1439,14 +1928,16 @@ def fp8_sparse_gqa_verify_grouped(
         assert output_gate.dtype == torch.bfloat16
         assert (output_gate.stride(0) * 2) % 16 == 0 and output_gate.data_ptr() % 16 == 0
     req64 = request_indices.dtype == torch.int64
-    if tail:
+    if greedy:
+        n_whole, tail_row0, n_ctas = 0, 0, _num_sms(q.device.index or 0)
+    elif tail:
         tail_row0 = (n_whole // num_kv_heads) * rpr
         n_ctas = n_whole + (units - n_whole) * n_splits
     elif n_splits > 1:
         n_whole, tail_row0, n_ctas = 0, 0, units * n_splits
     else:
         n_whole, tail_row0, n_ctas = units, rows, units
-    merged = rows - tail_row0
+    merged = 0 if greedy else rows - tail_row0
     key = (
         rpr,
         group,
@@ -1465,13 +1956,23 @@ def fp8_sparse_gqa_verify_grouped(
         gated,
         use_pdl,
     )
-    if merged > 0:
+    if greedy:
+        part = torch.empty(
+            (n_splits, rows, num_q_heads, head_dim), dtype=torch.float32, device=q.device
+        )
+        lse = torch.empty((n_splits, rows, num_q_heads), dtype=torch.float32, device=q.device)
+        cnt = torch.empty(n_groups, dtype=torch.int32, device=q.device)
+        cmap = torch.empty(n_ctas, dtype=torch.int32, device=q.device)
+        slist = torch.empty(n_ctas - units, dtype=torch.int32, device=q.device)
+    elif merged > 0:
         part = torch.empty(
             (n_splits, merged, num_q_heads, head_dim), dtype=torch.float32, device=q.device
         )
         lse = torch.empty((n_splits, merged, num_q_heads), dtype=torch.float32, device=q.device)
     else:
         part, lse = out, out
+    if not greedy:
+        cmap = lse
     gate_t = output_gate if gated else q
     gate_stride = output_gate.stride(0) if gated else 0
     compile_args = (
@@ -1489,6 +1990,7 @@ def fp8_sparse_gqa_verify_grouped(
         _ptr(part, cutlass.Float32),
         _ptr(lse, cutlass.Float32),
         _ptr(gate_t, cutlass.BFloat16),
+        _ptr(cmap, cutlass.Int32, 4),
         cutlass.Int32(rows),
         cutlass.Int32(gate_stride),
         cutlass.Int32(n_whole),
@@ -1533,6 +2035,25 @@ def fp8_sparse_gqa_verify_grouped(
         for plan_splits_, plan_tail in reachable_plans(
             max_groups, num_kv_heads, width, _num_sms(q.device.index or 0), floor
         ):
+            if plan_splits_ == GREEDY:
+                if _layout(rpr, group, width, block_table.shape[1], tpb, 1) is not None:
+                    _compile_verify(
+                        key[:5] + (GREEDY_MAX_SPLITS, "greedy") + key[7:], kern_kw, compile_args
+                    )
+                    _compile_greedy(
+                        rpr,
+                        group,
+                        num_kv_heads,
+                        width,
+                        block_table.shape[1],
+                        tpb,
+                        _num_sms(q.device.index or 0),
+                        gated,
+                        use_pdl,
+                        selected_tokens,
+                        gate_t,
+                    )
+                continue
             if (
                 _layout(
                     rpr, group, width, block_table.shape[1], tpb, 1 if plan_tail else plan_splits_
@@ -1544,6 +2065,29 @@ def fp8_sparse_gqa_verify_grouped(
             if plan_tail or plan_splits_ > 1:
                 _compile_merge(num_q_heads, plan_splits_, gated, use_pdl, merge_args)
     fn = _compile_verify(key, kern_kw, compile_args)
+    if greedy:
+        pfn, ufn = _compile_greedy(
+            rpr,
+            group,
+            num_kv_heads,
+            width,
+            block_table.shape[1],
+            tpb,
+            n_ctas,
+            gated,
+            use_pdl,
+            selected_tokens,
+            gate_t,
+        )
+        pfn(
+            selected_tokens,
+            cnt.data_ptr(),
+            cmap.data_ptr(),
+            slist.data_ptr(),
+            _ticket(q.device).data_ptr(),
+            rows,
+            n_groups,
+        )
     fn(
         selected_tokens,
         q.data_ptr(),
@@ -1558,12 +2102,25 @@ def fp8_sparse_gqa_verify_grouped(
         part.data_ptr(),
         lse.data_ptr(),
         gate_t.data_ptr(),
+        cmap.data_ptr(),
         rows,
         gate_stride,
         n_whole,
         tail_row0,
         n_ctas,
     )
+    if greedy:
+        ufn(
+            gate_t,
+            part.data_ptr(),
+            lse.data_ptr(),
+            out.data_ptr(),
+            slist.data_ptr(),
+            rows,
+            gate_stride,
+            n_ctas - units,
+        )
+        return out
     if merged <= 0:
         return out
     mfn = _compile_merge(num_q_heads, n_splits, gated, use_pdl, merge_args)

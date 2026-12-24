@@ -114,6 +114,9 @@ _PINNED_HUGEPAGE = os.environ.get("SGLANG_PLE_PINNED_HUGEPAGE", "0").strip().low
 )
 # A PMD huge page with 64 KiB base pages; mapping starts are aligned to it.
 _HUGEPAGE_ALIGN = 512 << 20
+# SGLANG_PLE_SHARED_FAR_GIB (default 0): bind the last ~N GiB of the shared table to the other
+# CPU NUMA node, so the creator's node keeps room for its workers' host pools.
+_SHARED_FAR_GIB = int(os.environ.get("SGLANG_PLE_SHARED_FAR_GIB", "0"))
 _MADV_DONTNEED = 4
 _PAGE_SHIFT = 12
 # One MADV_DONTNEED call takes mmap_lock for its whole range; over the full
@@ -706,8 +709,6 @@ def _bind_to_preferred_node(ptr: int, nbytes: int) -> Optional[int]:
         node = int(libnuma.numa_preferred())
     if node < 0:
         node = int(libnuma.numa_node_of_cpu(_libc().sched_getcpu()))
-    mask = (ctypes.c_ulong * (node // 64 + 1))()
-    mask[node // 64] = 1 << (node % 64)
     libnuma.mbind.argtypes = [
         ctypes.c_void_p,
         ctypes.c_ulong,
@@ -716,9 +717,34 @@ def _bind_to_preferred_node(ptr: int, nbytes: int) -> Optional[int]:
         ctypes.c_ulong,
         ctypes.c_uint,
     ]
-    if libnuma.mbind(ptr, nbytes, _MPOL_BIND, mask, len(mask) * 64 + 1, 0):
-        raise OSError(f"mbind of the PLE table to NUMA node {node} failed")
+    parts = [(ptr, nbytes, node)]
+    if _SHARED_FAR_GIB:
+        split = (nbytes - (_SHARED_FAR_GIB << 30)) // _HUGEPAGE_ALIGN * _HUGEPAGE_ALIGN
+        far = _other_cpu_node(node)
+        parts = [(ptr, split, node), (ptr + split, nbytes - split, far)]
+        logger.info(
+            "PLE table: first %.1f GiB on NUMA node %d, last %.1f GiB on node %d",
+            split / 2**30,
+            node,
+            (nbytes - split) / 2**30,
+            far,
+        )
+    for start, size, n in parts:
+        mask = (ctypes.c_ulong * (n // 64 + 1))()
+        mask[n // 64] = 1 << (n % 64)
+        if libnuma.mbind(start, size, _MPOL_BIND, mask, len(mask) * 64 + 1, 0):
+            raise OSError(f"mbind of the PLE table to NUMA node {n} failed")
     return node
+
+
+def _other_cpu_node(node: int) -> int:
+    """First NUMA node with CPUs other than `node` (sysfs has_cpu, e.g. "0-1")."""
+    with open("/sys/devices/system/node/has_cpu") as f:
+        for part in f.read().strip().split(","):
+            lo, _, hi = part.partition("-")
+            for n in range(int(lo), int(hi or lo) + 1):
+                if n != node:
+                    return n
 
 
 def _mlock(ptr: int, nbytes: int) -> None:

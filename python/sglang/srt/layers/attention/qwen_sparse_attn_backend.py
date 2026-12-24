@@ -85,6 +85,11 @@ _QSA_MTP_LOOKUP_BATCHED = os.environ.get("SGLANG_ENABLE_QSA_MTP_LOOKUP_BATCHED",
 # Default off, read once: MTP draft decode steps on an FP8 pool read the borrowed selection
 # straight from the pool (qsa/pool_decode.k14_mtp_lookup_pool_decode) instead of pack + trtllm.
 _K14_MTP_POOL_DECODE = os.environ.get("SGLANG_K14_MTP_POOL_DECODE", "0") == "1"
+# SGLANG_Q38_DEP_DRAFT_GLUE_FUSE (default off, read once): that K14 path also on attention-DP ranks with
+# attention TP 1, with the draft decode's two k/v E4M3 casts folded into its pool write (TRTGAP C2).
+_C2_DRAFT_FUSE = os.environ.get("SGLANG_Q38_DEP_DRAFT_GLUE_FUSE", "0") == "1"
+_K14_MTP_POOL_DECODE = _K14_MTP_POOL_DECODE or _C2_DRAFT_FUSE
+_C2_LOGGED = set()
 # L44, default off, read once: the verify/draft fallback hands BF16 K/V to _qsa_fused_kv_prepare, which
 # casts them while it writes the pool and packs (bitwise the stock k.to/v.to), saving two torch casts a layer.
 _L44_KV_CAST_IN_PREPARE = os.environ.get("SGLANG_Q38_QSA_KV_CAST_IN_PREPARE", "0") == "1"
@@ -172,6 +177,10 @@ def _qsa_attn_tp1() -> bool:
     """TP1 attention: whole-model TP 1, or attention-DP ranks with attention TP 1 (SGLANG_Q38_QSA_GROUP_ATTN_TP)."""
     p = get_parallel()
     return (p.attn_tp_size if _QSA_GROUP_ATTN_TP else p.tp_size) == 1
+
+
+def _k14_tp_ok() -> bool:
+    return get_parallel().tp_size == 1 or (_C2_DRAFT_FUSE and _qsa_attn_tp1())
 _L57_TRT_TOPK_CHECK = int(os.environ.get("SGLANG_L57_TRT_TOPK_CHECK", "0") or 0)
 _l57_check_done = []
 _l57_trts_logged = set()
@@ -2070,7 +2079,13 @@ class QwenSparseAttnBackend(AttentionBackend):
                 _L44_ELFOLD
                 and _L44_KV_CAST_IN_PREPARE
                 and forward_batch.forward_mode.is_decode()
-                and not (_K14_MTP_POOL_DECODE and get_parallel().tp_size == 1)
+                and not (_K14_MTP_POOL_DECODE and _k14_tp_ok())
+            )
+            or (  # C2: the K14 pool write below casts them
+                _C2_DRAFT_FUSE
+                and forward_batch.forward_mode.is_decode()
+                and isinstance(indices, DeferredMtpSparseIndices)
+                and _k14_tp_ok()
             ),
         )
         if prefix is None:
@@ -2261,9 +2276,19 @@ class QwenSparseAttnBackend(AttentionBackend):
                     union, q, k, v, kc, vc, loc, layer, forward_batch, metadata,
                     indices, width, kv_prestored,
                 )
-        if k.dtype != kc.dtype and not (  # SGLANG_QSA_FUSED_FP8_KV_WRITE deferred them: the stock casts
+        k14 = (
+            _K14_MTP_POOL_DECODE
+            and mode.is_decode()
+            and isinstance(indices, DeferredMtpSparseIndices)
+            and _k14_tp_ok()
+            and is_sm100_supported()
+            and not kv_prestored
+            and qsa_pool_decode.k14_admits(rows, kc, q, width)
+        )
+        c2_fold = _C2_DRAFT_FUSE and k14 and k.dtype == v.dtype == torch.bfloat16
+        if k.dtype != kc.dtype and not c2_fold and not (  # SGLANG_QSA_FUSED_FP8_KV_WRITE deferred them: the stock casts
             _L44_KV_CAST_IN_PREPARE
-            and not (_K14_MTP_POOL_DECODE and mode.is_decode() and get_parallel().tp_size == 1)
+            and not (_K14_MTP_POOL_DECODE and mode.is_decode() and _k14_tp_ok())
             and k.stride(-1) == v.stride(-1) == 1
             and (k.dim() == 2 or k.stride(-2) == v.stride(-2) == kc.shape[-1])
         ):
@@ -2271,20 +2296,16 @@ class QwenSparseAttnBackend(AttentionBackend):
             v = v.to(vc.dtype)
         if _L44_ELFOLD and k.dtype != kc.dtype and mode.is_decode():
             _l44_elfold_once("cast", rows)
-        if (
-            _K14_MTP_POOL_DECODE
-            and mode.is_decode()
-            and isinstance(indices, DeferredMtpSparseIndices)
-            and get_parallel().tp_size == 1
-            and is_sm100_supported()
-            and not kv_prestored
-            and qsa_pool_decode.k14_admits(rows, kc, q, width)
-        ):
+        if k14:
             # MTP draft decode read straight from the FP8 pool (no packed copy).
             row_requests = metadata.row_req_pool_indices
             if row_requests is None:
                 row_requests = forward_batch.req_pool_indices
             _log_qsa_mtp_batched_once("K14 MTP pool decode", rows)
+            if _C2_DRAFT_FUSE and rows not in _C2_LOGGED:  # once per row count, at graph capture
+                _C2_LOGGED.add(rows)
+                logger.info("C2_DRAFT_FUSE engaged rows=%d cast_fold=%s tp=%d attn_tp=%d", rows, c2_fold,
+                            get_parallel().tp_size, get_parallel().attn_tp_size)
             return qsa_pool_decode.k14_mtp_lookup_pool_decode(
                 q, kc, vc, k, v, loc, self.req_to_token_pool.req_to_token, row_requests,
                 indices, metadata.sequence_lengths, layer.scaling,
