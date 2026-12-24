@@ -37,7 +37,10 @@ def verify_conv_epilogue_rows_ok(m: int, draft: int) -> bool:
     from sglang.kernels.ops.gemm.mid_rows import mid_plan
 
     mp = mid_plan(m, 16480, 2560)
-    return _MIN_ROWS <= m <= _MAX_ROWS and m % draft == 0 and mp is not None and mp[1].ks == 1
+    ok = _MIN_ROWS <= m <= _MAX_ROWS and m % draft == 0 and mp is not None and mp[1].ks == 1
+    if ok and m > 48:
+        print(f"Q38B_EPI_ROWS_ENGAGED rows={m}", flush=True)
+    return ok
 
 
 @triton.jit
