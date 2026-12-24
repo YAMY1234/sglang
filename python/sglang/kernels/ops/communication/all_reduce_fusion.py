@@ -22,6 +22,7 @@ the routed values to BF16, before the collective.
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -55,6 +56,8 @@ _TWO_SHOT_GEOMETRY = {
     False: ((272, 1, 4), (None, 2, 3)),
     True: ((208, 1, 4), (232, 1, 3), (None, 2, 3)),
 }
+
+logger = logging.getLogger(__name__)
 
 _COMM_MAP: dict[int, Communicator] = {}
 _MOE_AR_EARLY_PDL = envs.SGLANG_Q38_MOE_AR_EARLY_PDL.get()
@@ -483,6 +486,11 @@ def _jit_shared_gate_module(
         True,  # kGatedShared
         *((True,) if early_pdl else ()),  # kEarlyPDL; the default module keeps its exact args
     )
+    if early_pdl:  # engagement line for the served-step bench, once per module
+        logger.info(
+            "MOE_AR_EARLY_PDL_ENGAGED world=%d hidden=%d top_k=%d cluster=%d (kEarlyPDL module)",
+            world_size, hidden_dim, top_k, cluster_size,
+        )
     return load_jit(
         "moe_finalize_shared_gate_all_reduce",
         *args,
