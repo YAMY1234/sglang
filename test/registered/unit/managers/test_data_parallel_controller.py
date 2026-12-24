@@ -16,6 +16,7 @@ dispatch table with `init_dispatcher`. The bind-at-landing tests also set `landi
 """
 
 import importlib
+import random
 import threading
 import time
 import unittest
@@ -45,6 +46,8 @@ from sglang.srt.managers.dp_decode_placement import (
     DecodePlacementBudget,
     DecodeRebind,
     LandingBinder,
+    decode_placement_from_env,
+    fits,
     landing_placement_from_env,
     rebind_endpoint,
     step_pick,
@@ -1343,6 +1346,114 @@ class TestDecodeBindAtLanding(CustomTestCase):
                 with self.subTest(env=env), patch.dict("os.environ", env):
                     with self.assertRaises(ValueError):
                         landing_placement_from_env(*ok)
+
+    def test_step_pick_without_occupancy_keeps_every_pick_of_the_pool_first_order(self):
+        def old(candidates, tokens, reqs, cap_tokens, cap_reqs, new, w, pool):
+            max_n, max_c = max(reqs[r] for r in candidates), max(tokens[r] for r in candidates)
+            max_p = max(pool[r] for r in candidates)
+            return min(
+                candidates,
+                key=lambda r: (
+                    not fits(r, tokens, reqs, cap_tokens, cap_reqs, new),
+                    w * max(max_n, reqs[r] + 1) + max(max_c, tokens[r] + new),
+                    max(max_p, pool[r] + new),
+                    w * (reqs[r] + 1) + tokens[r] + new,
+                    pool[r] + new,
+                    r,
+                ),
+            )
+
+        rng = random.Random(7)
+        for _ in range(2000):
+            k = rng.randint(1, 6)
+            candidates = sorted(rng.sample(range(8), k))
+            tokens = [rng.randint(0, 6) * 100 for _ in range(8)]
+            reqs = [rng.randint(0, 6) for _ in range(8)]
+            pool = [t + rng.randint(0, 6) * 100 for t in tokens]
+            cap_tokens = [rng.choice((0, 600, 900)) for _ in range(8)]
+            cap_reqs = [rng.choice((0, 4, 6)) for _ in range(8)]
+            args = (candidates, tokens, reqs, cap_tokens, cap_reqs, 100, rng.choice((1, 100, 1000)), pool)
+            self.assertEqual(step_pick(*args), old(*args))
+
+    def test_step_pick_with_occupancy_ties_on_own_work_before_the_pool(self):
+        caps = [0, 0, 0]
+        # Ranks 1 and 2 leave the same step (50 + 1000). Rank 1's held pages make it the
+        # fullest pool, but it carries less work: 30 + 150 against 30 + 200.
+        args = ([0, 1, 2], [1000, 100, 150], [5, 2, 2], caps, caps, 50, 10, [0, 2000, 0])
+        self.assertEqual(step_pick(*args), 2)
+        self.assertEqual(step_pick(*args, occupancy=True), 1)
+        # The step still decides first.
+        self.assertEqual(step_pick([0, 1], [0, 0], [0, 4], caps[:2], caps[:2], 50, 100, [900, 0], True), 0)
+
+    def test_idle_landings_with_occupancy_still_fill_every_pool_evenly(self):
+        """Equal own work (idle ranks): the pool breaks the tie, so held pages spread."""
+        budget = DecodePlacementBudget(4, req_cost_tokens=100, clock=lambda: 10.0, occupancy=True)
+        held = [0] * 4
+        for i in range(40):
+            budget.update_budget(
+                [
+                    _load(
+                        dp_rank=r,
+                        timestamp=11.0 + i,
+                        num_context_tokens=0,
+                        num_total_tokens=held[r],
+                        last_dispatch_seq=budget.dispatched[r],
+                    )
+                    for r in range(4)
+                ]
+            )
+            held[budget.place_at_landing([0, 1, 2, 3], 90)] += 90
+        self.assertEqual(held, [900] * 4)
+
+    def test_expired_rooms_stay_held_until_they_land_with_occupancy(self):
+        now = [100.0]
+        binder = LandingBinder(("10.0.0.9", 7000), 30.0, clock=lambda: now[0], keep_expired=True)
+        binder.learn(self._endpoints())
+        late = self._gen(7)
+        binder.hold(late)
+        now[0] = 130.0
+        self.assertEqual(binder.expired(), [])
+        self.assertEqual((binder.counts["expired"], list(binder.held)), (1, [7]))
+        # Counted once; it lands like any other room.
+        now[0] = 200.0
+        self.assertEqual(binder.expired(), [])
+        self.assertEqual(binder.counts["expired"], 1)
+        self.assertIs(binder.on_message([b"7", b"2", b"0"]), late)
+        self.assertEqual((late.disagg_landed, late.disagg_bootstrap_age_s), (True, 100.0))
+        self.assertEqual(binder.held, {})
+
+    def test_poll_with_occupancy_places_an_expired_room_only_when_it_lands(self):
+        now = [100.0]
+        ctl = self._controller(now)
+        ctl.landing = LandingBinder(("10.0.0.9", 7000), 30.0, clock=lambda: now[0], keep_expired=True)
+        ctl.landing.learn(self._endpoints())
+        late = self._gen(11)
+        ctl.landing.hold(late)
+        now[0] = 130.0
+        ctl.recv_from_prefill.recv_multipart.side_effect = [zmq.Again(), [b"11", b"2", b"0"], zmq.Again()]
+
+        ctl.poll_prefill_messages()
+        for worker in ctl.workers:
+            worker.send_pyobj.assert_not_called()
+        self.assertEqual(ctl.decode_placement.reqs, [0, 0])
+
+        ctl.poll_prefill_messages()
+        self.assertIs(ctl.workers[0].send_pyobj.call_args.args[0], late)
+        self.assertTrue(late.disagg_landed)
+
+    def test_occupancy_needs_bind_at_landing(self):
+        env = {
+            "SGLANG_DP_DECODE_PLACEMENT": "1",
+            "SGLANG_DP_DECODE_BIND_AT_LANDING": "1",
+            "SGLANG_DP_DECODE_OCCUPANCY": "1",
+        }
+        with patch.dict("os.environ", env):
+            self.assertTrue(decode_placement_from_env(2, "total_tokens", "decode").occupancy)
+            with patch.dict("os.environ", {"SGLANG_DP_DECODE_BIND_AT_LANDING": "0"}):
+                with self.assertRaises(ValueError):
+                    decode_placement_from_env(2, "total_tokens", "decode")
+        with patch.dict("os.environ", {**env, "SGLANG_DP_DECODE_OCCUPANCY": "0"}):
+            self.assertFalse(decode_placement_from_env(2, "total_tokens", "decode").occupancy)
 
 
 _RECEIVER = "sglang.srt.managers.scheduler_components.request_receiver."

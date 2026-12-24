@@ -286,7 +286,9 @@ class DataParallelController:
             )
             # Mooncake status messages carry no tag (CommonKVManager default).
             self.landing = LandingBinder(
-                (host, port), envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT.get()
+                (host, port),
+                envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT.get(),
+                keep_expired=self.decode_placement.occupancy,
             )
             logger.info("[DPC] decode bind at landing: bootstrap endpoint %s:%d", host, port)
         self.load_snapshot_reader = create_load_snapshot_reader(

@@ -29,6 +29,11 @@ goes straight to that rank and no rank holds a request before its KV lands. Any 
 room are relayed to its rank. Such a request adds no step work until its KV lands, so its rank's loads leave it out
 until then (``num_context_tokens`` and ``num_context_reqs``). A prefill's stage endpoints come from the first rank
 that resolves them; until then its requests are placed at arrival.
+
+Occupancy (``SGLANG_DP_DECODE_OCCUPANCY=1`` on top of bind at landing): placement reads only the work that has landed.
+Among ranks that leave the same step, the least own step work wins before the KV pool (pages a finished request left
+held are cache the rank evicts at will, not work), and a room held past the waiting timeout stays held until its
+prefill completes instead of going to a rank before its KV exists.
 """
 
 import logging
@@ -48,6 +53,8 @@ MARGIN_ENV = "SGLANG_DP_DECODE_INFLIGHT_MARGIN_S"
 REBIND_ENV = "SGLANG_DP_DECODE_REBIND"
 # Bind at landing: the controller is the decode request's bootstrap endpoint and places it when its prefill completes.
 BIND_AT_LANDING_ENV = "SGLANG_DP_DECODE_BIND_AT_LANDING"
+# Occupancy: ties on own step work before the pool; rooms past the waiting timeout stay held until they land.
+OCCUPANCY_ENV = "SGLANG_DP_DECODE_OCCUPANCY"
 
 # Fixed per-request work in context-token equivalents: 0.206 ms per request per step over a KV read of
 # 0.176 ms per step per 140.5k tokens (Muse Spark DEP16 decode step model, an estimate).
@@ -69,6 +76,10 @@ def rebind_enabled() -> bool:
 
 def bind_at_landing_enabled() -> bool:
     return os.environ.get(BIND_AT_LANDING_ENV, "0") == "1"
+
+
+def occupancy_enabled() -> bool:
+    return os.environ.get(OCCUPANCY_ENV, "0") == "1"
 
 
 def rank_input_enabled() -> bool:
@@ -209,13 +220,14 @@ def pick_rank(candidates, tokens, reqs, cap_tokens, cap_reqs, new_tokens, req_co
     return best
 
 
-def step_pick(candidates, tokens, reqs, cap_tokens, cap_reqs, new_tokens, req_cost_tokens, pool=None) -> int:
+def step_pick(candidates, tokens, reqs, cap_tokens, cap_reqs, new_tokens, req_cost_tokens, pool=None,
+              occupancy=False) -> int:
     """The candidate that leaves the lockstep step cheapest once it holds the request: ``req_cost_tokens *
     max(requests) + max(context tokens)`` over the candidates, since the step pays the padded batch at the busiest
     request count and attention at the busiest context separately. Among equal steps, the one that leaves the fullest
     KV pool (``pool``: pages in use, held ones included) least full, since a rank copies held pages out only once its
-    pool nears the limit; then the least own load, the least own pool, the lower rank. A rank where the request does
-    not fit (KV pool, running cap) only when it fits nowhere.
+    pool nears the limit; then the least own load, the least own pool, the lower rank. With ``occupancy`` the least own
+    load comes before the pool. A rank where the request does not fit (KV pool, running cap) only when it fits nowhere.
 
     The candidates are the ranks that take requests: an inactive rank's loads are stale and a draining rank's leave."""
     pool = pool or [0] * len(tokens)
@@ -224,8 +236,9 @@ def step_pick(candidates, tokens, reqs, cap_tokens, cap_reqs, new_tokens, req_co
     best, best_key = -1, None
     for r in candidates:
         n, c, p = reqs[r] + 1, tokens[r] + new_tokens, pool[r] + new_tokens
+        tie = (req_cost_tokens * n + c, p, r) if occupancy else (max(max_pool, p), req_cost_tokens * n + c, p, r)
         key = (not fits(r, tokens, reqs, cap_tokens, cap_reqs, new_tokens),
-               req_cost_tokens * max(max_reqs, n) + max(max_tokens, c), max(max_pool, p), req_cost_tokens * n + c, p, r)
+               req_cost_tokens * max(max_reqs, n) + max(max_tokens, c)) + tie
         if best_key is None or key < best_key:
             best, best_key = r, key
     return best
@@ -235,9 +248,11 @@ class DecodePlacementBudget:
     """Per-rank load from scheduler snapshots plus the in-flight ledger; O(ranks) per dispatch."""
 
     def __init__(self, num_dp_ranks, req_cost_tokens=DEFAULT_REQ_COST_TOKENS, margin_s=DEFAULT_MARGIN_S,
-                 clock=time.time, rebind_horizon_s=DEFAULT_REBIND_HORIZON_S):
+                 clock=time.time, rebind_horizon_s=DEFAULT_REBIND_HORIZON_S, occupancy=False):
         n = num_dp_ranks
         self.req_cost_tokens = req_cost_tokens
+        # Landing ties on own step work before the pool (OCCUPANCY_ENV).
+        self.occupancy = occupancy
         self.margin_s = margin_s
         # Wall clock: snapshot timestamps are the schedulers' time.time().
         self.clock = clock
@@ -309,7 +324,7 @@ class DecodePlacementBudget:
         """A request whose prefill just completed: ``step_pick`` on the snapshot loads plus the in-flight ledger
         (under bind at landing the loads count only requests whose KV has landed or is landing)."""
         rank = step_pick(candidates, self.tokens, self.reqs, self.cap_tokens, self.cap_reqs, new_tokens,
-                         self.req_cost_tokens, self.pool)
+                         self.req_cost_tokens, self.pool, self.occupancy)
         self.record(rank, new_tokens)
         return rank
 
@@ -345,14 +360,21 @@ def decode_placement_from_env(num_dp_ranks, load_balance_method, disaggregation_
     if load_balance_method != "total_tokens":
         # Only load-aware methods have the controller read snapshots (and own the multi-node snapshot collector).
         raise ValueError(f"{ENABLE_ENV}=1 needs --load-balance-method total_tokens (got {load_balance_method})")
+    occupancy = occupancy_enabled()
+    if occupancy and not bind_at_landing_enabled():
+        # Both halves (landing ties, held expiries) act only where the controller places at landing.
+        raise ValueError(f"{OCCUPANCY_ENV}=1 needs {BIND_AT_LANDING_ENV}=1")
     budget = DecodePlacementBudget(
         num_dp_ranks,
         req_cost_tokens=_env_float(REQ_COST_ENV, DEFAULT_REQ_COST_TOKENS),
         margin_s=_env_float(MARGIN_ENV, DEFAULT_MARGIN_S),
         clock=clock,
+        occupancy=occupancy,
     )
     logger.info("decode placement over %d DP ranks: req_cost_tokens=%s margin_s=%s", num_dp_ranks,
                 budget.req_cost_tokens, budget.margin_s)
+    if occupancy:
+        logger.info("decode placement: occupancy (landing ties on own work; expired rooms stay held)")
     return budget
 
 
@@ -389,10 +411,12 @@ class LandingBinder:
     completes. A dispatched room's rank takes the endpoint over at the prefill (REBIND), so the controller never
     forwards a prefill message. Pure bookkeeping; the controller does the I/O. Every call is O(1) amortized."""
 
-    def __init__(self, endpoint, waiting_timeout_s, status_tag=None, clock=time.time):
+    def __init__(self, endpoint, waiting_timeout_s, status_tag=None, clock=time.time, keep_expired=False):
         # (host, port) of the controller's input for prefill messages; the BOOTSTRAP names it.
         self.endpoint = endpoint
         self.waiting_timeout_s = waiting_timeout_s
+        # Rooms past the waiting timeout stay held until they land (OCCUPANCY_ENV).
+        self.keep_expired = keep_expired
         self.status_tag = status_tag
         self.clock = clock
         self.prefills = {}  # bootstrap_addr -> (dp_size, follow_bootstrap_room)
@@ -474,15 +498,18 @@ class LandingBinder:
 
     def expired(self):
         """Held requests whose prefill has not completed within the waiting timeout, released as bootstrapped
-        (their rank's own timeout then fires)."""
+        (their rank's own timeout then fires). With ``keep_expired`` they stay held and are counted only: such a
+        room lands, fails or is aborted like any other, so no rank holds it before its KV exists."""
         now = self.clock()
-        horizon, out = now - self.waiting_timeout_s, []
+        horizon, out, n = now - self.waiting_timeout_s, [], 0
         while self.order and self.order[0][0] <= horizon:
             t0, room = self.order.popleft()
             held = self.held.get(room)
             if held is not None and held[1] == t0:
-                out.append(self._release(room, False))
-        self.counts["expired"] += len(out)
+                n += 1
+                if not self.keep_expired:
+                    out.append(self._release(room, False))
+        self.counts["expired"] += n
         if now >= self.next_report:
             self.next_report = now + 60.0
             logger.info("[DPC] bind at landing: %s held=%d",
