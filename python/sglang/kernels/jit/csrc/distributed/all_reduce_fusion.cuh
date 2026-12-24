@@ -325,7 +325,8 @@ template <
     bool kCollapse = false,
     bool kTwoShot = false,
     uint32_t kVecs = 1,
-    bool kGatedShared = false>
+    bool kGatedShared = false,
+    bool kEarlyPDL = false>
 __global__ __launch_bounds__(RowClusterTrait<kHiddenDim, kClusterSize, kVecs>::kBlockSize)
     __cluster_dims__(1, kClusterSize, 1) void moe_finalize_all_reduce_kernel(
         const __grid_constant__ MoeFinalizeAllReduceParams<kWorldSize, WeightT> params) {
@@ -416,6 +417,9 @@ __global__ __launch_bounds__(RowClusterTrait<kHiddenDim, kClusterSize, kVecs>::k
 
   // ensure epoch is consumed, so flipping it won't lead to error
   if constexpr (!kNorm) barrier_cluster_arrive_relaxed();
+  // kEarlyPDL: every input is read by now; dependents read `out` only after their
+  // griddepcontrol.wait, which waits for this grid to complete.
+  if constexpr (kEarlyPDL) PDLTriggerSecondary<kUsePDL>();
 
   // stage 2: poll own slots, reduce across ranks, [norm], write, reset markers
   void* poll_ptrs[kWorldSize];
@@ -552,7 +556,7 @@ __global__ __launch_bounds__(RowClusterTrait<kHiddenDim, kClusterSize, kVecs>::k
       if constexpr (kQuant) mhc_quant_vec<kHiddenDim>(params, out, row_idx, hvec);
     }
   }
-  PDLTriggerSecondary<kUsePDL>();
+  if constexpr (!kEarlyPDL) PDLTriggerSecondary<kUsePDL>();
 
   // re-establish the empty markers for the next same-phase round
   StageVec zero_vec;
@@ -584,10 +588,12 @@ template <
     bool kMhc = false,
     bool kQuant = false,
     bool kCollapse = false,
-    bool kGatedShared = false>
+    bool kGatedShared = false,
+    bool kEarlyPDL = false>
 struct MoeFinalizeAllReduceKernel {
  private:
   static_assert(std::is_same_v<WeightT, bf16_t> || std::is_same_v<WeightT, fp32_t>);
+  static_assert(!kEarlyPDL || (kGatedShared && !kMhc), "early release is audited for run_shared_gate only");
   using TensorView = tvm::ffi::TensorView;
   using Params = MoeFinalizeAllReduceParams<kWorldSize, WeightT>;
   using Trait = RowClusterTrait<kHiddenDim, kClusterSize>;
@@ -607,7 +613,8 @@ struct MoeFinalizeAllReduceKernel {
       kCollapse,
       kTwoShot,
       kVecs,
-      kGatedShared>;
+      kGatedShared,
+      kEarlyPDL>;
   static constexpr bool kTwoVecsFit = Trait::kRowVecs % (kClusterSize * 2 * device::kWarpThreads) == 0;
 
  public:

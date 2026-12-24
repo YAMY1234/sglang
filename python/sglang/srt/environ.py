@@ -330,6 +330,9 @@ class Envs:
     SGLANG_Q38_HC_SMALLM4 = EnvBool(False)
     SGLANG_Q38_HC_SMALLM16 = EnvBool(False)
     SGLANG_Q38_HC_COMBINE_PARTS = EnvInt(2)
+    # TEP decode MoE finalize + shared gate all-reduce: release PDL dependents right after
+    # the push instead of after the poll, reduce and stores. Read once at import.
+    SGLANG_Q38_MOE_AR_EARLY_PDL = EnvBool(False)
     # TP1: the HC boundary at 33..N rows (N <= 128) takes the side-stream gate and the fused combine and next norm
     # that the gate rows above use, with the same arithmetic. 0 keeps the default path there.
     SGLANG_HC_FUSED_COMBINE_MAX_ROWS = EnvInt(0)

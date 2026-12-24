@@ -34,6 +34,7 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.srt.environ import envs
 from sglang.srt.utils.custom_op import register_custom_op
 
 if TYPE_CHECKING:
@@ -56,6 +57,7 @@ _TWO_SHOT_GEOMETRY = {
 }
 
 _COMM_MAP: dict[int, Communicator] = {}
+_MOE_AR_EARLY_PDL = envs.SGLANG_Q38_MOE_AR_EARLY_PDL.get()
 
 
 def register_comm(comm: Communicator) -> None:
@@ -464,6 +466,7 @@ def _jit_shared_gate_module(
     top_k: int,
     cluster_size: int,
     weight_dtype: torch.dtype,
+    early_pdl: bool = False,
 ) -> Module:
     require_cluster_launch_arch()
     assert cluster_size in valid_cluster_sizes(hidden_dim)
@@ -478,6 +481,7 @@ def _jit_shared_gate_module(
         False,  # kQuant
         False,  # kCollapse
         True,  # kGatedShared
+        *((True,) if early_pdl else ()),  # kEarlyPDL; the default module keeps its exact args
     )
     return load_jit(
         "moe_finalize_shared_gate_all_reduce",
@@ -512,6 +516,7 @@ def moe_finalize_shared_gate_all_reduce(
         expert_weights.shape[1],
         cluster_size or default_cluster_size(hidden_dim),
         expert_weights.dtype,
+        _MOE_AR_EARLY_PDL,
     ).run(
         comm,
         out,
