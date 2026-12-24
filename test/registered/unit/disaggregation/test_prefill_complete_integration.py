@@ -1190,6 +1190,29 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
         # Every stage's bootstrap timer starts at admission.
         self.assertTrue(all(s._prefill_complete_time is not None for s in senders))
 
+    def test_ready_at_last_launch_notifies_once_from_last_stage(self):
+        for mgr in self.stages:
+            mgr.ready_at_admit = mgr.ready_at_last_launch = True
+        senders = self.senders()
+        receivers = [self.receiver(rank) for rank in range(self.RANKS)]
+        self.flush()
+        # Admission tells decode nothing: it reserves no row or KV yet.
+        for sender in senders:
+            sender.mark_admitted()
+        self.assertEqual(self.flush(), [])
+        self.assertTrue(all(s._prefill_complete_time is None for s in senders))
+        # Earlier stages launching the last chunk only start their timers.
+        for sender in senders[:-1]:
+            sender.mark_prefill_complete()
+        self.assertEqual(self.flush(), [])
+        # The last stage's launch tells every decode rank, once.
+        senders[-1].mark_prefill_complete()
+        self.assertEqual(self.flush(), self.ready(range(self.RANKS)))
+        senders[-1].mark_prefill_complete()
+        self.assertEqual(self.flush(), [])
+        self.assertEqual({r.poll() for r in receivers}, {KVPoll.WaitingForInput})
+        self.assertEqual({s.poll() for s in senders}, {KVPoll.Bootstrapping})
+
     def test_admission_does_not_notify_without_ready_at_admit(self):
         senders = self.senders()
         [self.receiver(rank) for rank in range(self.RANKS)]
@@ -2372,6 +2395,77 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
         queue.just_bound = [unbound]
         scheduler._pp_pd_send_bound()
         scheduler._pp_pd_flush_early_sends(6)
+        self.assertEqual(scheduler._send_kv_chunk.call_count, 2)
+
+
+    def _last_launch_stage(self):
+        scheduler = SchedulerDisaggregationPrefillMixin()
+        scheduler.chunked_req = None
+        scheduler._pp_early_send_hold_loaded = False
+        scheduler._pp_early_send_when_ready = True
+        scheduler._pp_ready_at_last_launch = True
+        scheduler.pp_group = SimpleNamespace(is_last_rank=False)
+        scheduler.disagg_prefill_early_send_pending = deque()
+        scheduler.disagg_prefill_early_sent_rids = set()
+        scheduler.disagg_prefill_early_send_stats = {"early": 0, "deferred": 0}
+        scheduler._send_kv_chunk = Mock()
+        scheduler.disagg_prefill_bootstrap_queue = SimpleNamespace(just_bound=[])
+        return scheduler
+
+    def _last_launch_req(self, rid, **fields):
+        base = dict(
+            extend_end=4,
+            origin_input_ids=[0] * 4,
+            metadata_buffer_index=0,
+            discard_output_reason=None,
+            return_logprob=False,
+            return_sampling_mask=False,
+            grammar=None,
+            bootstrap_host="decode",
+            disagg_admit_noted=True,
+            disagg_kv_sender=Mock(supports_host_tensor_indices=True),
+        )
+        base.update(fields)
+        return self._admit_req(rid, **base)
+
+    @unittest.skipUnless(
+        hasattr(SchedulerDisaggregationPrefillMixin, "_pp_ready_at_last_launch"),
+        "this tree has no ready-at-last-launch (P overlay)",
+    )
+    def test_ready_at_last_launch_parks_kv_until_decode_binds_in_its_order(self):
+        scheduler = self._last_launch_stage()
+        queue = scheduler.disagg_prefill_bootstrap_queue
+        a, b = self._last_launch_req("a"), self._last_launch_req("b")
+        mid = self._last_launch_req("mid", extend_end=2)
+        event = Mock()
+        event.query.return_value = True
+        batch = SimpleNamespace(reqs=[a, b, mid], forward_iter=5)
+        scheduler._pp_pd_early_send_last_chunks(batch, None, event)
+        # Readiness at the last chunk's launch (the sender sends it from the last stage).
+        a.disagg_kv_sender.mark_prefill_complete.assert_called_once_with()
+        b.disagg_kv_sender.mark_prefill_complete.assert_called_once_with()
+        mid.disagg_kv_sender.mark_prefill_complete.assert_not_called()
+        # Nothing leaves before decode binds: the KV stays in this stage's pages.
+        self.assertEqual(list(scheduler.disagg_prefill_early_send_pending), [])
+        self.assertEqual(a.disagg_admit_stash, (5, event, None, 0))
+        self.assertEqual(b.disagg_admit_stash, (5, event, None, 1))
+        # Decode full at readiness: its relayed poll binds nothing, nothing moves.
+        scheduler._pp_pd_send_bound()
+        scheduler._pp_pd_flush_early_sends(5)
+        scheduler._send_kv_chunk.assert_not_called()
+        # Decode frees room and allocates b first (its queue order): only b sends.
+        b.pending_bootstrap = False
+        queue.just_bound = [b]
+        scheduler._pp_pd_send_bound()
+        scheduler._pp_pd_flush_early_sends(5)
+        self.assertEqual(scheduler.disagg_prefill_early_sent_rids, {"b"})
+        self.assertEqual(scheduler._send_kv_chunk.call_count, 1)
+        self.assertIsNotNone(a.disagg_admit_stash)
+        a.pending_bootstrap = False
+        queue.just_bound = [a]
+        scheduler._pp_pd_send_bound()
+        scheduler._pp_pd_flush_early_sends(5)
+        self.assertEqual(scheduler.disagg_prefill_early_sent_rids, {"a", "b"})
         self.assertEqual(scheduler._send_kv_chunk.call_count, 2)
 
 

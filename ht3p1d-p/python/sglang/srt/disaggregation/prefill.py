@@ -778,6 +778,8 @@ class SchedulerDisaggregationPrefillMixin:
     # SGLANG_PP_PD_READY_AT_ADMIT (set by event_loop_pp_disagg_prefill): decode allocates at
     # admission; a request bound before its result sends and frees as under early.
     _pp_ready_at_admit: bool = False
+    # SGLANG_PP_PD_READY_AT_LAST_LAUNCH with it: readiness at the last chunk's launch.
+    _pp_ready_at_last_launch: bool = False
     # SGLANG_PD_DECODE_HEADROOM with SGLANG_PP_PD_READY_AT_ADMIT (set by
     # event_loop_pp_disagg_prefill): admission skips a decode DP whose relayed credit is spent.
     _pp_headroom_gate: bool = False
@@ -1967,6 +1969,17 @@ class SchedulerDisaggregationPrefillMixin:
         ]
         if stash:
             self._pp_pd_stash_admitted(batch, result, launch_event, stash)
+        if self._pp_ready_at_last_launch:
+            # Every stage starts its bootstrap timer; the last one tells decode, whose
+            # allocation and destinations overlap this forward.
+            for req in batch.reqs:
+                if (
+                    req.disagg_admit_noted
+                    and req.pending_bootstrap
+                    and req is not self.chunked_req
+                    and req.extend_end >= len(req.origin_input_ids)
+                ):
+                    req.disagg_kv_sender.mark_prefill_complete()
         if not reqs:
             return
         if not self.pp_group.is_last_rank:
@@ -2380,9 +2393,13 @@ class SchedulerDisaggregationPrefillMixin:
             # The parked fallback (send on arrival) needs the consensus insert's held frees.
             and hasattr(self.tree_cache, "defer_device_frees")
         )
+        self._pp_ready_at_last_launch = (
+            self._pp_ready_at_admit and envs.SGLANG_PP_PD_READY_AT_LAST_LAUNCH.get()
+        )
         kv_mgr = self.disagg_prefill_bootstrap_queue.kv_manager
         if isinstance(kv_mgr, CommonKVManager):
             kv_mgr.ready_at_admit = self._pp_ready_at_admit
+            kv_mgr.ready_at_last_launch = self._pp_ready_at_last_launch
         self._pp_headroom_gate = (
             self._pp_ready_at_admit
             and envs.SGLANG_PD_DECODE_HEADROOM.get()
@@ -2404,8 +2421,10 @@ class SchedulerDisaggregationPrefillMixin:
             logger.info(
                 "PP PD prefill: PP0 tells decode to allocate at admission; a request "
                 "bound at PP0's relayed poll sends at forward end and frees as under "
-                "early (SGLANG_PP_PD_READY_AT_ADMIT). Decode headroom gate: %s.",
+                "early (SGLANG_PP_PD_READY_AT_ADMIT). Decode headroom gate: %s. "
+                "Ready at the last stage's launch instead: %s.",
                 self._pp_headroom_gate,
+                self._pp_ready_at_last_launch,
             )
         return self._pp_ready_at_admit
 

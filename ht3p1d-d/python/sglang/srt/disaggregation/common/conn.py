@@ -329,6 +329,9 @@ class CommonKVManager(BaseKVManager):
     deferred_bootstrap: Optional[DeferredBootstrap] = None
     # PP0 sends readiness at admission (SGLANG_PP_PD_READY_AT_ADMIT; the prefill loop confirms).
     ready_at_admit: bool = False
+    # With ready_at_admit: the last stage sends it when it launches the request's last
+    # chunk instead (SGLANG_PP_PD_READY_AT_LAST_LAUNCH), so decode reserves just in time.
+    ready_at_last_launch: bool = False
     # Prefill: decode DP -> (sequence, KV tokens, request slots it can still allocate,
     # then bootstrap room, tokens of each grant bound to a request)
     # (SGLANG_PD_DECODE_HEADROOM).
@@ -2450,7 +2453,7 @@ class CommonKVSender(BaseKVSender):
 
     def mark_admitted(self) -> None:
         """SGLANG_PP_PD_READY_AT_ADMIT: readiness when prefill admits the request."""
-        if self.kv_mgr.ready_at_admit:
+        if self.kv_mgr.ready_at_admit and not self.kv_mgr.ready_at_last_launch:
             self.mark_prefill_complete()
 
     def mark_prefill_complete(self) -> None:
@@ -2463,7 +2466,11 @@ class CommonKVSender(BaseKVSender):
             # per decode rank once every stage's KV exists (PP0 at admission under
             # ready_at_admit); each stage sends its KV when decode's destinations
             # reach it.
-            notify_rank = 0 if self.kv_mgr.ready_at_admit else self.kv_mgr.pp_size - 1
+            notify_rank = (
+                0
+                if self.kv_mgr.ready_at_admit and not self.kv_mgr.ready_at_last_launch
+                else self.kv_mgr.pp_size - 1
+            )
             if self.kv_mgr.pp_rank != notify_rank:
                 return
             self.kv_mgr._notify_bootstrap(

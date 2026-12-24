@@ -997,6 +997,9 @@ class Envs:
     # request, not when the last stage finishes it, so decode's destinations reach each
     # stage before that stage's forward ends; each stage sends at its forward end.
     SGLANG_PP_PD_READY_AT_ADMIT = EnvBool(False)
+    # With SGLANG_PP_PD_READY_AT_ADMIT: the last stage tells decode when it launches the
+    # request's last chunk, not PP0 at admission; earlier stages keep their KV stashed.
+    SGLANG_PP_PD_READY_AT_LAST_LAUNCH = EnvBool(False)
     # With SGLANG_PP_PD_READY_AT_ADMIT: each decode DP publishes the tokens it can still allocate
     # to each prefill's first stage after its allocation pass; prefill admits only what fits.
     # Set on both roles.
