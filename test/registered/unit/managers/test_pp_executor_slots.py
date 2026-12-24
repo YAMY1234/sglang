@@ -4,7 +4,7 @@ A replayed schedule drives the real loop on a virtual clock: every iteration
 costs one tick, a launched batch's result is back `latency` ticks later, and
 `fo.recv` on a result that is not back yet blocks (the clock jumps to it).
 Stock: slot = iteration mod L, so after idle iterations the loop can block on
-a recent batch while other slots are free. SGLANG_PP_LAUNCH_FIRST=1: slot =
+a recent batch while other slots are free. MSPARK_PP_LAUNCH_FIRST=1: slot =
 launches mod L, so it blocks only when all L slots are in flight.
 """
 
@@ -172,13 +172,13 @@ class _Stage:
 
 def run_stage(stage, launch_first, module=pp_executor):
     """Run the executor loop on `stage` until its iteration budget ends."""
-    env = {"SGLANG_PP_LAUNCH_FIRST": "1"} if launch_first else {}
+    env = {"MSPARK_PP_LAUNCH_FIRST": "1"} if launch_first else {}
     with (
         mock.patch.dict(os.environ, env),
         mock.patch("sglang.srt.runtime_context.get_parallel", return_value=stage.par),
     ):
         if not launch_first:
-            os.environ.pop("SGLANG_PP_LAUNCH_FIRST", None)
+            os.environ.pop("MSPARK_PP_LAUNCH_FIRST", None)
         try:
             module._event_loop_pp_disagg_prefill_ex(stage)
         except _Stop:
