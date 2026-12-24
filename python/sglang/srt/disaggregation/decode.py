@@ -170,7 +170,10 @@ def _admit_needs_fence(scheduler, reqs) -> bool:
     st = _admit_fence_stats
     if on != st["mode"]:
         st["mode"] = on
-        logger.info("admit fence reused-rows-only: mode=%s", "on" if on else "off")
+        logger.info(
+            "admit fence reused-rows-only: mode=%s fenced=%d skipped=%d",
+            "on" if on else "off", st["fenced"], st["skipped"],
+        )
     rows = getattr(scheduler, "_q38_inflight_rows", None)
     need = not on or rows is None or any(r.kv.req_pool_idx in rows for r in reqs)
     st["fenced" if need else "skipped"] += 1
