@@ -558,6 +558,7 @@ pub struct InsertParamsBinding {
     pub mamba_value: Option<Py<PyAny>>,
     pub mamba_host_value: Option<Py<PyAny>>,
     pub allow_missing_mamba: bool,
+    pub mamba_chunk_checkpoint: bool,
     pub prev_prefix_len: usize,
     pub swa_evicted_seqlen: usize,
     pub swa_branching_seqlen: Option<usize>,
@@ -569,7 +570,7 @@ pub struct InsertParamsBinding {
 #[pymethods]
 impl InsertParamsBinding {
     #[new]
-    #[pyo3(signature = (key, value, extra_key = None, cache_salt = None, session_id = None, prev_prefix_len = 0, swa_evicted_seqlen = 0, swa_branching_seqlen = None, inserted_len = 0, priority = 0, mamba_value = None, track_adopted_ranges = false, rotation_base = None, mamba_host_value = None, allow_missing_mamba = false))]
+    #[pyo3(signature = (key, value, extra_key = None, cache_salt = None, session_id = None, prev_prefix_len = 0, swa_evicted_seqlen = 0, swa_branching_seqlen = None, inserted_len = 0, priority = 0, mamba_value = None, track_adopted_ranges = false, rotation_base = None, mamba_host_value = None, allow_missing_mamba = false, mamba_chunk_checkpoint = false))]
     fn new(
         py: Python<'_>,
         key: &Bound<'_, PyAny>,
@@ -587,6 +588,7 @@ impl InsertParamsBinding {
         rotation_base: Option<i64>,
         mamba_host_value: Option<Py<PyAny>>,
         allow_missing_mamba: bool,
+        mamba_chunk_checkpoint: bool,
     ) -> PyResult<Self> {
         Ok(InsertParamsBinding {
             rotation_base,
@@ -598,6 +600,7 @@ impl InsertParamsBinding {
             mamba_value,
             mamba_host_value,
             allow_missing_mamba,
+            mamba_chunk_checkpoint,
             prev_prefix_len,
             swa_evicted_seqlen,
             swa_branching_seqlen,
@@ -1168,6 +1171,7 @@ macro_rules! tree_core_methods {
                     mamba_value,
                     mamba_host_value,
                     allow_missing_mamba: params.allow_missing_mamba,
+                    mamba_chunk_checkpoint: params.mamba_chunk_checkpoint,
                     prev_prefix_len: params.prev_prefix_len,
                     swa_evicted_seqlen: params.swa_evicted_seqlen,
                     swa_branching_seqlen: params.swa_branching_seqlen,
@@ -1214,6 +1218,7 @@ macro_rules! tree_core_methods {
                     mamba_value,
                     mamba_host_value,
                     allow_missing_mamba: params.allow_missing_mamba,
+                    mamba_chunk_checkpoint: params.mamba_chunk_checkpoint,
                     prev_prefix_len: params.prev_prefix_len,
                     swa_evicted_seqlen: params.swa_evicted_seqlen,
                     swa_branching_seqlen: params.swa_branching_seqlen,
@@ -4181,6 +4186,7 @@ fn cache_residency_features() -> Vec<&'static str> {
         "write_back_batched_eviction",
         "host_evict_first",
         "drop_superseded_mamba_states",
+        "mamba_chunk_checkpoint",
     ]
 }
 

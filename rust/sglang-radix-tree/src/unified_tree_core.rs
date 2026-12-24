@@ -202,6 +202,9 @@ pub struct InsertParams<'k, K: ChildKeyType> {
     pub mamba_host_value: Option<Tensor>,
     /// Both mamba values stay empty and the leaf already holds the checkpoint.
     pub allow_missing_mamba: bool,
+    /// The donated Mamba state ends an intermediate prefill chunk of a running
+    /// request (`Node::mamba_chunk_checkpoint`).
+    pub mamba_chunk_checkpoint: bool,
     /// The inserting request already inserted [0, here); only the nodes past it
     /// count a hit (and get threshold-checked), so a request counts each node once.
     pub inserted_len: usize,
@@ -306,6 +309,7 @@ pub(crate) struct InsertWalkState<K: ChildKeyType> {
     mamba_value: Option<Tensor>,
     mamba_host_value: Option<Tensor>,
     allow_missing_mamba: bool,
+    mamba_chunk_checkpoint: bool,
     inserted_len: usize,
     priority: i64,
     track_adopted_ranges: bool,
@@ -602,8 +606,8 @@ pub struct CacheResidencyOptions {
     pub host_evict_first: bool,
     /// Free superseded Mamba states (single-child internal holders between a
     /// new tail and the first fork above it) on both tiers, keeping this many
-    /// nearest to the tail; such states are also not backed up on device
-    /// eviction. None = off.
+    /// turn-end states nearest to the tail (chunk checkpoints do not count);
+    /// such states are also not backed up on device eviction. None = off.
     pub drop_superseded_mamba_states: Option<usize>,
 }
 
@@ -2012,6 +2016,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             mamba_value: params.mamba_value.as_ref().map(Tensor::shallow_clone),
             mamba_host_value: params.mamba_host_value.as_ref().map(Tensor::shallow_clone),
             allow_missing_mamba: params.allow_missing_mamba,
+            mamba_chunk_checkpoint: params.mamba_chunk_checkpoint,
             inserted_len: params.inserted_len,
             priority: params.priority,
             track_adopted_ranges: params.track_adopted_ranges,
@@ -2180,6 +2185,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             mamba_value: state.mamba_value.as_ref().map(Tensor::shallow_clone),
             mamba_host_value: state.mamba_host_value.as_ref().map(Tensor::shallow_clone),
             allow_missing_mamba: state.allow_missing_mamba,
+            mamba_chunk_checkpoint: state.mamba_chunk_checkpoint,
             inserted_len: state.inserted_len,
             priority: state.priority,
             track_adopted_ranges: state.track_adopted_ranges,
@@ -2238,6 +2244,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             mamba_value: state.mamba_value.as_ref().map(Tensor::shallow_clone),
             mamba_host_value: state.mamba_host_value.as_ref().map(Tensor::shallow_clone),
             allow_missing_mamba: state.allow_missing_mamba,
+            mamba_chunk_checkpoint: state.mamba_chunk_checkpoint,
             inserted_len: state.inserted_len,
             priority: state.priority,
             track_adopted_ranges: state.track_adopted_ranges,
@@ -2376,6 +2383,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             mamba_value: state.mamba_value.as_ref().map(Tensor::shallow_clone),
             mamba_host_value: state.mamba_host_value.as_ref().map(Tensor::shallow_clone),
             allow_missing_mamba: state.allow_missing_mamba,
+            mamba_chunk_checkpoint: state.mamba_chunk_checkpoint,
             inserted_len: state.inserted_len,
             priority: state.priority,
             track_adopted_ranges: state.track_adopted_ranges,

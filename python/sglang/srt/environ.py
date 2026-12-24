@@ -903,8 +903,9 @@ class Envs:
     # frontend's parent_session_id).
     SGLANG_HICACHE_SUBAGENT_HOST_EVICT_FIRST = EnvBool(False)
     # N > 0: free superseded Mamba states (single-child internal holders below
-    # the first fork) on both tiers at insert, keeping the N nearest the tail,
-    # and skip their host backup on device eviction (Rust TreeCore). 0 = off.
+    # the first fork) on both tiers at insert, keeping the N turn-end states
+    # nearest the tail (a running request's chunk states do not count), and
+    # skip their host backup on device eviction (Rust TreeCore). 0 = off.
     SGLANG_MAMBA_DROP_SUPERSEDED = EnvInt(0)
     # Seconds between cumulative residency-counter log lines; 0 disables them.
     SGLANG_HICACHE_RESIDENCY_LOG_INTERVAL = EnvInt(300)

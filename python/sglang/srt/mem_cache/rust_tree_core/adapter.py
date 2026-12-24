@@ -876,6 +876,10 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
             if self._mamba_host_only
             else {}
         )
+        # Passed only when set, so an older TreeCore still loads.
+        chunk_checkpoint = (
+            {"mamba_chunk_checkpoint": True} if params.mamba_chunk_checkpoint else {}
+        )
         step = self._binding.begin_insert(
             self._bindings.InsertParamsBinding(
                 key=key_buffer,
@@ -892,6 +896,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
                 track_adopted_ranges=params.track_adopted_ranges,
                 rotation_base=params.rotation_base,
                 **host_only_insert,
+                **chunk_checkpoint,
             )
         )
         return self._insert_step_from_binding(step)

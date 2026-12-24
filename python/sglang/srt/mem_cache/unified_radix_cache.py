@@ -228,6 +228,7 @@ class UnifiedRadixCache(BasePrefixCache):
     _residency: Optional[CacheResidency] = None
     _keep_backed_mamba_states = False
     _batched_write_back_eviction = False
+    _drop_superseded_mamba_states = False
     _subagents: Optional[SubagentEvictFirstTracker] = None
     # Durations of write-back copies acknowledged on submit, observed once they land.
     _wb_pending_timings: Optional[_write_back_order.PendingTimings] = None
@@ -660,6 +661,9 @@ class UnifiedRadixCache(BasePrefixCache):
         )
         self._keep_backed_mamba_states = self._residency.keep_backed_mamba_states
         self._batched_write_back_eviction = self._residency.batched_write_back_eviction
+        self._drop_superseded_mamba_states = (
+            self._residency.drop_superseded_mamba_states is not None
+        )
         self._subagents = self._residency.subagents
 
     def register_sidecar_pool(
@@ -1520,6 +1524,9 @@ class UnifiedRadixCache(BasePrefixCache):
             priority=req.priority or 0,
             session_id=req.session_id,
             rotation_base=req.kv_rotation_base,
+            mamba_chunk_checkpoint=self._drop_superseded_mamba_states
+            and not is_finished
+            and up_to < len(req.origin_input_ids),
         )
         effective_cache_len = len(token_ids)
         for comp in self._components_tuple:

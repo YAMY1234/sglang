@@ -489,3 +489,85 @@ fn drop_superseded_skips_the_host_backup_of_a_single_child_state() {
     assert_eq!(tc.cache_residency_stats().superseded_backups_skipped, 1);
     tc.evict_device_end(MAMBA);
 }
+
+/// Insert the prefill state ending at token `len` (a chunk checkpoint when
+/// `chunk`), then run the path walk; returns the tail and the freed device slots.
+fn prefill_to(
+    tc: &mut UnifiedTreeCore<Vec<i64>>,
+    len: i64,
+    slot: i64,
+    chunk: bool,
+) -> (NodeId, Vec<i64>) {
+    let key: Vec<i64> = (1..=len).collect();
+    let value: Vec<i64> = key.iter().map(|t| 100 + t).collect();
+    let result = tc.insert(&InsertParams {
+        mamba_chunk_checkpoint: chunk,
+        ..insert_params_mamba(&key, &value, Some(slot))
+    });
+    let tail = result.last_device_node_id.expect("insert ends on a node");
+    let mut frees = tc.evict_excess_path_states(tail).expect("live test node");
+    let mut device: Vec<i64> = frees
+        .device_frees
+        .remove(&MAMBA)
+        .unwrap_or_default()
+        .iter()
+        .map(|t| t.int64_value(&[0]))
+        .collect();
+    device.sort();
+    (tail, device)
+}
+
+fn set_mamba_lock(tc: &mut UnifiedTreeCore<Vec<i64>>, node: NodeId, count: u32) {
+    let node = idx(tc, node);
+    tc.arena
+        .node_mut(node)
+        .set_lock_ref_(ValueSlotIdx::device(MAMBA), count);
+}
+
+#[test]
+fn drop_superseded_keeps_the_previous_turn_end_through_a_chunked_prefill() {
+    let mut tc = mamba_core(/* page_size = */ 1);
+    tc.configure_cache_residency(drop_superseded(1));
+    let (x1, _) = prefill_to(&mut tc, 2, 1, false);
+    // Turn 2 prefills in 3 chunks. Admission locks x1; each chunk's walk runs
+    // while the request still holds its previous node, then the lock moves on.
+    set_mamba_lock(&mut tc, x1, 1);
+    let (c1, freed) = prefill_to(&mut tc, 4, 2, true);
+    assert!(freed.is_empty());
+    set_mamba_lock(&mut tc, x1, 0);
+    set_mamba_lock(&mut tc, c1, 1);
+    let (c2, freed) = prefill_to(&mut tc, 6, 3, true);
+    assert!(freed.is_empty());
+    set_mamba_lock(&mut tc, c1, 0);
+    set_mamba_lock(&mut tc, c2, 1);
+    let (x2, freed) = prefill_to(&mut tc, 8, 4, false);
+    // The turn's own first chunk goes; x1 is the one kept turn end.
+    assert_eq!(freed, vec![2]);
+    set_mamba_lock(&mut tc, c2, 0);
+    assert!(tc.arena.node(idx(&tc, x1)).has_device_value(MAMBA));
+    assert!(tc.arena.node(idx(&tc, c2)).mamba_chunk_checkpoint);
+    assert!(!tc.arena.node(idx(&tc, x2)).mamba_chunk_checkpoint);
+
+    // Turn 3 keeps x2 and frees x1 and turn 2's last chunk state.
+    set_mamba_lock(&mut tc, x2, 1);
+    let (_, freed) = prefill_to(&mut tc, 10, 5, true);
+    assert_eq!(freed, vec![1, 3]);
+    assert!(tc.arena.node(idx(&tc, x2)).has_device_value(MAMBA));
+    let stats = tc.cache_residency_stats();
+    assert_eq!(stats.superseded_states_freed, 3);
+    assert_eq!(stats.superseded_states_busy, 2);
+}
+
+#[test]
+fn mamba_chunk_checkpoint_mark_is_cleared_by_a_finished_insert_only() {
+    let mut tc = mamba_core(/* page_size = */ 1);
+    tc.configure_cache_residency(drop_superseded(1));
+    let (a, _) = prefill_to(&mut tc, 2, 1, true);
+    assert!(tc.arena.node(idx(&tc, a)).mamba_chunk_checkpoint);
+    // The finished insert of the same prompt reaches the state: a turn end.
+    assert_eq!(prefill_to(&mut tc, 2, 2, false).0, a);
+    assert!(!tc.arena.node(idx(&tc, a)).mamba_chunk_checkpoint);
+    // A later chunk insert ending there does not demote it.
+    prefill_to(&mut tc, 2, 3, true);
+    assert!(!tc.arena.node(idx(&tc, a)).mamba_chunk_checkpoint);
+}

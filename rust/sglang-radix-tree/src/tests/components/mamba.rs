@@ -67,6 +67,7 @@ fn insert_params_mamba<'k>(
         mamba_value: mamba_slot.map(|slot| Tensor::from_slice(&[slot])),
         mamba_host_value: None,
         allow_missing_mamba: false,
+        mamba_chunk_checkpoint: false,
         prev_prefix_len: 0,
         swa_evicted_seqlen: 0,
         swa_branching_seqlen: None,

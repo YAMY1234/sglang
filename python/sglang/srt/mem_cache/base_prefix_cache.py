@@ -100,6 +100,9 @@ class InsertParams:
     mamba_host_parked: bool = False
     # Both mamba values stay empty and the leaf already holds the checkpoint.
     allow_missing_mamba: bool = False
+    # The state ends an intermediate prefill chunk of a running request, which
+    # SGLANG_MAMBA_DROP_SUPERSEDED frees without counting it as a turn end.
+    mamba_chunk_checkpoint: bool = False
     # The ping-pong slot prepare picked; cleanup keeps that same slot.
     mamba_keep_idx: Optional[int] = None
 

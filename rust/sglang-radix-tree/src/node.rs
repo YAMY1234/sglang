@@ -192,6 +192,9 @@ pub struct Node<K: ChildKeyType> {
     pub write_through_pending_id: Option<usize>,
     /// Queued for its demote by the running write-back eviction walk.
     pub write_back_queued: bool,
+    /// The Mamba state here ends an intermediate prefill chunk of a running
+    /// request; the superseded-state drop frees it without counting it.
+    pub mamba_chunk_checkpoint: bool,
     /// The access tick at which the controller marked the node host
     /// evict-first; the mark holds while `last_access_counter` still equals it,
     /// so any later access (match, insert, split) clears it.
@@ -434,6 +437,7 @@ impl<K: ChildKeyType> Node<K> {
             rotation_base: None,
             write_through_pending_id: None,
             write_back_queued: false,
+            mamba_chunk_checkpoint: false,
             host_evict_first_at: None,
             load_back_pending_id: None,
             last_access_counter: 0,
@@ -463,6 +467,7 @@ impl<K: ChildKeyType> Node<K> {
             rotation_base: None,
             write_through_pending_id: None,
             write_back_queued: false,
+            mamba_chunk_checkpoint: false,
             host_evict_first_at: None,
             load_back_pending_id: None,
             last_access_counter: 0,

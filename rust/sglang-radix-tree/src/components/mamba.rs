@@ -87,7 +87,9 @@ impl MambaComponent {
     }
 
     /// Free superseded states: Mamba holders on the single-child chain from the
-    /// tail's parent up to the first fork, beyond the `keep` nearest the tail.
+    /// tail's parent up to the first fork, beyond the `keep` nearest turn-end
+    /// states. Chunk checkpoints of a running request are never counted, so a
+    /// turn prefilled in several chunks keeps the previous turns' end states.
     /// Both tiers are freed. A fork stops the walk because a state at or above
     /// it may be the deepest one another branch can resume from. Locked holders
     /// and holders with a transfer in flight stay and are retried at the next
@@ -118,7 +120,7 @@ impl MambaComponent {
             if !node.has_device_value(MAMBA) && !has_host_copy {
                 continue;
             }
-            if kept < keep {
+            if !node.mamba_chunk_checkpoint && kept < keep {
                 kept += 1;
                 continue;
             }
@@ -280,6 +282,14 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
             params.mamba_value.is_none() || params.mamba_host_value.is_none(),
             "mamba insert sets both a device slot and a host checkpoint"
         );
+        let node = tree_core.arena.node_mut(node_id);
+        if params.mamba_chunk_checkpoint {
+            // A state a finished turn stored or reached stays a turn end.
+            let fresh = !node.has_device_value(MAMBA) && !node.has_host_value(MAMBA);
+            node.mamba_chunk_checkpoint = fresh || node.mamba_chunk_checkpoint;
+        } else {
+            node.mamba_chunk_checkpoint = false;
+        }
         if params.mamba_value.is_none() && params.mamba_host_value.is_none() {
             if params.allow_missing_mamba {
                 result.mamba_exist = true;
@@ -898,6 +908,8 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
                     .arena
                     .set_host_value(target, MAMBA, host_indices.copy());
                 if !tree_core.arena.has_device_value(target, MAMBA) {
+                    // A state read from storage is no running request's chunk.
+                    tree_core.arena.node_mut(target).mamba_chunk_checkpoint = false;
                     let host_lru = tree_core.host_lru_list_mut(MAMBA);
                     if !host_lru.in_list(Some(target)) {
                         host_lru.insert_mru(target);

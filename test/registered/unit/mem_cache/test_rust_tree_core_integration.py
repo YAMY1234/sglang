@@ -4441,13 +4441,14 @@ def _hybrid_swa_mamba_tree_core(window: int) -> RustUnifiedTreeCore:
         )
 
 
-def _mamba_insert(core, token_ids, indices, mamba_slot):
+def _mamba_insert(core, token_ids, indices, mamba_slot, **params):
     return _pump_insert(
         core,
         InsertParams(
             key=_key(token_ids),
             value=torch.tensor(indices, dtype=torch.int64),
             mamba_value=torch.tensor([mamba_slot], dtype=torch.int64),
+            **params,
         ),
     )
 
@@ -4809,16 +4810,23 @@ def _mamba_drop_superseded_core(keep: int) -> RustUnifiedTreeCore:
     return core
 
 
-def _mamba_turn(core, token_ids, mamba_slot):
-    """Insert one prefill end state and apply its path-state actions as the
-    cache does; returns the freed Mamba (device, host) slots."""
+def _mamba_turn(core, token_ids, mamba_slot, *, chunk=False):
+    """Insert one prefill end state (an intermediate chunk's when ``chunk``) and
+    apply its path-state actions as the cache does; returns the freed Mamba
+    (device, host) slots."""
     from collections import defaultdict
 
     from sglang.srt.mem_cache.unified_cache.cache_action import (
         MambaEvictExcessPathStates,
     )
 
-    result = _mamba_insert(core, token_ids, [100 + t for t in token_ids], mamba_slot)
+    result = _mamba_insert(
+        core,
+        token_ids,
+        [100 + t for t in token_ids],
+        mamba_slot,
+        mamba_chunk_checkpoint=chunk,
+    )
     device_frees, host_frees = defaultdict(list), defaultdict(list)
     for action in result.cache_actions:
         if isinstance(action, MambaEvictExcessPathStates):
@@ -4921,6 +4929,40 @@ def test_mamba_drop_superseded_keeps_forks_locks_and_pending_writes():
     stats = core.cache_residency_stats()
     assert stats["superseded_states_freed"] == 2
     assert stats["superseded_host_copies_freed"] == 1
+    core.sanity_check([], [])
+
+
+def test_mamba_drop_superseded_keeps_the_previous_turn_end_through_chunks():
+    # Keep 1, turn 2 prefilled in 3 chunks: its own chunk states do not count,
+    # so turn 1's end state stays until turn 3 inserts.
+    assert "mamba_chunk_checkpoint" in mem_cache.cache_residency_features()
+    core = _mamba_drop_superseded_core(1)
+    assert _mamba_turn(core, [1, 2], 7) == ([], [])
+    held = _mamba_node(core, [1, 2])
+    lock = core.inc_lock_ref(held)
+    # Each walk runs while the request still holds its previous node; then the
+    # lock moves to the new tail, as checkpoint_into_tree does.
+    for tokens, slot, chunk, freed in [
+        ([1, 2, 3, 4], 8, True, []),
+        ([1, 2, 3, 4, 5, 6], 9, True, []),
+        ([1, 2, 3, 4, 5, 6, 7, 8], 10, False, [8]),
+    ]:
+        assert _mamba_turn(core, tokens, slot, chunk=chunk) == (freed, [])
+        assert _mamba_node(core, [1, 2]) != core.root_node_handle(None)
+        core.dec_lock_ref(held, lock.to_dec_params())
+        held = _mamba_node(core, tokens)
+        lock = core.inc_lock_ref(held)
+    core.dec_lock_ref(held, lock.to_dec_params())
+
+    # Turn 3 keeps turn 2's end state and frees turn 1's and turn 2's last chunk.
+    lock = core.inc_lock_ref(held)
+    assert _mamba_turn(core, list(range(1, 11)), 11, chunk=True) == ([7, 9], [])
+    core.dec_lock_ref(held, lock.to_dec_params())
+    assert _mamba_node(core, [1, 2]) == core.root_node_handle(None)
+    assert _mamba_node(core, list(range(1, 9))) == held
+    stats = core.cache_residency_stats()
+    assert stats["superseded_states_freed"] == 3
+    assert stats["superseded_states_busy"] == 2
     core.sanity_check([], [])
 
 
