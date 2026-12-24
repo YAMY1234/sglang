@@ -390,12 +390,17 @@ class TestAllocationIntegration(CustomTestCase):
     def test_decode_headroom_subtracts_readied_backlog_and_resends_until_taken(self):
         def entry(tokens, ready):
             req = SimpleNamespace(
-                origin_input_ids=[0] * tokens, output_ids=[], bootstrap_room=tokens
+                origin_input_ids=[0] * tokens,
+                output_ids=[],
+                bootstrap_room=tokens,
+                sampling_params=SimpleNamespace(max_new_tokens=0),
             )
             return SimpleNamespace(req=req, waiting_for_input=ready, kv_receiver=None)
 
         queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
         queue.queue = [entry(300, True), entry(500, False)]
+        queue.num_reserved_decode_tokens = 0
+        queue.token_to_kv_pool_allocator = SimpleNamespace(page_size=1)
         queue.req_to_token_pool = SimpleNamespace(available_size=Mock(return_value=3))
         queue.req_to_metadata_buffer_idx_allocator = SimpleNamespace(
             available_size=Mock(return_value=5)
@@ -1226,7 +1231,7 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
             SimpleNamespace(bootstrap_infos=mgr.connection_pool["p1-dp"])
         )
         self.assertEqual(head, ("prefill", 13))
-        credits, short = split_decode_headroom(1001, 5, infos, [(head, 77, 601)])
+        credits, short = split_decode_headroom(1001, 5, infos, [(head, 77, 601, 601)])
         self.assertEqual(short, 0)
         with patch.object(
             CommonKVReceiver, "_connect_to_bootstrap_server", side_effect=connect
@@ -1723,11 +1728,14 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
         return admitted, left
 
     # SGLANG_PD_DECODE_HEADROOM split (common/headroom.py): one decode DP, several prefills.
-    def _split_rig(self, peers, rows=64):
+    def _split_rig(self, peers, rows=64, page=1, reserve=0):
         """A decode DP's prealloc queue that publishes to ``peers`` (its first stages)
-        and one prefill stage per peer that admits against what it was sent."""
+        and one prefill stage per peer that admits against what it was sent. By default
+        a request's need at decode is its length (no page rounding, no reserve)."""
         queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
         queue.queue = []
+        queue.num_reserved_decode_tokens = reserve
+        queue.token_to_kv_pool_allocator = SimpleNamespace(page_size=page)
         queue.req_to_token_pool = SimpleNamespace(available_size=lambda: rows)
         queue.req_to_metadata_buffer_idx_allocator = SimpleNamespace(
             available_size=lambda: rows
@@ -1751,11 +1759,13 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
         )
         return queue, stages
 
-    def _split_req(self, queue, stage, peer, rid, tokens):
-        """A request routed to ``peer``'s prefill and the decode DP: queued at both."""
+    def _split_req(self, queue, stage, peer, rid, tokens, output=0, max_new_tokens=0):
+        """A request routed to ``peer``'s prefill and the decode DP: queued at both.
+        With ``output`` tokens it is a retracted request prefilled again: decode keeps
+        its prompt and output, its prefill gets both as the prompt."""
         req = self._admit_req(
             rid,
-            origin_input_ids=[0] * tokens,
+            origin_input_ids=[0] * (tokens + output),
             disagg_dst_dp="d",
             bootstrap_room=next(self._rooms),
         )
@@ -1763,9 +1773,11 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
             bootstrap_infos=[{"rank_ip": peer, "rank_port": 0, "pp_rank": 0}]
         )
         dreq = SimpleNamespace(
-            origin_input_ids=req.origin_input_ids,
-            output_ids=[],
+            origin_input_ids=[0] * tokens,
+            output_ids=[0] * output,
+            pd_rebootstrap_in_progress=output > 0,
             bootstrap_room=req.bootstrap_room,
+            sampling_params=SimpleNamespace(max_new_tokens=max_new_tokens),
         )
         queue.queue.append(
             SimpleNamespace(req=dreq, waiting_for_input=False, kv_receiver=rcv)
@@ -1773,10 +1785,10 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
         stage.waiting_queue.append(req)
         return req
 
-    def _split_pass(self, queue, stages, free):
+    def _split_pass(self, queue, stages, free, retractable=0):
         """Decode publishes from ``free`` allocatable tokens, each prefill admits (its
         admitted requests wait in admit_inflight). Returns the admitted rids."""
-        queue._publish_headroom(free)
+        queue._publish_headroom(free, retractable)
         admitted = []
         for stage in stages.values():
             stage.waiting_queue.sort(key=lambda r: len(r.origin_input_ids))  # (SPF)
@@ -1938,6 +1950,57 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
         self._split_pass(queue, stages, 1000)
         grants = stages["p1"]._decode_credits["d"][2:]
         self.assertEqual(grants, (big.bootstrap_room, 900))
+
+    @unittest.skipUnless(
+        hasattr(SchedulerDisaggregationPrefillMixin, "_pp_pd_decode_room"),
+        "this tree has no per-DP decode credit (P overlay)",
+    )
+    def test_decode_headroom_grants_a_re_prefill_what_its_prefill_charges(self):
+        """Review F2 (C2): a retracted request prefilled again (rebootstrap) is charged
+        its prompt plus output at its prefill. Decode bound a grant of the prompt alone,
+        which its prefill could never spend."""
+        peers = ["p0", "p1", "p2"]
+        queue, stages = self._split_rig(peers)
+        self._split_req(queue, stages["p0"], "p0", "re", 100_000, output=50)
+        self.assertEqual(self._split_pass(queue, stages, 10_000_000), ["re"])
+        # Where the even share (150,000 // 3) cannot admit it, its grant covers both.
+        queue, stages = self._split_rig(peers)
+        re = self._split_req(queue, stages["p0"], "p0", "re", 100_000, output=50)
+        self.assertEqual(self._split_pass(queue, stages, 150_000), ["re"])
+        grants = stages["p0"]._decode_credits["d"][2:]
+        self.assertEqual(grants, (re.bootstrap_room, 100_050))
+
+    @unittest.skipUnless(
+        hasattr(SchedulerDisaggregationPrefillMixin, "_pp_pd_decode_room"),
+        "this tree has no per-DP decode credit (P overlay)",
+    )
+    def test_decode_headroom_charges_what_decode_allocates_by(self):
+        """Review F4 (C6): decode allocates a request at its page-rounded length plus
+        its reserve or, with nothing running, plus min(max_new_tokens, 4096). A
+        700,000-token request on an idle DP with 703,000 free needs 704,096: admitted at
+        its prefill on its length, refused at decode, and no shortfall asked anyone for
+        room. Its grant now falls short by what decode lacks, the shortfall asks for
+        it, and the request is admitted once decode has it."""
+        queue, stages = self._split_rig(["p0"], page=64, reserve=512)
+        big = self._split_req(
+            queue, stages["p0"], "p0", "big", 700_000, max_new_tokens=100_000
+        )
+        self.assertEqual(self._split_pass(queue, stages, 703_000), [])
+        self.assertEqual(queue.headroom_shortfall, 704_096 - 703_000)
+        self.assertEqual(
+            stages["p0"]._decode_credits["d"],
+            (0, 63, big.bootstrap_room, 700_000 - 1_096),
+        )
+        self.assertEqual(self._split_pass(queue, stages, 704_096), ["big"])
+        self.assertEqual(queue.headroom_shortfall, 0)
+        # With requests running, it needs its pages (700,032) plus the reserve only.
+        queue, stages = self._split_rig(["p0"], page=64, reserve=512)
+        self._split_req(
+            queue, stages["p0"], "p0", "big", 700_000, max_new_tokens=100_000
+        )
+        self.assertEqual(self._split_pass(queue, stages, 700_543, 10**6), [])
+        self.assertEqual(queue.headroom_shortfall, 1)
+        self.assertEqual(self._split_pass(queue, stages, 700_544, 10**6), ["big"])
 
     @unittest.skipUnless(
         hasattr(SchedulerDisaggregationPrefillMixin, "_pp_pd_note_admitted"),

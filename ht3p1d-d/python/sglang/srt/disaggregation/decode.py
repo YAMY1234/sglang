@@ -47,10 +47,7 @@ from sglang.srt.disaggregation.checksum import (
 )
 from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVReceiver
 from sglang.srt.disaggregation.common.headroom import WALK as HEADROOM_WALK
-from sglang.srt.disaggregation.common.headroom import (
-    admission_tokens,
-    split_decode_headroom,
-)
+from sglang.srt.disaggregation.common.headroom import split_decode_headroom
 from sglang.srt.disaggregation import dp_land_move_glue as dpm_glue
 from sglang.srt.disaggregation.dp_admit_hold import (
     get_dp_admit_hold,
@@ -2071,7 +2068,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             entry for i, entry in enumerate(self.queue) if i not in indices_to_remove
         ]
         if self.publish_headroom:
-            self._publish_headroom(full_allocatable_tokens)
+            self._publish_headroom(full_allocatable_tokens, retractable_tokens)
         self._log_prealloc_blocked()
 
         return preallocated_reqs, failed_reqs
@@ -2093,12 +2090,15 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             )
         return slots
 
-    def _publish_headroom(self, allocatable_tokens: int) -> None:
+    def _publish_headroom(
+        self, allocatable_tokens: int, retractable_tokens: int = 0
+    ) -> None:
         """SGLANG_PD_DECODE_HEADROOM: the KV tokens and request slots this pass leaves,
         less what readied requests already wait for, split over the prefill instances by
-        the requests queued here (split_decode_headroom). Sent when it or the queue
-        changes, after any destinations sent since the last report, after a new prefill
-        peer registered, or when the last send failed."""
+        the requests queued here, each at what this pass's allocation test would need
+        for it (``retractable_tokens`` as there; split_decode_headroom). Sent when it or
+        the queue changes, after any destinations sent since the last report, after a new
+        prefill peer registered, or when the last send failed."""
         ready = [r for r in self.queue if r.waiting_for_input]
         tokens = allocatable_tokens - sum(
             self._pre_alloc_fill_len(r.req) for r in ready
@@ -2106,12 +2106,23 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         slots = max(0, self._free_request_slots() - len(ready))
         # (at most one grant per slot; the first request's need also sets the shortfall)
         walk, wants = max(1, min(slots, HEADROOM_WALK)), []
+        page = self.token_to_kv_pool_allocator.page_size
         for r in self.queue:
             if len(wants) == walk:
                 break
             if not r.waiting_for_input:
                 peer = self.kv_manager.headroom_peer(r.kv_receiver)
-                wants.append((peer, r.req.bootstrap_room, admission_tokens(r.req)))
+                # Need: pop_preallocated's own test with no prefix (ceil_align is
+                # _required_alloc_tokens there); grant: what its prefill charges (a
+                # re-prefill after retraction charges prompt plus output).
+                need = self._required_admission_tokens(
+                    r.req,
+                    ceil_align(self._pre_alloc_fill_len(r.req), page),
+                    0,
+                    retractable_tokens,
+                )
+                grant = self._rebootstrap_prefill_len(r.req)
+                wants.append((peer, r.req.bootstrap_room, need, grant))
         headroom = (max(0, tokens), slots, tuple(wants))
         dsts = self._headroom_dsts
         peers = len(self.kv_manager.connection_pool)

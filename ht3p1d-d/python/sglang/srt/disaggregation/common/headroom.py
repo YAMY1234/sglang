@@ -5,8 +5,9 @@ prefill side (admission) alike. No torch: the keeper and tests import it bare.""
 from typing import Dict, Hashable, Iterable, List, Tuple
 
 # A not-yet-admitted request of decode's prealloc queue: (prefill peer, bootstrap room,
-# KV tokens), in queue order.
-Want = Tuple[Hashable, int, int]
+# KV tokens decode's own allocation test needs, KV tokens its prefill charges), in queue
+# order.
+Want = Tuple[Hashable, int, int, int]
 WALK = 256  # (queue entries the split assigns at most)
 
 
@@ -19,18 +20,21 @@ def split_decode_headroom(
     tokens: int, slots: int, peers: Iterable[Hashable], wants: Iterable[Want]
 ) -> Tuple[Dict[Hashable, Tuple[int, int, Tuple[Tuple[int, int], ...]]], int]:
     """Per prefill peer (tokens, slots, ((bootstrap room, tokens), ...)), and the head's
-    shortfall. Decode's not-yet-admitted requests, in queue order: one the even share
-    (tokens // peers) admits stays with its prefill's own order; one it cannot admit
-    gets its need and a slot bound to it at its prefill while that leaves the even share
-    at least the largest request ahead of it and a slot for those. The first one gets
-    its need capped at ``tokens`` (held for it until decode frees what it lacks, the
-    shortfall). The rest is split evenly, slots rounded up as before. Token credits sum
-    to at most ``tokens``. (An even split alone admits nothing above tokens / peers.)"""
+    shortfall. Decode's not-yet-admitted requests, in queue order, each with its need
+    (what decode's own allocation test takes for it) and its grant (what its prefill
+    charges, at most the need): one the even share (tokens // peers) admits stays with
+    its prefill's own order; one it cannot admit has its need and a slot bound to it at
+    its prefill, sent as its grant, while that leaves the even share at least the
+    largest request ahead of it and a slot for those. The first one gets its need capped
+    at ``tokens`` (held for it until decode frees what it lacks, the shortfall; its
+    grant is short by as much, so its prefill waits). The rest is split evenly, slots
+    rounded up as before. Token credits sum to at most ``tokens``. (An even split alone
+    admits nothing above tokens / peers.)"""
     peers = tuple(peers)
     n = len(peers)
     bound = {p: [] for p in peers}
     short = keep = 0
-    for i, (peer, room, need) in enumerate(wants):
+    for i, (peer, room, need, grant) in enumerate(wants):
         if i == 0:
             short = max(0, need - tokens)
         elif i >= WALK or need > tokens:
@@ -45,7 +49,7 @@ def split_decode_headroom(
         if n and not short and (tokens - need) // n < keep:
             break  # never push the even share below a request ahead
         if peer in bound:
-            bound[peer].append((room, need - short))
+            bound[peer].append((room, max(0, grant - short)))
             tokens, slots = tokens - need + short, slots - 1
         if short:
             tokens = 0  # (all held for the first one, even before its prefill is known)
