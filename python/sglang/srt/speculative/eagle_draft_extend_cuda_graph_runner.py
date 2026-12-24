@@ -121,6 +121,8 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
     replay, can_run_graph for EAGLE-specific draft-extend semantics.
     """
 
+    _read_end_logged = False  # one engagement line per process
+
     def __init__(
         self,
         eagle_worker: EagleDraftWorker,
@@ -913,6 +915,13 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         shared_read_ends = self.draft_extend_attn_backend.shared_read_ends(
             self.forward_mode
         )
+        if not EAGLEDraftExtendCudaGraphRunner._read_end_logged:
+            EAGLEDraftExtendCudaGraphRunner._read_end_logged = True
+            logger.info(
+                "draft_extend shared reads end: %s (%s)",
+                shared_read_ends.name,
+                type(self.draft_extend_attn_backend).__name__,
+            )
         if shared_read_ends is SharedReadEnds.PRE_REPLAY:
             self._publish_read_done(in_graph=False)
 

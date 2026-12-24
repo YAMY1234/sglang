@@ -23,6 +23,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import logging
+import os
 import random
 import time
 from collections import deque
@@ -147,6 +148,38 @@ from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 from sglang.utils import is_in_ci
 
 logger = logging.getLogger(__name__)
+
+# SGLANG_Q38_FAKE_DEFERRED_PUBLISH=1: fake-transfer requests (benches, warm-up) take the deferred
+# no-sync KV metadata publish as served PD requests do, instead of synchronous .cpu() copies.
+_FAKE_DEFERRED_PUBLISH = os.environ.get("SGLANG_Q38_FAKE_DEFERRED_PUBLISH") == "1"
+# SGLANG_Q38_ADMIT_FENCE_REUSED: fence a prebuilt admission behind the in-flight forward only when a
+# new request takes a row that forward uses. "1": on; a file path: on while the file exists.
+_ADMIT_FENCE_REUSED = os.environ.get("SGLANG_Q38_ADMIT_FENCE_REUSED", "")
+_admit_fence_stats = {"fenced": 0, "skipped": 0, "mode": None}
+
+
+def _admit_needs_fence(scheduler, reqs) -> bool:
+    """Whether a prebuilt admission must wait for the whole in-flight forward. The WAR barrier
+    already orders this stream after every forward before the in-flight one and after the in-flight
+    one's reads up to its read-done point; only that forward's later phases (spec-v2 draft extend)
+    still run, and they touch only the rows of its own batch. A new request on one of those rows
+    (freed by a request that finished while its last forward was in flight) needs the fence."""
+    on = _ADMIT_FENCE_REUSED == "1" or (
+        _ADMIT_FENCE_REUSED != "" and os.path.exists(_ADMIT_FENCE_REUSED)
+    )
+    st = _admit_fence_stats
+    if on != st["mode"]:
+        st["mode"] = on
+        logger.info("admit fence reused-rows-only: mode=%s", "on" if on else "off")
+    rows = getattr(scheduler, "_q38_inflight_rows", None)
+    need = not on or rows is None or any(r.kv.req_pool_idx in rows for r in reqs)
+    st["fenced" if need else "skipped"] += 1
+    if (st["fenced"] + st["skipped"]) % 2000 == 0:
+        logger.info(
+            "admit fence reused-rows-only: mode=%s fenced=%d skipped=%d",
+            "on" if on else "off", st["fenced"], st["skipped"],
+        )
+    return need
 
 _is_npu = is_npu()
 
@@ -1900,7 +1933,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 l16_loopstat.prealloc_no_sync()
                 and (set(state_types) <= {StateType.MAMBA} or defer_qsa)
                 and not self.scheduler.enable_hisparse
-                and not _is_fake_transfer(decode_req.req)
+                and (_FAKE_DEFERRED_PUBLISH or not _is_fake_transfer(decode_req.req))
             ):
                 self._defer_kv_metadata(
                     decode_req,
@@ -3538,6 +3571,9 @@ class SchedulerDisaggregationDecodeMixin:
                     ls.gpu_a(self.forward_stream)
                 batch_result = self.run_batch(batch)
                 self._apply_war_barrier()
+                if _ADMIT_FENCE_REUSED and batch.reqs:
+                    # The rows the now in-flight forward touches (see _admit_needs_fence).
+                    self._q38_inflight_rows = {r.kv.req_pool_idx for r in batch.reqs}
                 if ls is not None:
                     ls.gpu_b(self.forward_stream)
                 self.result_queue.append((batch.copy(), batch_result))
@@ -3803,7 +3839,9 @@ class SchedulerDisaggregationDecodeMixin:
 
         # construct fake completed prefill
         new_batch.prepare_for_prebuilt()
-        if self.enable_overlap:
+        if self.enable_overlap and (
+            not _ADMIT_FENCE_REUSED or _admit_needs_fence(self, can_run_list)
+        ):
             # A finished request can still have one redundant forward in flight.
             # Drain it before a prebuilt request seeds a potentially reused row.
             self.schedule_stream.wait_stream(self.forward_stream)

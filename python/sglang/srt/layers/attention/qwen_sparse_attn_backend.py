@@ -18,7 +18,10 @@ import torch
 import torch.nn.functional as F
 
 from sglang.srt.environ import envs
-from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+from sglang.srt.layers.attention.base_attn_backend import (
+    AttentionBackend,
+    SharedReadEnds,
+)
 from sglang.srt.layers.attention.qsa import tma_prefill as qsa_tma_prefill
 from sglang.srt.layers.attention.qsa import union_prefill as qsa_union_prefill
 from sglang.srt.layers.attention.qsa import pool_decode as qsa_pool_decode
@@ -87,6 +90,7 @@ _QSA_MTP_LOOKUP_BATCHED = os.environ.get("SGLANG_ENABLE_QSA_MTP_LOOKUP_BATCHED",
 _K14_MTP_POOL_DECODE = os.environ.get("SGLANG_K14_MTP_POOL_DECODE", "0") == "1"
 # SGLANG_Q38_DEP_DRAFT_GLUE_FUSE (default off, read once): that K14 path also on attention-DP ranks with
 # attention TP 1, with the draft decode's two k/v E4M3 casts folded into its pool write (TRTGAP C2).
+_DEXT_PRE_REPLAY = os.environ.get("SGLANG_Q38_DEXT_PRE_REPLAY") == "1"
 _C2_DRAFT_FUSE = os.environ.get("SGLANG_Q38_DEP_DRAFT_GLUE_FUSE", "0") == "1"
 _K14_MTP_POOL_DECODE = _K14_MTP_POOL_DECODE or _C2_DRAFT_FUSE
 _C2_LOGGED = set()
@@ -430,6 +434,14 @@ class QwenSparseAttnBackend(AttentionBackend):
     # Every seq_lens_cpu read here has a device fallback (one readback);
     # the graphed decode path never reads it, so opting out is safe.
     needs_cpu_seq_lens: bool = False
+
+    def shared_read_ends(self, fm: ForwardMode) -> SharedReadEnds:
+        # SGLANG_Q38_DEXT_PRE_REPLAY=1: spec-v2 draft extend replays read req_to_token only for
+        # this batch's rows, below each row's next length; the scheduler's next-step writes land
+        # above those lengths or in other rows, so its stream need not wait for the replay.
+        if _DEXT_PRE_REPLAY and fm.is_draft_extend_v2():
+            return SharedReadEnds.PRE_REPLAY
+        return super().shared_read_ends(fm)
 
     def __init__(self, runner=None) -> None:
         self.runner = runner
