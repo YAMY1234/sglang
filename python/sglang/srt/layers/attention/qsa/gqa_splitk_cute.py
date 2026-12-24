@@ -31,6 +31,8 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 
 from cutlass.cute.runtime import make_ptr
 
+from sglang.kernels.jit.cute_aot_cache import get_jit_cache
+
 
 def get_env_enable_pdl():
     return True
@@ -1110,6 +1112,8 @@ class _MergeKernel:
 # ---------------------------------------------------------------------------------------
 
 _COMPILED: dict = {}
+#: The split and merge passes kept across processes (`SGLANG_CUTE_AOT_CACHE_DIR`), by the same keys.
+_AOT = get_jit_cache("qsa_gqa_splitk", source_paths=(__file__,), enable_tvm_ffi=True)
 #: (geometry, gated, gate tensor rank) forms whose every reachable split plan is compiled.
 _PLANNED: set = set()
 
@@ -1161,10 +1165,13 @@ def _compile_split(geometry: tuple, splits: int, tps: int, gated: bool, kern_kw:
     the gated output), compiled once; `args()` builds the compile arguments."""
     key = geometry + (splits, tps, gated)
     fn = _COMPILED.get(key)
+    if fn is None and key in _AOT:
+        fn = _COMPILED[key] = _AOT[key]
     if fn is None:
         kern = _SplitKernel(splits=splits, tps=tps, gated=gated, **kern_kw)
         fn = cute.compile(kern, *args(), options="--opt-level 2 --enable-tvm-ffi")
         _COMPILED[key] = fn
+        _AOT[key] = fn
     return fn
 
 
@@ -1174,6 +1181,8 @@ def _compile_merge(heads: int, splits: int, gated: bool, pdl: bool, gdim: int, a
     builds the compile arguments."""
     key = ("merge", heads, splits, gated, gdim, pdl)
     fn = _COMPILED.get(key)
+    if fn is None and key in _AOT:
+        fn = _COMPILED[key] = _AOT[key]
     if fn is None:
         fn = cute.compile(
             _MergeKernel(heads=heads, splits=splits, gated=gated, pdl=pdl),
@@ -1181,6 +1190,7 @@ def _compile_merge(heads: int, splits: int, gated: bool, pdl: bool, gdim: int, a
             options="--opt-level 2 --enable-tvm-ffi",
         )
         _COMPILED[key] = fn
+        _AOT[key] = fn
     return fn
 
 
