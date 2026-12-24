@@ -2805,10 +2805,16 @@ class Qwen4ExpAttentionDecoderLayer(
         rows = self._l41_fold_rows(hidden_states, forward_batch)
         if rows == 0 or rows != hidden_states.shape[0]:
             return None, None
-        from sglang.srt.layers.quantization.unquant import _bf16_splitk_gemm, use_bf16_splitk_gemm
+        from sglang.srt.layers.quantization.unquant import (
+            _bf16_splitk_gemm,
+            get_bf16_gemm_backend,
+            should_enable_bf16_splitk_gemm,
+            use_bf16_splitk_gemm,
+        )
 
         weight, n_qkv = self._l41_fold[0].weight, self._l41_fold[1]
-        if not use_bf16_splitk_gemm(rows, weight.shape[0], weight.shape[1]):
+        if not (should_enable_bf16_splitk_gemm(get_bf16_gemm_backend())
+                and use_bf16_splitk_gemm(rows, weight.shape[0], weight.shape[1])):
             return None, None
         fused = _bf16_splitk_gemm(hidden_states, weight, None)
         key = (rows, str(forward_batch.forward_mode))

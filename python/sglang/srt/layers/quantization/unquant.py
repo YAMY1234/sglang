@@ -279,7 +279,12 @@ _BF16_WARP_SPLITK_TUNED_TACTICS = {
 
 def register_fused_n_tactics(n_src: int, n_dst: int, k: int) -> list:
     """TRTGAP P1223/H (SGLANG_Q38H_IDXQK_FUSED): the fused [qkv | index] GEMM (N n_dst) takes the qkv GEMM's split-K
-    tactic at every tuned M; M 12 / 16 / 20 (TEP4 3-5 requests) take the gemmtac qkv warp tactic (32, 16, 256, 8, 2)."""
+    tactic at every tuned M; M 12 / 16 take the gemmtac qkv warp tactic (32, 16, 256, 8, 2), M 20 the warp kernel's
+    default (a 32-token tile: one CTA row instead of two)."""
+    import dataclasses
+
+    from sglang.kernels.ops.gemm.dense_bf16_gemm_warp_splitk import default_tactic
+
     added = []
     for table in (_BF16_SPLITK_TUNED_TACTICS, _BF16_WARP_SPLITK_TUNED_TACTICS):
         for (m, n, kk), tactic in list(table.items()):
@@ -289,7 +294,8 @@ def register_fused_n_tactics(n_src: int, n_dst: int, k: int) -> list:
                 added.append(m)
     for m in (12, 16, 20):
         if not use_bf16_splitk_gemm(m, n_dst, k) and n_dst % 32 == 0:
-            _BF16_WARP_SPLITK_TUNED_TACTICS[(m, n_dst, k)] = (32, 16, 256, 8, 2)
+            _BF16_WARP_SPLITK_TUNED_TACTICS[(m, n_dst, k)] = (
+                (32, 16, 256, 8, 2) if m <= 16 else dataclasses.astuple(default_tactic(m, n_dst, k)))
             added.append(m)
     return sorted(added)
 
