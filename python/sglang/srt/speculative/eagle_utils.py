@@ -661,6 +661,51 @@ def _note_tail_fused(bs: int, simulated: bool) -> None:
         logger.info("SPEC_TAIL_FUSED_ENGAGED bs=%d sim=%d", bs, int(simulated))
 
 
+def race_tail_fused(
+    logits: torch.Tensor,
+    vocab_shard: VocabShard,
+    sampling_info,
+    verify_input: EagleVerifyInput,
+    tp_group,
+    *,
+    simulated_acc_len: Optional[torch.Tensor],
+    simulate_acc_token_mode: str,
+):
+    """SGLANG_Q38_SPEC_TAIL_FUSED: the race's final launch also chain-accepts (the acceptance-agnostic
+    part). An injected acceptance then runs exactly today's tail on its outputs: the bonus argmax
+    pass on the shards (real-draft-token) and chain_accept's injection. Nothing that only the
+    synthetic acceptance runs is merged or skipped (B2). None when the race exchange is unavailable."""
+    from sglang.srt.speculative.sharded_topk_race import race_accept
+    from sglang.srt.utils.async_probe import sanitize_nan_logits
+
+    width = verify_input.draft_token_num
+    candidates = verify_input.draft_token.reshape(-1, width)
+    bs = candidates.shape[0]
+    fused = race_accept(logits, vocab_shard, sampling_info, candidates, tp_group)
+    if fused is None:
+        return None
+    target, predict, accept_lens, accept_index, num_correct_drafts = fused
+    sanitize_nan_logits(logits, "verify: target model logits")
+    if simulated_acc_len is None:
+        return predict, accept_lens, accept_index
+    real_draft = simulate_acc_token_mode == "real-draft-token"
+    if real_draft:
+        target = sharded_target_tokens(logits, vocab_shard, tp_group)
+    accept_lens, accept_index = _chain_accept(
+        predict=predict,
+        accept_index=accept_index,
+        num_correct_drafts=num_correct_drafts,
+        candidates=candidates,
+        verify_input=verify_input,
+        target_predict=None,
+        bonus_target=target.reshape(bs, width),
+        simulated_acc_len=simulated_acc_len,
+        real_draft_tokens=real_draft,
+        finish=True,
+    )
+    return predict, accept_lens, accept_index
+
+
 def _race_sampling_applies(
     *,
     verify_input: EagleVerifyInput,
@@ -755,10 +800,7 @@ def eagle_sample(
             and sampling_info.has_watermark_candidates,
         )
     ):
-        from sglang.srt.speculative.sharded_topk_race import (
-            race_accept,
-            race_target_tokens,
-        )
+        from sglang.srt.speculative.sharded_topk_race import race_target_tokens
 
         if (
             _SPEC_TAIL_FUSED
@@ -772,14 +814,14 @@ def eagle_sample(
                 watermark=False,
             )
         ):
-            fused = race_accept(
+            fused = race_tail_fused(
                 next_token_logits,
                 vocab_shard,
                 sampling_info,
-                verify_input.draft_token.reshape(bs, verify_input.draft_token_num),
+                verify_input,
                 get_parallel().tp_group,
-                sim_len=simulated_acc_len if SIMULATE_ACC_LEN > 0 else None,
-                real_draft=SIMULATE_ACC_TOKEN_MODE == "real-draft-token",
+                simulated_acc_len=simulated_acc_len if SIMULATE_ACC_LEN > 0 else None,
+                simulate_acc_token_mode=SIMULATE_ACC_TOKEN_MODE,
             )
             if fused is not None:
                 _note_tail_fused(bs, SIMULATE_ACC_LEN > 0)

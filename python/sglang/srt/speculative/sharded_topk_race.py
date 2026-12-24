@@ -214,10 +214,8 @@ def _final_kernel(
     cand_ptr, predict_ptr, accept_ptr, num_ptr, alen_ptr, bs,
     G: tl.constexpr, NK: tl.constexpr, K: tl.constexpr, W: tl.constexpr, WB: tl.constexpr,
     BR: tl.constexpr, BB: tl.constexpr, VALIDX: tl.constexpr, ACCEPT: tl.constexpr, FLOOR: tl.constexpr,
-    fticket_ptr, amax_ptr=None, sim_ptr=None, SIM: tl.constexpr = False, REAL_DRAFT: tl.constexpr = False,
+    fticket_ptr,
 ):
-    # SIM (SGLANG_Q38_SPEC_TAIL_FUSED): the accept then injects the device length at sim_ptr as
-    # chain_accept's FINISH + SIMULATE does; REAL_DRAFT takes each row's argmax (sorted key 0) as the bonus
     seed = tl.load(seed_ptr)
     pos = tl.arange(0, NK)
     if True:
@@ -254,8 +252,6 @@ def _final_kernel(
         pick = tl.min(tl.where(gs == gm[:, None], pos[None, :], NK), axis=1)
         tgt = tl.sum(tl.where(pos[None, :] == pick[:, None], tid, 0), axis=1)
         tl.store(target_ptr + r, tgt, mask=rm)
-        if SIM and REAL_DRAFT:
-            tl.store(amax_ptr + r, tl.sum(tl.where(pos[None, :] == 0, tid, 0), axis=1), mask=rm)
     tl.debug_barrier()
     ft = tl.atomic_add(fticket_ptr, 1, sem="acq_rel", scope="gpu")
     if ft == tl.num_programs(0) - 1:
@@ -274,43 +270,24 @@ def _final_kernel(
             acc = tl.where(cols[None, :] <= num[:, None], base[:, None] + cols[None, :], -1)
             pred = tl.where(cols[None, :] <= num[:, None], tg, 0)
             om = bm[:, None] & (cols[None, :] < W)
-            if SIM:
-                length = tl.load(sim_ptr).to(tl.int64)
-                acc = tl.where(cols[None, :] < length, base[:, None] + cols[None, :], -1)
-                if REAL_DRAFT:
-                    nxt = tl.minimum(cols + 1, W - 1)
-                    drafted = tl.load(cand_ptr + base[:, None] + nxt[None, :], mask=om, other=0)
-                    bonus = tl.load(amax_ptr + base[:, None] + cols[None, :], mask=om, other=0, volatile=True)
-                    pred = tl.where(
-                        cols[None, :] < length - 1,
-                        drafted.to(tl.int32).to(tl.int64),
-                        tl.where(cols[None, :] == length - 1, bonus.to(tl.int32).to(tl.int64), pred),
-                    )
-                else:
-                    pred = tl.full([BB, WB], 100, tl.int64)
-                num = tl.zeros([BB], tl.int64) + length - 1
             tl.store(accept_ptr + base[:, None] + cols[None, :], acc.to(tl.int32), mask=om)
             tl.store(predict_ptr + base[:, None] + cols[None, :], pred.to(tl.int32), mask=om)
             tl.store(num_ptr + b, num.to(tl.int32), mask=bm)
             tl.store(alen_ptr + b, (num + 1).to(tl.int32), mask=bm)
 
 
-def final(rows, temps, topks, topps, state, keys=None, cval=None, cid=None, G=4, cand=None, outs=None, W=4,
-          sim_len=None, real_draft=False):
+def final(rows, temps, topks, topps, state, keys=None, cval=None, cid=None, G=4, cand=None, outs=None, W=4):
     """Per row: the global top-20 of keys [rows, G*KP] (or per-rank candidates cval/cid [G, rows, 20]), the
     top-k/top-p/T sample; with cand [bs, W] and outs (predict, accept_index, num, accept_lens) the linear
-    chain accept, then with sim_len (device int64 [1]) the injected acceptance (real_draft: drafts, then
-    the row's argmax as bonus). temps/topks/topps are per request ([rows // W])."""
+    chain accept. temps/topks/topps are per request ([rows // W])."""
     dev = temps.device
     target = torch.empty(rows, dtype=torch.int64, device=dev)
     validx = keys is None
     nk = triton.next_power_of_2(G * (20 if validx else KP))
     acc = cand is not None
-    sim = sim_len is not None
     bs = rows // W
     z = target
     p, a, n, al = outs if acc else (z, z, z, z)
-    amax = torch.empty(rows, dtype=torch.int64, device=dev) if sim and real_draft else z
     br = 8 if nk >= 128 else 16
     if "fticket" not in state:
         state["fticket"] = torch.zeros(1, dtype=torch.int32, device=dev)
@@ -318,8 +295,7 @@ def final(rows, temps, topks, topps, state, keys=None, cval=None, cid=None, G=4,
         z if validx else keys, cval if validx else z, cid if validx else z, rows, temps, topks, topps,
         state["seed"], target, cand if acc else z, p, a, n, al, bs,
         G=G, NK=nk, K=20, W=W, WB=triton.next_power_of_2(W), BR=br, BB=16,
-        VALIDX=validx, ACCEPT=acc, FLOOR=FLOOR, fticket_ptr=state["fticket"],
-        amax_ptr=amax, sim_ptr=sim_len if sim else z, SIM=sim, REAL_DRAFT=sim and real_draft, num_warps=4,
+        VALIDX=validx, ACCEPT=acc, FLOOR=FLOOR, fticket_ptr=state["fticket"], num_warps=4,
     )
     return target
 
@@ -341,11 +317,11 @@ def race_target_tokens(logits, shard, sampling_info, width, tp_group):
                  sampling_info.top_ps, _state, keys=keys, G=tp_group.world_size, W=width)
 
 
-def race_accept(logits, shard, sampling_info, candidates, tp_group, sim_len=None, real_draft=False):
-    """SGLANG_Q38_SPEC_TAIL_FUSED: race_target_tokens, eagle_sample's chain accept of the [bs, W] drafts
-    and, with sim_len, the injected acceptance (bonus = the target argmax, read off the same exchanged
-    keys) in the final launch: (predict [rows], accept_lens [bs], accept_index [bs, W]) int32, the
-    values eagle_sample returns; None when the exchange is unavailable."""
+def race_accept(logits, shard, sampling_info, candidates, tp_group):
+    """SGLANG_Q38_SPEC_TAIL_FUSED: race_target_tokens and eagle_sample's chain accept of the [bs, W]
+    drafts in the final launch: (target [rows] int64, predict [rows], accept_lens [bs],
+    accept_index [bs, W], num_correct_drafts [bs]) int32; None when the exchange is unavailable.
+    Acceptance-agnostic: an injected acceptance runs on these outputs as it does today."""
     keys = _race_keys(logits, shard, tp_group)
     if keys is None:
         return None
@@ -355,10 +331,10 @@ def race_accept(logits, shard, sampling_info, candidates, tp_group, sim_len=None
     accept_index = torch.empty((bs, width), dtype=torch.int32, device=dev)
     num = torch.empty(bs, dtype=torch.int32, device=dev)
     accept_lens = torch.empty(bs, dtype=torch.int32, device=dev)
-    final(rows, sampling_info.temperatures.view(-1), sampling_info.top_ks, sampling_info.top_ps, _state,
-          keys=keys, G=tp_group.world_size, cand=candidates, outs=(predict, accept_index, num, accept_lens),
-          W=width, sim_len=sim_len, real_draft=real_draft)
-    return predict, accept_lens, accept_index
+    target = final(rows, sampling_info.temperatures.view(-1), sampling_info.top_ks, sampling_info.top_ps,
+                   _state, keys=keys, G=tp_group.world_size, cand=candidates,
+                   outs=(predict, accept_index, num, accept_lens), W=width)
+    return target, predict, accept_lens, accept_index, num
 
 
 def _race_keys(logits, shard, tp_group):

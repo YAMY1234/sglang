@@ -9,8 +9,9 @@ fallback gather rebuilds the stock gathered FP32 logits exactly. The LL key exch
 launch, whether the other ranks' words are already there or land while it polls.
 The race's fused tail (SGLANG_Q38_SPEC_TAIL_FUSED) writes exactly what today's race
 target -> chain_accept -> sharded argmax -> chain_accept (injected acceptance) writes,
-and so the same commit outputs; greedy top_k 1 rows in a sampled batch take the
-argmax, sampled rows the exact top-k / top-p distribution."""
+and so the same commit outputs, while still running the injected acceptance's bonus
+argmax pass as today; greedy top_k 1 rows in a sampled batch take the argmax, sampled
+rows the exact top-k / top-p distribution."""
 
 import unittest
 from unittest.mock import patch
@@ -306,7 +307,7 @@ class TestRaceTailFused(CustomTestCase):
 
     TP, WIDTH, VOCAB = 4, 4, 62080 * 4
 
-    def _today(self, full, keys, temps, topks, topps, cand, sim_len, real_draft, seed):
+    def _today(self, full, keys, temps, topks, topps, cand, sim_len, real_draft, seed, argmax_pass):
         from sglang.kernels.ops.speculative.eagle import chain_accept
         from sglang.srt.speculative import sharded_topk_race as race
 
@@ -323,7 +324,8 @@ class TestRaceTailFused(CustomTestCase):
                      real_draft_tokens=False, verify=True, finish=False)
         if sim_len is None:
             return predict, num + 1, accept_index, state["seed"]
-        bonus = torch.argmax(full.float(), dim=-1) if real_draft else target
+        # eagle_sample: a real-draft-token bonus is _target_argmax -> sharded_target_tokens
+        bonus = argmax_pass(full, None, None).view(bs, width) if real_draft else target.view(bs, width)
         accept_lens, accept_index = chain_accept(
             **common, target_predict=None, bonus_target=bonus, simulated_acc_len=sim_len,
             real_draft_tokens=real_draft, verify=False, finish=True,
@@ -339,9 +341,35 @@ class TestRaceTailFused(CustomTestCase):
             retrieve_next_sibling=torch.full((bs, width), -1, device="cuda", dtype=torch.int64),
         )
 
+    def _fused(self, full, keys, temps, topks, topps, cand, sim_len, sim, seed, argmax_pass):
+        # eagle_utils.race_tail_fused as eagle_sample calls it, the rank exchange replaced by the
+        # keys of all shards and the sharded argmax pass by argmax_pass
+        from types import SimpleNamespace
+
+        from sglang.srt.speculative import eagle_utils
+        from sglang.srt.speculative import sharded_topk_race as race
+
+        bs, width = cand.shape
+        state = _race_state(seed)
+        verify_input = SimpleNamespace(draft_token=cand.reshape(-1), draft_token_num=width, **self._chain_tree(bs, width))
+        info = SimpleNamespace(temperatures=temps.view(bs, 1), top_ks=topks, top_ps=topps)
+        with patch.object(race, "_race_keys", lambda *a: keys), patch.object(race, "_state", state), \
+                patch.object(eagle_utils, "sharded_target_tokens", argmax_pass):
+            predict, accept_lens, accept_index = eagle_utils.race_tail_fused(
+                full, None, info, verify_input, SimpleNamespace(world_size=self.TP),
+                simulated_acc_len=sim_len, simulate_acc_token_mode=sim or "fixed",
+            )
+        return predict, accept_lens, accept_index, state["seed"]
+
     def test_matches_today_and_commit(self):
         from sglang.kernels.ops.speculative.eagle import prepare_verify_commit_outputs
         from sglang.srt.speculative import sharded_topk_race as race
+
+        passes = []
+
+        def argmax_pass(logits, shard, group):
+            passes.append(logits.shape[0])
+            return torch.argmax(logits.float(), dim=-1)
 
         gen = torch.Generator(device="cuda").manual_seed(1224)
         W = self.WIDTH
@@ -370,16 +398,17 @@ class TestRaceTailFused(CustomTestCase):
                         [1 + (trial + bs) % W], dtype=torch.int64, device="cuda"
                     )
                     real = sim == "real-draft-token"
-                    want = self._today(full, keys, temps, topks, topps, cand, sim_len, real, seed)
-                    state = _race_state(seed)
-                    predict = torch.full((rows,), -9, dtype=torch.int32, device="cuda")
-                    accept_index = torch.full((bs, W), -9, dtype=torch.int32, device="cuda")
-                    num = torch.full((bs,), -9, dtype=torch.int32, device="cuda")
-                    accept_lens = torch.full((bs,), -9, dtype=torch.int32, device="cuda")
-                    race.final(rows, temps, topks, topps, state, keys=keys, G=self.TP, cand=cand,
-                               outs=(predict, accept_index, num, accept_lens), W=W, sim_len=sim_len, real_draft=real)
-                    got = (predict, accept_lens, accept_index, state["seed"])
+                    passes.clear()
+                    want = self._today(full, keys, temps, topks, topps, cand, sim_len, real, seed, argmax_pass)
+                    today_passes = list(passes)
+                    passes.clear()
+                    got = self._fused(full, keys, temps, topks, topps, cand, sim_len, sim, seed, argmax_pass)
+                    predict, accept_lens, accept_index = got[:3]
                     with self.subTest(bs=bs, sim=sim, trial=trial):
+                        # B2: the injected acceptance's bonus argmax pass runs as today (once per
+                        # real-draft-token step, over every verify row); nothing synthetic is merged
+                        self.assertEqual(passes, today_passes)
+                        self.assertEqual(passes, [rows] if real else [])
                         for name, a, b in zip(("predict", "accept_lens", "accept_index", "seed"), want, got):
                             self.assertTrue(torch.equal(a.to(b.dtype), b), name)
                         seq_lens = torch.randint(100, 9000, (bs,), device="cuda", generator=gen)
@@ -395,6 +424,18 @@ class TestRaceTailFused(CustomTestCase):
                         greedy = (topks == 1).repeat_interleave(W)
                         argmax = torch.argmax(full.float(), dim=-1)
                         self.assertTrue(torch.equal(target.view(-1)[greedy], argmax[greedy]))
+
+    def test_no_synthetic_only_inputs(self):
+        # B2 (12-24 ruling): the race's final launch knows nothing of the injected acceptance, so it
+        # cannot take over or skip the synthetic bonus argmax pass that test_matches_today_and_commit counts
+        import inspect
+
+        from sglang.srt.speculative import sharded_topk_race as race
+
+        for fn in (race.final, race.race_accept):
+            params = set(inspect.signature(fn).parameters)
+            self.assertFalse(params & {"sim_len", "real_draft", "simulated_acc_len"}, fn.__name__)
+        self.assertFalse({"SIM", "REAL_DRAFT", "sim_ptr", "amax_ptr"} & set(race._final_kernel.arg_names))
 
     def test_sampled_distribution(self):
         # mixed greedy + sampled batches move from the gathered dense sampler to the race: the

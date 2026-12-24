@@ -1887,8 +1887,8 @@ class Envs:
     # slots of a symmetric buffer, then polls its own copy until every rank's words carry the epoch.
     SGLANG_PERFLL_VERIFY_LL_KEYS = EnvBool(False)
     # GB300 TEP verify tail on the vocabulary shards: a race batch (every top_k <= 20,
-    # greedy top_k 1 rows included) samples, takes the injected acceptance's bonus argmax from the same
-    # exchanged keys and chain-accepts in the race's final launch. Same tokens bit for bit.
+    # greedy top_k 1 rows included) samples and chain-accepts in the race's final launch; an injected
+    # acceptance then runs today's bonus argmax pass and injection unchanged. Same tokens bit for bit.
     SGLANG_Q38_SPEC_TAIL_FUSED = EnvBool(False)
     # The TRT-LLM MHA multi-step draft graph's attention metadata: one page table for every
     # step, written once at the last step's length, and the other steps' sequence lengths in
