@@ -3857,12 +3857,17 @@ class SchedulerDisaggregationDecodeMixin:
 
         # construct fake completed prefill
         new_batch.prepare_for_prebuilt()
-        if self.enable_overlap and (
-            not _ADMIT_FENCE_REUSED or _admit_needs_fence(self, can_run_list)
-        ):
+        if not self.enable_overlap:
+            pass
+        elif not _ADMIT_FENCE_REUSED or _admit_needs_fence(self, can_run_list):
             # A finished request can still have one redundant forward in flight.
             # Drain it before a prebuilt request seeds a potentially reused row.
             self.schedule_stream.wait_stream(self.forward_stream)
+        else:
+            # The in-flight round's deferred relay stash reads its draft-extend outputs, and the
+            # merge below flushes it: issue it on the forward stream, behind draft extend.
+            with self.forward_stream_ctx:
+                self.future_map.flush_deferred_relay()
         return new_batch
 
     def _start_host_restores(self: Scheduler) -> None:
