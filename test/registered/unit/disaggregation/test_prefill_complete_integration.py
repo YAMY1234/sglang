@@ -1708,6 +1708,7 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
             disagg_dst_dp=None,
             bootstrap_room=sum(rid.encode()),
             to_finish=None,
+            metadata_buffer_index=0,
             finished_reason=None,
         )
         base.update(fields)
@@ -1730,6 +1731,7 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
 
     def _admit_stage(self, kv_manager=None, waiting=()):
         stage = SchedulerDisaggregationPrefillMixin()
+        stage._pp_admit_replaying = False  # harness only: SchedulerPPMixin class default on the Rhea overlay (owner-late)
         stage._pp_headroom_gate = True
         stage.disagg_prefill_bootstrap_queue = self._admit_queue()
         if kv_manager is not None:
@@ -2974,6 +2976,153 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
         # Its slice sends after its forward and the token's D2H, once decode binds.
         self.assertEqual(req.disagg_admit_stash, (7, ready, "tok", 0))
         self.assertEqual(list(scheduler.disagg_prefill_early_send_pending), [])
+
+    def _on_arrival_stage(self, on=True):
+        """A stage of SGLANG_PP_PD_SEND_LAUNCHED_ON_ARRIVAL: ready at the last launch, send
+        on arrival, with the PP consensus store (the switch's preconditions)."""
+        scheduler = self._last_launch_stage()
+        scheduler._pp_pd_launched_on_arrival = on
+        scheduler._pp_pd_send_on_arrival = True
+        scheduler._wd_on = False
+        scheduler.attn_cp_cpu_group = scheduler.attn_tp_cpu_group = None
+        scheduler.disagg_prefill_inflight_queue = []
+        scheduler.send_kv_chunk = Mock()
+        scheduler.disagg_prefill_bootstrap_queue = SimpleNamespace(
+            just_bound=[], admit_unbound=[], bind_destinations=Mock(return_value=True)
+        )
+        return scheduler
+
+    def _launch(self, scheduler, reqs, event, forward_iter=5):
+        scheduler._pp_pd_early_send_last_chunks(
+            SimpleNamespace(reqs=reqs, forward_iter=forward_iter), None, event
+        )
+        scheduler.disagg_prefill_bootstrap_queue.admit_unbound.extend(reqs)
+
+    @unittest.skipUnless(
+        hasattr(SchedulerDisaggregationPrefillMixin, "_pp_pd_launched_on_arrival"),
+        "this tree has no SGLANG_PP_PD_SEND_LAUNCHED_ON_ARRIVAL (P overlay)",
+    )
+    def test_launched_on_arrival_sends_on_its_own_destinations_before_the_relay(self):
+        scheduler = self._on_arrival_stage()
+        queue = scheduler.disagg_prefill_bootstrap_queue
+        a, b = self._last_launch_req("a"), self._last_launch_req("b")
+        event = Mock()
+        event.query.return_value = True
+        self._launch(scheduler, [a, b], event)
+        # a's destinations reached this stage; b's did not. PP0's relayed poll has bound
+        # neither (it reaches this stage passes later).
+        with patch(
+            "sglang.srt.disaggregation.prefill.poll_and_all_reduce_attn_cp_tp_group",
+            return_value=[KVPoll.WaitingForInput, KVPoll.Bootstrapping],
+        ) as poll:
+            scheduler.send_parked_on_arrival()
+        # One poll, as without the switch, now also over the launched last chunks.
+        poll.assert_called_once()
+        self.assertEqual(
+            poll.call_args.args[0], [a.disagg_kv_sender, b.disagg_kv_sender]
+        )
+        # a's slice leaves at once (its forward ended): decode's pages wait for no relay.
+        scheduler._send_kv_chunk.assert_called_once()
+        self.assertIs(scheduler._send_kv_chunk.call_args.args[0], a)
+        queue.bind_destinations.assert_called_once_with(a)
+        self.assertTrue(a.disagg_sent_on_arrival)
+        self.assertIsNone(a.disagg_admit_stash)
+        self.assertEqual(b.disagg_admit_stash, (5, event, None, 1))
+        # Transport only: the binding and the early-sent set wait for the relay.
+        self.assertTrue(a.pending_bootstrap)
+        self.assertEqual(scheduler.disagg_prefill_early_sent_rids, set())
+        # The relay binds a (alike on every stage): a joins the set, nothing is sent twice.
+        a.pending_bootstrap = False
+        queue.just_bound = [a]
+        scheduler._pp_pd_send_bound()
+        scheduler._pp_pd_flush_early_sends(5)
+        self.assertEqual(scheduler.disagg_prefill_early_sent_rids, {"a"})
+        self.assertEqual(scheduler._send_kv_chunk.call_count, 1)
+        # b, bound by the relay first, sends as without the switch.
+        b.pending_bootstrap = False
+        queue.just_bound = [b]
+        scheduler._pp_pd_send_bound()
+        scheduler._pp_pd_flush_early_sends(5)
+        self.assertEqual(scheduler.disagg_prefill_early_sent_rids, {"a", "b"})
+        self.assertEqual(scheduler._send_kv_chunk.call_count, 2)
+
+    @unittest.skipUnless(
+        hasattr(SchedulerDisaggregationPrefillMixin, "_pp_pd_launched_on_arrival"),
+        "this tree has no SGLANG_PP_PD_SEND_LAUNCHED_ON_ARRIVAL (P overlay)",
+    )
+    def test_launched_on_arrival_off_waits_for_the_relay(self):
+        scheduler = self._on_arrival_stage(on=False)
+        a = self._last_launch_req("a")
+        event = Mock()
+        event.query.return_value = True
+        self._launch(scheduler, [a], event)
+        with patch(
+            "sglang.srt.disaggregation.prefill.poll_and_all_reduce_attn_cp_tp_group",
+            return_value=[],
+        ) as poll:
+            scheduler.send_parked_on_arrival()
+        self.assertEqual(poll.call_args.args[0], [])
+        scheduler._send_kv_chunk.assert_not_called()
+        self.assertEqual(a.disagg_admit_stash, (5, event, None, 0))
+
+    @unittest.skipUnless(
+        hasattr(SchedulerDisaggregationPrefillMixin, "_pp_pd_launched_on_arrival"),
+        "this tree has no SGLANG_PP_PD_SEND_LAUNCHED_ON_ARRIVAL (P overlay)",
+    )
+    def test_launched_on_arrival_last_stage_sends_its_token_once_the_forward_ends(self):
+        scheduler = self._on_arrival_stage()
+        ready = Mock()
+        ready.query.return_value = False
+        scheduler.pp_group = SimpleNamespace(is_last_rank=True)
+        scheduler.forward_stream_ctx = nullcontext()
+        scheduler.device_module = SimpleNamespace(
+            Event=lambda: ready, current_stream=lambda: None
+        )
+        req = self._last_launch_req("r")
+        with patch("sglang.srt.disaggregation.prefill.async_d2h", lambda t: t):
+            scheduler._pp_pd_early_send_last_chunks(
+                SimpleNamespace(reqs=[req], forward_iter=7),
+                SimpleNamespace(next_token_ids=[11]),
+                Mock(),
+            )
+        scheduler.disagg_prefill_bootstrap_queue.admit_unbound.append(req)
+        # Destinations arrive while the forward runs: queued, nothing waits on it.
+        with patch(
+            "sglang.srt.disaggregation.prefill.poll_and_all_reduce_attn_cp_tp_group",
+            return_value=[KVPoll.WaitingForInput],
+        ):
+            scheduler.send_parked_on_arrival()
+        ready.synchronize.assert_not_called()
+        scheduler._send_kv_chunk.assert_not_called()
+        self.assertEqual(len(scheduler.disagg_prefill_early_send_pending), 1)
+        # The forward and the token's D2H end: the next flush sends it with the token.
+        ready.query.return_value = True
+        scheduler._pp_pd_flush_early_sends()
+        scheduler._send_kv_chunk.assert_called_once()
+        self.assertEqual(scheduler._send_kv_chunk.call_args.kwargs["first_output_id"], 11)
+        self.assertTrue(scheduler._send_kv_chunk.call_args.kwargs["send_aux"])
+
+    @unittest.skipUnless(
+        hasattr(SchedulerDisaggregationPrefillMixin, "_pp_pd_launched_on_arrival")
+        and hasattr(SchedulerDisaggregationPrefillMixin, "_abort_at_result"),
+        "this tree has no SGLANG_PP_PD_SEND_LAUNCHED_ON_ARRIVAL (P overlay)",
+    )
+    def test_launched_on_arrival_abort_at_result_waits_for_the_naming(self):
+        # A stage may have posted an admitted request before the binding, so an abort
+        # at its result frees nothing until PP0 names it, alike on every stage.
+        for on, named in ((True, True), (False, False)):
+            with self.subTest(on=on):
+                scheduler = self._on_arrival_stage(on=on)
+                scheduler._pp_se_store = object()
+                scheduler._forget_early_sent = Mock(return_value=False)
+                scheduler._pp_pd_abort_after_send = Mock()
+                scheduler._retire_aborted_prefill_result = Mock(return_value=False)
+                req = self._last_launch_req("x", disagg_round=0)
+                scheduler._abort_at_result(req, [])
+                self.assertEqual(scheduler._pp_pd_abort_after_send.called, named)
+                self.assertEqual(
+                    scheduler._retire_aborted_prefill_result.called, not named
+                )
 
 
 class TestMambaStateLastPipelined(CustomTestCase):
