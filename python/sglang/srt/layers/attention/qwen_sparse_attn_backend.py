@@ -101,6 +101,11 @@ _QSA_MTP_LOOKUP_BATCHED = os.environ.get("SGLANG_ENABLE_QSA_MTP_LOOKUP_BATCHED",
 # Default off, read once: MTP draft decode steps on an FP8 pool read the borrowed selection
 # straight from the pool (qsa/pool_decode.k14_mtp_lookup_pool_decode) instead of pack + trtllm.
 _K14_MTP_POOL_DECODE = os.environ.get("SGLANG_K14_MTP_POOL_DECODE", "0") == "1"
+# SGLANG_Q38_DEP_DRAFT_GLUE_FUSE (default off, read once): that K14 path also on attention-DP ranks with
+# attention TP 1, with the draft decode's two k/v E4M3 casts folded into its pool write (TRTGAP C2).
+_C2_DRAFT_FUSE = os.environ.get("SGLANG_Q38_DEP_DRAFT_GLUE_FUSE", "0") == "1"
+_K14_MTP_POOL_DECODE = _K14_MTP_POOL_DECODE or _C2_DRAFT_FUSE
+_C2_LOGGED = set()
 # QSA4 (default off): K14 also at TEP (attention TP 4); K14F: the BF16 k/v cast rides the K14 write and
 # the output gate rides its merge (byte-equal to the stock casts / fused_sigmoid_mul).
 _QSA4_K14_TEP = os.environ.get("SGLANG_QSA4_K14_TEP", "0") == "1"
@@ -116,7 +121,8 @@ _QSA4_K14F = os.environ.get("SGLANG_QSA4_K14F", "0") == "1"
 
 
 def _k14_tp_ok() -> bool:
-    return get_parallel().tp_size == 1 or (_QSA4_K14_TEP and is_sm103_tep())
+    return (get_parallel().tp_size == 1 or (_QSA4_K14_TEP and is_sm103_tep())
+            or (_C2_DRAFT_FUSE and _qsa_attn_tp1()))
 # L44, default off, read once: the verify/draft fallback hands BF16 K/V to _qsa_fused_kv_prepare, which
 # casts them while it writes the pool and packs (bitwise the stock k.to/v.to), saving two torch casts a layer.
 _L44_KV_CAST_IN_PREPARE = os.environ.get("SGLANG_Q38_QSA_KV_CAST_IN_PREPARE", "0") == "1"
@@ -2165,6 +2171,12 @@ class QwenSparseAttnBackend(AttentionBackend):
                 and forward_batch.forward_mode.is_decode()
                 and isinstance(indices, DeferredMtpSparseIndices)
                 and is_sm103_tep()
+            )
+            or (  # C2: the K14 pool write below casts them
+                _C2_DRAFT_FUSE
+                and forward_batch.forward_mode.is_decode()
+                and isinstance(indices, DeferredMtpSparseIndices)
+                and _k14_tp_ok()
             ),
         )
         if prefix is None:
@@ -2374,7 +2386,8 @@ class QwenSparseAttnBackend(AttentionBackend):
             and not kv_prestored
             and qsa_pool_decode.k14_admits(rows, kc, q, width)
         )
-        if k.dtype != kc.dtype and not (k14 and _QSA4_K14F) and not (  # deferred casts: the stock casts
+        c2_fold = _C2_DRAFT_FUSE and k14 and k.dtype == v.dtype == torch.bfloat16
+        if k.dtype != kc.dtype and not (k14 and _QSA4_K14F) and not c2_fold and not (  # deferred casts: the stock casts
             _L44_KV_CAST_IN_PREPARE
             and not (_K14_MTP_POOL_DECODE and mode.is_decode() and _k14_tp_ok())
             and k.stride(-1) == v.stride(-1) == 1
@@ -2406,6 +2419,10 @@ class QwenSparseAttnBackend(AttentionBackend):
             if _QSA4_K14_TEP and get_parallel().tp_size != 1:
                 _log_qsa_mtp_batched_once(
                     "QSA4 K14 TEP cast=%s gate=%s" % (k.dtype != kc.dtype, merge_gate is not None), rows)
+            if _C2_DRAFT_FUSE and rows not in _C2_LOGGED:  # once per row count, at graph capture
+                _C2_LOGGED.add(rows)
+                logger.info("C2_DRAFT_FUSE engaged rows=%d cast_fold=%s tp=%d attn_tp=%d", rows, c2_fold,
+                            get_parallel().tp_size, get_parallel().attn_tp_size)
             output = qsa_pool_decode.k14_mtp_lookup_pool_decode(
                 q, kc, vc, k, v, loc, self.req_to_token_pool.req_to_token, row_requests,
                 indices, metadata.sequence_lengths, layer.scaling, gate=merge_gate,
