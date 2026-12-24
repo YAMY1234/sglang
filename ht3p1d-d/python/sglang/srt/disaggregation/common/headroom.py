@@ -82,8 +82,10 @@ def credit_spend(left: List, room: int, need: int) -> None:
 
 class ReleaseRate:
     """SGLANG_PD_DECODE_CREDIT_SOL, decode: KV tokens and requests one DP frees per second, an
-    exponentially decaying average updated where requests finish (``note``); and once a
-    minute the rate it predicted against what was freed (its forecast error)."""
+    exponentially decaying average. Tokens are counted where pages return to the allocator's
+    free list (``free``, the allocator's ``on_free``: a finish, a keeper drop or declined
+    adopt, an abort), requests where they finish (``finish``: the slot frees even when the
+    keeper keeps the pages). Once a minute: the rate it predicted against what was freed."""
 
     def __init__(self, clock=time.monotonic):
         self.clock = clock
@@ -91,17 +93,26 @@ class ReleaseRate:
         self.tokens = self.reqs = self.win_pred = 0.0
         self.win_tokens = 0
 
-    def note(self, tokens: int) -> None:
+    def _age(self) -> None:
         now = self.clock()
         decay = math.exp((self.t - now) / RELEASE_TAU_S)
-        self.tokens = self.tokens * decay + tokens / RELEASE_TAU_S
-        self.reqs = self.reqs * decay + 1 / RELEASE_TAU_S
+        self.tokens *= decay
+        self.reqs *= decay
         self.t = now
+
+    def free(self, tokens: int) -> None:
+        """KV tokens back in the free list (negative: frees taken back, a retraction's)."""
+        self._age()
+        self.tokens += tokens / RELEASE_TAU_S
         self.win_tokens += tokens
+
+    def finish(self) -> None:
+        self._age()
+        self.reqs += 1 / RELEASE_TAU_S
 
     def rate(self) -> Tuple[float, float]:
         decay = math.exp((self.t - self.clock()) / RELEASE_TAU_S)
-        return self.tokens * decay, self.reqs * decay
+        return max(0.0, self.tokens * decay), self.reqs * decay
 
     def minute(self) -> Optional[Tuple[float, float]]:
         """Once a minute: (tokens/s predicted at its start, tokens/s freed in it), else None."""

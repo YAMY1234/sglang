@@ -2043,18 +2043,151 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
             r = self._split_req(queue, stage, "p0", "r", 300)
             [entry] = queue.queue
 
-            def charged(free):  # what r takes from what prefill may still admit
+            def charged(free):  # (tokens, slots) r takes from what prefill may still admit
                 queue._publish_headroom(free)
-                return 1000 - stage._pp_pd_decode_left()["d"][0]
+                left = stage._pp_pd_decode_left()["d"]
+                return 1000 - left[0], 64 - left[1]
 
             self.assertEqual(self._split_pass(queue, stages, 1000), ["r"])
-            self.assertEqual(charged(1000), 300, sol)  # decode not told yet
+            self.assertEqual(charged(1000), (300, 1), sol)  # decode not told yet
             entry.waiting_for_input = True  # ready at decode, no pages yet
-            self.assertEqual(charged(1000), 300 if sol else 600, sol)
-            # Decode allocates r and reports after its destinations: the report counts r.
+            self.assertEqual(charged(1000), (300, 1) if sol else (600, 2), sol)
+            # Decode allocates r (its pages and its row) and reports after its
+            # destinations: the report counts r.
             queue.queue.remove(entry)
+            queue.req_to_token_pool.available_size = lambda: 63
             r.disagg_headroom_counted = True
-            self.assertEqual(charged(700), 300, sol)
+            self.assertEqual(charged(700), (300, 1), sol)
+
+    @unittest.skipUnless(
+        hasattr(SchedulerDisaggregationPrefillMixin, "_pp_pd_note_lead"),
+        "this tree has no decode credit forecast (P overlay)",
+    )
+    def test_decode_credit_sol_forecast_needs_readiness_at_the_last_launch(self):
+        """C1 review F4: L is measured to the last stage's launch, so without
+        SGLANG_PP_PD_READY_AT_LAST_LAUNCH the forecast is off (and said so at startup)."""
+        for last_launch in (False, True):
+            p = SchedulerDisaggregationPrefillMixin()
+            p._pp_pd_early_send_enabled = lambda: True
+            p.tree_cache = SimpleNamespace(defer_device_frees=None)
+            mgr = MooncakeKVManager.__new__(MooncakeKVManager)
+            mgr.decode_headroom_stamps = None
+            p.disagg_prefill_bootstrap_queue = SimpleNamespace(kv_manager=mgr)
+            with envs.SGLANG_PP_PD_READY_AT_ADMIT.override(
+                True
+            ), envs.SGLANG_PD_DECODE_HEADROOM.override(
+                True
+            ), envs.SGLANG_PD_DECODE_CREDIT_SOL.override(
+                True
+            ), envs.SGLANG_PP_PD_READY_AT_LAST_LAUNCH.override(
+                last_launch
+            ), self.assertLogs(
+                "sglang.srt.disaggregation.prefill", "INFO"
+            ) as logs:
+                self.assertTrue(p._pp_pd_init_ready_at_admit(release_relay=True))
+            self.assertTrue(p._pp_headroom_gate)
+            self.assertEqual(p._pp_credit_sol, last_launch)
+            text = "\n".join(logs.output)
+            self.assertIn(f"(SGLANG_PD_DECODE_CREDIT_SOL): {last_launch}.", text)
+            self.assertEqual("no release forecast" in text, not last_launch)
+
+    def test_decode_credit_sol_counts_tokens_where_pages_return_and_slots_at_finish(
+        self,
+    ):
+        """C1 review F1: decode's release rate counts KV tokens where pages go back to the
+        allocator's free list, so a page the keeper keeps at a finish counts once, when its
+        drop frees it; a flush and a retraction's frees are no capacity. Requests count
+        where they finish (the slot frees even when the keeper keeps the pages)."""
+        from sglang.srt.managers.scheduler_components import batch_result_processor
+        from sglang.srt.managers.scheduler_components.batch_result_processor import (
+            SchedulerBatchResultProcessor,
+        )
+        from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
+
+        alloc = PagedTokenToKVPoolAllocator(
+            64, 4, torch.int64, "cpu", kvcache=None, need_sort=True
+        )
+        rate = ReleaseRate(lambda: 0.0)
+        alloc.on_free = rate.free
+        a, b = alloc.alloc(12), alloc.alloc(8)  # (3 and 2 pages of 4 tokens)
+        self.assertEqual(rate.win_tokens, 0)
+        held = []
+
+        def release(req, tree_cache, checkpoint):  # (the keeper keeps the first 2 pages)
+            tail = req.kv_indices[8:]
+            held.append(torch.unique(req.kv_indices[:8] // 4))
+            alloc.free(tail)
+
+        proc = SimpleNamespace(
+            release_rate=rate,
+            tree_cache=None,
+            draft_worker=None,
+            hisparse_coordinator=None,
+            disaggregation_mode=batch_result_processor.DisaggregationMode.DECODE,
+            token_to_kv_pool_allocator=alloc,
+            output_streamer=SimpleNamespace(stream_output=lambda *a: None),
+        )
+        for name in ("_mamba_can_cache_finished_req",):
+            setattr(proc, name, lambda *a, **k: True)
+        for name in (
+            "_mamba_prefix_cache_update",
+            "_maybe_collect_routed_experts",
+            "_maybe_collect_indexer_topk",
+            "_prepare_kv_cache_release",
+            "_maybe_collect_customized_info",
+        ):
+            setattr(proc, name, lambda *a, **k: None)
+
+        def req(idx, done):
+            return SimpleNamespace(
+                kv_indices=idx,
+                finished=lambda: done,
+                update_finish_state=lambda: None,
+                multimodal_inputs=None,
+                mamba_lazy_checkpoint=True,
+                time_stats=MagicMock(),
+            )
+
+        batch = SimpleNamespace(mamba_track_mask_cpu=None, reqs=[], return_logprob=False)
+        with patch.object(batch_result_processor, "release_kv_cache", release):
+            finish = SchedulerBatchResultProcessor._handle_finish_state_updated_req
+            finish(proc, req(a, False), batch, None, 0, None)  # (still running)
+            self.assertEqual((rate.win_tokens, rate.rate()[1]), (0, 0.0))
+            finish(proc, req(a, True), batch, None, 0, None)
+            # The tail page is free now; the 2 kept pages are not; one request ended.
+            self.assertEqual(rate.win_tokens, 4)
+            self.assertAlmostEqual(rate.rate()[1], 1 / 10)
+            # A request that ends on arrival (prebuilt) counts the same way.
+            batch.reqs = [req(b, True)]
+            SchedulerBatchResultProcessor.process_batch_result_prebuilt(proc, batch)
+        self.assertEqual(rate.win_tokens, 4)  # (b's 8 tokens: both its pages kept)
+        self.assertAlmostEqual(rate.rate()[1], 2 / 10)
+        # The keeper's drop (its PagePool frees page ids): counted then, once.
+        alloc.free_page_ids(held[0])
+        self.assertEqual(rate.win_tokens, 12)
+        # Frees grouped in one step count once, when they reach the free list.
+        alloc.free_group_begin()
+        alloc.free(b[:4])
+        alloc.free_page_ids(held[1][1:])
+        self.assertEqual(rate.win_tokens, 12)
+        alloc.free_group_end()
+        self.assertEqual(rate.win_tokens, 20)
+        self.assertEqual(alloc.available_size(), 64)  # (every page back, each once)
+        self.assertAlmostEqual(rate.rate()[0], 20 / 10)
+        # A flush clears the allocator without a free: not counted.
+        alloc.clear()
+        self.assertEqual(rate.win_tokens, 20)
+        # A retraction's frees are taken back (its requests take the pages to resume).
+        c = alloc.alloc(16)
+        before = alloc.available_size()
+        alloc.free(c)
+        rate.free(-(alloc.available_size() - before))
+        self.assertEqual(rate.win_tokens, 20)
+        self.assertAlmostEqual(rate.rate()[0], 20 / 10)
+        # Switch off: no callback, nothing counted.
+        alloc.on_free = None
+        alloc.free(alloc.alloc(4))
+        self.assertEqual(rate.win_tokens, 20)
 
     @unittest.skipUnless(
         hasattr(SchedulerDisaggregationPrefillMixin, "_pp_pd_note_lead"),
@@ -2072,7 +2205,8 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
         now = [0.0]
         rate = ReleaseRate(lambda: now[0])
         for _ in range(10):
-            rate.note(1000)
+            rate.free(1000)
+            rate.finish()
         tokens_s, reqs_s = rate.rate()  # (10 x 1000 tokens / tau 10 s)
         self.assertAlmostEqual(tokens_s, 1000.0)
         self.assertAlmostEqual(reqs_s, 1.0)
@@ -2084,7 +2218,8 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
         # Decode publishes each prefill's share.
         queue, stages, rates = self._sol_rig(["p0", "p1"], clock=lambda: 0.0)
         for _ in range(10):
-            queue.release_rate.note(1000)
+            queue.release_rate.free(1000)
+            queue.release_rate.finish()
         queue._publish_headroom(1000)
         self.assertEqual(rates, [(500, 500)])
         # The frame: version 2 carries the share between slots and the grants.
@@ -2268,7 +2403,8 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
                 for x in [x for x in running[dp] if x[0] <= t]:
                     running[dp].remove(x)
                     free[dp] += x[1]
-                    q.release_rate.note(x[1])
+                    q.release_rate.free(x[1])
+                    q.release_rate.finish()
                 for e in [e for e in q.queue if e.waiting_for_input]:
                     n = len(e.req.origin_input_ids)
                     if n > free[dp] or len(running[dp]) >= rows:

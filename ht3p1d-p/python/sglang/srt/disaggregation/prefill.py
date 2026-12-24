@@ -2467,9 +2467,20 @@ class SchedulerDisaggregationPrefillMixin:
         )
         if self._pp_headroom_gate:
             kv_mgr.decode_headroom_stamps = {}
+        # (L is measured to the last stage's launch: without it the forecast stays 0)
         self._pp_credit_sol = (
-            self._pp_headroom_gate and envs.SGLANG_PD_DECODE_CREDIT_SOL.get()
+            self._pp_headroom_gate
+            and self._pp_ready_at_last_launch
+            and envs.SGLANG_PD_DECODE_CREDIT_SOL.get()
         )
+        if envs.SGLANG_PD_DECODE_CREDIT_SOL.get() and not self._pp_credit_sol:
+            logger.warning(
+                "SGLANG_PD_DECODE_CREDIT_SOL: no release forecast on this prefill; it "
+                "needs the decode headroom gate (on here: %s) and "
+                "SGLANG_PP_PD_READY_AT_LAST_LAUNCH (on here: %s).",
+                self._pp_headroom_gate,
+                self._pp_ready_at_last_launch,
+            )
         self._pp_lead_frac = (get_parallel().pp_size - 1) / get_parallel().pp_size
         if envs.SGLANG_PP_PD_READY_AT_ADMIT.get() and not self._pp_ready_at_admit:
             logger.warning(

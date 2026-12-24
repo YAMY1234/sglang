@@ -480,7 +480,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     # room Atrium's keeper asks for. None while headroom is not published.
     headroom_shortfall: Optional[int] = None
     # SGLANG_PD_DECODE_CREDIT_SOL (set in __init__): this DP's release rate, updated where
-    # requests finish and published with the headroom.
+    # pages return to the allocator and requests finish, published with the headroom.
     release_rate: Optional[ReleaseRate] = None
     # Destinations sent, and their count at the last report sent: a report follows every
     # destination on the same socket, so prefill knows which reports count a request.
@@ -566,6 +566,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         )
         if self.publish_headroom and envs.SGLANG_PD_DECODE_CREDIT_SOL.get():
             self.release_rate = ReleaseRate()
+            self.token_to_kv_pool_allocator.on_free = self.release_rate.free
         self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
         if self.enable_staging and self.is_mla_backend:
             raise RuntimeError(

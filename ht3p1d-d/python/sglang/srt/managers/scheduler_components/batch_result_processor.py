@@ -114,7 +114,7 @@ class SchedulerBatchResultProcessor:
     output_streamer: SchedulerOutputStreamer
     beam_coordinator: BeamCoordinator
     abort_request: Callable
-    # PD decode, SGLANG_PD_DECODE_CREDIT_SOL: the prealloc queue's release rate.
+    # PD decode, SGLANG_PD_DECODE_CREDIT_SOL: the prealloc queue's release rate (requests).
     release_rate: Optional[ReleaseRate] = None
 
     def process_batch_result_prebuilt(self, batch: ScheduleBatch):
@@ -127,6 +127,8 @@ class SchedulerBatchResultProcessor:
             req.update_finish_state()
             if req.finished():
                 req.time_stats.set_quick_finish_time()
+                if self.release_rate is not None:
+                    self.release_rate.finish()
                 if get_memory().enable_hisparse:
                     self.hisparse_coordinator.request_finished(req)
                 release_kv_cache(req, self.tree_cache, checkpoint=True)
@@ -1459,6 +1461,8 @@ class SchedulerBatchResultProcessor:
             self._maybe_collect_routed_experts(req)
             self._maybe_collect_indexer_topk(req)
 
+            if self.release_rate is not None:
+                self.release_rate.finish()
             if get_disagg().disaggregation_decode_enable_offload_kvcache:
                 # Asynchronously offload KV cache; release_kv_cache will be called after Device->Host transfer completes
                 if not self.decode_offload_manager.offload_kv_cache(req):
@@ -1472,12 +1476,7 @@ class SchedulerBatchResultProcessor:
                     if get_exec().mamba.enable_mamba_extra_buffer_lazy
                     else True
                 )
-                rate = self.release_rate
-                owned = req.owned_kv_len() if rate is not None else 0
                 release_kv_cache(req, self.tree_cache, checkpoint=checkpoint)
-                if rate is not None:
-                    # (pages Atrium's keeper protected in the release stay held)
-                    rate.note(max(0, owned - req.kv.cache_protected_len))
 
             req.time_stats.set_completion_time()
 
