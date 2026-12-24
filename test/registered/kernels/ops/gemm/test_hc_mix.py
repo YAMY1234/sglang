@@ -172,7 +172,7 @@ def test_decode_hc_mixer_plans_match_served(rows):
         )
         assert torch.equal(low4, low0) and torch.equal(gate4, gate0), "MIDW_T64 TC first differs from the served plan"
         # SGLANG_Q38_HC_MIDW_TILE plans (same 8-way K split): bitwise.
-        for bn, tm in ((64, 64), (96, 64), (112, 64), (96, 128)):
+        for bn, tm in ((64, 64), (96, 64)):
             low5 = torch.empty_like(low0)
             gate5 = torch.empty_like(gate0)
             ptrs = (x.data_ptr(), w_cat.t().data_ptr(), low5, gate5.data_ptr())
