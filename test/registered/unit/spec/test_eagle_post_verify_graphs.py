@@ -1455,6 +1455,8 @@ class _ToyStepWorker:
             prepared_out_cache_loc=None,
             **self.tree[bs],
         )
+        # as today's draft: the batch now carries the verify input (the scheduler restores it)
+        batch.spec_info = verify_input
         verify_batch = SimpleNamespace(
             device="cuda",
             forward_mode=ForwardMode.TARGET_VERIFY,
@@ -1612,12 +1614,18 @@ class TestSpecStepGraphsMatchEager(CustomTestCase):
                 batch_t = SimpleNamespace(**vars(batch_g))
                 previous = None
                 for i in range(self.ROUNDS):
+                    draft_g, draft_t = batch_g.spec_info, batch_t.spec_info
+                    bonus_g = draft_g.bonus_tokens
                     torch.cuda.manual_seed(1000 + i)
                     got = step_graphs.run(graphed, batch_g, None, None, None)
                     if got is None:
                         got = graphed._forward_decode(batch_g, None, None, None)
                     torch.cuda.manual_seed(1000 + i)
                     want = today._forward_decode(batch_t, None, None, None)
+                    # the scheduler's forward isolation puts the draft input back
+                    batch_g.spec_info, batch_t.spec_info = draft_g, draft_t
+                    # a capture rebinds the draft input's fields only while it records
+                    self.assertIs(draft_g.bonus_tokens, bonus_g)
                     rows = want.accept_index.clamp(min=0).long()
                     with self.subTest(bs=bs, round=i):
                         self.assertTrue(

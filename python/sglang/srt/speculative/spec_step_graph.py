@@ -181,15 +181,17 @@ def _owner(batch, name):
 
 @contextmanager
 def _rebound(batch, staged: dict):
-    """The batch fields point at the graph's own buffers while today's code is captured."""
-    originals = {k: getattr(_owner(batch, k[0]), k[1]) for k in staged}
-    for (name, attr), buf in staged.items():
-        setattr(_owner(batch, name), attr, buf)
+    """The batch fields point at the graph's own buffers while today's code is captured.
+    The owners are taken once: today's code rebinds batch.spec_info to the verify input."""
+    owners = {k: _owner(batch, k[0]) for k in staged}
+    originals = {k: getattr(owners[k], k[1]) for k in staged}
+    for k, buf in staged.items():
+        setattr(owners[k], k[1], buf)
     try:
         yield
     finally:
-        for (name, attr), value in originals.items():
-            setattr(_owner(batch, name), attr, value)
+        for k, value in originals.items():
+            setattr(owners[k], k[1], value)
 
 
 def _load(slot, tensors: dict) -> None:
@@ -266,7 +268,9 @@ class SpecStepGraphs:
                 state.refused = True
                 return today()
             state.slots[parity] = slot
-            return self._finish(worker, batch, slot, on_publish)
+            # the capture recorded without executing: this step runs as the first replay
+            slot.graph.replay()
+            return self._finish(worker, batch, slot, on_publish, tensors)
         if _layout(tensors) != slot.layout or host != slot.host:
             self._fallback("inputs")
             return today()
@@ -459,17 +463,13 @@ class SpecStepGraphs:
         self._pv.after_step_replay(slot.pv)
         return self._finish(worker, batch, slot, on_publish, tensors)
 
-    def _finish(self, worker, batch, slot, on_publish, tensors=None):
-        if tensors is None:
-            # the capture recorded without executing: this step runs as the first replay
-            slot.graph.replay()
+    def _finish(self, worker, batch, slot, on_publish, tensors):
         if slot.sim_host is not None:
             if slot.sim_done is None:
                 slot.sim_done = torch.cuda.Event()
             slot.sim_done.record()
         for k in slot.written:
-            name, attr = k
-            getattr(_owner(batch, name), attr).copy_(slot.staged[k], non_blocking=True)
+            tensors[k].copy_(slot.staged[k], non_blocking=True)
         _forget_staged_loads(_graph_runners(worker))
         if on_publish is not None:
             for args, kwargs in slot.published:
