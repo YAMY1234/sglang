@@ -58,10 +58,10 @@ _MIDW_TILE = (48, 8)
 # HCF (SGLANG_Q38_HC_MIDW_T64=1, with MIDW): TC first on 64-row M tiles, same 8-way K split and order (bitwise):
 # 48x8 at 129..192 rows (3 tiles, 168 CTAs), 80x8 at 193..256 (4 tiles, 160 CTAs; 48x8 would need 224 = two waves).
 MIDW_T64 = os.environ.get("SGLANG_Q38_HC_MIDW_T64", "0") == "1"
-# TRTGAP R2 (SGLANG_Q38_HC_MIDW_TILE=BN,TM, with MIDW; default unset): the MIDW TC first on a BN-column, TM-row tile at
+# TRTGAP R2 (SGLANG_Q38_HC_MIDW_TILE=BNxTM, with MIDW; default unset): the MIDW TC first on a BN-column, TM-row tile at
 # the same 8-way K split and order (bitwise). MIDW_T64's 80x8 tm64 is 160 CTAs at 193..256 rows: two waves on 152-SM
-# GB300; e.g. 96,64 is 128 CTAs with the activation re-read 4x instead of 7x.
-MIDW_TILE = tuple(int(v) for v in os.environ.get("SGLANG_Q38_HC_MIDW_TILE", "").split(",") if v)
+# GB300; e.g. 96x64 is 128 CTAs with the activation re-read 4x instead of 7x.
+MIDW_TILE = tuple(int(v) for v in os.environ.get("SGLANG_Q38_HC_MIDW_TILE", "").split("x") if v)
 assert not MIDW_TILE or (len(MIDW_TILE) == 2 and MIDW_TILE[1] in (64, 128) and MIDW_TILE[0] % 16 == 0), MIDW_TILE
 
 
@@ -203,7 +203,7 @@ def midw_tc_first(normed, w_cat, rank, hc_count, inject_logit=True):
     if rows not in _logged:
         _logged.add(rows)
         __import__("logging").getLogger("sglang._l42ext.l42_hc.tm64").warning(
-            f"HCF_MIDW_ENGAGED rows={rows} tc={tile[0]}x{tile[1]}t{tm}p up=bh32w")
+            f"HCF_MIDW_ENGAGED rows={rows} tc={tile[0]}x{tile[1]}t{tm}p up=bh32w r2_tile={int(bool(MIDW_TILE))}")
     return low, inject
 
 
