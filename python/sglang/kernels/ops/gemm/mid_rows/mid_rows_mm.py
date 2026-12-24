@@ -65,6 +65,7 @@ thread) and 2.8 us from 17, against the ~2 us `gdn_conv_lean` launch it replaces
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import os
 from dataclasses import dataclass
@@ -83,6 +84,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.experimental import primitives as prims
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
+from sglang.kernels.jit.cute_aot_cache import get_jit_cache
 from sglang.kernels.ops.gemm.mid_rows.custom_pipeline import PipelineTmaUmma, PipelineUmmaAsync
 from sglang.kernels.ops.gemm.mid_rows.utils import make_ptr
 from sglang.kernels.ops.gemm.mid_rows._op import Cell, OpWrapper, true_fp32_matmul
@@ -2323,8 +2325,26 @@ _CONV_WORDS = 7
 _NO_CONV = (0,) * _CONV_WORDS
 
 
+#: The compiled launches of this file, kept across processes (`SGLANG_CUTE_AOT_CACHE_DIR`): keyed by the
+#: launch kind, the compile arguments (a `Plan` as its field tuple) and the env flags read at trace time.
+_AOT = get_jit_cache(
+    "mid_rows_mm", source_paths=(os.path.dirname(os.path.abspath(__file__)),), enable_tvm_ffi=True
+)
+
+
+def _aot(key: tuple, compile_fn, *args):
+    key = (*key, NOFILL, NMW2_DRAIN, INJ_PACKV, RING107_ROWS, _SMEM_CAP)
+    if key not in _AOT:
+        _AOT[key] = compile_fn(*args)
+    return _AOT[key]
+
+
 @functools.lru_cache(maxsize=None)
 def _compiled_quant(k: int, pdl: bool):
+    return _aot(("quant", k, pdl), _compile_quant, k, pdl)
+
+
+def _compile_quant(k: int, pdl: bool):
     kern = _RowQuant(k, pdl)
     dev = "cuda"
     x = torch.empty(4, k, dtype=torch.bfloat16, device=dev)
@@ -2351,6 +2371,11 @@ def _ring(n: int, k: int, plan: Plan, mpad: int, fp8: bool, cap: tuple) -> int:
 @functools.lru_cache(maxsize=None)
 def _compiled_mm(n: int, k: int, plan: Plan, mpad: int, fp8: bool, w_mode: int, pdl: bool, rtile: bool = False,
                  late: bool = False, cap: int = 0):
+    key = ("mm", n, k, dataclasses.astuple(plan), mpad, fp8, w_mode, pdl, rtile, late, cap)
+    return _aot(key, _compile_mm, n, k, plan, mpad, fp8, w_mode, pdl, rtile, late)
+
+
+def _compile_mm(n: int, k: int, plan: Plan, mpad: int, fp8: bool, w_mode: int, pdl: bool, rtile: bool, late: bool):
     kern = _MidMm(n=n, k=k, plan=plan, mpad=mpad, fp8=fp8, w_mode=w_mode, pdl=pdl, rtile=rtile, late=late)
     assert kern.smem_bytes() <= max(_SMEM_CAP, RING107_CAP), (plan, kern.smem_bytes())
     dev = "cuda"
@@ -2385,6 +2410,11 @@ INJ_PRE = int(os.environ.get("SGLANG_Q38_HC_FOLD_EPI_PRE", "0"))  # 1: ahead of 
 def _compiled_mm_inject(n: int, k: int, plan: Plan, mpad: int, pdl: bool, hc: int, inj_logit: bool = False,
                         inj_pre: int = 0, cap: int = 0):
     """`_compiled_mm` for the bf16 split-K GEMM in inject mode (`inj` = `hc`)."""
+    key = ("inject", n, k, dataclasses.astuple(plan), mpad, pdl, hc, inj_logit, inj_pre, cap)
+    return _aot(key, _compile_mm_inject, n, k, plan, mpad, pdl, hc, inj_logit, inj_pre)
+
+
+def _compile_mm_inject(n: int, k: int, plan: Plan, mpad: int, pdl: bool, hc: int, inj_logit: bool, inj_pre: int):
     kern = _MidMm(n=n, k=k, plan=plan, mpad=mpad, fp8=False, w_mode=0, pdl=pdl, inj=hc, inj_logit=inj_logit,
                   inj_pre=inj_pre)
     assert kern.smem_bytes() <= max(_SMEM_CAP, RING107_CAP), (plan, kern.smem_bytes())
@@ -2587,6 +2617,13 @@ def _compiled_mm_conv(
 ):
     """`_MidMm` in conv mode: the bf16 KS = 1 GEMM with the lean conv on the weight tiles below
     `cdim` (`fast`: on channel pairs)."""
+    key = ("conv", n, k, dataclasses.astuple(plan), mpad, pdl, cdim, ct, pad, fast, bal, cap)
+    return _aot(key, _compile_mm_conv, n, k, plan, mpad, pdl, cdim, ct, pad, fast, bal)
+
+
+def _compile_mm_conv(
+    n: int, k: int, plan: Plan, mpad: int, pdl: bool, cdim: int, ct: int, pad: int, fast: bool, bal: bool
+):
     kern = _MidMm(
         n=n, k=k, plan=plan, mpad=mpad, fp8=False, w_mode=0, pdl=pdl,
         conv=((cdim, ct, pad, 1, 1) if bal else (cdim, ct, pad, 1)) if fast else (cdim, ct, pad),
