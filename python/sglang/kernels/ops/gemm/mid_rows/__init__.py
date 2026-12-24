@@ -14,6 +14,12 @@ _INPROJ = ((64, "op", Plan(1, 8, 5, 2, 16)), (96, "fine", Plan(1, 4, 8, 4, 16)),
 _OUT = ((17, 28, 32, Plan(12, 2, 8, 2)), (29, 32, 32, Plan(6, 4, 10, 1)), (33, 36, 48, Plan(6, 4, 10, 1)), (37, 40, 48, Plan(6, 4, 8, 2)),
         (41, 48, 48, Plan(6, 4, 10, 1)), (49, 64, 64, Plan(6, 4, 8, 2)), (65, 80, 80, Plan(6, 4, 4, 2)), (81, 96, 96, Plan(6, 4, 8, 2)),
         (97, 112, 112, Plan(6, 4, 8, 2)), (113, 128, 128, Plan(6, 4, 6, 2)), (129, 144, 144, Plan(6, 4, 6, 2)))
+# SGLANG_Q38_MID_ROWS_OUT_80_STAGES=N (default 0 = table; port of q38fn-rubin STEPJ1 93a8a6a570e): ring depth N at 65-80
+# rows (DEP8 17-20 req/rank), same ks6 split and k order (bitwise); clamps to the SMEM fit (6 stages).
+_OUT80 = int(os.environ.get("SGLANG_Q38_MID_ROWS_OUT_80_STAGES", "0") or 0)
+_OUT80_LOGGED: set = set()
+if _OUT80:
+    _OUT = tuple((lo, hi, mp, Plan(p.ks, p.kpb, _OUT80, p.l2, p.epi) if lo == 65 else p) for lo, hi, mp, p in _OUT)
 _INPROJ_N = (16480, 14080, 13312)  # GDN in; TRT attn in (qkv + index qk); SGLang attn qkv (index qk is separate)
 # in_proj rows up to which mid_rows runs (and the up kernel in front releases early).
 INPROJ_MAX_ROWS = int(os.environ.get("SGLANG_Q38_MID_ROWS_INPROJ_MAX_ROWS", "256"))
@@ -40,6 +46,9 @@ def mid_plan(m: int, n: int, k: int):
     if n == 2560 and k == 6144:
         for lo, hi, mp, p in _OUT:
             if lo <= m <= hi:
+                if _OUT80 and lo == 65 and m not in _OUT80_LOGGED:
+                    _OUT80_LOGGED.add(m)
+                    print(f"Q38B_OUT80_ENGAGED rows={m} plan={p}", flush=True)
                 return mp, p
     return None
 
