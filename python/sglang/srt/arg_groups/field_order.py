@@ -561,5 +561,6 @@ POSITIONAL_FIELD_ORDER = (
     "uocr_max_page_tokens",
     "enable_fp4_indexer",
     "hicache_host_kv_dtype",
+    "shortest_prefill_aging_factor",
 )
 # fmt: on

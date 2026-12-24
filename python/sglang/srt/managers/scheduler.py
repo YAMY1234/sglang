@@ -19,6 +19,7 @@ import math
 import os
 import signal
 import sys
+import threading
 import time
 from array import array
 from collections import deque
@@ -434,6 +435,26 @@ else:
 logger = logging.getLogger(__name__)
 
 
+def _start_alloc_stats_logger(gpu_id: int, interval_s: float) -> None:
+    """Log this rank's CUDA caching-allocator counters every interval_s from a daemon thread (host-side reads, no device sync)."""
+    dev = torch.device("cuda", gpu_id)
+
+    def run():
+        while True:
+            time.sleep(interval_s)
+            s = torch.cuda.memory_stats(dev)
+            torch.cuda.reset_peak_memory_stats(dev)
+            gb = lambda k: s.get(k, 0) / 1e9
+            logger.info(
+                f"ALLOC_STATS gpu={gpu_id} interval_s={interval_s:g} "
+                f"peak_alloc_gb={gb('allocated_bytes.all.peak'):.2f} peak_reserved_gb={gb('reserved_bytes.all.peak'):.2f} "
+                f"alloc_gb={gb('allocated_bytes.all.current'):.2f} reserved_gb={gb('reserved_bytes.all.current'):.2f} "
+                f"num_alloc_retries={s.get('num_alloc_retries', 0)} num_ooms={s.get('num_ooms', 0)}"
+            )
+
+    threading.Thread(target=run, name="alloc-stats", daemon=True).start()
+
+
 def _prewarm_hccl_group(device, group, device_module):
     warmup_tensor = torch.zeros(1, dtype=torch.int32, device=device)
     torch.distributed.all_reduce(warmup_tensor, group=group)
@@ -844,6 +865,8 @@ class Scheduler(
 
         self.is_initializing = False
         self.init_startup_timing_summary()
+        if (iv := float(os.environ.get("SGLANG_ALLOC_STATS_INTERVAL_S", "0"))) > 0:
+            _start_alloc_stats_logger(get_device().gpu_id, iv)
 
     def init_startup_timing_begin(self) -> None:
         self.scheduler_startup_begin = time.perf_counter()
@@ -1560,6 +1583,7 @@ class Scheduler(
             self.enable_hierarchical_cache,
             self.enable_priority_scheduling,
             self.schedule_low_priority_values_first,
+            shortest_prefill_aging_factor=get_schedule().shortest_prefill_aging_factor,
         )
         self.prefill_delayer: Optional[PrefillDelayer] = None
         self.prefill_bs_tracker = RecentPrefillBatchSizeTracker(
@@ -1766,6 +1790,9 @@ class Scheduler(
                 )
 
             self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
+            self.disagg_release_hit_prefix = (
+                self.disagg_prefill_bootstrap_queue.release_hit_prefix
+            )
 
         # Init mm receiver for EPD disaggregation mode
         if get_disagg().language_only and get_disagg().encoder_transfer_backend in [
@@ -3357,6 +3384,7 @@ class Scheduler(
                 disagg_mode=self.disaggregation_mode,
                 routed_dp_rank=recv_req.routed_dp_rank,
                 disagg_prefill_dp_rank=recv_req.disagg_prefill_dp_rank,
+                disagg_keep_hit_prefix=recv_req.disagg_keep_hit_prefix,
                 kv_hints=recv_req.kv_hints,
                 vocab_size=self.model_config.vocab_size,
                 priority=recv_req.priority,
@@ -4615,6 +4643,7 @@ class Scheduler(
                     self.waiting_queue,
                     adder.rem_chunk_tokens or 0,
                     self.page_size,
+                    processed_tokens=self.processed_tokens_counter,
                 )
             self.chunked_req = adder.add_chunked_req(self.chunked_req)
             if _SHORT_RESERVE > 0 and self.chunked_req is not None:
@@ -4794,6 +4823,10 @@ class Scheduler(
             for req in can_run_list:
                 retries.cancel(req.rid)
         self.waiting_queue.leave(can_run_set)
+        if self.policy.retry_keeps_place:
+            # Admitted: a later requeue (an optimistic yield) keeps no retry place.
+            for req in can_run_list:
+                req.void_retry_order = None
         if adder.preempt_list:
             for req in adder.preempt_list:
                 self._add_request_to_queue(req)
@@ -4919,7 +4952,7 @@ class Scheduler(
     def _get_all_pp_reqs(self) -> List[Req]:
         return [
             req
-            for batch in (*self.running_mbs, *self.mbs)
+            for batch in (*self.running_mbs, *self.mbs, self._pp_ahead)
             if batch is not None
             for req in batch.reqs
             if not req.finished()
@@ -4998,8 +5031,9 @@ class Scheduler(
         batch.after_idle_gap = self._sched_idled
         self._sched_idled = False
 
-        # Accumulate the prefill-token counter used by the HRRN scheduling policy. Decode / prebuilt batches contribute 0.
-        if batch.extend_num_tokens:
+        # Accumulate the prefill-token counter used for HRRN and shortest-prefill-first aging.
+        # A batch reused for decode keeps its stale extend_num_tokens, so count extend batches only.
+        if batch.forward_mode.is_extend() and batch.extend_num_tokens:
             self.processed_tokens_counter += batch.extend_num_tokens
 
         if self.scripted_scheduler_hook is not None:
@@ -5993,7 +6027,7 @@ class Scheduler(
         if get_parallel().pp_size == 1:
             return True
         return all(x.is_empty() for x in self.running_mbs) and all(
-            mb is None or mb.is_empty() for mb in self.mbs
+            mb is None or mb.is_empty() for mb in (*self.mbs, self._pp_ahead)
         )
 
     def attach_hicache_storage_wrapped(
@@ -6257,7 +6291,8 @@ class Scheduler(
         if get_parallel().pp_size == 1:
             inflight_batches = [self.running_batch, self.last_batch]
         else:
-            inflight_batches = [*self.running_mbs, *self.mbs]
+            # (a batch picked ahead, pp_pick_ahead, before its launch)
+            inflight_batches = [*self.running_mbs, *self.mbs, self._pp_ahead]
         if self.enable_continuous_input_polling and self.result_queue:
             # Polling can run intake before the newest queued batch becomes last_batch.
             inflight_batches.extend(batch for batch, _ in self.result_queue)

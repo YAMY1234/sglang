@@ -760,6 +760,9 @@ class Envs:
     # PP rank 0 posts its output recv only after its own forward. Enable it if PP
     # hangs or stalls on kernels that need every SM (e.g. flashinfer MLA).
     SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD = EnvBool(False)
+    # PP PD prefill, needs SGLANG_PP_COMM_OVERLAP: a later stage posts its next proxy
+    # receive after its forward in flight; the received bytes and their order are unchanged.
+    SGLANG_OPT_PP_PROXY_RECV_AFTER_FORWARD = EnvBool(False)
     SGLANG_NCCL_ALL_GATHER_IN_OVERLAP_SCHEDULER_SYNC_BATCH = EnvBool(False)
     # Opt-in: keep receiving prefill requests while forward results are pending.
     SGLANG_ENABLE_DISAGG_PREFILL_CONTINUOUS_INPUT_POLLING = EnvBool(False)
@@ -856,6 +859,12 @@ class Envs:
     # Decode preallocation may admit a later request past one whose KV does not
     # fit yet, at most this many times per waiting request; 0 keeps strict FIFO.
     SGLANG_DISAGG_DECODE_PREALLOC_MAX_OVERTAKES = EnvInt(0)
+    # prefill_complete: prefill frees a request's loaded hit prefix after its
+    # forward and decode lands it from its source; set on prefill and decode.
+    SGLANG_DISAGG_HIT_PREFIX_FROM_SOURCE = EnvBool(False)
+    # Shortest-prefill-first on prefill: a request requeued after a failed KV load
+    # goes first in the waiting queue, in requeue order, instead of by its work.
+    SGLANG_DISAGG_PREFILL_RETRY_KEEPS_PLACE = EnvBool(False)
 
     # ===================================================================
     # Distributed and model-parallel runtime
