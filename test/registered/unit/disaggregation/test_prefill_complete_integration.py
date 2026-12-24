@@ -4,6 +4,7 @@ import threading
 import time
 import unittest
 from collections import defaultdict, deque
+from contextlib import nullcontext
 from itertools import count
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from queue import Queue
@@ -2467,6 +2468,28 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
         scheduler._pp_pd_flush_early_sends(5)
         self.assertEqual(scheduler.disagg_prefill_early_sent_rids, {"a", "b"})
         self.assertEqual(scheduler._send_kv_chunk.call_count, 2)
+
+    @unittest.skipUnless(
+        hasattr(SchedulerDisaggregationPrefillMixin, "_pp_ready_at_last_launch"),
+        "this tree has no ready-at-last-launch (P overlay)",
+    )
+    def test_ready_at_last_launch_last_stage_tells_decode_and_stashes_its_token(self):
+        scheduler = self._last_launch_stage()
+        ready = Mock()
+        scheduler.pp_group = SimpleNamespace(is_last_rank=True)
+        scheduler.forward_stream_ctx = nullcontext()
+        scheduler.device_module = SimpleNamespace(
+            Event=lambda: ready, current_stream=lambda: None
+        )
+        req = self._last_launch_req("r")
+        batch = SimpleNamespace(reqs=[req], forward_iter=7)
+        result = SimpleNamespace(next_token_ids="tok")
+        with patch("sglang.srt.disaggregation.prefill.async_d2h", lambda t: t):
+            scheduler._pp_pd_early_send_last_chunks(batch, result, Mock())
+        req.disagg_kv_sender.mark_prefill_complete.assert_called_once_with()
+        # Its slice sends after its forward and the token's D2H, once decode binds.
+        self.assertEqual(req.disagg_admit_stash, (7, ready, "tok", 0))
+        self.assertEqual(list(scheduler.disagg_prefill_early_send_pending), [])
 
 
 class TestMambaStateLastPipelined(CustomTestCase):
