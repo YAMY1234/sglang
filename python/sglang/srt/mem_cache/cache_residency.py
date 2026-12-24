@@ -56,6 +56,8 @@ class CacheResidency:
         self.batched_write_back_eviction = (
             envs.SGLANG_HICACHE_WRITE_BACK_BATCHED_EVICTION.get()
         )
+        keep = envs.SGLANG_MAMBA_DROP_SUPERSEDED.get()
+        self.drop_superseded_mamba_states: Optional[int] = keep if keep > 0 else None
         self._tree_core = tree_core
         self._log_interval = envs.SGLANG_HICACHE_RESIDENCY_LOG_INTERVAL.get()
         self._next_log = time.monotonic() + self._log_interval
@@ -67,8 +69,9 @@ class CacheResidency:
         if not is_write_back:
             raise ValueError(
                 "SGLANG_HICACHE_KEEP_BACKED_MAMBA_STATES, "
-                "SGLANG_HICACHE_SUBAGENT_HOST_EVICT_FIRST and "
-                "SGLANG_HICACHE_WRITE_BACK_BATCHED_EVICTION need "
+                "SGLANG_HICACHE_SUBAGENT_HOST_EVICT_FIRST, "
+                "SGLANG_HICACHE_WRITE_BACK_BATCHED_EVICTION and "
+                "SGLANG_MAMBA_DROP_SUPERSEDED need "
                 "--hicache-write-policy write_back"
             )
         from sglang.srt.mem_cache.rust_tree_core.adapter import RustUnifiedTreeCore
@@ -78,11 +81,17 @@ class CacheResidency:
             tree_core.configure_cache_residency(
                 keep_backed_mamba_states=self.keep_backed_mamba_states,
                 host_evict_first=self.subagent_host_evict_first,
+                drop_superseded_mamba_states=self.drop_superseded_mamba_states,
             )
-        elif self.keep_backed_mamba_states or self.subagent_host_evict_first:
+        elif (
+            self.keep_backed_mamba_states
+            or self.subagent_host_evict_first
+            or self.drop_superseded_mamba_states is not None
+        ):
             raise RuntimeError(
-                "SGLANG_HICACHE_KEEP_BACKED_MAMBA_STATES and "
-                "SGLANG_HICACHE_SUBAGENT_HOST_EVICT_FIRST need the Rust TreeCore, "
+                "SGLANG_HICACHE_KEEP_BACKED_MAMBA_STATES, "
+                "SGLANG_HICACHE_SUBAGENT_HOST_EVICT_FIRST and "
+                "SGLANG_MAMBA_DROP_SUPERSEDED need the Rust TreeCore, "
                 f"not {type(tree_core).__name__}"
             )
         if self.subagent_host_evict_first:
@@ -94,10 +103,11 @@ class CacheResidency:
         logger.info(
             "Cache residency switches: keep_backed_mamba_states=%s "
             "subagent_host_evict_first=%s write_back_batched_eviction=%s "
-            "(tree core %s)",
+            "drop_superseded_mamba_states=%s (tree core %s)",
             self.keep_backed_mamba_states,
             self.subagent_host_evict_first,
             self.batched_write_back_eviction,
+            self.drop_superseded_mamba_states,
             type(tree_core).__name__,
         )
 
@@ -107,6 +117,7 @@ class CacheResidency:
             self.keep_backed_mamba_states
             or self.subagent_host_evict_first
             or self.batched_write_back_eviction
+            or self.drop_superseded_mamba_states is not None
         )
 
     def note_once(self, key: str, message: str, *args) -> None:

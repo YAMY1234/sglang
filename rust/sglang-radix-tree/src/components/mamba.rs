@@ -70,16 +70,83 @@ impl MambaComponent {
         }
     }
 
-    /// Defer the path-cap eviction so it runs after the insert's BackupKV.
-    fn emit_excess_path_states_eviction_(
+    /// Defer the path-cap / superseded-state eviction so it runs after the
+    /// insert's BackupKV.
+    fn emit_excess_path_states_eviction_<K: ChildKeyType>(
         &self,
+        tree_core: &UnifiedTreeCore<K>,
         tail_node_id: NodeId,
         cache_actions: &mut CacheActions,
     ) {
-        if self.mamba_max_states_per_path.is_none() {
+        if self.mamba_max_states_per_path.is_none()
+            && tree_core.residency.drop_superseded_mamba_states.is_none()
+        {
             return;
         }
         cache_actions.push(Box::new(MambaEvictExcessPathStates { tail_node_id }));
+    }
+
+    /// Free superseded states: Mamba holders on the single-child chain from the
+    /// tail's parent up to the first fork, beyond the `keep` nearest the tail.
+    /// Both tiers are freed. A fork stops the walk because a state at or above
+    /// it may be the deepest one another branch can resume from. Locked holders
+    /// and holders with a transfer in flight stay and are retried at the next
+    /// insert on this path.
+    fn drop_superseded_states_<K: ChildKeyType>(
+        &self,
+        tree_core: &mut UnifiedTreeCore<K>,
+        tail_node_id: NodeIdx_,
+        keep: usize,
+        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        cache_actions: &mut CacheActions,
+    ) {
+        let pending_device_eviction = tree_core.component_state(MAMBA).evict_device_pending_node;
+        let mut kept = 0;
+        let mut cursor = tree_core.arena.node(tail_node_id).parent;
+        while let Some(node_id) = cursor {
+            let node = tree_core.arena.node(node_id);
+            if node.is_root() {
+                break;
+            }
+            if node.children.len() != 1 {
+                tree_core.residency_stats.superseded_walks_stopped_at_fork += 1;
+                break;
+            }
+            cursor = node.parent;
+            let has_host_copy = node.has_host_value(MAMBA);
+            if !node.has_device_value(MAMBA) && !has_host_copy {
+                continue;
+            }
+            if kept < keep {
+                kept += 1;
+                continue;
+            }
+            if node.device_lock_ref(MAMBA) > 0
+                || node.is_host_locked()
+                || node.write_through_pending_id.is_some()
+                || node.write_back_queued
+                || node.is_load_back_pending()
+                || pending_device_eviction == Some(node.id)
+            {
+                tree_core.residency_stats.superseded_states_busy += 1;
+                continue;
+            }
+            tree_core.evict_component_and_detach_lru_(
+                node_id,
+                MAMBA,
+                device_frees,
+                host_frees,
+                cache_actions,
+                EvictLayer::All,
+                None,
+            );
+            tree_core.update_evictable_leaf_sets_(node_id);
+            tree_core.residency_stats.superseded_states_freed += 1;
+            if has_host_copy {
+                tree_core.residency_stats.superseded_host_copies_freed += 1;
+            }
+        }
     }
 
     /// Store a hicache host index and leave the node without a GPU mamba slot.
@@ -106,7 +173,11 @@ impl MambaComponent {
         let tick = tree_core.arena.get_and_bump_access_counter();
         tree_core.arena.node_mut(node_id).last_access_counter = tick;
         result.mamba_exist = false;
-        self.emit_excess_path_states_eviction_(tree_core.arena.node(node_id).id, cache_actions);
+        self.emit_excess_path_states_eviction_(
+            tree_core,
+            tree_core.arena.node(node_id).id,
+            cache_actions,
+        );
     }
 }
 
@@ -232,14 +303,22 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
             tree_core.device_lru_list_mut(MAMBA).insert_mru(node_id);
             let tokens = tree_core.component_reclaimable_value_len_(node_id, MAMBA);
             tree_core.inc_evictable_size(MAMBA, tokens);
-            self.emit_excess_path_states_eviction_(tree_core.arena.node(node_id).id, cache_actions);
+            self.emit_excess_path_states_eviction_(
+                tree_core,
+                tree_core.arena.node(node_id).id,
+                cache_actions,
+            );
             return;
         }
         if !tree_core.arena.has_device_value(node_id, MAMBA) {
             tree_core.set_component_device_value_(node_id, MAMBA, mamba_value.shallow_clone());
             let tick = tree_core.arena.get_and_bump_access_counter();
             tree_core.arena.node_mut(node_id).last_access_counter = tick;
-            self.emit_excess_path_states_eviction_(tree_core.arena.node(node_id).id, cache_actions);
+            self.emit_excess_path_states_eviction_(
+                tree_core,
+                tree_core.arena.node(node_id).id,
+                cache_actions,
+            );
             return;
         }
         tree_core.device_lru_list_mut(MAMBA).reset_node_mru(node_id);
@@ -260,6 +339,16 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
     ) {
+        if let Some(keep) = tree_core.residency.drop_superseded_mamba_states {
+            self.drop_superseded_states_(
+                tree_core,
+                tail_node_id,
+                keep,
+                device_frees,
+                host_frees,
+                cache_actions,
+            );
+        }
         let Some(cap) = self.mamba_max_states_per_path else {
             return;
         };
@@ -468,11 +557,19 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
             // A node whose Full KV is already on host may still hold the only
             // copy of its state; keep_backed_mamba_states backs that up too.
             let backed = node.backuped();
+            // Superseded: the only child holds a state of its own.
+            let superseded = tree_core.residency.drop_superseded_mamba_states.is_some()
+                && node.children.len() == 1
+                && node.children.values().next().is_some_and(|&child| {
+                    let child = tree_core.arena.node(child);
+                    child.has_device_value(MAMBA) || child.has_host_value(MAMBA)
+                });
             if tree_core.enable_hicache
                 && tree_core.is_write_back
                 && !node.has_host_value(MAMBA)
                 && (!backed || tree_core.residency.keep_backed_mamba_states)
                 && node.has_device_value(FULL)
+                && !superseded
             {
                 // Keep the state live until the controller finishes D->H I/O.
                 // Native code never calls Python while holding the tree lock.
@@ -484,6 +581,9 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
                     .component_state_mut(MAMBA)
                     .evict_device_pending_node = Some(node_id);
                 break 'step None;
+            }
+            if superseded && tree_core.enable_hicache && !node.has_host_value(MAMBA) {
+                tree_core.residency_stats.superseded_backups_skipped += 1;
             }
             // Other policies and already-backed states need no I/O.
             tree_core.evict_component_and_detach_lru_(

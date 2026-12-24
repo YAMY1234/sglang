@@ -720,10 +720,18 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
     # ---- Cache-residency switches (Rust TreeCore only) ----
 
     def configure_cache_residency(
-        self, *, keep_backed_mamba_states: bool, host_evict_first: bool
+        self,
+        *,
+        keep_backed_mamba_states: bool,
+        host_evict_first: bool,
+        drop_superseded_mamba_states: Optional[int] = None,
     ) -> None:
+        # Pass the third argument only when set, so an older TreeCore still loads.
+        extra = ()
+        if drop_superseded_mamba_states is not None:
+            extra = (drop_superseded_mamba_states,)
         self._binding.configure_cache_residency(
-            keep_backed_mamba_states, host_evict_first
+            keep_backed_mamba_states, host_evict_first, *extra
         )
 
     def cache_residency_stats(self) -> dict[str, int]:

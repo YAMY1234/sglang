@@ -600,6 +600,11 @@ pub struct CacheResidencyOptions {
     /// Rank nodes marked by `mark_host_evict_first` ahead of every other
     /// host-eviction candidate (Full host leaves and the Mamba host LRU).
     pub host_evict_first: bool,
+    /// Free superseded Mamba states (single-child internal holders between a
+    /// new tail and the first fork above it) on both tiers, keeping this many
+    /// nearest to the tail; such states are also not backed up on device
+    /// eviction. None = off.
+    pub drop_superseded_mamba_states: Option<usize>,
 }
 
 /// Cumulative counts of the residency switches' decisions, for engagement logs.
@@ -617,6 +622,18 @@ pub struct CacheResidencyStats {
     pub host_evict_first_full_tokens: u64,
     /// Mamba host states evicted from nodes still marked evict-first.
     pub host_evict_first_mamba_states: u64,
+    /// Superseded Mamba states freed at insert (any tier).
+    pub superseded_states_freed: u64,
+    /// Of those, states that also held a host copy.
+    pub superseded_host_copies_freed: u64,
+    /// Superseded states beyond the keep count left alone because they were
+    /// locked or had a transfer pending; retried at the path's next insert.
+    pub superseded_states_busy: u64,
+    /// Superseded-state walks that stopped at a fork below the root.
+    pub superseded_walks_stopped_at_fork: u64,
+    /// Single-child internal states tombstoned on device eviction without a
+    /// host backup.
+    pub superseded_backups_skipped: u64,
 }
 
 /// Radix tree of cached token prefixes; each node carries its KV per component.

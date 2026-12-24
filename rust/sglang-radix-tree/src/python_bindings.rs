@@ -2051,10 +2051,12 @@ macro_rules! tree_core_methods {
                 py: Python<'_>,
                 keep_backed_mamba_states: bool,
                 host_evict_first: bool,
+                drop_superseded_mamba_states: Option<usize>,
             ) {
                 let options = CacheResidencyOptions {
                     keep_backed_mamba_states,
                     host_evict_first,
+                    drop_superseded_mamba_states,
                 };
                 py.detach(|| self.core().configure_cache_residency(options));
             }
@@ -2068,6 +2070,14 @@ macro_rules! tree_core_methods {
                     ("host_evict_first_marked", stats.host_evict_first_marked),
                     ("host_evict_first_full_tokens", stats.host_evict_first_full_tokens),
                     ("host_evict_first_mamba_states", stats.host_evict_first_mamba_states),
+                    ("superseded_states_freed", stats.superseded_states_freed),
+                    ("superseded_host_copies_freed", stats.superseded_host_copies_freed),
+                    ("superseded_states_busy", stats.superseded_states_busy),
+                    (
+                        "superseded_walks_stopped_at_fork",
+                        stats.superseded_walks_stopped_at_fork,
+                    ),
+                    ("superseded_backups_skipped", stats.superseded_backups_skipped),
                 ])
             }
 
@@ -3477,15 +3487,21 @@ macro_rules! tree_core_binding {
             }
 
             /// Set the cache-residency switches (all off by default).
+            #[pyo3(signature = (keep_backed_mamba_states, host_evict_first, drop_superseded_mamba_states = None))]
             fn configure_cache_residency(
                 &self,
                 py: Python<'_>,
                 keep_backed_mamba_states: bool,
                 host_evict_first: bool,
+                drop_superseded_mamba_states: Option<usize>,
             ) -> PyResult<()> {
                 catch_native_panic(|| {
-                    self.inner
-                        .configure_cache_residency(py, keep_backed_mamba_states, host_evict_first);
+                    self.inner.configure_cache_residency(
+                        py,
+                        keep_backed_mamba_states,
+                        host_evict_first,
+                        drop_superseded_mamba_states,
+                    );
                     Ok(())
                 })
             }
@@ -4164,6 +4180,7 @@ fn cache_residency_features() -> Vec<&'static str> {
         "keep_backed_mamba_states",
         "write_back_batched_eviction",
         "host_evict_first",
+        "drop_superseded_mamba_states",
     ]
 }
 

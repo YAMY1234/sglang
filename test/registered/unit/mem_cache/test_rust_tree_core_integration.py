@@ -4798,6 +4798,151 @@ def test_mamba_path_cap_evicts_excess_states_through_the_adapter():
     assert core.mamba_evictable_size() == 1
 
 
+def _mamba_drop_superseded_core(keep: int) -> RustUnifiedTreeCore:
+    core = _mamba_tree_core()
+    core.set_hicache_enabled()
+    core.configure_cache_residency(
+        keep_backed_mamba_states=False,
+        host_evict_first=False,
+        drop_superseded_mamba_states=keep,
+    )
+    return core
+
+
+def _mamba_turn(core, token_ids, mamba_slot):
+    """Insert one prefill end state and apply its path-state actions as the
+    cache does; returns the freed Mamba (device, host) slots."""
+    from collections import defaultdict
+
+    from sglang.srt.mem_cache.unified_cache.cache_action import (
+        MambaEvictExcessPathStates,
+    )
+
+    result = _mamba_insert(core, token_ids, [100 + t for t in token_ids], mamba_slot)
+    device_frees, host_frees = defaultdict(list), defaultdict(list)
+    for action in result.cache_actions:
+        if isinstance(action, MambaEvictExcessPathStates):
+            cache_actions = []
+            core.evict_excess_path_states(
+                action.tail_node_id, device_frees, host_frees, cache_actions
+            )
+            assert cache_actions == []
+    return (
+        sorted(t.item() for t in device_frees[ComponentType.MAMBA]),
+        sorted(t.item() for t in host_frees[ComponentType.MAMBA]),
+    )
+
+
+def _mamba_node(core, token_ids):
+    return core.match_prefix(MatchPrefixParams(key=_key(token_ids))).best_match_node
+
+
+def _give_mamba_host_copy(core, node, mamba_host_slot, *, finish=True):
+    """Back the node's Full KV and Mamba state up to host (write-through ack)."""
+    device_value, comp_xfers = core.build_backup_spec(node)
+    (mamba_xfer,) = comp_xfers[ComponentType.MAMBA]
+    comp_xfers[ComponentType.MAMBA] = [
+        PoolTransfer(
+            name=PoolName.MAMBA,
+            device_indices=mamba_xfer.device_indices,
+            host_indices=torch.tensor([mamba_host_slot], dtype=torch.int64),
+        )
+    ]
+    core.mark_write_through_pending([node], ack_id=node)
+    core.commit_backup(node, device_value + 1000, comp_xfers)
+    if finish:
+        core.finish_write_through([node], node)
+
+
+def test_mamba_drop_superseded_frees_superseded_states_through_the_adapter():
+    from sglang.srt.mem_cache.unified_cache.cache_action import (
+        MambaEvictExcessPathStates,
+    )
+
+    turns = [[1, 2], [1, 2, 3, 4], [1, 2, 3, 4, 5, 6], [1, 2, 3, 4, 5, 6, 7, 8]]
+
+    # Off (the default): no action, every superseded state stays.
+    core = _mamba_tree_core()
+    for slot, tokens in enumerate(turns, start=7):
+        result = _mamba_insert(core, tokens, [100 + t for t in tokens], slot)
+        assert not any(
+            isinstance(a, MambaEvictExcessPathStates) for a in result.cache_actions
+        )
+    assert core.mamba_evictable_size() == 4
+
+    # On, keep 1: the tail and the nearest superseded state stay.
+    core = _mamba_drop_superseded_core(1)
+    assert _mamba_turn(core, turns[0], 7) == ([], [])
+    assert _mamba_turn(core, turns[1], 8) == ([], [])
+    assert _mamba_turn(core, turns[2], 9) == ([7], [])
+    assert _mamba_turn(core, turns[3], 10) == ([8], [])
+    assert core.mamba_evictable_size() == 2
+    # Freed states no longer anchor a match; the kept ones still do.
+    assert _mamba_node(core, turns[0]) == core.root_node_handle(None)
+    assert _mamba_node(core, turns[1]) == core.root_node_handle(None)
+    assert _mamba_node(core, turns[2]) != core.root_node_handle(None)
+    stats = core.cache_residency_stats()
+    assert stats["superseded_states_freed"] == 2
+    assert stats["superseded_host_copies_freed"] == 0
+    core.sanity_check([], [])
+
+
+def test_mamba_drop_superseded_keeps_forks_locks_and_pending_writes():
+    # A fork keeps its state: a sibling branch may resume from it.
+    core = _mamba_drop_superseded_core(1)
+    _mamba_turn(core, [1, 2], 7)
+    _mamba_turn(core, [1, 2, 3, 4], 8)
+    _mamba_turn(core, [1, 2, 9, 9], 9)
+    assert _mamba_turn(core, [1, 2, 3, 4, 5, 6], 10) == ([], [])
+    assert _mamba_turn(core, [1, 2, 3, 4, 5, 6, 7, 8], 11) == ([8], [])
+    assert _mamba_node(core, [1, 2]) != core.root_node_handle(None)
+    assert core.cache_residency_stats()["superseded_walks_stopped_at_fork"] == 3
+
+    # A locked state stays until its lock is released, then the next turn frees it.
+    core = _mamba_drop_superseded_core(1)
+    _mamba_turn(core, [1, 2], 7)
+    _mamba_turn(core, [1, 2, 3, 4], 8)
+    locked = _mamba_node(core, [1, 2])
+    lock = core.inc_lock_ref(locked)
+    assert _mamba_turn(core, [1, 2, 3, 4, 5, 6], 9) == ([], [])
+    assert core.cache_residency_stats()["superseded_states_busy"] == 1
+    core.dec_lock_ref(locked, lock.to_dec_params())
+    assert _mamba_turn(core, [1, 2, 3, 4, 5, 6, 7, 8], 10) == ([7, 8], [])
+
+    # A pending host write keeps the state; once acked, both copies free.
+    core = _mamba_drop_superseded_core(1)
+    _mamba_turn(core, [1, 2], 7)
+    _mamba_turn(core, [1, 2, 3, 4], 8)
+    pending = _mamba_node(core, [1, 2])
+    _give_mamba_host_copy(core, pending, 70, finish=False)
+    assert _mamba_turn(core, [1, 2, 3, 4, 5, 6], 9) == ([], [])
+    core.finish_write_through([pending], pending)
+    assert _mamba_turn(core, [1, 2, 3, 4, 5, 6, 7, 8], 10) == ([7, 8], [70])
+    stats = core.cache_residency_stats()
+    assert stats["superseded_states_freed"] == 2
+    assert stats["superseded_host_copies_freed"] == 1
+    core.sanity_check([], [])
+
+
+def test_mamba_drop_superseded_switch_reaches_the_tree_core():
+    from sglang.srt.mem_cache.cache_residency import CacheResidency
+
+    with envs.SGLANG_MAMBA_DROP_SUPERSEDED.override(1):
+        core = _mamba_tree_core()
+        residency = CacheResidency(tree_core=core, is_write_back=True)
+    assert residency.drop_superseded_mamba_states == 1
+    assert residency.any_enabled
+    assert "drop_superseded_mamba_states" in mem_cache.cache_residency_features()
+    assert _mamba_turn(core, [1, 2], 7) == ([], [])
+    assert _mamba_turn(core, [1, 2, 3, 4], 8) == ([], [])
+    assert _mamba_turn(core, [1, 2, 3, 4, 5, 6], 9) == ([7], [])
+
+    core = _mamba_tree_core()
+    residency = CacheResidency(tree_core=core, is_write_back=True)
+    assert residency.drop_superseded_mamba_states is None
+    assert not residency.any_enabled
+
+
 def test_eagle_with_mamba_falls_back_to_the_unigram_binding():
     core = _mamba_tree_core(is_eagle=True)
     assert core.is_eagle is False

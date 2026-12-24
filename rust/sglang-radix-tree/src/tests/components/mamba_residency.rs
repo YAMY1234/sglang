@@ -10,6 +10,7 @@ fn residency(keep_backed_mamba_states: bool, host_evict_first: bool) -> CacheRes
     CacheResidencyOptions {
         keep_backed_mamba_states,
         host_evict_first,
+        drop_superseded_mamba_states: None,
     }
 }
 
@@ -370,4 +371,121 @@ fn move_to_lru_puts_a_member_at_the_eviction_end() {
     assert_eq!(lru_order(tc.host_lru_list(MAMBA)), vec![b, a, c]);
     tc.host_lru_list_mut(MAMBA).move_to_lru(c);
     assert_eq!(lru_order(tc.host_lru_list(MAMBA)), vec![b, a, c]);
+}
+
+// ---- drop_superseded_mamba_states ----
+
+fn drop_superseded(keep: usize) -> CacheResidencyOptions {
+    CacheResidencyOptions {
+        drop_superseded_mamba_states: Some(keep),
+        ..CacheResidencyOptions::default()
+    }
+}
+
+#[test]
+fn drop_superseded_frees_both_tiers_beyond_the_keep_count() {
+    let mut tc = mamba_core(/* page_size = */ 1);
+    tc.set_hicache_enabled();
+    tc.configure_cache_residency(drop_superseded(1));
+    let [a, b, c, d] = chain::<4>(&mut tc);
+    set_mamba_device(&mut tc, a, 7);
+    set_mamba_host(&mut tc, a, 70);
+    // b's device copy is gone; its host copy sits in the host LRU.
+    set_mamba_host(&mut tc, b, 80);
+    tc.host_lru_list_mut(MAMBA).insert_mru(b);
+    set_mamba_device(&mut tc, c, 9);
+    set_mamba_device(&mut tc, d, 10);
+    let mut result = tc
+        .evict_excess_path_states(tc.arena.node(d).id)
+        .expect("live test node");
+    let device: Vec<i64> = result
+        .device_frees
+        .remove(&MAMBA)
+        .unwrap_or_default()
+        .iter()
+        .map(|t| t.int64_value(&[0]))
+        .collect();
+    let mut host: Vec<i64> = result
+        .host_frees
+        .remove(&MAMBA)
+        .unwrap_or_default()
+        .iter()
+        .map(|t| t.int64_value(&[0]))
+        .collect();
+    host.sort();
+    assert_eq!(device, vec![7]);
+    assert_eq!(host, vec![70, 80]);
+    for node in [a, b] {
+        assert!(!tc.arena.node(node).has_device_value(MAMBA));
+        assert!(!tc.arena.node(node).has_host_value(MAMBA));
+    }
+    assert!(!tc.host_lru_list(MAMBA).in_list(Some(b)));
+    assert!(tc.arena.node(c).has_device_value(MAMBA));
+    assert!(tc.arena.node(d).has_device_value(MAMBA));
+    assert_eq!(tc.mamba_evictable_size(), 2);
+    let stats = tc.cache_residency_stats();
+    assert_eq!(stats.superseded_states_freed, 2);
+    assert_eq!(stats.superseded_host_copies_freed, 2);
+}
+
+#[test]
+fn drop_superseded_stops_at_a_fork_and_skips_busy_states() {
+    let mut tc = mamba_core(/* page_size = */ 1);
+    tc.configure_cache_residency(drop_superseded(0));
+    let [a, b, c, d, e] = chain::<5>(&mut tc);
+    for (node, slot) in [(a, 7), (b, 8), (c, 9), (d, 10), (e, 11)] {
+        set_mamba_device(&mut tc, node, slot);
+    }
+    // a forks; b, c and d are busy.
+    tc.arena
+        .alloc_child(a, /* key = */ vec![9], /* priority = */ 0, None)
+        .unwrap();
+    tc.arena
+        .node_mut(b)
+        .set_lock_ref_(ValueSlotIdx::device(MAMBA), 1);
+    tc.arena.node_mut(c).write_through_pending_id = Some(3);
+    let d_id = tc.arena.node(d).id;
+    tc.arena.node_mut(d).load_back_pending_id = Some(d_id);
+    let result = tc
+        .evict_excess_path_states(tc.arena.node(e).id)
+        .expect("live test node");
+    assert!(result.device_frees.is_empty());
+    assert!(result.host_frees.is_empty());
+    let stats = tc.cache_residency_stats();
+    assert_eq!(stats.superseded_states_busy, 3);
+    assert_eq!(stats.superseded_walks_stopped_at_fork, 1);
+    assert_eq!(stats.superseded_states_freed, 0);
+    for node in [a, b, c, d, e] {
+        assert!(tc.arena.node(node).has_device_value(MAMBA));
+    }
+}
+
+#[test]
+fn drop_superseded_off_emits_no_action_and_on_emits_one() {
+    let mut off = mamba_core(/* page_size = */ 1);
+    let result = off.insert(&insert_params_mamba(&vec![1, 2], &[10, 11], Some(7)));
+    assert!(result.cache_actions.is_empty());
+
+    let mut on = mamba_core(/* page_size = */ 1);
+    on.configure_cache_residency(drop_superseded(1));
+    let result = on.insert(&insert_params_mamba(&vec![1, 2], &[10, 11], Some(7)));
+    let [action] = result.cache_actions.as_slice() else {
+        panic!("expected one action, got {:?}", action_kinds(&result.cache_actions));
+    };
+    expect_action::<MambaEvictExcessPathStates>(action.as_ref());
+}
+
+#[test]
+fn drop_superseded_skips_the_host_backup_of_a_single_child_state() {
+    let (mut tc, parent, _leaf) = internal_write_back_fixture();
+    tc.configure_cache_residency(drop_superseded(1));
+    tc.evict_device_start(MAMBA, 2);
+    let (leaf, step) = tc.evict_device_next_node(MAMBA, &HashMap::new());
+    assert_eq!(leaf, None);
+    assert!(step.mamba_backup_node_id.is_none());
+    assert!(step.device_frees[&MAMBA][0].equal(&Tensor::from_slice(&[7i64])));
+    let node = tc.arena.node(idx(&tc, parent));
+    assert!(!node.has_device_value(MAMBA) && !node.has_host_value(MAMBA));
+    assert_eq!(tc.cache_residency_stats().superseded_backups_skipped, 1);
+    tc.evict_device_end(MAMBA);
 }
