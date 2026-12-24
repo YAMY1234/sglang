@@ -74,7 +74,8 @@ def _ready(group, mlp, rows):
         for spp in sorted({spp for spp, _ in rs.layouts if rs.hc_count % spp == 0} | {rs.hc_count}):
             rs._fn(spp, True, _VAR)
         _S["pack"] = _pg.PackGather(trip, trip.hidden, mlp.num_experts, ownk=OWNK)
-        logger.warning(f"L47_PACK_BUILT ownk={OWNK} vpr={_S['pack'].vpr} max_rows={MAX_ROWS}")
+        logger.warning(f"L47_PACK_BUILT ownk={OWNK} vpr={_S['pack'].vpr} max_rows={MAX_ROWS} "
+                       f"split={_S['pack'].split} poll_all={_S['pack'].poll_all}")
     if id(mlp) not in _S["full"] and cap:
         return None
     _full_shared(mlp, group)
@@ -107,7 +108,7 @@ def install():
             logits = mlp.gate(input)[0].contiguous()
             xq, xsf, lg = pack(input, logits, mlp.experts.w13_input_scale_quant.reshape(1))
             _S["stash"] = (input, xq, xsf, lg)
-            _once(("eng", rows), f"L47_PACK_ENGAGED rows={rows} ownk={OWNK}")
+            _once(("eng", rows), f"L47_PACK_ENGAGED rows={rows} ownk={OWNK} groups={pack.groups(rows)} poll_all={pack.poll_all}")
             return
         return inner(self, output, input)
 
@@ -151,7 +152,7 @@ def _fused_combine(orig):
             d, rs, rows = p[2], _l42._STATE["rs"], hc.shape[0]
             g2, w, e2p = d.routed_output, d.expert_weights, d.permuted_indices
             why = (rs.refuses_fin(hc, inject_logits, norm_weight) or rs.fin_operands_refuse(rows, g2, w, e2p)
-                   or (None if _rsi.fin_resident(rows, 4, rs.layouts, _l42._STATE["sms"]) else "not one resident wave"))
+                   or (None if _rsi.fin_resident(rows, 4, rs.layouts, _l42._STATE["sms"], rs.trip.world) else "not one resident wave"))
             if why is None:
                 _l42._STATE["pending"] = None
                 _once(("fin", rows), f"L47_FIN_ENGAGED rows={rows} w={w.dtype}")

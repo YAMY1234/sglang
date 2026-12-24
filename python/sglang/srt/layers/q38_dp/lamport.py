@@ -271,7 +271,7 @@ def fused_combine(block, hc, inject_logits, norm_weight, eps, shared):
             g2, w, e2p, sp = d.routed_output, d.expert_weights, d.permuted_indices, d.gated_shared_output
             why = (rs.refuses_fin(hc, inject_logits, norm_weight, sh, gate)
                    or rs.fin_operands_refuse(rows, g2, w, e2p)
-                   or (None if rsi.fin_resident(rows, 4, rs.layouts, _STATE["sms"]) else "not one resident wave")
+                   or (None if rsi.fin_resident(rows, 4, rs.layouts, _STATE["sms"], rs.trip.world) else "not one resident wave")
                    or (None if sp is not None and sp.dtype is torch.bfloat16 and sp.is_contiguous()
                        and tuple(sp.shape) == (rs.trip.world * rows, _H) else f"shared partial {None if sp is None else (tuple(sp.shape), sp.dtype)}"))
             if why is None and not rsi._SHARED_DOT:

@@ -181,6 +181,30 @@ def _poll_from(local, offset, first):
     return copy
 
 
+def _probes(local, ping_base, ws, off, PEER_ORDER, PEERS):
+    """One volatile load of vector `off` of each of `PEERS`' regions (peer ordinals), in order
+    (traced inline: a Python list of the loads)."""
+    return [
+        local.load(ping_base + Int64(PEER_ORDER[k]) * ws + off, 4, alignment=_ALIGN, is_volatile=True)
+        for k in PEERS
+    ]
+
+
+@cute.jit
+def _wait_all(local, ping_base, ws, off, PEER_ORDER: cutlass.Constexpr, PEERS: cutlass.Constexpr, first):
+    """TRTGAP-C POLL_ALL: spin until none of `PEERS`' vectors at `off` holds the marker, each pass one
+    batch of probes of all of them (`first`: the issued first probes). The caller probes once more
+    and takes the vectors: a ready vector changes only when its reader re-arms it."""
+    busy = Int32(0)
+    for i in cutlass.range_constexpr(len(PEERS)):
+        busy = busy | _marker(first[i][0], first[i][1], first[i][2], first[i][3])
+    while busy != Int32(0):
+        again = _probes(local, ping_base, ws, off, PEER_ORDER, PEERS)
+        busy = Int32(0)
+        for j in cutlass.range_constexpr(len(PEERS)):
+            busy = busy | _marker(again[j][0], again[j][1], again[j][2], again[j][3])
+
+
 @cute.jit
 def _receive(
     local,
@@ -197,22 +221,168 @@ def _receive(
     PEER_ORDER: cutlass.Constexpr,
     kk=0,
     IDS40: cutlass.Constexpr = False,
+    PEERS: cutlass.Constexpr = (),
+    POLL_ALL: cutlass.Constexpr = False,
 ):
-    """Vector `off` of every peer's region: every first load issued before any wait, each taken,
-    re-armed and stored at byte `out_col` of that peer's row of `out_ptr`."""
-    first = []
-    for k in cutlass.range_constexpr(1, WORLD_SIZE):
-        first.append(
-            local.load(
-                ping_base + Int64(PEER_ORDER[k]) * ws + off, 4, alignment=_ALIGN, is_volatile=True
-            )
-        )
-    for k in cutlass.range_constexpr(1, WORLD_SIZE):
+    """Vector `off` of each of `PEERS`' regions (peer ordinals 1 .. W - 1): every first load issued
+    before any wait, each taken, re-armed and stored at byte `out_col` of that peer's row of
+    `out_ptr`. `POLL_ALL`: wait for all of them first (`_wait_all`), then take them."""
+    first = _probes(local, ping_base, ws, off, PEER_ORDER, PEERS)
+    if const_expr(POLL_ALL and len(PEERS) > 3):
+        _wait_all(local, ping_base, ws, off, PEER_ORDER, PEERS, first)
+        first = _probes(local, ping_base, ws, off, PEER_ORDER, PEERS)
+    for i in cutlass.range_constexpr(len(PEERS)):
+        k = PEERS[i]
         o = ping_base + Int64(PEER_ORDER[k]) * ws + off
-        got = _poll_from(local, o, first[k - 1])
+        got = _poll_from(local, o, first[i])
         local.store(nz_vec[0:4, cutlass.align(_ALIGN)], o, 4, alignment=_ALIGN, is_volatile=True)
         orow = Int64(PEER_ORDER[k]) * Int64(rows) + Int64(row)
         _st_row(out_ptr + orow * Int64(out_row_bytes) + out_col, kk, got[0], got[1], got[2], got[3], IDS40)
+
+
+@cute.jit
+def _exchange(
+    u, c0, c1, c2, c3, q0, q1, q2, q3,
+    buffer_arrays, local, nz_vec, ping_base, ws, mine, rbase, own_row,
+    xq_ptr, xsf_ptr, lgo_ptr, rows, row,
+    WORLD_SIZE: cutlass.Constexpr, PEER_ORDER: cutlass.Constexpr, HIDDEN: cutlass.Constexpr,
+    EXPERTS: cutlass.Constexpr, OWNK: cutlass.Constexpr, PACKED: cutlass.Constexpr,
+    PEERS: cutlass.Constexpr, OWN: cutlass.Constexpr, POLL_ALL: cutlass.Constexpr, RPEERS: cutlass.Constexpr = None,
+):
+    """Publish this row's vectors to `PEERS` (peer ordinals) and receive those of `RPEERS` (default `PEERS`);
+    `OWN`: also store the own row's outputs. The 7b6b75e statements, over these peers instead of every peer."""
+    RECV: cutlass.Constexpr = PEERS if RPEERS is None else RPEERS
+    cv: cutlass.Constexpr = HIDDEN // 32
+    sv: cutlass.Constexpr = HIDDEN // 256
+    lv: cutlass.Constexpr = 3 if OWNK else EXPERTS // 8
+    s0: cutlass.Constexpr = -(-cv // 32) * 32
+    l0: cutlass.Constexpr = s0 + -(-sv // 32) * 32
+    if u < Int32(cv):
+        code = cutlass.Array(cutlass.Int32, 4, alignment=_ALIGN)
+        code[0] = c0
+        code[1] = c1
+        code[2] = c2
+        code[3] = c3
+        for i in cutlass.range_constexpr(len(PEERS)):
+            buffer_arrays[PEER_ORDER[PEERS[i]]].store(
+                code[0:4, cutlass.align(_ALIGN)],
+                mine + rbase + Int64(u) * Int64(4),
+                4,
+                alignment=_ALIGN,
+                is_volatile=True,
+            )
+        if u % Int32(8) == Int32(0):
+            sc = cutlass.Array(cutlass.Int32, 4, alignment=_ALIGN)
+            sc[0] = q0
+            sc[1] = q1
+            sc[2] = q2
+            sc[3] = q3
+            off_s = rbase + (Int64(cv) + Int64(u // Int32(8))) * Int64(4)
+            for i in cutlass.range_constexpr(len(PEERS)):
+                buffer_arrays[PEER_ORDER[PEERS[i]]].store(
+                    sc[0:4, cutlass.align(_ALIGN)],
+                    mine + off_s,
+                    4,
+                    alignment=_ALIGN,
+                    is_volatile=True,
+                )
+            if const_expr(OWN):
+                _mdf._st_v4(
+                    xsf_ptr + own_row * Int64(HIDDEN // 16) + Int64(u // Int32(8)) * Int64(16),
+                    q0,
+                    q1,
+                    q2,
+                    q3,
+                )
+        if const_expr(OWN):
+            _mdf._st_v4(xq_ptr + own_row * Int64(HIDDEN // 2) + Int64(u) * Int64(16), c0, c1, c2, c3)
+        _receive(
+            local,
+            nz_vec,
+            ping_base,
+            ws,
+            rbase + Int64(u) * Int64(4),
+            xq_ptr,
+            HIDDEN // 2,
+            Int64(u) * Int64(16),
+            rows,
+            row,
+            WORLD_SIZE,
+            PEER_ORDER,
+            0,
+            False,
+            RECV,
+            POLL_ALL,
+        )
+    elif (u >= Int32(s0)) & (u < Int32(s0 + sv)):
+        j = u - Int32(s0)
+        _receive(
+            local,
+            nz_vec,
+            ping_base,
+            ws,
+            rbase + (Int64(cv) + Int64(j)) * Int64(4),
+            xsf_ptr,
+            HIDDEN // 16,
+            Int64(j) * Int64(16),
+            rows,
+            row,
+            WORLD_SIZE,
+            PEER_ORDER,
+            0,
+            False,
+            RECV,
+            POLL_ALL,
+        )
+    elif (u >= Int32(l0)) & (u < Int32(l0 + lv)):
+        kk = u - Int32(l0)
+        lgv = cutlass.Array(cutlass.Int32, 4, alignment=_ALIGN)
+        lgv[0] = c0
+        lgv[1] = c1
+        lgv[2] = c2
+        lgv[3] = c3
+        off_l = rbase + (Int64(cv + sv) + Int64(kk)) * Int64(4)
+        for i in cutlass.range_constexpr(len(PEERS)):
+            buffer_arrays[PEER_ORDER[PEERS[i]]].store(
+                lgv[0:4, cutlass.align(_ALIGN)], mine + off_l, 4, alignment=_ALIGN, is_volatile=True
+            )
+        # 16-bit lanes a row of the third output: the logits, or with OWNK the routing slots
+        out_lanes: cutlass.Constexpr = (20 if PACKED else _mrf.IDS_ROW_SLOTS) if OWNK else EXPERTS
+        if const_expr(OWN):
+            _st_row(
+                lgo_ptr + (own_row * Int64(out_lanes) + Int64(kk) * Int64(8)) * Int64(2),
+                kk, c0, c1, c2, c3, OWNK and PACKED,
+            )
+        _receive(
+            local,
+            nz_vec,
+            ping_base,
+            ws,
+            off_l,
+            lgo_ptr,
+            out_lanes * 2,
+            Int64(kk) * Int64(16),
+            rows,
+            row,
+            WORLD_SIZE,
+            PEER_ORDER,
+            kk,
+            OWNK and PACKED,
+            RECV,
+            POLL_ALL,
+        )
+
+
+def peers_of(group: int, groups: int, world: int) -> tuple:
+    """Peer ordinals (1 .. world - 1) CTA `group` of a row publishes to, of `groups` CTAs a row."""
+    return tuple(k for k in range(1, world) if (k - 1) % groups == group)
+
+
+def recv_peers_of(group: int, groups: int, world: int) -> tuple:
+    """Peer ordinals CTA `group` of a row receives from: those whose own CTA `group` publishes to this rank
+    (this rank is their ordinal world - k), so a CTA waits only on the same CTA of every peer and a grid
+    that is not all resident still progresses in dispatch order."""
+    return tuple(k for k in range(1, world) if (world - k - 1) % groups == group)
 
 
 @cute.kernel
@@ -235,13 +405,16 @@ def _pack_kernel(
     EXPERTS: cutlass.Constexpr[int],
     OWNK: cutlass.Constexpr[bool],
     PACKED: cutlass.Constexpr[bool],
+    GROUPS: cutlass.Constexpr[int] = 1,
+    POLL_ALL: cutlass.Constexpr[bool] = False,
 ):
-    """One CTA a row: warps [0, s0 / 32) code units (thread u < H / 32), then scale receivers,
-    then logit units (E / 8 lanes), or with `OWNK` one routing warp (its lanes 0..2 the routing
-    units); the other lanes only re-arm."""
+    """`GROUPS` CTAs a row (TRTGAP-C peer split; 1 = 7b6b75e): CTA `(row, g)` exchanges with peer
+    ordinals `peers_of(g)` and CTA `(row, 0)` stores the own row. Warps [0, s0 / 32) code units
+    (thread u < H / 32), then scale receivers, then logit units (E / 8 lanes), or with `OWNK` one
+    routing warp (its lanes 0..2 the routing units); the other lanes only re-arm."""
     tidx, _, _ = cute.arch.thread_idx()
-    bidx, _, _ = cute.arch.block_idx()
-    grid_x, _, _ = cute.arch.grid_dim()
+    bidx, grp, _ = cute.arch.block_idx()
+    grid_x, grid_y, _ = cute.arch.grid_dim()
     bdim, _, _ = cute.arch.block_dim()
     # The routing front behind it may be scheduled now; its own wait holds it until this grid has
     # completed. This grid is no PDL launch: everything before it has completed.
@@ -342,8 +515,8 @@ def _pack_kernel(
         signal_state.iterator + Int64(_rt._SIGNAL_SLOT_COUNTS_INDEX) + Int64(clear_slot)
     ).llvm_ptr
     clear_vectors = cute.arch.load(clear_count_ptr, Int32, sem="relaxed", scope="gpu")
-    clear_vector_idx = bidx * bdim + tidx
-    clear_stride = grid_x * bdim
+    clear_vector_idx = (grp * grid_x + bidx) * bdim + tidx
+    clear_stride = grid_x * grid_y * bdim
     while clear_vector_idx < clear_vectors:
         for source_rank in cutlass.range_constexpr(WORLD_SIZE):
             if source_rank != LOCAL_RANK:
@@ -356,109 +529,26 @@ def _pack_kernel(
                 )
         clear_vector_idx = clear_vector_idx + clear_stride
 
-    if u < Int32(cv):
-        code = cutlass.Array(cutlass.Int32, 4, alignment=_ALIGN)
-        code[0] = c0
-        code[1] = c1
-        code[2] = c2
-        code[3] = c3
-        for k in cutlass.range_constexpr(1, WORLD_SIZE):
-            buffer_arrays[PEER_ORDER[k]].store(
-                code[0:4, cutlass.align(_ALIGN)],
-                mine + rbase + Int64(u) * Int64(4),
-                4,
-                alignment=_ALIGN,
-                is_volatile=True,
-            )
-        if u % Int32(8) == Int32(0):
-            sc = cutlass.Array(cutlass.Int32, 4, alignment=_ALIGN)
-            sc[0] = q0
-            sc[1] = q1
-            sc[2] = q2
-            sc[3] = q3
-            off_s = rbase + (Int64(cv) + Int64(u // Int32(8))) * Int64(4)
-            for k in cutlass.range_constexpr(1, WORLD_SIZE):
-                buffer_arrays[PEER_ORDER[k]].store(
-                    sc[0:4, cutlass.align(_ALIGN)],
-                    mine + off_s,
-                    4,
-                    alignment=_ALIGN,
-                    is_volatile=True,
+    if const_expr(GROUPS == 1):
+        _exchange(
+            u, c0, c1, c2, c3, q0, q1, q2, q3,
+            buffer_arrays, local, nz_vec, ping_base, ws, mine, rbase, own_row,
+            xq_ptr, xsf_ptr, lgo_ptr, rows, row,
+            WORLD_SIZE, PEER_ORDER, HIDDEN, EXPERTS, OWNK, PACKED,
+            peers_of(0, 1, WORLD_SIZE), True, POLL_ALL,
+        )
+    else:
+        for c in cutlass.range_constexpr(GROUPS):
+            if grp == Int32(c):
+                _exchange(
+                    u, c0, c1, c2, c3, q0, q1, q2, q3,
+                    buffer_arrays, local, nz_vec, ping_base, ws, mine, rbase, own_row,
+                    xq_ptr, xsf_ptr, lgo_ptr, rows, row,
+                    WORLD_SIZE, PEER_ORDER, HIDDEN, EXPERTS, OWNK, PACKED,
+                    peers_of(c, GROUPS, WORLD_SIZE), c == 0, POLL_ALL, recv_peers_of(c, GROUPS, WORLD_SIZE),
                 )
-            _mdf._st_v4(
-                xsf_ptr + own_row * Int64(HIDDEN // 16) + Int64(u // Int32(8)) * Int64(16),
-                q0,
-                q1,
-                q2,
-                q3,
-            )
-        _mdf._st_v4(xq_ptr + own_row * Int64(HIDDEN // 2) + Int64(u) * Int64(16), c0, c1, c2, c3)
-        _receive(
-            local,
-            nz_vec,
-            ping_base,
-            ws,
-            rbase + Int64(u) * Int64(4),
-            xq_ptr,
-            HIDDEN // 2,
-            Int64(u) * Int64(16),
-            rows,
-            row,
-            WORLD_SIZE,
-            PEER_ORDER,
-        )
-    elif (u >= Int32(s0)) & (u < Int32(s0 + sv)):
-        j = u - Int32(s0)
-        _receive(
-            local,
-            nz_vec,
-            ping_base,
-            ws,
-            rbase + (Int64(cv) + Int64(j)) * Int64(4),
-            xsf_ptr,
-            HIDDEN // 16,
-            Int64(j) * Int64(16),
-            rows,
-            row,
-            WORLD_SIZE,
-            PEER_ORDER,
-        )
-    elif (u >= Int32(l0)) & (u < Int32(l0 + lv)):
-        kk = u - Int32(l0)
-        lgv = cutlass.Array(cutlass.Int32, 4, alignment=_ALIGN)
-        lgv[0] = c0
-        lgv[1] = c1
-        lgv[2] = c2
-        lgv[3] = c3
-        off_l = rbase + (Int64(cv + sv) + Int64(kk)) * Int64(4)
-        for k in cutlass.range_constexpr(1, WORLD_SIZE):
-            buffer_arrays[PEER_ORDER[k]].store(
-                lgv[0:4, cutlass.align(_ALIGN)], mine + off_l, 4, alignment=_ALIGN, is_volatile=True
-            )
-        # 16-bit lanes a row of the third output: the logits, or with OWNK the routing slots
-        out_lanes: cutlass.Constexpr = (20 if PACKED else _mrf.IDS_ROW_SLOTS) if OWNK else EXPERTS
-        _st_row(
-            lgo_ptr + (own_row * Int64(out_lanes) + Int64(kk) * Int64(8)) * Int64(2),
-            kk, c0, c1, c2, c3, OWNK and PACKED,
-        )
-        _receive(
-            local,
-            nz_vec,
-            ping_base,
-            ws,
-            off_l,
-            lgo_ptr,
-            out_lanes * 2,
-            Int64(kk) * Int64(16),
-            rows,
-            row,
-            WORLD_SIZE,
-            PEER_ORDER,
-            kk,
-            OWNK and PACKED,
-        )
     # Every vector was re-armed by its reader: the slot's count is 0 (CTA 0, a plain store).
-    if bidx + tidx == 0:
+    if bidx + grp + tidx == 0:
         slot_count_ptr = (
             signal_state.iterator + Int64(_rt._SIGNAL_SLOT_COUNTS_INDEX) + Int64(ping_slot)
         ).llvm_ptr
@@ -493,6 +583,8 @@ def _pack_launch(
     EXPERTS: cutlass.Constexpr[int],
     OWNK: cutlass.Constexpr[bool],
     PACKED: cutlass.Constexpr[bool],
+    GROUPS: cutlass.Constexpr[int] = 1,
+    POLL_ALL: cutlass.Constexpr[bool] = False,
 ) -> None:
     _pack_kernel(
         x_ptr,
@@ -513,10 +605,27 @@ def _pack_launch(
         EXPERTS,
         OWNK,
         PACKED,
-    ).launch(grid=(rows, 1, 1), block=(threads(HIDDEN, EXPERTS, OWNK), 1, 1), stream=stream)
+        GROUPS,
+        POLL_ALL,
+    ).launch(grid=(rows, GROUPS, 1), block=(threads(HIDDEN, EXPERTS, OWNK), 1, 1), stream=stream)
 
 
 _COMPILED: dict = {}
+#: TRTGAP-C peer split (`SGLANG_Q38_DP_PACK_PEER_SPLIT=G`, default 1 = 7b6b75e): up to G CTAs a row, each
+#: exchanging with every G-th peer, so a thread waits on (W - 1) / G peers instead of W - 1. The grid
+#: must stay one resident wave: G halves until rows * G <= 2 CTAs an SM (the 7b6b75e grid already
+#: runs 2 a SM at 228 rows).
+PEER_SPLIT = int(__import__("os").environ.get("SGLANG_Q38_DP_PACK_PEER_SPLIT", "1"))
+_CTAS_PER_SM = 2
+
+
+def split_groups(rows: int, world: int, split: int, sm_count: int) -> int:
+    """CTAs a row at `rows` rows: the largest power of two <= `split` and <= world - 1 whose grid is
+    one resident wave (host arithmetic, the same on every rank)."""
+    g = 1
+    while g * 2 <= min(split, world - 1) and rows * g * 2 <= _CTAS_PER_SM * sm_count:
+        g *= 2
+    return g
 
 
 def transported_codes(codes: torch.Tensor) -> torch.Tensor:
@@ -538,15 +647,35 @@ class PackGather:
     for this rank at `hidden` / `experts` (`ownk`: rows carry their owner's routing). Rank-local to
     build; outside graph capture."""
 
-    def __init__(self, trip, hidden: int, experts: int, ownk: bool = False, packed: bool = True) -> None:
+    def __init__(self, trip, hidden: int, experts: int, ownk: bool = False, packed: bool = True,
+                 poll_all: bool | None = None, peer_split: int | None = None) -> None:
         assert trip.steps is not None, "the packed gather serves the host-index workspace"
         assert hidden % 256 == 0 and experts % 8 == 0, (hidden, experts)
         assert not ownk or experts == 512, "the owner's top-k is the route front's (512 experts)"
         self.trip, self.hidden, self.experts, self.ownk = trip, hidden, experts, bool(ownk)
         self.packed = bool(packed) and self.ownk
         self.vpr = vectors_a_row(hidden, experts, ownk)
+        self.poll_all = _rt.POLL_ALL if poll_all is None else bool(poll_all)
+        self.split = max(1, PEER_SPLIT if peer_split is None else int(peer_split))
         dev = trip.buffer.device.index
-        key = (trip.rank, trip.world, dev, hidden, experts, self.ownk, self.packed)
+        self.sms = torch.cuda.get_device_properties(dev).multi_processor_count
+        self.fns = {}
+        g = 1
+        while True:
+            self.fns[g] = self._compile(dev, g)
+            if g * 2 > min(self.split, trip.world - 1):
+                break
+            g *= 2
+        self.fn = self.fns[1]
+        self.buffers = [b.view(torch.int32) for b in trip.peer_buffers]
+
+    def groups(self, rows: int) -> int:
+        """CTAs a row of the launch at `rows` rows (`split_groups`)."""
+        return split_groups(rows, self.trip.world, self.split, self.sms)
+
+    def _compile(self, dev: int, groups: int):
+        trip, hidden, experts = self.trip, self.hidden, self.experts
+        key = (trip.rank, trip.world, dev, hidden, experts, self.ownk, self.packed, groups, self.poll_all)
         fn = _COMPILED.get(key)
         if fn is None:
             cutlass.cuda.initialize_cuda_context(dev)
@@ -586,11 +715,12 @@ class PackGather:
                 experts,
                 self.ownk,
                 self.packed,
+                groups,
+                self.poll_all,
                 options="--enable-tvm-ffi",
             )
             _COMPILED[key] = fn
-        self.fn = fn
-        self.buffers = [b.view(torch.int32) for b in trip.peer_buffers]
+        return fn
 
     def takes(self, rows: int, x: torch.Tensor) -> bool:
         """Every rank answers the same for the group's rows: in the workspace, bf16 `[R, H]` rows."""
@@ -618,7 +748,7 @@ class PackGather:
             lg = torch.empty((w * rows, self.experts), dtype=torch.bfloat16, device=dev)
         stream = _raw_stream(dev.index)
         index = trip.steps.next(trip, stream)
-        self.fn(
+        self.fns[self.groups(rows)](
             x.data_ptr(),
             x.stride(0),
             logits.data_ptr(),
