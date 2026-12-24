@@ -26,7 +26,6 @@ from sglang.srt.disaggregation.common.conn import (
     PrefillServerInfo,
 )
 from sglang.srt.disaggregation.common.headroom import (
-    NO_ROOM,
     admission_tokens,
     credit_spend,
     split_decode_headroom,
@@ -389,7 +388,9 @@ class TestAllocationIntegration(CustomTestCase):
 
     def test_decode_headroom_subtracts_readied_backlog_and_resends_until_taken(self):
         def entry(tokens, ready):
-            req = SimpleNamespace(origin_input_ids=[0] * tokens, output_ids=[])
+            req = SimpleNamespace(
+                origin_input_ids=[0] * tokens, output_ids=[], bootstrap_room=tokens
+            )
             return SimpleNamespace(req=req, waiting_for_input=ready, kv_receiver=None)
 
         queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
@@ -403,16 +404,16 @@ class TestAllocationIntegration(CustomTestCase):
             publish_decode_headroom=publish,
             connection_pool={"p0": []},
             decode_headroom_peers=lambda: {"p0": {}},
-            headroom_peer=CommonKVManager.headroom_peer,  # (no receiver: no head grant)
+            headroom_peer=CommonKVManager.headroom_peer,  # (no receiver: no grant)
         )
 
         def sent(calls):
-            return [(c.args[1]["p0"][0], c.args[2]) for c in calls]
+            return [c.args[1]["p0"][:2] for c in calls]
 
         # Only readied rooms wait for an allocation, in tokens and in request slots.
         queue._publish_headroom(1000)
         queue._publish_headroom(1000)
-        publish.assert_called_once_with({"p0": {}}, {"p0": (700, NO_ROOM, 0)}, 2)
+        publish.assert_called_once_with({"p0": {}}, {"p0": (700, 2, ())})
         # A dropped report is sent again even though the value did not change.
         publish.return_value = False
         queue._publish_headroom(900)
@@ -1224,30 +1225,28 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
             SimpleNamespace(bootstrap_infos=mgr.connection_pool["p1-dp"])
         )
         self.assertEqual(head, ("prefill", 13))
-        credits, short = split_decode_headroom(1001, infos, (head, 77, 601))
+        credits, short = split_decode_headroom(1001, 5, infos, [(head, 77, 601)])
         self.assertEqual(short, 0)
         with patch.object(
             CommonKVReceiver, "_connect_to_bootstrap_server", side_effect=connect
         ):
-            self.assertTrue(mgr.publish_decode_headroom(infos, credits, 5))
-        # Split over the two prefill instances (slots rounded up), the head's with a grant
-        # bound to its bootstrap room; the send never waits.
+            self.assertTrue(mgr.publish_decode_headroom(infos, credits))
+        # Split over the two prefill instances, the queued request's prefill with a
+        # grant bound to its bootstrap room; the send never waits.
         self.assertEqual(sorted(port for port, _, _ in sent), [10, 13])
         self.assertEqual({flags for _, _, flags in sent}, {zmq.NOBLOCK})
         msg = next(m for port, m, _ in sent if port == 10)
-        self.assertEqual(
-            msg, [b"HEADROOM", b"decode:20", b"200", b"1", b"3", b"-1", b"0"]
-        )
+        self.assertEqual(msg, [b"HEADROOM", b"decode:20", b"200", b"1", b"2"])
         grant = next(m for port, m, _ in sent if port == 13)
-        self.assertEqual(grant[2:], [b"200", b"1", b"3", b"77", b"601"])
+        self.assertEqual(grant[2:], [b"200", b"1", b"2", b"77", b"601"])
         # The first stage keeps the latest report per decode DP.
         for mgr_stage in self.stages:
             mgr_stage.decode_headroom = {}
         self.stages[0]._handle_bootstrap_message(msg)
-        self.assertEqual(self.stages[0].decode_headroom, {b"decode:20": (1, 200, 3)})
+        self.assertEqual(self.stages[0].decode_headroom, {b"decode:20": (1, 200, 2)})
         self.stages[0]._handle_bootstrap_message(grant)
         self.assertEqual(
-            self.stages[0].decode_headroom, {b"decode:20": (1, 200, 3, 77, 601)}
+            self.stages[0].decode_headroom, {b"decode:20": (1, 200, 2, 77, 601)}
         )
         self.stages[0]._handle_bootstrap_message(
             [b"HEADROOM", b"decode:20", b"40", b"2", b"0"]
@@ -1259,12 +1258,12 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
             "_connect_to_bootstrap_server",
             side_effect=lambda info: connect(info, fail=True),
         ):
-            self.assertFalse(mgr.publish_decode_headroom(infos, credits, 5))
+            self.assertFalse(mgr.publish_decode_headroom(infos, credits))
         # Only each decode DP's first rank reports.
         mgr.attn_cp_rank = 1
         self.assertEqual(mgr.decode_headroom_peers(), {})
         with patch.object(CommonKVReceiver, "_connect_to_bootstrap_server") as conn:
-            self.assertTrue(mgr.publish_decode_headroom({}, {}, 5))
+            self.assertTrue(mgr.publish_decode_headroom({}, {}))
         conn.assert_not_called()
 
     def landed(self, room=1):
@@ -1721,11 +1720,10 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
         stages = {p: self._admit_stage() for p in peers}
         self._rooms = count(1000)
 
-        def publish(infos, credits, slots):  # (what each prefill's first stage keeps)
-            each = -(-slots // len(infos))
-            for (p, _), (even, room, grant) in credits.items():
-                extra = (room, grant) if room != NO_ROOM else ()
-                stages[p]._decode_credits = {"d": (even, each) + extra}
+        def publish(infos, credits):  # (what each prefill's first stage keeps)
+            for (p, _), (even, each, bound) in credits.items():
+                grants = tuple(x for pair in bound for x in pair)
+                stages[p]._decode_credits = {"d": (even, each) + grants}
                 stages[p]._decode_dp_holds = defaultdict(int)
             return True
 
@@ -1777,35 +1775,37 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
     def test_decode_headroom_grant_admits_a_head_between_share_and_headroom(self):
         """LHR 1326114.34 (5 prefills): a decode DP published 3,254,784 // 5 = 650,956
         tokens to each, its queue head needed 670,945, and decode, seeing it fit its free
-        pages, freed none: no prefill ever admitted it. The head's prefill now gets a
-        grant for it, the others share the rest; past the headroom, the shortfall is
-        what decode must free."""
+        pages, freed none: no prefill ever admitted it. Its prefill now gets a grant
+        bound to it, the others share the rest; past the headroom, the shortfall is
+        what decode must free while the headroom is held for it."""
         peers = [f"p{i}" for i in range(5)]
         queue, stages = self._split_rig(peers)
         head = self._split_req(queue, stages["p2"], "p2", "head", 700)
         self._split_req(queue, stages["p0"], "p0", "next", 650)
         # The even split alone (what each prefill got before): 1000 // 5 < 700 <= 1000.
-        old, _ = split_decode_headroom(1000, [(p, 0) for p in peers], None)
+        old, _ = split_decode_headroom(1000, 64, [(p, 0) for p in peers], [])
         self.assertEqual({c[0] for c in old.values()}, {200})
         self.assertEqual(self._split_pass(queue, stages, 1000), ["head"])
         self.assertEqual(queue.headroom_shortfall, 0)
         self.assertEqual(
-            stages["p2"]._decode_credits["d"], (60, 13, head.bootstrap_room, 700)
+            stages["p2"]._decode_credits["d"], (60, 12, head.bootstrap_room, 700)
         )
-        self.assertEqual(stages["p0"]._decode_credits["d"], (60, 13))
+        self.assertEqual(stages["p0"]._decode_credits["d"], (60, 12))
         # Decode sees it ready: the next request is the head, past the headroom left.
         queue.queue[0].waiting_for_input = True
         self.assertEqual(self._split_pass(queue, stages, 1000), [])
         self.assertEqual(queue.headroom_shortfall, 650 - 300)
+        self.assertEqual(stages["p1"]._decode_credits["d"], (0, 12))  # (held for it)
         # Decode frees that much (Atrium's keeper asks for it): admitted.
         self.assertEqual(self._split_pass(queue, stages, 1000 + 350), ["next"])
         self.assertEqual(queue.headroom_shortfall, 0)
 
     def test_decode_headroom_head_grant_is_spent_only_by_the_head(self):
         """The head's prefill keeps getting smaller requests for the same decode DP and
-        admits shortest first. Its grant is bound to the head's bootstrap room, so the
-        small ones spend only the even share and the head is admitted in the first pass;
-        a grant any request of that prefill could spend would go to the small ones."""
+        admits shortest first. Grants are bound to bootstrap rooms in decode's queue
+        order, so the small ones never take the big one's and it is admitted in the
+        first pass; a grant any request of that prefill could spend would go to the
+        small ones first."""
         queue, stages = self._split_rig(["p0", "p1"])
         free, admitted = 1000, []
         self._split_req(queue, stages["p0"], "p0", "big", 600)
@@ -1831,18 +1831,18 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
                     free -= len(e.req.origin_input_ids) * (rid == "big")
             for r in stages["p0"].disagg_prefill_bootstrap_queue.admit_inflight:
                 r.disagg_headroom_counted = True
-        self.assertIn("big", admitted[0])
-        # The small ones got the even share, (1000 - 600) // 2 = 200, in that pass.
-        self.assertEqual(sorted(admitted[0]), ["big", "s0.0", "s0.1"])
+        # Behind it, the small ones queued with it got theirs: 600 + 3 x 100 <= 1000.
+        self.assertEqual(sorted(admitted[0]), ["big", "s0.0", "s0.1", "s0.2"])
+        self.assertEqual([len(a) for a in admitted[1:]], [3] * 5)
 
     def test_decode_headroom_credits_and_admitted_stay_within_free(self):
         """The head moves from prefill to prefill while admitted requests land late:
         decode hears of an admission (readiness at admit) before its next report and
         allocates it only some passes later, when it fits. After every pass, what the
         prefills may still admit plus what was admitted and is not allocated stays
-        within decode's free tokens (the report subtracts the readied fill), only the
-        head's prefill can spend a grant, and with the keeper freeing each shortfall
-        every request gets in."""
+        within decode's free tokens (the report subtracts the readied fill), a grant
+        goes to one prefill only, and with the keeper freeing each shortfall every
+        request gets in."""
         peers = ["p0", "p1", "p2"]
         queue, stages = self._split_rig(peers)
         sizes = [500, 120, 700, 90, 400, 650, 300, 80, 560, 200, 610, 150]
@@ -1851,7 +1851,7 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
             p = peers[(i * 7) % 3]
             reqs[f"r{i}"] = self._split_req(queue, stages[p], p, f"r{i}", n)
         by_room = {r.bootstrap_room: rid for rid, r in reqs.items()}
-        free, lands, heads = 1200, {}, []
+        free, lands, heads = 1200, {}, []  # (heads: prefills given a grant)
         for t in range(60):
             for e in [e for e in queue.queue if e.waiting_for_input]:
                 rid = by_room[e.req.bootstrap_room]
@@ -1869,31 +1869,43 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
                     if e.req.bootstrap_room == reqs[rid].bootstrap_room
                 )
                 entry.waiting_for_input = True  # (decode hears of it before reporting)
-            may, grants = 0, 0
-            for stage in stages.values():
+            may, bound = 0, []
+            for p, stage in stages.items():
                 left = stage._pp_pd_decode_left()["d"]
                 may += max(0, left[0])
-                if len(left) > 3 and any(
-                    r.bootstrap_room == left[2] for r in stage.waiting_queue
-                ):
-                    may, grants = may + left[3], grants + 1
+                waiting = {r.bootstrap_room for r in stage.waiting_queue}
+                for room, grant in (left[2] if len(left) > 2 else {}).items():
+                    may += grant if room in waiting else 0
+                    bound.append(room)
+                    heads.append(p)
             pending = sum(
                 len(e.req.origin_input_ids) for e in queue.queue if e.waiting_for_input
             )
-            head = queue._published_headroom[2]
-            if head is not None and (not heads or heads[-1] != head):
-                heads.append(head)
             self.assertLessEqual(may + pending, free, t)
-            self.assertLessEqual(grants, 1, t)
+            self.assertEqual(len(bound), len(set(bound)), t)
             if t % 6 == 5:  # running requests end
                 free += 300
             free += (
                 queue.headroom_shortfall
             )  # (Atrium's keeper frees what the head lacks)
         self.assertEqual(queue.queue, [])
-        # (the head moved from request to request and between all three prefills)
-        self.assertGreaterEqual(len(heads), 6)
-        self.assertEqual({h[0] for h in heads}, {(p, 0) for p in peers})
+        self.assertEqual(set(heads), set(peers))
+
+    def test_decode_headroom_goes_to_the_prefill_whose_requests_wait(self):
+        """K2 timing (10N, 3 prefills): with the even split a busy prefill's queue
+        waited on its third of a decode DP while the two idle prefills' thirds went
+        unused. Decode knows whose requests it holds: the busy prefill gets their tokens
+        and request slots, the idle ones only what is left."""
+        peers = ["p0", "p1", "p2"]
+        queue, stages = self._split_rig(peers, rows=8)
+        for i in range(12):
+            self._split_req(queue, stages["p0"], "p0", f"q{i}", 100)
+        old, _ = split_decode_headroom(1000, 8, [(p, 0) for p in peers], [])
+        self.assertEqual({c[:2] for c in old.values()}, {(333, 2)})  # (2 of 12 in)
+        got = self._split_pass(queue, stages, 1000)
+        self.assertEqual(sorted(got), sorted(f"q{i}" for i in range(8)))  # (8 slots)
+        self.assertEqual(stages["p1"]._decode_credits["d"], (66, 0))
+        self.assertEqual(stages["p2"]._decode_credits["d"], (66, 0))
 
     @unittest.skipUnless(
         hasattr(SchedulerDisaggregationPrefillMixin, "_pp_pd_note_admitted"),

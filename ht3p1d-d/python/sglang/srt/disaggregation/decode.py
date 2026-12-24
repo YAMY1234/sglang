@@ -46,6 +46,7 @@ from sglang.srt.disaggregation.checksum import (
     state_indices_for_request,
 )
 from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVReceiver
+from sglang.srt.disaggregation.common.headroom import WALK as HEADROOM_WALK
 from sglang.srt.disaggregation.common.headroom import (
     admission_tokens,
     split_decode_headroom,
@@ -476,10 +477,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     """
 
     # SGLANG_PD_DECODE_HEADROOM (set in __init__) and the last (tokens, request slots,
-    # queue head) sent.
+    # queued requests) split and sent.
     publish_headroom: bool = False
     _published_headroom: Optional[tuple] = None
-    # ... KV tokens the queue head lacks under that report (split_decode_headroom): the
+    # ... KV tokens the queue head lacks under that split (split_decode_headroom): the
     # room Atrium's keeper asks for. None while headroom is not published.
     headroom_shortfall: Optional[int] = None
     # Destinations sent, and their count at the last report sent: a report follows every
@@ -2094,32 +2095,24 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
     def _publish_headroom(self, allocatable_tokens: int) -> None:
         """SGLANG_PD_DECODE_HEADROOM: the KV tokens and request slots this pass leaves,
-        less what readied requests already wait for, split over the prefill instances
-        with a grant for the queue head (split_decode_headroom). Sent when it or the head
+        less what readied requests already wait for, split over the prefill instances by
+        the requests queued here (split_decode_headroom). Sent when it or the queue
         changes, after any destinations sent since the last report, after a new prefill
         peer registered, or when the last send failed."""
-        ready, head = [], None
-        for r in self.queue:
-            if r.waiting_for_input:
-                ready.append(r)
-            elif head is None:
-                head = r
+        ready = [r for r in self.queue if r.waiting_for_input]
         tokens = allocatable_tokens - sum(
             self._pre_alloc_fill_len(r.req) for r in ready
         )
-        if head is not None:
-            # The head's prefill gets a grant bound to it (split_decode_headroom).
-            peer = self.kv_manager.headroom_peer(head.kv_receiver)
-            head = (
-                (peer, head.req.bootstrap_room, admission_tokens(head.req))
-                if peer is not None
-                else None
-            )
-        headroom = (
-            max(0, tokens),
-            max(0, self._free_request_slots() - len(ready)),
-            head,
-        )
+        slots = max(0, self._free_request_slots() - len(ready))
+        # (at most one grant per slot; the first request's need also sets the shortfall)
+        walk, wants = max(1, min(slots, HEADROOM_WALK)), []
+        for r in self.queue:
+            if len(wants) == walk:
+                break
+            if not r.waiting_for_input:
+                peer = self.kv_manager.headroom_peer(r.kv_receiver)
+                wants.append((peer, r.req.bootstrap_room, admission_tokens(r.req)))
+        headroom = (max(0, tokens), slots, tuple(wants))
         dsts = self._headroom_dsts
         peers = len(self.kv_manager.connection_pool)
         if (
@@ -2129,9 +2122,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         ):
             infos = self.kv_manager.decode_headroom_peers()
             credits, self.headroom_shortfall = split_decode_headroom(
-                headroom[0], infos, head
+                headroom[0], slots, infos, wants
             )
-            if self.kv_manager.publish_decode_headroom(infos, credits, headroom[1]):
+            if self.kv_manager.publish_decode_headroom(infos, credits):
                 self._published_headroom = headroom
                 self._headroom_dsts_reported = dsts
                 self._headroom_peers_reported = peers

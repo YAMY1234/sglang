@@ -764,7 +764,7 @@ class SchedulerDisaggregationPrefillMixin:
     # event_loop_pp_disagg_prefill): admission skips a decode DP whose relayed credit is spent.
     _pp_headroom_gate: bool = False
     # Per decode DP ("ip:port" of its first rank): KV tokens and requests it can still
-    # take, and the bootstrap room and tokens of a grant only that request may spend
+    # take, then the bootstrap room and tokens of each grant only that request may spend
     # (split_decode_headroom), from the last relayed DecodeHeadroomReq; admission spends
     # a DP's credit less its admitted requests no report counts yet. None until the
     # first report.
@@ -2005,9 +2005,10 @@ class SchedulerDisaggregationPrefillMixin:
             kept.append(req)
             used = inflight.setdefault(req.disagg_dst_dp, [0, 0])
             credit = self._decode_credits.get(req.disagg_dst_dp, ())
-            if len(credit) < 4 or req.bootstrap_room != credit[2]:  # (a grant paid it)
+            # (a request decode bound a grant to is paid by it, tokens and slot)
+            if req.bootstrap_room not in credit[2::2]:
                 used[0] += admission_tokens(req)
-            used[1] += 1
+                used[1] += 1
         queue.admit_inflight = kept
         return inflight
 
@@ -2016,18 +2017,21 @@ class SchedulerDisaggregationPrefillMixin:
         pass: its relayed credit less its admitted requests no report counts yet."""
         inflight = self._pp_pd_decode_inflight()
         left = {}
-        for key, (tokens, slots, *grant) in self._decode_credits.items():
+        for key, credit in self._decode_credits.items():
             used_tokens, used_reqs = inflight.get(key, (0, 0))
-            left[key] = [tokens - used_tokens, slots - used_reqs, *grant]
+            left[key] = [credit[0] - used_tokens, credit[1] - used_reqs]
+            if len(credit) > 2:  # grants bound to requests (split_decode_headroom)
+                left[key].append(dict(zip(credit[2::2], credit[3::2])))
         return left
 
     def _pp_pd_decode_room(
         self: Scheduler, req: Req, left: Dict[str, List[int]]
     ) -> Optional[List[int]]:
-        """The credit left on the decode DP of req if req fits it, else None: the head
-        grant if req is the request it is bound to, else the even share (credit_fits). A
-        DP that does not fit closes for the rest of the pass (shortest-first order holds
-        within it) while the others go on; a request whose DP is not known yet waits."""
+        """The credit left on the decode DP of req if req fits it, else None: the grant
+        bound to req if decode assigned it one, else the even share (credit_fits). A DP
+        whose even share does not fit closes it for the rest of the pass (shortest-first
+        order holds within it) while the others and the bound grants go on; a request
+        whose DP is not known yet waits."""
         dst = req.disagg_dst_dp
         room = left.get(dst)
         if room is None:
@@ -2038,10 +2042,10 @@ class SchedulerDisaggregationPrefillMixin:
             if len(left) == len(self._decode_credits) and room[0] >= 0:
                 self._decode_credit_holds += 1  # the pass's first closed DP
             self._decode_dp_holds[dst] += 1
-            if len(room) > 3 and req.bootstrap_room != room[2]:
-                room[0] = -1  # (its even share closes; the head's grant stays open)
-            else:
+            if len(room) < 3 or not room[2]:
                 del left[dst]
+            elif req.bootstrap_room not in room[2]:
+                room[0] = -1  # (its even share closes; grants bound to requests stay)
             return None
         return room
 
