@@ -84,7 +84,7 @@ def test_fused_hc_mix_gate_rejects_prefill_rows():
 # Decode-row HC mixer plans (SM103 / SM107): the TC first GEMM + up/mean pair the attention-DP read runs
 # (hc_mix_splitk.hc_mix_tc_gate), against the served plan. The push / swap / wide plans keep the served K split and
 # epilogue statements, so they must be bitwise; TM64X2 splits K 8 ways (16 served), so it is checked to tolerance.
-_DECODE_HC_ROWS = [68, 80, 96, 160, 224, 256]
+_DECODE_HC_ROWS = [68, 80, 96, 112, 128, 160, 224, 256]
 
 
 def _sm10x() -> bool:
@@ -143,6 +143,9 @@ def test_decode_hc_mixer_plans_match_served(rows):
     if rows <= 128:
         cap = hc_r1c.up_gate_mean_cap(low0, w_up, x, HC_COUNT)
         assert torch.equal(cap, mixed0), "R1C_K2=cap differs from the served up/mean"
+        # What TM64X2 runs at 97..128 rows once UP_SWAP stops (two 64-row tiles).
+        tm64 = mr_ug.hc_up_gate_mean(low0, w_up.t(), x, HC_COUNT, 32, tm=64)
+        assert torch.equal(tm64, mixed0), "up/mean tm64 differs from the served tm128 kernel"
     if rows <= hc_up_gate_swap.MAX_ROWS:
         swap = hc_up_gate_swap.hc_up_gate_swap(low0, w_up, x, HC_COUNT)
         assert torch.equal(swap, mixed0), "UP_SWAP differs from the served up/mean"
@@ -171,8 +174,8 @@ def test_decode_hc_mixer_plans_match_served(rows):
             rows, *ptrs, ptrs[1], ptrs[1]
         )
         assert torch.equal(low4, low0) and torch.equal(gate4, gate0), "MIDW_T64 TC first differs from the served plan"
-        # SGLANG_Q38_HC_MIDW_TILE plans (same 8-way K split): bitwise.
-        for bn, tm in ((64, 64), (96, 64)):
+        # SGLANG_Q38_HC_MIDW_TILE plans (same 8-way K split): bitwise. Exactly the plans the key accepts.
+        for bn, tm in hc_tm64.MIDW_TILES:
             low5 = torch.empty_like(low0)
             gate5 = torch.empty_like(gate0)
             ptrs = (x.data_ptr(), w_cat.t().data_ptr(), low5, gate5.data_ptr())

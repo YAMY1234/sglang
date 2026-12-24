@@ -61,8 +61,10 @@ MIDW_T64 = os.environ.get("SGLANG_Q38_HC_MIDW_T64", "0") == "1"
 # TRTGAP R2 (SGLANG_Q38_HC_MIDW_TILE=BNxTM, with MIDW; default unset): the MIDW TC first on a BN-column, TM-row tile at
 # the same 8-way K split and order (bitwise). MIDW_T64's 80x8 tm64 is 160 CTAs at 193..256 rows: two waves on 152-SM
 # GB300; e.g. 96x64 is 128 CTAs with the activation re-read 4x instead of 7x.
+# Only the plans test_hc_mix.py checks bitwise against the served plan are accepted.
+MIDW_TILES = ((64, 64), (96, 64))
 MIDW_TILE = tuple(int(v) for v in os.environ.get("SGLANG_Q38_HC_MIDW_TILE", "").split("x") if v)
-assert not MIDW_TILE or (len(MIDW_TILE) == 2 and MIDW_TILE[1] in (64, 128) and MIDW_TILE[0] % 16 == 0), MIDW_TILE
+assert not MIDW_TILE or MIDW_TILE in MIDW_TILES, f"SGLANG_Q38_HC_MIDW_TILE: one of {MIDW_TILES}, got {MIDW_TILE}"
 
 
 # HCK3 (SGLANG_Q38_HC_K3=1, default off; acts where TM64 / TM64X2 run, 5..128 rows): TC first as the push form of

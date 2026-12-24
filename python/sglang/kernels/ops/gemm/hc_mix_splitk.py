@@ -366,6 +366,8 @@ def _hc_inject_norm_kernel(
 
 _INJECT_PDL_TRIGGER = os.environ.get("SGLANG_Q38_INJECT_PDL_TRIGGER", "0") == "1"
 _HC_PDL_CHAIN = os.environ.get("SGLANG_Q38_HC_PDL_CHAIN", "0") == "1"
+if os.environ.get("SGLANG_Q38_HC_INJ2", "0") == "1":  # CURVE-D's INJ2 needs the PREFETCH_W kernel, not on this base
+    raise RuntimeError("SGLANG_Q38_HC_INJ2 is not available on this base: unset it")
 
 
 def hc_inject_norm(hc, block, gate_logits, weight, eps, hc_count=4, num_warps=4, shared=None, pdl_trigger=None):
