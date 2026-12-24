@@ -228,7 +228,7 @@ def _receive(
     before any wait, each taken, re-armed and stored at byte `out_col` of that peer's row of
     `out_ptr`. `POLL_ALL`: wait for all of them first (`_wait_all`), then take them."""
     first = _probes(local, ping_base, ws, off, PEER_ORDER, PEERS)
-    if const_expr(POLL_ALL):
+    if const_expr(POLL_ALL and len(PEERS) > 3):
         _wait_all(local, ping_base, ws, off, PEER_ORDER, PEERS, first)
         first = _probes(local, ping_base, ws, off, PEER_ORDER, PEERS)
     for i in cutlass.range_constexpr(len(PEERS)):

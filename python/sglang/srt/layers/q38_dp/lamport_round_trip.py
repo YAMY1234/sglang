@@ -98,7 +98,8 @@ _STATE_ALIGN = 4
 _THREADS = 256
 #: TRTGAP-C (`SGLANG_Q38_DP_LAMPORT_POLL_ALL=1`): a host-index receive first spins until every peer's
 #: vector is ready, re-probing all peers in one batch a pass, then takes them. The peer-by-peer wait
-#: pays one load round trip a peer once the first probes saw the marker. Same bytes, slots, order.
+#: pays one load round trip a peer once the first probes saw the marker; the batched form pays about two
+#: after the last arrival, so it is used above 4 peers only. Same bytes, slots, re-arm and sum order.
 POLL_ALL = __import__("os").environ.get("SGLANG_Q38_DP_LAMPORT_POLL_ALL", "0") == "1"
 #: Rows a rank up to which a round trip runs here. A CTA publishes and then waits for the same
 #: CTA of every peer, so every CTA of a launch has to be resident at once on every rank: 512
@@ -197,7 +198,15 @@ def _first_probes(
 
 
 @cute.jit
-def _wait_all(local_buffer, ping_base, workspace_numel_i64, base_idx_i64, PEER_ORDER, WORLD_SIZE, first):
+def _wait_all(
+    local_buffer,
+    ping_base,
+    workspace_numel_i64,
+    base_idx_i64,
+    PEER_ORDER: cutlass.Constexpr,
+    WORLD_SIZE: cutlass.Constexpr,
+    first,
+):
     """Spin until no peer's vector at `base_idx_i64` holds the marker; each pass re-probes every peer
     in one batch (`first`: the already-issued first probes). The caller then probes once more and
     takes the vectors: once ready, a vector changes only when its reader re-arms it."""
@@ -371,7 +380,7 @@ def _round_trip_kernel(
                     PEER_ORDER,
                     WORLD_SIZE,
                 )
-            if cutlass.const_expr(STEP and POLL_ALL_):
+            if cutlass.const_expr(STEP and POLL_ALL_ and WORLD_SIZE > 4):
                 _wait_all(local_buffer, ping_base, workspace_numel_i64, base_idx_i64, PEER_ORDER, WORLD_SIZE, first)
                 first = _first_probes(
                     local_buffer, ping_base, workspace_numel_i64, base_idx_i64, PEER_ORDER, WORLD_SIZE
@@ -430,7 +439,7 @@ def _round_trip_kernel(
                     PEER_ORDER,
                     WORLD_SIZE,
                 )
-            if cutlass.const_expr(STEP and POLL_ALL_):
+            if cutlass.const_expr(STEP and POLL_ALL_ and WORLD_SIZE > 4):
                 _wait_all(local_buffer, ping_base, workspace_numel_i64, base_idx_i64, PEER_ORDER, WORLD_SIZE, first)
                 first = _first_probes(
                     local_buffer, ping_base, workspace_numel_i64, base_idx_i64, PEER_ORDER, WORLD_SIZE

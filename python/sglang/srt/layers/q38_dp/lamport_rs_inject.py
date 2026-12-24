@@ -471,7 +471,7 @@ def _rs_inject_kernel(
         first = _rt._first_probes(
             local_buffer, ping_base, workspace_numel_i64, base_idx_i64, PEER_ORDER, WORLD_SIZE
         )
-    if cutlass.const_expr(STEP and POLL_ALL):
+    if cutlass.const_expr(STEP and POLL_ALL and WORLD_SIZE > 4):
         # TRTGAP-C: wait for every peer in batched passes, then take them (`_rt._wait_all`).
         _rt._wait_all(local_buffer, ping_base, workspace_numel_i64, base_idx_i64, PEER_ORDER, WORLD_SIZE, first)
         first = _rt._first_probes(
