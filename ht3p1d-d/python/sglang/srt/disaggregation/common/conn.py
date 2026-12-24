@@ -38,6 +38,7 @@ from sglang.srt.disaggregation.base.conn import (
     KVTransferMetric,
     StateType,
 )
+from sglang.srt.disaggregation.common.headroom import NO_ROOM
 from sglang.srt.disaggregation.common.bootstrap import (
     BootstrapNotification,
     ClosingRooms,
@@ -330,8 +331,8 @@ class CommonKVManager(BaseKVManager):
     # PP0 sends readiness at admission (SGLANG_PP_PD_READY_AT_ADMIT; the prefill loop confirms).
     ready_at_admit: bool = False
     # Prefill: decode DP -> (sequence, KV tokens, request slots it can still allocate)
-    # (SGLANG_PD_DECODE_HEADROOM).
-    decode_headroom: Optional[Dict[bytes, Tuple[int, int, int]]] = None
+    # plus (head room, head grant) when it has one (SGLANG_PD_DECODE_HEADROOM).
+    decode_headroom: Optional[Dict[bytes, Tuple[int, ...]]] = None
     _headroom_seq: int = 0
     HEADROOM_HEADER = b"HEADROOM"
     _staging_ctx = None
@@ -772,32 +773,48 @@ class CommonKVManager(BaseKVManager):
                 failure_reason="Prefill bootstrap failed" if failed else None,
             )
 
-    def publish_decode_headroom(self, tokens: int, slots: int) -> bool:
-        """Decode, each DP's first rank: the KV tokens and request slots this DP can still
-        allocate, split over the prefill instances it knows (slots rounded up), to each
-        one's first stage. Never waits; returns False when a full socket dropped a report,
-        so the caller resends."""
+    def decode_headroom_peers(self) -> Dict[Tuple[str, int], dict]:
+        """Decode, each DP's first rank: the first stage of every prefill instance it
+        knows, by (rank_ip, rank_port); empty on the other ranks."""
         if self.attn_tp_rank != 0 or self.attn_cp_rank != 0:
-            return True
+            return {}
         with self.connection_lock:
-            infos = {
+            return {
                 (info["rank_ip"], info["rank_port"]): info
                 for infos in self.connection_pool.values()
                 for info in infos
                 if info.get("pp_rank") == 0 and not info.get("is_dummy")
             }
+
+    @staticmethod
+    def headroom_peer(receiver) -> Optional[Tuple[str, int]]:
+        """The decode_headroom_peers key of the prefill a receiver reads from, once its
+        bootstrap infos are known."""
+        for info in getattr(receiver, "bootstrap_infos", None) or ():
+            if info.get("pp_rank") == 0 and not info.get("is_dummy"):
+                return info["rank_ip"], info["rank_port"]
+        return None
+
+    def publish_decode_headroom(
+        self, infos: Dict[Tuple[str, int], dict], credits: Dict, slots: int
+    ) -> bool:
+        """Decode, each DP's first rank: to each prefill's first stage (``infos``) its
+        credit (split_decode_headroom: even share, head room, head grant) and the request
+        slots split over them (rounded up). Never waits; returns False when a full socket
+        dropped a report, so the caller resends."""
+        if self.attn_tp_rank != 0 or self.attn_cp_rank != 0:
+            return True
         if not infos:
             return False
         self._headroom_seq += 1
-        msg = [
-            self.HEADROOM_HEADER,
-            f"{self.local_ip}:{self.rank_port}".encode("ascii"),
-            str(tokens // len(infos)).encode("ascii"),
-            str(self._headroom_seq).encode("ascii"),
-            str(-(-slots // len(infos))).encode("ascii"),
-        ]
+        local = f"{self.local_ip}:{self.rank_port}".encode("ascii")
+        seq = str(self._headroom_seq).encode("ascii")
+        each = str(-(-slots // len(infos))).encode("ascii")
         sent = True
-        for info in infos.values():
+        for key, info in infos.items():
+            even, room, grant = credits[key]
+            msg = [self.HEADROOM_HEADER, local, str(even).encode("ascii"), seq, each]
+            msg += [str(room).encode("ascii"), str(grant).encode("ascii")]
             sock, lock = CommonKVReceiver._connect_to_bootstrap_server(info)
             try:
                 with lock:
@@ -811,7 +828,12 @@ class CommonKVManager(BaseKVManager):
             return False
         if msg[0] == self.HEADROOM_HEADER:
             try:
-                self.decode_headroom[msg[1]] = (int(msg[3]), int(msg[2]), int(msg[4]))
+                # (seq, tokens, slots) and, with a head grant, (head room, grant):
+                # tokens only the request of that bootstrap room may spend.
+                entry = (int(msg[3]), int(msg[2]), int(msg[4]))
+                if len(msg) > 6 and int(msg[5]) != NO_ROOM:
+                    entry += (int(msg[5]), int(msg[6]))
+                self.decode_headroom[msg[1]] = entry
             except (IndexError, ValueError):
                 logger.warning("Dropping malformed decode headroom message")
             return True

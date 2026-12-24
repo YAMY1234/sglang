@@ -78,6 +78,7 @@ from sglang.srt.constrained.grammar_manager import GrammarManager
 from sglang.srt.debug_utils.pr_fix_toggle import maybe_revert_pr_fix
 from sglang.srt.disaggregation import role_switch
 from sglang.srt.disaggregation.checksum import KvChecksumComputer
+from sglang.srt.disaggregation.common.headroom import admission_tokens, credit_spend
 from sglang.srt.disaggregation.decode import (
     DecodePreallocQueue,
     DecodeTransferQueue,
@@ -5823,8 +5824,7 @@ class Scheduler(
                 running_loras.add(req.lora_id)
 
             if decode_room is not None:
-                decode_room[0] -= len(req.origin_input_ids)
-                decode_room[1] -= 1
+                credit_spend(decode_room, req.bootstrap_room, admission_tokens(req))
             if res != AddReqResult.CONTINUE:
                 if res == AddReqResult.NO_TOKEN:
                     # Set batch_is_full after making sure there are requests that can be served

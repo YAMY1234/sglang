@@ -44,6 +44,11 @@ from sglang.srt.disaggregation.checksum import (
     state_indices_for_request,
 )
 from sglang.srt.disaggregation.common.conn import CommonKVManager
+from sglang.srt.disaggregation.common.headroom import (
+    admission_tokens,
+    credit_fits,
+    credit_spend,
+)
 from sglang.srt.disaggregation.common.staging_buffer import (
     compute_grid_segments,
     staging_grid_tokens,
@@ -759,9 +764,11 @@ class SchedulerDisaggregationPrefillMixin:
     # event_loop_pp_disagg_prefill): admission skips a decode DP whose relayed credit is spent.
     _pp_headroom_gate: bool = False
     # Per decode DP ("ip:port" of its first rank): KV tokens and requests it can still
-    # take, from the last relayed DecodeHeadroomReq; admission spends a DP's credit less
-    # its admitted requests no report counts yet. None until the first report.
-    _decode_credits: Optional[Dict[str, Tuple[int, int]]] = None
+    # take, and the bootstrap room and tokens of a grant only that request may spend
+    # (split_decode_headroom), from the last relayed DecodeHeadroomReq; admission spends
+    # a DP's credit less its admitted requests no report counts yet. None until the
+    # first report.
+    _decode_credits: Optional[Dict[str, Tuple[int, ...]]] = None
     # PP0's first rank: sequence sum of the reports it last relayed.
     _headroom_seq_sum: int = -1
     # Logged with the early-send counts: passes in which the credit closed a decode DP
@@ -1997,7 +2004,9 @@ class SchedulerDisaggregationPrefillMixin:
                 continue
             kept.append(req)
             used = inflight.setdefault(req.disagg_dst_dp, [0, 0])
-            used[0] += len(req.origin_input_ids)
+            credit = self._decode_credits.get(req.disagg_dst_dp, ())
+            if len(credit) < 4 or req.bootstrap_room != credit[2]:  # (a grant paid it)
+                used[0] += admission_tokens(req)
             used[1] += 1
         queue.admit_inflight = kept
         return inflight
@@ -2007,28 +2016,32 @@ class SchedulerDisaggregationPrefillMixin:
         pass: its relayed credit less its admitted requests no report counts yet."""
         inflight = self._pp_pd_decode_inflight()
         left = {}
-        for key, (tokens, slots) in self._decode_credits.items():
+        for key, (tokens, slots, *grant) in self._decode_credits.items():
             used_tokens, used_reqs = inflight.get(key, (0, 0))
-            left[key] = [tokens - used_tokens, slots - used_reqs]
+            left[key] = [tokens - used_tokens, slots - used_reqs, *grant]
         return left
 
     def _pp_pd_decode_room(
         self: Scheduler, req: Req, left: Dict[str, List[int]]
     ) -> Optional[List[int]]:
-        """The credit left on the decode DP of req if req fits it, else None. A DP that
-        does not fit closes for the rest of the pass (shortest-first order holds within
-        it) while the others go on; a request whose DP is not known yet waits."""
+        """The credit left on the decode DP of req if req fits it, else None: the head
+        grant if req is the request it is bound to, else the even share (credit_fits). A
+        DP that does not fit closes for the rest of the pass (shortest-first order holds
+        within it) while the others go on; a request whose DP is not known yet waits."""
         dst = req.disagg_dst_dp
         room = left.get(dst)
         if room is None:
             if dst is None:
                 self._decode_unkeyed_waits += 1
             return None
-        if room[0] < len(req.origin_input_ids) or room[1] < 1:
-            if len(left) == len(self._decode_credits):
+        if not credit_fits(room, req.bootstrap_room, admission_tokens(req)):
+            if len(left) == len(self._decode_credits) and room[0] >= 0:
                 self._decode_credit_holds += 1  # the pass's first closed DP
             self._decode_dp_holds[dst] += 1
-            del left[dst]
+            if len(room) > 3 and req.bootstrap_room != room[2]:
+                room[0] = -1  # (its even share closes; the head's grant stays open)
+            else:
+                del left[dst]
             return None
         return room
 
@@ -2049,7 +2062,7 @@ class SchedulerDisaggregationPrefillMixin:
             f"{key} credit {tokens}/{slots}, closed {self._decode_dp_holds[key]}, "
             f"not counted {inflight.get(key, (0, 0))[0]} "
             f"({inflight.get(key, (0, 0))[1]} unbound)"
-            for key, (tokens, slots) in sorted(credits.items())
+            for key, (tokens, slots, *_) in sorted(credits.items())
         )
         logger.info(
             "PP PD prefill admission (cumulative): %d admitted with decode told to "
@@ -2066,8 +2079,8 @@ class SchedulerDisaggregationPrefillMixin:
             queue.park_wait_sum / max(parked, 1),
             "/".join(map(str, PARK_WAIT_BOUNDS + ("inf",))),
             "/".join(map(str, queue.park_waits)),
-            sum(tokens for tokens, _ in credits.values()) if credits else None,
-            sum(slots for _, slots in credits.values()) if credits else None,
+            sum(c[0] for c in credits.values()) if credits else None,
+            sum(c[1] for c in credits.values()) if credits else None,
             len(queue.admit_inflight),
             sum(not req.pending_bootstrap for req in queue.admit_inflight),
             self._decode_unkeyed_waits,
@@ -2082,12 +2095,9 @@ class SchedulerDisaggregationPrefillMixin:
         headroom = dict(queue.kv_manager.decode_headroom)
         if not headroom:
             return []
-        credits = {
-            key.decode("ascii"): (tokens, slots)
-            for key, (_, tokens, slots) in headroom.items()
-        }
+        credits = {key.decode("ascii"): entry[1:] for key, entry in headroom.items()}
         dsts = self._pp_pd_new_decode_dsts(credits)
-        seq_sum = sum(seq for seq, _, _ in headroom.values())
+        seq_sum = sum(entry[0] for entry in headroom.values())
         if seq_sum == self._headroom_seq_sum and not dsts:
             return []
         self._headroom_seq_sum = seq_sum

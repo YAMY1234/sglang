@@ -46,6 +46,10 @@ from sglang.srt.disaggregation.checksum import (
     state_indices_for_request,
 )
 from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVReceiver
+from sglang.srt.disaggregation.common.headroom import (
+    admission_tokens,
+    split_decode_headroom,
+)
 from sglang.srt.disaggregation import dp_land_move_glue as dpm_glue
 from sglang.srt.disaggregation.dp_admit_hold import (
     get_dp_admit_hold,
@@ -471,9 +475,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     Store the requests that are preallocating.
     """
 
-    # SGLANG_PD_DECODE_HEADROOM (set in __init__) and the last (tokens, request slots) sent.
+    # SGLANG_PD_DECODE_HEADROOM (set in __init__) and the last (tokens, request slots,
+    # queue head) sent.
     publish_headroom: bool = False
-    _published_headroom: Optional[Tuple[int, int]] = None
+    _published_headroom: Optional[tuple] = None
+    # ... KV tokens the queue head lacks under that report (split_decode_headroom): the
+    # room Atrium's keeper asks for. None while headroom is not published.
+    headroom_shortfall: Optional[int] = None
     # Destinations sent, and their count at the last report sent: a report follows every
     # destination on the same socket, so prefill knows which reports count a request.
     _headroom_dsts: int = 0
@@ -2086,22 +2094,47 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
     def _publish_headroom(self, allocatable_tokens: int) -> None:
         """SGLANG_PD_DECODE_HEADROOM: the KV tokens and request slots this pass leaves,
-        less what readied requests already wait for. Sent when it changes, after any
-        destinations sent since the last report, after a new prefill peer registered, or
-        when the last send failed."""
-        ready = [r for r in self.queue if r.waiting_for_input]
-        tokens = allocatable_tokens - sum(self._pre_alloc_fill_len(r.req) for r in ready)
-        headroom = (max(0, tokens), max(0, self._free_request_slots() - len(ready)))
+        less what readied requests already wait for, split over the prefill instances
+        with a grant for the queue head (split_decode_headroom). Sent when it or the head
+        changes, after any destinations sent since the last report, after a new prefill
+        peer registered, or when the last send failed."""
+        ready, head = [], None
+        for r in self.queue:
+            if r.waiting_for_input:
+                ready.append(r)
+            elif head is None:
+                head = r
+        tokens = allocatable_tokens - sum(
+            self._pre_alloc_fill_len(r.req) for r in ready
+        )
+        if head is not None:
+            # The head's prefill gets a grant bound to it (split_decode_headroom).
+            peer = self.kv_manager.headroom_peer(head.kv_receiver)
+            head = (
+                (peer, head.req.bootstrap_room, admission_tokens(head.req))
+                if peer is not None
+                else None
+            )
+        headroom = (
+            max(0, tokens),
+            max(0, self._free_request_slots() - len(ready)),
+            head,
+        )
         dsts = self._headroom_dsts
         peers = len(self.kv_manager.connection_pool)
         if (
             headroom != self._published_headroom
             or dsts != self._headroom_dsts_reported
             or peers != self._headroom_peers_reported
-        ) and self.kv_manager.publish_decode_headroom(*headroom):
-            self._published_headroom = headroom
-            self._headroom_dsts_reported = dsts
-            self._headroom_peers_reported = peers
+        ):
+            infos = self.kv_manager.decode_headroom_peers()
+            credits, self.headroom_shortfall = split_decode_headroom(
+                headroom[0], infos, head
+            )
+            if self.kv_manager.publish_decode_headroom(infos, credits, headroom[1]):
+                self._published_headroom = headroom
+                self._headroom_dsts_reported = dsts
+                self._headroom_peers_reported = peers
 
     def _log_prealloc_blocked(self) -> None:
         last_t, slot, tokens = self._prealloc_blocked_logged
