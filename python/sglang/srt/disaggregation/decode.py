@@ -158,6 +158,17 @@ _ADMIT_FENCE_REUSED = os.environ.get("SGLANG_Q38_ADMIT_FENCE_REUSED", "")
 _admit_fence_stats = {"fenced": 0, "skipped": 0, "mode": None}
 
 
+def _batch_tensor_refs(batch) -> list:
+    refs = []
+    for obj in (batch, batch.spec_info, batch.sampling_info):
+        for v in getattr(obj, "__dict__", {}).values():
+            if isinstance(v, torch.Tensor):
+                refs.append(v)
+            elif isinstance(v, (list, tuple)):
+                refs.extend(x for x in v if isinstance(x, torch.Tensor))
+    return refs
+
+
 def _admit_needs_fence(scheduler, reqs) -> bool:
     """Whether a prebuilt admission must wait for the whole in-flight forward. The WAR barrier
     already orders this stream after every forward before the in-flight one and after the in-flight
@@ -3577,6 +3588,10 @@ class SchedulerDisaggregationDecodeMixin:
                 if _ADMIT_FENCE_REUSED and batch.reqs:
                     # The rows the now in-flight forward touches (see _admit_needs_fence).
                     self._q38_inflight_rows = {r.kv.req_pool_idx for r in batch.reqs}
+                    # Without the fence, a merge can free this batch's tensors while the forward still reads
+                    # them; the allocator would hand their blocks to the next schedule-stream op. Keep them
+                    # until the next launch, whose WAR barrier orders this stream after the whole forward.
+                    self._q38_inflight_keep = _batch_tensor_refs(batch)
                 if ls is not None:
                     ls.gpu_b(self.forward_stream)
                 self.result_queue.append((batch.copy(), batch_result))
