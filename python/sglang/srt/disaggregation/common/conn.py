@@ -538,6 +538,8 @@ class CommonKVManager(BaseKVManager):
             self.register_to_bootstrap()
             self.transfer_infos = {}
             self.req_to_decode_prefix_len: Dict[int, int] = {}
+            # Senders whose finished sends wait for decode's destination.
+            self.parked_sends: Dict[int, CommonKVSender] = {}
             self.decode_kv_args_table = {}
             self.pp_group = get_parallel().pp_group
             if self.pp_size > 1:
@@ -968,6 +970,29 @@ class CommonKVManager(BaseKVManager):
         """The room's sends queued and finished so far, in queue order."""
         record = (self._send_records or {}).get(bootstrap_room)
         return (0, 0) if record is None else (record.queued, record.finished)
+
+    def dispatch_parked_sends(self, bootstrap_room: int) -> None:
+        """Queue a finished request's parked sends once decode's destination is
+        known (bootstrap thread, or the scheduler); sends built for another decode
+        prefix stay parked for the scheduler to rebuild."""
+        sender = self.parked_sends.get(bootstrap_room)
+        if (
+            sender is None
+            or self.request_status.get(bootstrap_room) != KVPoll.WaitingForInput
+            or self.req_to_decode_prefix_len.get(
+                bootstrap_room, sender.parked_prefix_len
+            )
+            != sender.parked_prefix_len
+        ):
+            return
+        # The pop decides which of the two threads queues them.
+        if self.parked_sends.pop(bootstrap_room, None) is None:
+            return
+        logger.info_once("Queuing finished KV sends when decode's destination arrives")
+        if sender._transfer_start_time is not None:
+            sender._transfer_start_time = time.perf_counter()
+        for args, kwargs in sender.parked:
+            self.add_transfer_request(*args, **kwargs)
 
     def _forget_sends(self, bootstrap_room: int) -> None:
         if self._send_records is not None:
@@ -2508,6 +2533,9 @@ class CommonKVSender(BaseKVSender):
         self._transfer_ring_bytes = 0
         self._transfer_start_time: Optional[float] = None
         self._early_send_wait_event: Optional[object] = None
+        self._held_sends: Optional[List[Tuple[tuple, dict]]] = None
+        self.parked: Optional[List[Tuple[tuple, dict]]] = []
+        self.parked_prefix_len = 0
         self.trace_ctx = TraceNullContext()
         if self.kv_mgr.sender_trace_module and get_observability().enable_trace:
             self.trace_ctx = TraceReqContext(
@@ -2731,11 +2759,8 @@ class CommonKVSender(BaseKVSender):
         # and NIXL workers synchronize on it before reading source KV.
         wait_event = self._early_send_wait_event
         self._early_send_wait_event = None
-        self.kv_mgr.add_transfer_request(
-            self.bootstrap_room,
-            kv_indices,
-            index_slice,
-            is_last_chunk,
+        args = (self.bootstrap_room, kv_indices, index_slice, is_last_chunk)
+        kwargs = dict(
             aux_index=self.aux_index if is_last_chunk else None,
             state_indices=state_indices if is_last_chunk else None,
             num_kv_tokens=num_kv_tokens,
@@ -2743,7 +2768,41 @@ class CommonKVSender(BaseKVSender):
             indices_event=indices_event,
             trace_ctx=self.trace_ctx.copy_for_thread(),
         )
+        if self._held_sends is None:
+            self.kv_mgr.add_transfer_request(*args, **kwargs)
+        else:
+            # Counted as queued now, so a page move waits for it like a queued send.
+            self.kv_mgr.note_send_enqueued(self.bootstrap_room)
+            kwargs["send_record"] = self.kv_mgr.send_record(self.bootstrap_room)
+            self._held_sends.append((args, kwargs))
         self._record_transfer_indices(kv_indices, state_indices)
+
+    def hold_sends(self) -> None:
+        """Keep the next sends until ``park_held_sends`` (scheduler thread)."""
+        self._held_sends = []
+
+    def park_held_sends(self, decode_prefix_len: int) -> None:
+        """Hand the held sends, built for ``decode_prefix_len``, to the manager,
+        which queues them when decode's destination arrives."""
+        self.parked, self._held_sends = self._held_sends, None
+        self.parked_prefix_len = decode_prefix_len
+        self.kv_mgr.parked_sends[self.bootstrap_room] = self
+        # The destination may have arrived while the sends were built.
+        self.kv_mgr.dispatch_parked_sends(self.bootstrap_room)
+
+    def drop_parked_sends(self) -> bool:
+        """Take back sends not queued yet (``parked`` becomes None), counted as
+        finished, and restart the send count; True if there were any."""
+        if self.kv_mgr.parked_sends.pop(self.bootstrap_room, None) is None:
+            return False
+        for _, kwargs in self.parked:
+            self.kv_mgr.note_send_finished(self.bootstrap_room, kwargs["send_record"])
+        self.parked = None
+        self.curr_idx = 0
+        self._transfer_num_kv_indices = self._transfer_num_state_indices = 0
+        self._transfer_ring_bytes = 0
+        self._transfer_start_time = None
+        return True
 
     def poll(self) -> KVPoll:
         return self._poll_with_status(self.kv_mgr.check_status)
@@ -2862,6 +2921,7 @@ class CommonKVSender(BaseKVSender):
             else:
                 self.kv_mgr.request_status.pop(self.bootstrap_room, None)
         self._retire_sends()
+        self.kv_mgr.parked_sends.pop(self.bootstrap_room, None)
         self.kv_mgr.req_to_decode_prefix_len.pop(self.bootstrap_room, None)
         self.kv_mgr.transfer_infos.pop(self.bootstrap_room, None)
         with self.kv_mgr.failure_lock:

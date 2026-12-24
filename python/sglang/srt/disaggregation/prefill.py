@@ -38,7 +38,7 @@ from sglang.srt.disaggregation.checksum import (
     page_indices_for_request,
     state_indices_for_request,
 )
-from sglang.srt.disaggregation.common.conn import CommonKVManager
+from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVSender
 from sglang.srt.disaggregation.common.staging_buffer import (
     compute_grid_segments,
     staging_grid_tokens,
@@ -261,6 +261,9 @@ def _send_done(peer) -> bool:
         # quiescence, so a move or reuse can land under a send still reading;
         # those bytes reach only the failed request's never-served destination.
         return True
+    # A send still parked for decode's destination is taken back instead of
+    # waited for; the scheduler builds it again once the destination is known.
+    sender.drop_parked_sends()
     queued, finished = manager.send_counts(room)
     return queued <= queued_before or finished > queued_before
 
@@ -360,6 +363,16 @@ class PrefillBootstrapQueue:
                     "supported by Mooncake."
                 )
         self.kv_manager = self._init_kv_manager()
+        # Only Mooncake's bootstrap thread queues parked sends; PP resolves parked
+        # requests on its own consensus poll, and staging sends on a positional grid.
+        self.sends_at_destination = (
+            envs.SGLANG_DISAGG_PREFILL_SEND_AT_DESTINATION.get()
+            and get_disagg().disaggregation_decode_allocation_policy
+            == "prefill_complete"
+            and self.transfer_backend == TransferBackend.MOONCAKE
+            and self.pp_size == 1
+            and not envs.SGLANG_DISAGG_STAGING_BUFFER.get()
+        )
         kv_storage_of(
             self.scheduler.req_to_token_pool, self.scheduler.token_to_kv_pool_allocator
         ).set_network_waiter(_send_waiter(self.scheduler))
@@ -581,14 +594,15 @@ class PrefillBootstrapQueue:
         assert req.metadata_buffer_index is not None
         return True
 
-    def finalize_bootstrap(self, req: Req) -> bool:
+    def finalize_bootstrap(self, req: Req, destination_known: bool = True) -> bool:
         """Initialize the sender after bootstrap completes.
         Returns False if no metadata buffer is available (non-terminal)."""
         assert req.pending_bootstrap, "finalize_bootstrap is not idempotent"
         if not self.ensure_metadata_buffer(req):
             return False
 
-        req.time_stats.set_bootstrap_done_time()
+        if destination_known:
+            req.time_stats.set_bootstrap_done_time()
         decode_prefix_len = req.disagg_kv_sender.pop_decode_prefix_len()
         req.start_send_idx = decode_prefix_len
         # Base of the staging chunk grid (suffix-relative send coordinates).
@@ -1464,6 +1478,12 @@ class SchedulerDisaggregationPrefillMixin:
                     req.disagg_kv_sender.mark_prefill_complete(draft_tail)
                 if not req.pending_bootstrap:
                     self.send_kv_chunk(req, last_chunk=True)
+                elif (
+                    self.disagg_prefill_bootstrap_queue.sends_at_destination
+                    and isinstance(req.disagg_kv_sender, CommonKVSender)
+                    and req.disagg_kv_sender.kv_mgr._dcp_pack_max_tokens is None
+                ):
+                    self.park_send_at_destination(req)
                 req.time_stats.set_prefill_transfer_queue_entry_time()
 
             else:
@@ -1637,6 +1657,13 @@ class SchedulerDisaggregationPrefillMixin:
                         self.optimistic_release_and_requeue(req)
                 continue
 
+            if req.disagg_awaits_destination:
+                if poll in (KVPoll.Failed, KVPoll.Bootstrapping):
+                    # As a parked request: only bootstrap has failed or is pending.
+                    self.handle_pending_bootstrap(req, poll)
+                    continue
+                self.see_destination(req)
+
             if poll in [KVPoll.WaitingForInput, KVPoll.Transferring]:
                 # todo: set Transferring correctly in backend
                 pass
@@ -1703,6 +1730,33 @@ class SchedulerDisaggregationPrefillMixin:
             self._release_mm_inputs(req)
 
         return done_reqs
+
+    def park_send_at_destination(self: Scheduler, req: Req) -> None:
+        """Finalize a finished request before decode answers and park its send
+        with the KV sender, which queues it as soon as the destination arrives."""
+        finalized = self.disagg_prefill_bootstrap_queue.finalize_bootstrap(
+            req, destination_known=False
+        )
+        assert finalized
+        self.checkpoint_disagg_prefill(req)
+        req.disagg_awaits_destination = True
+        sender = req.disagg_kv_sender
+        sender.hold_sends()
+        self.send_kv_chunk(req, last_chunk=True)
+        sender.park_held_sends(req.disagg_decode_prefix_len)
+
+    def see_destination(self: Scheduler, req: Req) -> None:
+        """Every rank knows the destination of a parked send: it is queued, or,
+        built for another decode prefix or taken back by a page move, built again."""
+        req.disagg_awaits_destination = False
+        req.time_stats.set_bootstrap_done_time()
+        sender = req.disagg_kv_sender
+        sender.kv_mgr.dispatch_parked_sends(sender.bootstrap_room)
+        sender.drop_parked_sends()
+        if sender.parked is None:
+            req.pending_bootstrap = True
+            self.disagg_prefill_bootstrap_queue.finalize_bootstrap(req)
+            self.send_kv_chunk(req, last_chunk=True)
 
     def handle_inflight_transfer_failure(self: Scheduler, req: Req) -> None:
         """Conclude an inflight request whose KV transfer failed."""
