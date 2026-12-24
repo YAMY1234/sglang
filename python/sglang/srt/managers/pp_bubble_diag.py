@@ -224,6 +224,17 @@ class PPBubbleDiag:
         return stats
 
 
+class _TimedReceiver:
+    """The request receiver (a frozen, slotted dataclass) with recv_requests timed."""
+
+    def __init__(self, receiver, recv_requests):
+        self._receiver = receiver
+        self.recv_requests = recv_requests
+
+    def __getattr__(self, name):
+        return getattr(self._receiver, name)
+
+
 def install(sched):
     """Attach the diag to a PD prefill PP scheduler; does nothing when the flag is off."""
     if not envs.SGLANG_PP_BUBBLE_DIAG.get():
@@ -273,7 +284,7 @@ def install(sched):
     )
     if not sched.pp_group.is_first_rank:
         rr = sched.request_receiver
-        rr.recv_requests = d.wrap(rr.recv_requests, "b")
+        sched.request_receiver = _TimedReceiver(rr, d.wrap(rr.recv_requests, "b"))
     tc = sched.tree_cache
     tc.check_prefetch_progress = d.wrap(tc.check_prefetch_progress, "e")
     linker = getattr(tc, "linker", None)

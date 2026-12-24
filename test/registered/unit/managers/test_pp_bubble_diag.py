@@ -3,6 +3,7 @@ parts that add up to the gap, and the switch off leaves the scheduler untouched.
 
 import random
 import unittest
+from dataclasses import dataclass
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -15,6 +16,19 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 MS = 1_000_000
 GPU_SHIFT_MS = 12_345.0  # the GPU clock is not the host clock
+
+
+@dataclass(kw_only=True, slots=True, frozen=True)
+class _Receiver:
+    """Refuses attribute writes, as SchedulerRequestReceiver does."""
+
+    pending: bool = True
+
+    def recv_requests(self):
+        return "recv"
+
+    def has_pending(self):
+        return self.pending
 
 
 class _Event:
@@ -181,7 +195,7 @@ def _scheduler(first_rank=False):
         waiting_queue=[],
         chunked_req=None,
         enable_fpm=False,
-        request_receiver=SimpleNamespace(recv_requests=method("recv")),
+        request_receiver=_Receiver(),
         tree_cache=SimpleNamespace(
             check_prefetch_progress=method("gate"),
             linker=SimpleNamespace(
@@ -235,6 +249,7 @@ class TestInstall(unittest.TestCase):
         self.assertEqual(sched._pp_launch_batch(), "_pp_launch_batch")
         self.assertEqual(d.n_launch, 1)
         self.assertEqual(sched.request_receiver.recv_requests(), "recv")
+        self.assertTrue(sched.request_receiver.has_pending())
         self.assertEqual(
             sched.tree_cache.linker.layer_done_counter.wait_until(0), "wait"
         )
