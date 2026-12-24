@@ -205,7 +205,9 @@ def _validate_prefill_complete(server_args: ServerArgs) -> None:
         unsupported.append("transfer backends other than Mooncake")
     if cfg.pp_size != 1 or cfg.attn_cp_size != 1 or cfg.dcp_size != 1:
         unsupported.append("pipeline or attention context parallelism")
-    attn_dp_size = cfg.dp_size if cfg.enable_dp_attention else 1
+    # --attn-dp-size carries the width; enable_dp_attention is only the
+    # deprecated spelling and resolves to False (parallel_hook.py).
+    attn_dp_size = cfg.attn_dp_size
     if cfg.tp_size != attn_dp_size:
         unsupported.append("attention tensor parallelism greater than one")
     if cfg.enable_pdmux or cfg.decoupled_spec_role != "null":
@@ -222,15 +224,14 @@ def _validate_prefill_complete(server_args: ServerArgs) -> None:
         cfg.disaggregation_decode_enable_radix_cache or cfg.enable_hierarchical_cache
     ):
         unsupported.append("decode radix cache or decode HiCache")
+    # A storage tier only changes where evicted pages go; requests keep the
+    # write-back checkpoint path, and the optimistic-prefill rule judges storage.
     if (
         cfg.disaggregation_mode == "prefill"
         and cfg.enable_hierarchical_cache
-        and (
-            cfg.hicache_storage_backend is not None
-            or cfg.hicache_write_policy != "write_back"
-        )
+        and cfg.hicache_write_policy != "write_back"
     ):
-        unsupported.append("prefill HiCache other than L2 write_back")
+        unsupported.append("prefill HiCache write policies other than write_back")
     if envs.SGLANG_DISAGG_STAGING_BUFFER.get():
         unsupported.append("staging buffers")
     if envs.SGLANG_RUST_SERVER.get():

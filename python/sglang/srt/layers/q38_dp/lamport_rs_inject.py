@@ -116,6 +116,10 @@ _SHARED_DOT = __import__("os").environ.get("SGLANG_Q38_DP_RS_SHARED_DOT", "0") =
 #: L42 arm D: the `fin` form also adds the gated shared partial `sp [W * R, H]` (bf16) to the fp32
 #: finalize accumulator before its one rounding (`moe_finalize_fuse_shared`'s order). Read once at import.
 _FIN_SP = __import__("os").environ.get("SGLANG_Q38_DP_RS_FINALIZE_SPLIT", "0") == "1"
+#: C3 (`SGLANG_Q38_XLAYER_PF=1`, TRT-LLM 12-11 XLAYER_PF `dep_evl`): `fin` launches compile the cross-layer L2
+#: prefetch (two spans a launch, `xlayer_pf.spans`); off, every launch is the stock kernel. Read once at import.
+_XLPF = __import__("os").environ.get("SGLANG_Q38_XLAYER_PF", "0") == "1"
+_PF_CHUNK = 16384
 
 
 def _hidden_hex(hidden: int) -> str:
@@ -219,6 +223,20 @@ def _finalized(g2_base, e2p_base, w_base, g, col, N: int, TOPK: int, sp_base, sp
     return out
 
 
+def _pf_policy_evl() -> cutlass.Int64:
+    # As trtllm_cute/ptx_helpers._policy_evict_last.
+    return cute.arch.inline_ptx(
+        "createpolicy.fractional.L2::evict_last.b64 {$w0}, 1.0;", write_only_types=[cutlass.Int64]
+    )
+
+
+def _pf_bulk_evl(addr: cutlass.Int64, nbytes: cutlass.Int32, pol: cutlass.Int64) -> None:
+    """L2 prefetch of `nbytes` (a multiple of 16) at `addr` (16-byte aligned), evict-last: a hint, nothing reads it."""
+    cute.arch.inline_ptx(
+        "cp.async.bulk.prefetch.L2.global.L2::cache_hint [{$r0}], {$r1}, {$r2};", read_only_args=[addr, nbytes, pol]
+    )
+
+
 def _rearm(local_buffer, offset, neg_zero_vec) -> None:
     """Store the not-ready marker into this rank's slot at `offset` (traced inline)."""
     local_buffer.store(
@@ -254,6 +272,10 @@ def _rs_inject_kernel(
     hid_base: cutlass.Int64,
     sgw_base: cutlass.Int64,
     spg_base: cutlass.Int64,
+    pf0_base: cutlass.Int64,
+    pf0_bytes: cutlass.Int32,
+    pf1_base: cutlass.Int64,
+    pf1_bytes: cutlass.Int32,
     N: cutlass.Constexpr[int],
     LOCAL_RANK: cutlass.Constexpr[int],
     WORLD_SIZE: cutlass.Constexpr[int],
@@ -269,6 +291,7 @@ def _rs_inject_kernel(
     DOT: cutlass.Constexpr[bool],
     SP: cutlass.Constexpr[bool],
     SPG: cutlass.Constexpr[bool],
+    PF: cutlass.Constexpr[bool],
 ):
     """Grid `(rows, HC / SPP)`, N / 8 threads a CTA: CTA `(row, c)` holds streams
     `[c * SPP, (c + 1) * SPP)` of the row."""
@@ -461,6 +484,29 @@ def _rs_inject_kernel(
         else:
             gate_v = mGate[row].to(cutlass.Float32)
 
+    if cutlass.const_expr(PF):
+        # C3 (TRT 12-11 XLAYER_PF dep_evl): while the peers' vectors are in flight, thread 0 of every CTA prefetches
+        # 16 KiB chunks of the next site's weights into L2, evict-last (a hint: no data path reads through it).
+        if tidx == 0:
+            pol = _pf_policy_evl()
+            pf_bases = (pf0_base, pf1_base)
+            pf_bytes = (pf0_bytes, pf1_bytes)
+            for k in cutlass.range_constexpr(2):
+                pbase = pf_bases[k]
+                pnb = pf_bytes[k]
+                if pnb > cutlass.Int32(0):
+                    nchunks = (pnb + cutlass.Int32(_PF_CHUNK - 1)) // cutlass.Int32(_PF_CHUNK)
+                    idx = bidx
+                    while idx < nchunks:
+                        off = cutlass.Int64(idx) * cutlass.Int64(_PF_CHUNK)
+                        rem = pnb - cutlass.Int32(off)
+                        sz = cutlass.Int32(_PF_CHUNK)
+                        if rem < cutlass.Int32(_PF_CHUNK):
+                            sz = rem
+                        if sz >= cutlass.Int32(16):
+                            _pf_bulk_evl(pbase + off, sz, pol)
+                        idx = idx + grid_n
+
     # ---- the receive and the ring's chain: bf16 after every add (the reduce-scatter's).
     first = []
     if cutlass.const_expr(STEP):
@@ -613,6 +659,10 @@ def _rs_inject(
     hid_base: cutlass.Int64,
     sgw_base: cutlass.Int64,
     spg_base: cutlass.Int64,
+    pf0_base: cutlass.Int64,
+    pf0_bytes: cutlass.Int32,
+    pf1_base: cutlass.Int64,
+    pf1_bytes: cutlass.Int32,
     stream: cuda.CUstream,
     N: cutlass.Constexpr[int],
     LOCAL_RANK: cutlass.Constexpr[int],
@@ -629,6 +679,7 @@ def _rs_inject(
     DOT: cutlass.Constexpr[bool],
     SP: cutlass.Constexpr[bool],
     SPG: cutlass.Constexpr[bool],
+    PF: cutlass.Constexpr[bool],
 ) -> None:
     inj = cute.make_tensor(inj_ptr, cute.make_layout((rows, HC), stride=(s_inj, 1)))
     gate = cute.make_tensor(gate_ptr, cute.make_layout((rows,), stride=(s_gate,)))
@@ -655,6 +706,10 @@ def _rs_inject(
         hid_base,
         sgw_base,
         spg_base,
+        pf0_base,
+        pf0_bytes,
+        pf1_base,
+        pf1_bytes,
         N,
         LOCAL_RANK,
         WORLD_SIZE,
@@ -670,16 +725,17 @@ def _rs_inject(
         DOT,
         SP,
         SPG,
+        PF,
     )
     kernel.launch(grid=(rows, HC // SPP, 1), block=(N // _VEC, 1, 1), stream=stream, use_pdl=PDL)
 
 
-#: Compiled launches by `(rank, world, device, hidden, hc, sum order, spp, step, fin, topk, pdl, sh, dot, sp, spg)`.
+#: Compiled launches by `(rank, world, device, hidden, hc, sum order, spp, step, fin, topk, pdl, sh, dot, sp, spg, pf)`.
 _COMPILED: dict = {}
 
 
 def _compile(key):
-    rank, world, device_index, hidden, hc, order, spp, step, fin, topk, pdl, sh, dot, sp, spg = key
+    rank, world, device_index, hidden, hc, order, spp, step, fin, topk, pdl, sh, dot, sp, spg, pf = key
     fn = _COMPILED.get(key)
     if fn is not None:
         return fn
@@ -729,6 +785,10 @@ def _compile(key):
         cutlass.Int64(p),
         cutlass.Int64(p),
         cutlass.Int64(p),
+        cutlass.Int64(p),
+        cutlass.Int32(0),
+        cutlass.Int64(p),
+        cutlass.Int32(0),
         make_fake_stream(),
         hidden,
         rank,
@@ -745,6 +805,7 @@ def _compile(key):
         bool(dot),
         bool(sp),
         bool(spg),
+        bool(pf),
         options="--enable-tvm-ffi",
     )
     _COMPILED[key] = fn
@@ -829,7 +890,10 @@ class RsInject:
         fn = cache.get(key)
         if fn is None:
             assert not torch.cuda.is_current_stream_capturing(), f"rs_inject variant {var} fin={fin} not built before capture"
-            fn = cache[key] = _compile((*self.base, spp, self.step, fin, self.topk, self.pdl if fin else False, *var))
+            fn = cache[key] = _compile((*self.base, spp, self.step, fin, self.topk, self.pdl if fin else False, *var,
+                                        bool(fin and _XLPF)))
+            if fin and _XLPF:
+                __import__("logging").getLogger(__name__).warning(f"C3_XLPF_COMPILED spp={spp} var={var}")
         return fn
 
     def spp(self, rows: int) -> int:
@@ -915,7 +979,7 @@ class RsInject:
         return None
 
     def _launch(self, fn, src, hc, inject, norm_weight, eps, shared, gate_logits, e2p, w, sp=None,
-                hid=None, sgw=None, spg=None):
+                hid=None, sgw=None, spg=None, pf=None):
         rows, width = hc.shape
         hc_out = torch.empty((rows, width), dtype=hc.dtype, device=hc.device)
         normed = torch.empty((rows, width), dtype=hc.dtype, device=hc.device)
@@ -953,6 +1017,7 @@ class RsInject:
             0 if hid is None else hid.data_ptr(),
             0 if sgw is None else sgw.data_ptr(),
             0 if spg is None else spg.data_ptr(),
+            *((pf[0][0], pf[0][1], pf[1][0], pf[1][1]) if pf else (0, 0, 0, 0)),
             stream,
         )
         if trip.steps is not None and index is None:
@@ -977,7 +1042,7 @@ class RsInject:
                             hid=hid, sgw=sgw)
 
     def run_fin(self, g2, w, e2p, hc, inject, norm_weight, eps: float, sh=None, gate=None, sp=None, *,
-                hid=None, sgw=None, sp_gate=None):
+                hid=None, sgw=None, sp_gate=None, pf=None):
         """`run` over the runner's unfinalized output of the group's `W * R` gathered rows (`g2` its
         permuted FC2 rows, `w` the routing weights, `e2p` the expanded -> permuted map): the same
         `(hc_out, normed)`. The variant is the set of optional operands given:
@@ -986,7 +1051,8 @@ class RsInject:
           Without `sh` the routed sum goes on unchanged (bitwise pkgd's zero shared + zero gate).
         - `sp` [W * R, H]: a shared partial per gathered row added to the fp32 finalize accumulator
           before its one rounding; with `sp_gate` [W * R] logits it is added as `sigmoid(sp_gate) * sp`.
-        All bf16, contiguous."""
+        All bf16, contiguous. `pf`: two `(ptr, bytes)` L2 prefetch spans (C3), read only by a launch built under
+        `SGLANG_Q38_XLAYER_PF=1`."""
         rows = hc.shape[0]
         m = self.trip.world * rows
         bf = torch.bfloat16
@@ -1009,7 +1075,7 @@ class RsInject:
         fn = self._fn(fin_spp(rows, self.hc_count, self.layouts, _SMS[0]), True, var)
         g_in = hid[:, 0] if hid is not None else gate
         return self._launch(fn, g2, hc, inject, norm_weight, eps, sh, g_in, e2p, w, sp,
-                            hid=hid, sgw=sgw, spg=sp_gate)
+                            hid=hid, sgw=sgw, spg=sp_gate, pf=pf)
 
 
 #: The `fin` variant T6s's `sgl.py` launches: sh + gate, plus sp under `SGLANG_Q38_DP_RS_FINALIZE_SPLIT=1` (arm D).

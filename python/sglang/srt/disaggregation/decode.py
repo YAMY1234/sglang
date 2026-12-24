@@ -912,6 +912,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             is_retracted = False
             is_rebootstrap = True
 
+        if is_rebootstrap and getattr(req, "prompt_ids_elided", False):
+            message = f"Request {req.rid} cannot be recomputed: decode elided its prompt ids"
+            logger.error(message)
+            prepare_abort(req, message, status_code=HTTPStatus.SERVICE_UNAVAILABLE)
+            self.scheduler.output_streamer.stream_output([req], req.return_logprob)
+            return
+
         if self._check_if_req_exceed_kv_capacity(req):
             return
 
@@ -989,6 +996,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             bootstrap_addr=_bootstrap_addr(req),
             bootstrap_room=req.bootstrap_room,
         )
+        # The DP controller already consumed the prefill's readiness for this
+        # room (q38_rank_bind); one-shot, a rebootstrap registers afresh.
+        if getattr(req, "q38_rb_ready", False):
+            kv_receiver.q38_rb_ready = True
+            req.q38_rb_ready = False
 
         decode_req = DecodeRequest(
             req=req, kv_receiver=kv_receiver, is_rebootstrap=is_rebootstrap

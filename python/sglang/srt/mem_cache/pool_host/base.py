@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import abc
+import fcntl
 import logging
 import os
 import threading
@@ -316,19 +317,57 @@ def synchronized(func):
 
 
 _host_pin_staggered = False
+_host_pin_depth = 0
 
 
-def _host_pin_stagger() -> None:
-    # Once per process: workers sharing a host pin their pools one after another,
-    # since pinning several large pools at once can exhaust host memory.
-    global _host_pin_staggered
+@contextmanager
+def _host_pin_turn(label: str):
+    # Workers sharing a host pin their pools one after another, since pinning several
+    # large pools at once can exhaust host memory. A node-wide flock (in /dev/shm, which
+    # the workers' containers share) gives the next pool its turn when the previous pin
+    # ends; without the lock file, the fixed per-slot delay as before.
+    global _host_pin_staggered, _host_pin_depth
     step = get_memory().hicache_host_pin_stagger_secs
-    if step <= 0 or _host_pin_staggered:
+    if step <= 0 or _host_pin_depth:
+        yield
         return
-    _host_pin_staggered = True
     slot = int(os.environ.get("CUDA_VISIBLE_DEVICES", "0").split(",")[0] or 0)
-    logger.info("HiCache host pool pin stagger: slot %d waits %.0f s", slot, slot * step)
-    time.sleep(slot * step)
+    path = os.environ.get(
+        "SGLANG_HICACHE_PIN_LOCK", f"/dev/shm/sglang-hicache-pin-{os.getuid()}.lock"
+    )
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError as e:
+        if not _host_pin_staggered:
+            _host_pin_staggered = True
+            logger.info(
+                "HiCache host pool pin stagger: no lock %s (%s); slot %d waits %.0f s",
+                path, e, slot, slot * step,
+            )
+            time.sleep(slot * step)
+        yield
+        return
+    _host_pin_depth += 1
+    try:
+        t0 = time.monotonic()
+        while True:  # a holder that never ends (a hung process) costs at most 16 steps
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() - t0 > 16 * step:
+                    logger.warning("HiCache host pool pin: %s still held after %.0f s; pinning without it", path, 16 * step)
+                    break
+                time.sleep(0.5)
+        t1 = time.monotonic()
+        yield
+        logger.info(
+            "HiCache host pool pin turn: slot %d %s pool waited %.1f s, pinned in %.1f s",
+            slot, label, t1 - t0, time.monotonic() - t1,
+        )
+    finally:
+        _host_pin_depth -= 1
+        os.close(fd)  # releases the flock
 
 
 class HostKVCache(abc.ABC):
@@ -339,6 +378,9 @@ class HostKVCache(abc.ABC):
     # Names this pool's page byte format in storage keys when it has one of its
     # own, so pages persisted in another format miss instead of loading.
     storage_format_tag: Optional[str] = None
+    # dtier: per-slot free counter (int32 tensor) once dtier arms it; a tier copy
+    # whose slots were freed while it ran is never published.
+    dtier_gen: Optional[torch.Tensor] = None
 
     def __init__(
         self,
@@ -407,7 +449,10 @@ class HostKVCache(abc.ABC):
         self.clear()
 
     def _allocate_host_buffer(self) -> None:
-        _host_pin_stagger()
+        with _host_pin_turn(self.pool_label):
+            self._allocate_pinned_host_buffer()
+
+    def _allocate_pinned_host_buffer(self) -> None:
         if self.size <= self.device_capacity_tokens:
             logger.warning(
                 "HiCache %s host pool (%d tokens) is smaller than the device pool (%d tokens);"
@@ -771,6 +816,8 @@ class HostKVCache(abc.ABC):
             f"{indices_cpu[~self.slot_used[indices_cpu]].tolist()}."
         )
         self.slot_used[indices_cpu] = False
+        if self.dtier_gen is not None:
+            self.dtier_gen[indices_cpu] += 1
         self.release_slots.append(indices_cpu)
         self.num_release_slots += len(indices_cpu)
         return len(indices)
