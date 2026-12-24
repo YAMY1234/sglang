@@ -4,7 +4,8 @@ TRT-style loop for the PP prefill server: stage 0 is the only scheduler (it
 ranks the queue); stages 1..pp-1 replay its decision, and every stage launches
 its forward first and does its host work while the GPU runs.
 
-Per loop iteration (slot s = iteration mod L), on every stage:
+Per loop iteration (slot s = iteration mod L, or see SGLANG_PP_LAUNCH_FIRST
+below), on every stage:
 
   results (in launch order, at the same logical point on every stage):
     stage 0 processes every in-flight result whose output is already back
@@ -37,6 +38,12 @@ Per loop iteration (slot s = iteration mod L), on every stage:
        of the ranking happen here, identically on every stage, so the trees
        stay mirrored and stage 0's ranking at the next iteration is a pure
        read.
+
+SGLANG_PP_LAUNCH_FIRST=1: slot s = launches mod L. An iteration that launches
+nothing no longer uses up a slot, so s holds a batch only when all L are in
+flight: stage 0 never blocks on a result while a slot is free, and a runnable
+batch launches before older results are back. Every stage counts the same
+launches, so every stage uses the same slot for a batch.
 
 Every cross-stage message keeps its (group, tag) channel and its per-channel
 program order on sender and receiver; only the interleaving between channels
@@ -403,11 +410,15 @@ def _event_loop_pp_disagg_prefill_ex(self: "Scheduler") -> None:
     L = self.pp_loop_size
     inflight = deque()  # _InFlight, launch order
     n_launched = n_done = 0
+    launch_first = _env_on("SGLANG_PP_LAUNCH_FIRST")
+    if launch_first:
+        logger.info("SGLANG_PP_LAUNCH_FIRST: slot = launches mod %d", L)
     _install_pre_subs(self, tr)
 
     while True:
         server_is_idle = True
-        for mb_id in range(L):
+        for it in range(L):
+            mb_id = n_launched % L if launch_first else it
             if tr is not None:
                 tr.begin(mb_id)
             st.start()
