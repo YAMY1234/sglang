@@ -2,13 +2,16 @@
 prefill instance may admit against, the decode side (publish, Atrium's keeper) and the
 prefill side (admission) alike. No torch: the keeper and tests import it bare."""
 
-from typing import Dict, Hashable, Iterable, List, Tuple
+import math
+import time
+from typing import Dict, Hashable, Iterable, List, Optional, Tuple
 
 # A not-yet-admitted request of decode's prealloc queue: (prefill peer, bootstrap room,
 # KV tokens decode's own allocation test needs, KV tokens its prefill charges), in queue
 # order.
 Want = Tuple[Hashable, int, int, int]
 WALK = 256  # (queue entries the split assigns at most)
+RELEASE_TAU_S = 10.0  # (time constant of decode's release rate, SGLANG_PD_DECODE_CREDIT_SOL)
 
 
 def admission_tokens(req) -> int:
@@ -75,3 +78,42 @@ def credit_spend(left: List, room: int, need: int) -> None:
     else:
         left[0] -= need
         left[1] -= 1
+
+
+class ReleaseRate:
+    """SGLANG_PD_DECODE_CREDIT_SOL, decode: KV tokens and requests one DP frees per second, an
+    exponentially decaying average updated where requests finish (``note``); and once a
+    minute the rate it predicted against what was freed (its forecast error)."""
+
+    def __init__(self, clock=time.monotonic):
+        self.clock = clock
+        self.t = self.win_t = clock()
+        self.tokens = self.reqs = self.win_pred = 0.0
+        self.win_tokens = 0
+
+    def note(self, tokens: int) -> None:
+        now = self.clock()
+        decay = math.exp((self.t - now) / RELEASE_TAU_S)
+        self.tokens = self.tokens * decay + tokens / RELEASE_TAU_S
+        self.reqs = self.reqs * decay + 1 / RELEASE_TAU_S
+        self.t = now
+        self.win_tokens += tokens
+
+    def rate(self) -> Tuple[float, float]:
+        decay = math.exp((self.t - self.clock()) / RELEASE_TAU_S)
+        return self.tokens * decay, self.reqs * decay
+
+    def minute(self) -> Optional[Tuple[float, float]]:
+        """Once a minute: (tokens/s predicted at its start, tokens/s freed in it), else None."""
+        now = self.clock()
+        if now - self.win_t < 60:
+            return None
+        out = (self.win_pred, self.win_tokens / (now - self.win_t))
+        self.win_t, self.win_tokens, self.win_pred = now, 0, self.rate()[0]
+        return out
+
+
+def release_forecast(rate: Tuple[int, int], lead_s: float) -> Tuple[int, int]:
+    """Prefill: KV tokens and request slots its share of a decode DP's release rate (tokens/s,
+    requests/ks) frees within ``lead_s``, its own admission-to-readiness time."""
+    return int(rate[0] * lead_s), int(rate[1] * lead_s / 1000)

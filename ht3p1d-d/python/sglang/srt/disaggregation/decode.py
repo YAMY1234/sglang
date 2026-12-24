@@ -47,7 +47,10 @@ from sglang.srt.disaggregation.checksum import (
 )
 from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVReceiver
 from sglang.srt.disaggregation.common.headroom import WALK as HEADROOM_WALK
-from sglang.srt.disaggregation.common.headroom import split_decode_headroom
+from sglang.srt.disaggregation.common.headroom import (
+    ReleaseRate,
+    split_decode_headroom,
+)
 from sglang.srt.disaggregation import dp_land_move_glue as dpm_glue
 from sglang.srt.disaggregation.dp_admit_hold import (
     get_dp_admit_hold,
@@ -480,6 +483,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     # ... KV tokens the queue head lacks under that split (split_decode_headroom): the
     # room Atrium's keeper asks for. None while headroom is not published.
     headroom_shortfall: Optional[int] = None
+    # SGLANG_PD_DECODE_CREDIT_SOL (set in __init__): this DP's release rate, updated where
+    # requests finish and published with the headroom.
+    release_rate: Optional[ReleaseRate] = None
     # Destinations sent, and their count at the last report sent: a report follows every
     # destination on the same socket, so prefill knows which reports count a request.
     _headroom_dsts: int = 0
@@ -562,6 +568,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             and get_disagg().disaggregation_decode_allocation_policy
             == "prefill_complete"
         )
+        if self.publish_headroom and envs.SGLANG_PD_DECODE_CREDIT_SOL.get():
+            self.release_rate = ReleaseRate()
         self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
         if self.enable_staging and self.is_mla_backend:
             raise RuntimeError(
@@ -2098,12 +2106,19 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         the requests queued here, each at what this pass's allocation test would need
         for it (``retractable_tokens`` as there; split_decode_headroom). Sent when it or
         the queue changes, after any destinations sent since the last report, after a new
-        prefill peer registered, or when the last send failed."""
+        prefill peer registered, or when the last send failed.
+        SGLANG_PD_DECODE_CREDIT_SOL: plus the keeper's pages that free at once or shortly;
+        a readied request stays in its prefill's admitted count until decode allocates
+        it, so it is not subtracted here too; the release rate rides along."""
+        sol = self.release_rate is not None
         ready = [r for r in self.queue if r.waiting_for_input]
-        tokens = allocatable_tokens - sum(
-            self._pre_alloc_fill_len(r.req) for r in ready
-        )
-        slots = max(0, self._free_request_slots() - len(ready))
+        held = sum(self._pre_alloc_fill_len(r.req) for r in ready)
+        if sol:
+            tokens = allocatable_tokens + self._keeper_credit_tokens()
+            slots = self._free_request_slots()
+        else:
+            tokens = allocatable_tokens - held
+            slots = max(0, self._free_request_slots() - len(ready))
         # (at most one grant per slot; the first request's need also sets the shortfall)
         walk, wants = max(1, min(slots, HEADROOM_WALK)), []
         page = self.token_to_kv_pool_allocator.page_size
@@ -2135,12 +2150,38 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             credits, self.headroom_shortfall = split_decode_headroom(
                 headroom[0], slots, infos, wants
             )
-            if self.kv_manager.publish_decode_headroom(infos, credits):
+            rate = ()  # (C1: each prefill's share of the release rate)
+            if sol:
+                # The keeper frees what the head lacks in free pages after the readied ones.
+                need = wants[0][2] if wants else 0
+                self.headroom_shortfall = max(0, need - max(0, allocatable_tokens - held))
+                tokens_s, reqs_s = self.release_rate.rate()
+                n = max(1, len(infos))
+                rate = ((round(tokens_s) // n, round(reqs_s * 1000) // n),)
+            if self.kv_manager.publish_decode_headroom(infos, credits, *rate):
                 self._published_headroom = headroom
                 self._headroom_dsts_reported = dsts
                 self._headroom_peers_reported = peers
 
+    def _keeper_credit_tokens(self) -> int:
+        """SGLANG_PD_DECODE_CREDIT_SOL: KV tokens Atrium's keeper holds that it gives up at
+        once or shortly (secondary copies, only copies being demoted); 0 without it."""
+        keeper = getattr(self.scheduler, "_atrium_keeper", None)
+        credit = getattr(keeper, "headroom_credit", None)
+        return sum(credit()) if credit is not None else 0
+
     def _log_prealloc_blocked(self) -> None:
+        minute = self.release_rate.minute() if self.release_rate is not None else None
+        if minute is not None:
+            logger.info(
+                "PD decode release rate (SGLANG_PD_DECODE_CREDIT_SOL): %.0f tokens/s "
+                "predicted at the last minute's start, %.0f freed in it (error %+.0f); now "
+                "%.0f tokens/s, %.3f requests/s.",
+                minute[0],
+                minute[1],
+                minute[0] - minute[1],
+                *self.release_rate.rate(),
+            )
         last_t, slot, tokens = self._prealloc_blocked_logged
         now = time.monotonic()
         if now - last_t < 60 or (slot, tokens) == (

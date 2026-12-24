@@ -2940,6 +2940,11 @@ class Scheduler(
             output_streamer=self.output_streamer,
             beam_coordinator=self.beam_coordinator,
             abort_request=self.abort_request,
+            release_rate=(
+                self.disagg_decode_prealloc_queue.release_rate
+                if self.disagg_decode_prealloc_queue is not None
+                else None
+            ),
         )
 
     def init_internal_state(self) -> None:

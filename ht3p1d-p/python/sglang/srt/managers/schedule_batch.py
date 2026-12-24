@@ -1080,6 +1080,11 @@ class Req(ReqDllmMixin):
     # known yet, so not admissible).
     disagg_headroom_counted = False
     disagg_dst_dp = None
+    # SGLANG_PD_DECODE_CREDIT_SOL (PP0): when it was admitted and its last chunk launched, and
+    # the admission-to-readiness time PP0 forecast with then (_pp_pd_note_lead).
+    disagg_admitted_at: Optional[float] = None
+    disagg_launched_at: Optional[float] = None
+    disagg_lead_forecast: Optional[float] = None
 
     def __init__(
         self,

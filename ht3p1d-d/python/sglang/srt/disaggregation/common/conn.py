@@ -338,8 +338,12 @@ class CommonKVManager(BaseKVManager):
     decode_headroom: Optional[Dict[bytes, Tuple[int, ...]]] = None
     # ... and when each DP's last report arrived (time.monotonic; logging only).
     decode_headroom_at: Optional[Dict[bytes, float]] = None
+    # ... and this prefill's share of each DP's release rate, (tokens/s, requests/ks); (0, 0)
+    # from a version-1 report (SGLANG_PD_DECODE_CREDIT_SOL sends version 2).
+    decode_release_rate: Optional[Dict[bytes, Tuple[int, int]]] = None
     _headroom_seq: int = 0
     HEADROOM_HEADER = b"HEADROOM"
+    HEADROOM2_HEADER = b"HEADROOM2"
     _staging_ctx = None
     # Prefill -> decode, prefill_complete: this rank closed the room.
     ROOM_CLOSED_HEADER = b"ROOM_CLOSED"
@@ -507,6 +511,7 @@ class CommonKVManager(BaseKVManager):
                 self.deferred_bootstrap = DeferredBootstrap(room_timeout)
                 self.decode_headroom = {}
                 self.decode_headroom_at = {}
+                self.decode_release_rate = {}
             else:
                 self.closing_rooms = ClosingRooms(room_timeout)
 
@@ -802,11 +807,16 @@ class CommonKVManager(BaseKVManager):
         return None
 
     def publish_decode_headroom(
-        self, infos: Dict[Tuple[str, int], dict], credits: Dict
+        self,
+        infos: Dict[Tuple[str, int], dict],
+        credits: Dict,
+        rate: Optional[Tuple[int, int]] = None,
     ) -> bool:
         """Decode, each DP's first rank: to each prefill's first stage (``infos``) its
         credit (split_decode_headroom): KV tokens and request slots any of its requests
         may spend, then (bootstrap room, tokens) grants only that request may spend.
+        With ``rate`` (each prefill's share of the DP's release rate, tokens/s and
+        requests/ks) the frame is version 2 and carries it before the grants.
         Never waits; returns False when a full socket dropped a report, so the caller
         resends."""
         if self.attn_tp_rank != 0 or self.attn_cp_rank != 0:
@@ -819,8 +829,10 @@ class CommonKVManager(BaseKVManager):
         sent = True
         for key, info in infos.items():
             tokens, slots, bound = credits[key]
-            msg = [self.HEADROOM_HEADER, local, str(tokens).encode("ascii"), seq]
+            header = self.HEADROOM_HEADER if rate is None else self.HEADROOM2_HEADER
+            msg = [header, local, str(tokens).encode("ascii"), seq]
             msg += [str(slots).encode("ascii")]
+            msg += [str(x).encode("ascii") for x in rate or ()]
             msg += [str(x).encode("ascii") for pair in bound for x in pair]
             sock, lock = CommonKVReceiver._connect_to_bootstrap_server(info)
             try:
@@ -833,13 +845,19 @@ class CommonKVManager(BaseKVManager):
     def _handle_bootstrap_message(self, msg: List[bytes]) -> bool:
         if self.deferred_bootstrap is None or not msg:
             return False
-        if msg[0] == self.HEADROOM_HEADER:
+        if msg[0] in (self.HEADROOM_HEADER, self.HEADROOM2_HEADER):
             try:
                 # (seq, tokens, slots, then bootstrap room, tokens of each grant only
-                # that request may spend: split_decode_headroom)
+                # that request may spend: split_decode_headroom; version 2 has the
+                # release rate between slots and the grants)
+                v2 = msg[0] == self.HEADROOM2_HEADER
+                rate = (int(msg[5]), int(msg[6])) if v2 else (0, 0)
+                rest = msg[4:5] + msg[7:] if v2 else msg[4:]
                 self.decode_headroom[msg[1]] = (int(msg[3]), int(msg[2])) + tuple(
-                    int(x) for x in msg[4:]
+                    int(x) for x in rest
                 )
+                if self.decode_release_rate is not None:
+                    self.decode_release_rate[msg[1]] = rate
                 self.decode_headroom_at[msg[1]] = time.monotonic()
             except (IndexError, ValueError):
                 logger.warning("Dropping malformed decode headroom message")

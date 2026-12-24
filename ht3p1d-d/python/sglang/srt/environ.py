@@ -1004,6 +1004,9 @@ class Envs:
     # to each prefill's first stage after its allocation pass; prefill admits only what fits.
     # Set on both roles.
     SGLANG_PD_DECODE_HEADROOM = EnvBool(False)
+    # With it: decode's credit adds Atrium's secondary and demoting pages, leaves readied requests to
+    # prefill's count, and carries its release rate; PP0 adds rate x its admission-to-readiness time.
+    SGLANG_PD_DECODE_CREDIT_SOL = EnvBool(False)
 
     # ===================================================================
     # Distributed and model-parallel runtime

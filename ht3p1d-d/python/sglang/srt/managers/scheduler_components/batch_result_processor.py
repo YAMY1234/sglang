@@ -56,6 +56,7 @@ from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 if TYPE_CHECKING:
     from sglang.srt.beam_search.coordinator import BeamCoordinator
     from sglang.srt.configs.model_config import ModelConfig
+    from sglang.srt.disaggregation.common.headroom import ReleaseRate
     from sglang.srt.disaggregation.decode_kvcache_offload_manager import (
         DecodeKVCacheOffloadManager,
     )
@@ -113,6 +114,8 @@ class SchedulerBatchResultProcessor:
     output_streamer: SchedulerOutputStreamer
     beam_coordinator: BeamCoordinator
     abort_request: Callable
+    # PD decode, SGLANG_PD_DECODE_CREDIT_SOL: the prealloc queue's release rate.
+    release_rate: Optional[ReleaseRate] = None
 
     def process_batch_result_prebuilt(self, batch: ScheduleBatch):
         assert self.disaggregation_mode == DisaggregationMode.DECODE
@@ -1469,7 +1472,12 @@ class SchedulerBatchResultProcessor:
                     if get_exec().mamba.enable_mamba_extra_buffer_lazy
                     else True
                 )
+                rate = self.release_rate
+                owned = req.owned_kv_len() if rate is not None else 0
                 release_kv_cache(req, self.tree_cache, checkpoint=checkpoint)
+                if rate is not None:
+                    # (pages Atrium's keeper protected in the release stay held)
+                    rate.note(max(0, owned - req.kv.cache_protected_len))
 
             req.time_stats.set_completion_time()
 

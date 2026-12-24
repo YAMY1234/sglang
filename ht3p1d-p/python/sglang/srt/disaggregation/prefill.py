@@ -48,6 +48,7 @@ from sglang.srt.disaggregation.common.headroom import (
     admission_tokens,
     credit_fits,
     credit_spend,
+    release_forecast,
 )
 from sglang.srt.disaggregation.common.staging_buffer import (
     compute_grid_segments,
@@ -783,6 +784,16 @@ class SchedulerDisaggregationPrefillMixin:
     # SGLANG_PD_DECODE_HEADROOM with SGLANG_PP_PD_READY_AT_ADMIT (set by
     # event_loop_pp_disagg_prefill): admission skips a decode DP whose relayed credit is spent.
     _pp_headroom_gate: bool = False
+    # SGLANG_PD_DECODE_CREDIT_SOL with the gate (set there): PP0 adds to each decode DP's
+    # relayed credit its share of the DP's release rate times L, PP0's average time from
+    # admission to readiness (the last stage's launch of the last chunk), measured at each
+    # result as (pp - 1) / pp of launch-to-result after PP0's own launch
+    # (_pp_lead_frac); per minute: (samples, their sum, sum of |L at admission - sample|).
+    _pp_credit_sol: bool = False
+    _pp_lead_frac: float = 0.0
+    _pp_lead_s: Optional[float] = None
+    _pp_lead_stats: Tuple[int, float, float] = (0, 0.0, 0.0)
+    _decode_forecast: Dict[str, Tuple[int, int]] = {}
     # Per decode DP ("ip:port" of its first rank): KV tokens and requests it can still
     # take, then the bootstrap room and tokens of each grant only that request may spend
     # (split_decode_headroom), from the last relayed DecodeHeadroomReq; admission spends
@@ -1284,6 +1295,8 @@ class SchedulerDisaggregationPrefillMixin:
                         advance_logprob_pt(i, req)
                         continue
 
+                if self._pp_credit_sol:
+                    self._pp_pd_note_lead(req)
                 if req.wd_pending:
                     # Inserted at the PP-wide load verdict (_wd_apply), if it holds.
                     req.wd_checkpoint_due = True
@@ -1980,6 +1993,8 @@ class SchedulerDisaggregationPrefillMixin:
                     and req.extend_end >= len(req.origin_input_ids)
                 ):
                     req.disagg_kv_sender.mark_prefill_complete()
+                    if self._pp_credit_sol:
+                        req.disagg_launched_at = time.monotonic()
         if not reqs:
             return
         if not self.pp_group.is_last_rank:
@@ -2015,6 +2030,9 @@ class SchedulerDisaggregationPrefillMixin:
                 continue
             req.disagg_admit_noted = True
             queue.admit_unbound.append(req)
+            if self._pp_credit_sol:
+                req.disagg_admitted_at = time.monotonic()
+                req.disagg_lead_forecast = self._pp_lead_s
             if self._pp_headroom_gate:
                 queue.admit_inflight.append(req)
                 # Before decode can see the request: its destinations get stamped.
@@ -2089,11 +2107,39 @@ class SchedulerDisaggregationPrefillMixin:
         bound = len(room) > 2 and req.bootstrap_room in room[2]
         req.disagg_headroom_charge = (time.monotonic(), seq, arrived, bound)
 
+    def _pp_pd_note_lead(self: Scheduler, req: Req) -> None:
+        """SGLANG_PD_DECODE_CREDIT_SOL, PP0 at a request's result: its admission-to-readiness
+        time into the average L its release forecast uses, and the minute's error stats."""
+        admitted, launched = req.disagg_admitted_at, req.disagg_launched_at
+        if admitted is None or launched is None or not self.pp_group.is_first_rank:
+            return
+        lead = launched - admitted + (time.monotonic() - launched) * self._pp_lead_frac
+        ema = self._pp_lead_s
+        self._pp_lead_s = lead if ema is None else ema + 0.05 * (lead - ema)
+        at = req.disagg_lead_forecast
+        n, total, err = self._pp_lead_stats
+        self._pp_lead_stats = (n + 1, total + lead, err + abs((at or 0.0) - lead))
+        req.disagg_admitted_at = None
+
     def _pp_pd_log_admit_stats(self: Scheduler) -> None:
         now = time.monotonic()
         if now - self._pp_admit_stats_logged < 60:
             return
         self._pp_admit_stats_logged = now
+        if self._pp_credit_sol:
+            n, total, err = self._pp_lead_stats
+            self._pp_lead_stats = (0, 0.0, 0.0)
+            logger.info(
+                "PP PD release forecast (SGLANG_PD_DECODE_CREDIT_SOL): admission to "
+                "readiness L %s s (average); last minute %d results, mean %.3f s, mean "
+                "|L at admission - measured| %.3f s; forecast per decode DP (tokens, "
+                "requests): %s.",
+                "none" if self._pp_lead_s is None else f"{self._pp_lead_s:.3f}",
+                n,
+                total / max(n, 1),
+                err / max(n, 1),
+                self._decode_forecast or "none",
+            )
         queue = self.disagg_prefill_bootstrap_queue
         parked = sum(queue.park_waits)
         credits = self._decode_credits or {}
@@ -2146,6 +2192,18 @@ class SchedulerDisaggregationPrefillMixin:
         if seq_sum == self._headroom_seq_sum and not dsts:
             return []
         self._headroom_seq_sum = seq_sum
+        if self._pp_credit_sol and self._pp_lead_s:
+            # Relayed with the credit, so every stage admits against the same number.
+            rates = dict(queue.kv_manager.decode_release_rate)
+            self._decode_forecast = {
+                key.decode("ascii"): release_forecast(
+                    rates.get(key, (0, 0)), self._pp_lead_s
+                )
+                for key in headroom
+            }
+            for key, (tokens, reqs) in self._decode_forecast.items():
+                credit = credits[key]
+                credits[key] = (credit[0] + tokens, credit[1] + reqs) + credit[2:]
         self._decode_credit_src = {
             key.decode("ascii"): (entry[0], arrived.get(key))
             for key, entry in headroom.items()
@@ -2409,6 +2467,10 @@ class SchedulerDisaggregationPrefillMixin:
         )
         if self._pp_headroom_gate:
             kv_mgr.decode_headroom_stamps = {}
+        self._pp_credit_sol = (
+            self._pp_headroom_gate and envs.SGLANG_PD_DECODE_CREDIT_SOL.get()
+        )
+        self._pp_lead_frac = (get_parallel().pp_size - 1) / get_parallel().pp_size
         if envs.SGLANG_PP_PD_READY_AT_ADMIT.get() and not self._pp_ready_at_admit:
             logger.warning(
                 "SGLANG_PP_PD_READY_AT_ADMIT ignored: it needs "
@@ -2422,9 +2484,11 @@ class SchedulerDisaggregationPrefillMixin:
                 "PP PD prefill: PP0 tells decode to allocate at admission; a request "
                 "bound at PP0's relayed poll sends at forward end and frees as under "
                 "early (SGLANG_PP_PD_READY_AT_ADMIT). Decode headroom gate: %s. "
-                "Ready at the last stage's launch instead: %s.",
+                "Ready at the last stage's launch instead: %s. Release forecast in the "
+                "credit (SGLANG_PD_DECODE_CREDIT_SOL): %s.",
                 self._pp_headroom_gate,
                 self._pp_ready_at_last_launch,
+                self._pp_credit_sol,
             )
         return self._pp_ready_at_admit
 

@@ -1,5 +1,7 @@
 """Exercise the allocation policy through production transport and queue methods."""
 
+import itertools
+import random
 import threading
 import time
 import unittest
@@ -27,8 +29,10 @@ from sglang.srt.disaggregation.common.conn import (
     PrefillServerInfo,
 )
 from sglang.srt.disaggregation.common.headroom import (
+    ReleaseRate,
     admission_tokens,
     credit_spend,
+    release_forecast,
     split_decode_headroom,
 )
 from sglang.srt.disaggregation.common.utils import TransferKVChunk, unpack_int_lists
@@ -1974,6 +1978,350 @@ class TestPipelinedPrefillAttentionTPDecode(CustomTestCase):
         self._split_pass(queue, stages, 1000)
         grants = stages["p1"]._decode_credits["d"][2:]
         self.assertEqual(grants, (big.bootstrap_room, 900))
+
+    # SGLANG_PD_DECODE_CREDIT_SOL (C1): decode's credit counts what SOL says.
+    def _sol_rig(self, peers, keeper=None, clock=None, rows=64):
+        """_split_rig with C1 on at decode, its keeper (if any) on the scheduler; the
+        release rate shares it publishes land in ``rates``."""
+        queue, stages = self._split_rig(peers, rows)
+        queue.release_rate = ReleaseRate(clock or (lambda: 0.0))
+        queue.scheduler = SimpleNamespace(_atrium_keeper=keeper)
+        publish, rates = queue.kv_manager.publish_decode_headroom, []
+
+        def publish_sol(infos, credits, rate=None):
+            rates.append(rate)
+            return publish(infos, credits)
+
+        queue.kv_manager.publish_decode_headroom = publish_sol
+        return queue, stages, rates
+
+    @unittest.skipUnless(
+        hasattr(SchedulerDisaggregationPrefillMixin, "_pp_pd_note_lead"),
+        "this tree has no decode credit forecast (P overlay)",
+    )
+    def test_decode_credit_sol_adds_secondary_and_demoting_pages_only(self):
+        """The keeper's secondary copies and only copies being demoted count as free; its
+        other only copies never do. The head's shortfall, what the keeper frees, stays
+        what the free pages lack."""
+        keeper = SimpleNamespace(headroom_credit=lambda: (300, 200), held_tokens=50_000)
+        queue, stages, _ = self._sol_rig(["p0"], keeper)
+        stage = stages["p0"]
+        self._split_req(queue, stage, "p0", "head", 1400)
+        self.assertEqual(self._split_pass(queue, stages, 1000), ["head"])
+        self.assertEqual(stage._decode_credits["d"], (1500, 64))
+        self.assertEqual(queue.headroom_shortfall, 400)
+        queue.queue.clear()  # (decode allocated it)
+        queue._publish_headroom(1000)
+        self.assertEqual(stage._decode_credits["d"], (1500, 64))
+        # No keeper, or one without the attribute: free pages only.
+        for scheduler in (SimpleNamespace(), SimpleNamespace(_atrium_keeper=object())):
+            queue.scheduler = scheduler
+            queue._publish_headroom(1000)
+            self.assertEqual(stage._decode_credits["d"], (1000, 64))
+        # Switch off: as before, keeper or not.
+        queue.release_rate = None
+        queue.scheduler = SimpleNamespace(_atrium_keeper=keeper)
+        queue._publish_headroom(900)
+        self.assertEqual(stage._decode_credits["d"], (900, 64))
+
+    @unittest.skipUnless(
+        hasattr(SchedulerDisaggregationPrefillMixin, "_pp_pd_note_lead"),
+        "this tree has no decode credit forecast (P overlay)",
+    )
+    def test_decode_credit_sol_counts_a_committed_request_once_until_decode_allocates(
+        self,
+    ):
+        """RSP1A: a request ready at decode with no pages was subtracted by decode's report
+        and again by its prefill's admitted count. Under C1 only the prefill counts it,
+        from admission until a report sent after decode allocated it; from then on
+        decode's free pages do."""
+        for sol in (False, True):
+            queue, stages, _ = self._sol_rig(["p0"])
+            if not sol:
+                queue.release_rate = None
+            stage = stages["p0"]
+            r = self._split_req(queue, stage, "p0", "r", 300)
+            [entry] = queue.queue
+
+            def charged(free):  # what r takes from what prefill may still admit
+                queue._publish_headroom(free)
+                return 1000 - stage._pp_pd_decode_left()["d"][0]
+
+            self.assertEqual(self._split_pass(queue, stages, 1000), ["r"])
+            self.assertEqual(charged(1000), 300, sol)  # decode not told yet
+            entry.waiting_for_input = True  # ready at decode, no pages yet
+            self.assertEqual(charged(1000), 300 if sol else 600, sol)
+            # Decode allocates r and reports after its destinations: the report counts r.
+            queue.queue.remove(entry)
+            r.disagg_headroom_counted = True
+            self.assertEqual(charged(700), 300, sol)
+
+    @unittest.skipUnless(
+        hasattr(SchedulerDisaggregationPrefillMixin, "_pp_pd_note_lead"),
+        "this tree has no decode credit forecast (P overlay)",
+    )
+    def test_decode_credit_sol_release_rate_rides_the_frame_and_old_frames_read_zero(
+        self,
+    ):
+        """Decode's release rate, updated where requests finish, goes to each prefill as
+        its share in the same headroom frame (version 2); PP0 adds share x L to the
+        credit it relays, L its own admission-to-readiness time. A version-1 frame
+        reads as rate 0: no forecast."""
+        from sglang.srt.managers.io_struct import DecodeHeadroomReq
+
+        now = [0.0]
+        rate = ReleaseRate(lambda: now[0])
+        for _ in range(10):
+            rate.note(1000)
+        tokens_s, reqs_s = rate.rate()  # (10 x 1000 tokens / tau 10 s)
+        self.assertAlmostEqual(tokens_s, 1000.0)
+        self.assertAlmostEqual(reqs_s, 1.0)
+        now[0] = 10.0
+        self.assertAlmostEqual(rate.rate()[0], 1000 / np.e)
+        now[0] = 60.0
+        self.assertEqual(rate.minute(), (0.0, 10_000 / 60))  # (predicted, freed)
+        self.assertIsNone(rate.minute())
+        # Decode publishes each prefill's share.
+        queue, stages, rates = self._sol_rig(["p0", "p1"], clock=lambda: 0.0)
+        for _ in range(10):
+            queue.release_rate.note(1000)
+        queue._publish_headroom(1000)
+        self.assertEqual(rates, [(500, 500)])
+        # The frame: version 2 carries the share between slots and the grants.
+        mgr = self.ranks[0]
+        mgr.attn_tp_rank = mgr.attn_cp_rank = 0
+        mgr.connection_lock = threading.Lock()
+        mgr.connection_pool = {"p0": [{"rank_ip": "prefill", "rank_port": 10, "pp_rank": 0}]}
+        sent = []
+        sock = SimpleNamespace(send_multipart=lambda msg, flags=0: sent.append(msg))
+        infos = mgr.decode_headroom_peers()
+        credits, _ = split_decode_headroom(300, 2, infos, [])
+        with patch.object(
+            CommonKVReceiver,
+            "_connect_to_bootstrap_server",
+            return_value=(sock, threading.Lock()),
+        ):
+            mgr.publish_decode_headroom(infos, credits, (1500, 600))
+        self.assertEqual(
+            sent, [[b"HEADROOM2", b"decode:20", b"300", b"1", b"2", b"1500", b"600"]]
+        )
+        pp0 = self.stages[0]
+        pp0.decode_headroom, pp0.decode_headroom_at, pp0.decode_release_rate = {}, {}, {}
+        pp0._handle_bootstrap_message(sent[0] + [b"77", b"100"])
+        self.assertEqual(pp0.decode_headroom, {b"decode:20": (1, 300, 2, 77, 100)})
+        self.assertEqual(pp0.decode_release_rate, {b"decode:20": (1500, 600)})
+        # PP0 relays credit + share x L: L 2 s -> 3000 tokens, 1.2 -> 1 request.
+        first = SchedulerDisaggregationPrefillMixin()
+        first.waiting_queue = []
+        first.disagg_prefill_bootstrap_queue = self._admit_queue(pp0.decode_headroom)
+        first.disagg_prefill_bootstrap_queue.kv_manager.decode_release_rate = (
+            pp0.decode_release_rate
+        )
+        first._pp_credit_sol, first._pp_lead_s = True, 2.0
+        [snapshot] = first._pp_pd_headroom_snapshot()
+        self.assertEqual(snapshot.credits, {"decode:20": (3300, 3, 77, 100)})
+        self.assertEqual(release_forecast((1500, 600), 2.0), (3000, 1))
+        # Every stage admits against the relayed number, not its own L.
+        stage = self._admit_stage()
+        stage._pp_lead_s = 99.0
+        stage.handle_decode_headroom(snapshot)
+        self.assertEqual(stage._pp_pd_decode_left()["decode:20"][:2], [3300, 3])
+        # A version-1 frame: rate 0, the credit as decode sent it.
+        pp0._handle_bootstrap_message([b"HEADROOM", b"decode:20", b"40", b"2", b"1"])
+        self.assertEqual(pp0.decode_release_rate, {b"decode:20": (0, 0)})
+        [snapshot] = first._pp_pd_headroom_snapshot()
+        self.assertEqual(snapshot.credits, {"decode:20": (40, 1)})
+        # Switch off at PP0: no forecast, whatever the rate.
+        pp0._handle_bootstrap_message(sent[0][:3] + [b"3"] + sent[0][4:])
+        first._pp_credit_sol = False
+        [snapshot] = first._pp_pd_headroom_snapshot()
+        self.assertEqual(snapshot.credits, {"decode:20": (300, 2)})
+        self.assertIsInstance(snapshot, DecodeHeadroomReq)
+        # L at a result on PP0: (pp - 1) / pp of launch-to-result after PP0's launch.
+        first._pp_credit_sol, first._pp_lead_s, first._pp_lead_frac = True, None, 2 / 3
+        first.pp_group = SimpleNamespace(is_first_rank=True)
+        req = SimpleNamespace(
+            disagg_admitted_at=10.0, disagg_launched_at=11.0, disagg_lead_forecast=None
+        )
+        with patch("sglang.srt.disaggregation.prefill.time") as clock:
+            clock.monotonic.return_value = 11.9
+            first._pp_pd_note_lead(req)
+            first._pp_pd_note_lead(req)  # (once per request)
+        self.assertAlmostEqual(first._pp_lead_s, 1.6)
+        self.assertEqual(first._pp_lead_stats[0], 1)
+
+    @unittest.skipUnless(
+        hasattr(SchedulerDisaggregationPrefillMixin, "_pp_pd_note_lead"),
+        "this tree has no decode credit forecast (P overlay)",
+    )
+    def test_decode_credit_sol_keeps_the_captured_stall_admitted_in_pass_one(self):
+        """dhead (LHR 1326114.34, 5 prefills): the 8 requests stuck in free/5 < L <= free
+        on three decode DPs, in every decode queue order: all admitted in the first pass
+        under the F1 split with C1 on."""
+        peers = [f"w{i}" for i in range(5)]
+        stall = {
+            3_254_784: [("w0", 796_217), ("w1", 670_945), ("w1", 711_779)],
+            3_434_752: [("w0", 807_852), ("w3", 748_098)],
+            2_801_920: [("w2", 667_178), ("w3", 822_753), ("w4", 821_802)],
+        }
+        for free, reqs in stall.items():
+            for order in itertools.permutations(reqs):
+                queue, stages, _ = self._sol_rig(peers)
+                for i, (peer, tokens) in enumerate(order):
+                    self._split_req(queue, stages[peer], peer, f"s{i}", tokens)
+                got = self._split_pass(queue, stages, free)
+                self.assertEqual(sorted(got), [f"s{i}" for i in range(len(order))])
+
+    def _sol_drain(self, seed, dps=("d0", "d1"), peers=("p0", "p1", "p2")):
+        """C1 + C2 closed loop, no keeper. Every decode DP starts full of running requests,
+        every prefill's pool full of admitted requests parked ready at decode with no
+        pages, more waiting. Each 100 ms step: running requests end (the release rate
+        sees them), decode allocates its ready ones in queue order while they fit and
+        reports (real _publish_headroom); PP0 relays credit + forecast (real snapshot) and
+        admits shortest first against it, only into its own free pool; a request is ready
+        at decode L later. Returns the step it emptied at, or None."""
+        rnd, now, dt = random.Random(seed), [0.0], 0.1
+        pool, ppool, rows = 4000, rnd.choice([1500, 3000]), rnd.choice([6, 24])
+        lead = rnd.choice([0.0, 0.2, 0.5, 1.0, 2.0])
+        rooms, seq = count(1), {dp: 0 for dp in dps}
+        stages = {p: self._admit_stage() for p in peers}
+        dq, free, running = {}, {}, {}
+        pfree, ready_at = {p: ppool for p in peers}, {}
+
+        for st in stages.values():
+            st._pp_credit_sol, st._pp_lead_s = True, lead or None
+            st._pp_admit_stats_logged = time.monotonic()
+            st.disagg_prefill_bootstrap_queue.kv_manager.decode_release_rate = {}
+
+        def publish(dp):
+            def send(infos, credits, rate=None):
+                seq[dp] += 1
+                for (p, _), (even, each, bound) in credits.items():
+                    km = stages[p].disagg_prefill_bootstrap_queue.kv_manager
+                    grants = tuple(x for pair in bound for x in pair)
+                    km.decode_headroom[dp.encode()] = (seq[dp], even, each) + grants
+                    km.decode_release_rate[dp.encode()] = rate
+                return True
+
+            return send
+
+        for dp in dps:
+            q = DecodePreallocQueue.__new__(DecodePreallocQueue)
+            q.queue, q.scheduler = [], SimpleNamespace()
+            q.num_reserved_decode_tokens = 0  # (need = length, as _split_rig)
+            q.token_to_kv_pool_allocator = SimpleNamespace(page_size=1)
+            q.release_rate = ReleaseRate(lambda: now[0])
+            q.req_to_token_pool = q.req_to_metadata_buffer_idx_allocator = (
+                SimpleNamespace(available_size=lambda dp=dp: rows - len(running[dp]))
+            )
+            infos = {(p, 0): {} for p in peers}
+            q.kv_manager = SimpleNamespace(
+                publish_decode_headroom=publish(dp),
+                connection_pool={p: [] for p in peers},
+                decode_headroom_peers=lambda infos=infos: infos,
+                headroom_peer=CommonKVManager.headroom_peer,
+            )
+            dq[dp], free[dp], running[dp] = q, pool, []
+            while len(running[dp]) < rows and free[dp] >= 300:  # (full)
+                n = rnd.randint(300, min(free[dp], 1500))
+                free[dp] -= n
+                running[dp].append((rnd.randint(1, 30), n))
+
+        def new(p, parked):
+            dp, n = rnd.choice(dps), rnd.randint(50, 1500)
+            req = self._admit_req(
+                f"r{seed}.{len(ready_at)}.{p}.{n}",
+                origin_input_ids=[0] * n,
+                disagg_dst_dp=dp,
+                bootstrap_room=next(rooms),
+            )
+            entry = SimpleNamespace(
+                req=SimpleNamespace(
+                    origin_input_ids=req.origin_input_ids,
+                    output_ids=[],
+                    bootstrap_room=req.bootstrap_room,
+                    sampling_params=SimpleNamespace(max_new_tokens=0),
+                ),
+                waiting_for_input=parked,
+                kv_receiver=SimpleNamespace(
+                    bootstrap_infos=[{"rank_ip": p, "rank_port": 0, "pp_rank": 0}]
+                ),
+                preq=req,
+                peer=p,
+            )
+            dq[dp].queue.append(entry)
+            ready_at[req.rid] = (entry, None)
+            if parked:  # (admitted before the first report: in its admitted count)
+                stages[p]._pp_pd_note_admitted(SimpleNamespace(reqs=[req]))
+                pfree[p] -= n
+            else:
+                stages[p].waiting_queue.append(req)
+
+        for p in peers:
+            while pfree[p] >= 1500:
+                new(p, parked=True)
+            for _ in range(rnd.randint(5, 15)):
+                new(p, parked=False)
+        for t in range(5000):
+            now[0] = t * dt
+            for dp, q in dq.items():
+                for x in [x for x in running[dp] if x[0] <= t]:
+                    running[dp].remove(x)
+                    free[dp] += x[1]
+                    q.release_rate.note(x[1])
+                for e in [e for e in q.queue if e.waiting_for_input]:
+                    n = len(e.req.origin_input_ids)
+                    if n > free[dp] or len(running[dp]) >= rows:
+                        break
+                    free[dp] -= n
+                    q.queue.remove(e)
+                    running[dp].append((t + rnd.randint(1, 30), n))
+                    pfree[e.peer] += n  # (its KV moved: prefill's pages free)
+                    km = stages[e.peer].disagg_prefill_bootstrap_queue.kv_manager
+                    stamps = km.decode_headroom_stamps.get(e.req.bootstrap_room)
+                    if stamps is not None:  # (as _stamp_decode_headroom)
+                        key = dp.encode()
+                        stamps[key] = km.decode_headroom.get(key, (0, 0, 0))[0]
+                q._publish_headroom(free[dp])
+            for p, st in stages.items():
+                for snapshot in st._pp_pd_headroom_snapshot():
+                    st.handle_decode_headroom(snapshot)
+                if st._decode_credits is None:
+                    continue
+                left, admitted = st._pp_pd_decode_left(), []
+                for req in sorted(st.waiting_queue, key=lambda r: len(r.origin_input_ids)):
+                    n = admission_tokens(req)
+                    if n > pfree[p]:
+                        continue  # (its own pages: prefill's native back-pressure)
+                    room = st._pp_pd_decode_room(req, left)
+                    if room is None:
+                        continue
+                    credit_spend(room, req.bootstrap_room, n)
+                    pfree[p] -= n
+                    admitted.append(req)
+                for req in admitted:
+                    st.waiting_queue.remove(req)
+                    entry = ready_at[req.rid][0]
+                    ready_at[req.rid] = (entry, t + round(lead / dt))
+                st._pp_pd_note_admitted(SimpleNamespace(reqs=admitted))
+            for entry, at in ready_at.values():
+                if at is not None and at <= t:
+                    entry.waiting_for_input = True
+            if not any(q.queue for q in dq.values()) and not any(running.values()):
+                self.assertFalse(any(st.waiting_queue for st in stages.values()))
+                self.assertEqual(pfree, {p: ppool for p in peers})
+                return t
+        return None
+
+    @unittest.skipUnless(
+        hasattr(SchedulerDisaggregationPrefillMixin, "_pp_pd_note_lead"),
+        "this tree has no decode credit forecast (P overlay)",
+    )
+    def test_decode_credit_sol_drains_full_decode_dps_and_a_full_prefill_pool(self):
+        """All decode DPs full, every prefill's pool full, no keeper: the system always
+        empties (100 seeds)."""
+        for seed in range(100):
+            self.assertIsNotNone(self._sol_drain(seed), seed)
 
     @unittest.skipUnless(
         hasattr(SchedulerDisaggregationPrefillMixin, "_pp_pd_decode_room"),
