@@ -277,6 +277,23 @@ _BF16_WARP_SPLITK_TUNED_TACTICS = {
 }
 
 
+def register_fused_n_tactics(n_src: int, n_dst: int, k: int) -> list:
+    """TRTGAP P1223/H (SGLANG_Q38H_IDXQK_FUSED): the fused [qkv | index] GEMM (N n_dst) takes the qkv GEMM's split-K
+    tactic at every tuned M; M 12 / 16 / 20 (TEP4 3-5 requests) take the gemmtac qkv warp tactic (32, 16, 256, 8, 2)."""
+    added = []
+    for table in (_BF16_SPLITK_TUNED_TACTICS, _BF16_WARP_SPLITK_TUNED_TACTICS):
+        for (m, n, kk), tactic in list(table.items()):
+            if n == n_src and kk == k and (m, n_dst, k) not in _BF16_SPLITK_TUNED_TACTICS \
+                    and (m, n_dst, k) not in _BF16_WARP_SPLITK_TUNED_TACTICS:
+                table[(m, n_dst, k)] = tactic
+                added.append(m)
+    for m in (12, 16, 20):
+        if not use_bf16_splitk_gemm(m, n_dst, k) and n_dst % 32 == 0:
+            _BF16_WARP_SPLITK_TUNED_TACTICS[(m, n_dst, k)] = (32, 16, 256, 8, 2)
+            added.append(m)
+    return sorted(added)
+
+
 def use_bf16_splitk_gemm(m: int, n: int, k: int) -> bool:
     key = (m, n, k)
     return key in _BF16_SPLITK_TUNED_TACTICS or key in _BF16_WARP_SPLITK_TUNED_TACTICS

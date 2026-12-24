@@ -136,6 +136,9 @@ _L41_IDXQK_FOLD = get_bool_env_var("SGLANG_L41_IDXQK_FOLD", "False")
 # fused GEMM only wins at <=16 indexer rows (fold-mb: +1.1-1.3 us/layer at 24-32 rows under overlap)
 _L41_IDXQK_FOLD_MAXROWS = int(os.environ.get("SGLANG_L41_IDXQK_FOLD_MAXROWS", "16"))
 _L41_FOLD_LOGGED = set()  # row counts already logged (per-row engage gate)
+# TRTGAP P1223/H: graph verify / draft extend runs the L41 [qkv | index] weights as one GEMM (N = qkv + 640) on the
+# main stream and forks the indexer on the fused GEMM's index columns (row-strided). Needs SGLANG_L41_IDXQK_FOLD=1.
+_H_IDXQK_FUSED = get_bool_env_var("SGLANG_Q38H_IDXQK_FUSED", "False")
 # L38: TRT-style attention prologue (q/k norm+rope, gate, index fold, K/V append) on the side stream.
 _QSA_TRT_PROLOGUE = get_bool_env_var("SGLANG_Q38_QSA_TRT_PROLOGUE", "False")
 _L38_PRO_LOGGED: set = set()
@@ -2750,6 +2753,12 @@ class Qwen4ExpAttentionDecoderLayer(
         wq.data = fused[:n_qkv]
         wi.data = fused[n_qkv:]
         self._l41_fold = (types.SimpleNamespace(weight=fused), n_qkv)
+        if _H_IDXQK_FUSED:
+            from sglang.srt.layers.quantization.unquant import register_fused_n_tactics
+
+            added = register_fused_n_tactics(n_qkv, fused.shape[0], fused.shape[1])
+            if added:  # the first folded layer registers the keys; later layers find them present
+                logger.info("Q38H_IDXQK_FUSED tactics n=%d k=%d from n=%d: m=%s", fused.shape[0], fused.shape[1], n_qkv, added)
         return True
 
     def _l41_fold_rows(self, hidden_states, forward_batch) -> int:
@@ -2790,6 +2799,24 @@ class Qwen4ExpAttentionDecoderLayer(
             return 0
         return rows
 
+    def _h_fused_qkv_index(self, hidden_states, forward_batch):
+        """SGLANG_Q38H_IDXQK_FUSED: (qkv, index qk) as row-strided views of one [qkv | index] GEMM, or (None, None)
+        when the rows do not qualify (every row must be an indexer row and the fused N must have a tuned tactic)."""
+        rows = self._l41_fold_rows(hidden_states, forward_batch)
+        if rows == 0 or rows != hidden_states.shape[0]:
+            return None, None
+        from sglang.srt.layers.quantization.unquant import _bf16_splitk_gemm, use_bf16_splitk_gemm
+
+        weight, n_qkv = self._l41_fold[0].weight, self._l41_fold[1]
+        if not use_bf16_splitk_gemm(rows, weight.shape[0], weight.shape[1]):
+            return None, None
+        fused = _bf16_splitk_gemm(hidden_states, weight, None)
+        key = (rows, str(forward_batch.forward_mode))
+        if key not in _L41_FOLD_LOGGED and torch.cuda.is_current_stream_capturing():
+            _L41_FOLD_LOGGED.add(key)
+            logger.info("Q38H_IDXQK_FUSED_ENGAGED layer=%s rows=%d n=%d mode=%s", self.layer_id, rows, weight.shape[0], key[1])
+        return fused[:, :n_qkv], fused[:, n_qkv:]
+
     def self_attention(
         self,
         positions: torch.Tensor,
@@ -2823,12 +2850,25 @@ class Qwen4ExpAttentionDecoderLayer(
         l38_pro = None
         if _QSA_TRT_PROLOGUE and overlap_indexer and not early_indexer:
             l38_pro = self._l38_prologue_inputs(positions, hidden_states, forward_batch)
+        h_qkv = None
         if overlap_indexer:
             # Safe to overlap: the indexer reads only hidden_states/positions,
             # and writes QSA-private pool buffers.
             current_stream = torch.cuda.current_stream()
+            if _H_IDXQK_FUSED and l38_pro is None and not early_indexer:
+                h_qkv, projected_qk = self._h_fused_qkv_index(hidden_states, forward_batch)
+                if h_qkv is not None:
+                    # The indexer needs only the fused GEMM: fork it now, before the q/k norm-rope.
+                    self.alt_stream.wait_stream(current_stream)
+                    with torch.cuda.stream(self.alt_stream):
+                        topk_indices = self._compute_qsa_topk_indices(
+                            hidden_states, positions, forward_batch,
+                            projected_qk=projected_qk,
+                        )
+                    projected_qk.record_stream(self.alt_stream)
             if (
-                _Q38_QSA_PDL_INDEX
+                h_qkv is None
+                and _Q38_QSA_PDL_INDEX
                 and self.attn_output_gate
                 and hidden_states.is_cuda
                 and hidden_states.dtype == torch.bfloat16
@@ -2926,6 +2966,10 @@ class Qwen4ExpAttentionDecoderLayer(
                 _L38_PRO_LOGGED.add(key)
                 logger.info("L57 L38 prologue engaged layer=%s mode=%s rows=%d kv_store=%s",
                             self.layer_id, key[0], key[2], key[1])
+        elif h_qkv is not None:
+            q, k, v, gate = self.forward_prepare_cuda_fused(
+                positions=positions, hidden_states=hidden_states, kv_fold=kv_fold, qkv=h_qkv,
+            )
         else:
             q, k, v, gate = self._prepare_qkv_gate(
                 positions=positions,
@@ -2947,7 +2991,7 @@ class Qwen4ExpAttentionDecoderLayer(
                 )
 
         if overlap_indexer:
-            if projected_qk is not None and l38_pro is None:
+            if projected_qk is not None and l38_pro is None and h_qkv is None:
                 # There is no ordinary event between native index projection
                 # and QKV: their same-stream PDL chain stays intact. Join the
                 # capture here, then give the side stream a full projection
