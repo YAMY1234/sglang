@@ -92,6 +92,11 @@ def resolve_draft_extend_seq_len_fill_value(
     return fill_value
 
 
+# SGLANG_Q38_DEXT_PRE_REPLAY_DEBUG_SLEEP_CYCLES: test-only GPU sleep (cycles) on the forward stream between
+# the PRE_REPLAY read-done record and the draft-extend replay (R4 T1). Default 0 = off.
+_PRE_REPLAY_DEBUG_SLEEP_CYCLES = int(os.environ.get("SGLANG_Q38_DEXT_PRE_REPLAY_DEBUG_SLEEP_CYCLES", "0"))
+
+
 @dataclass
 class EagleDraftExtendInputBuffers(ForwardInputBuffers):
     input_ids: torch.Tensor
@@ -924,6 +929,8 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             )
         if shared_read_ends is SharedReadEnds.PRE_REPLAY:
             self._publish_read_done(in_graph=False)
+            if _PRE_REPLAY_DEBUG_SLEEP_CYCLES:  # test only: widen the read-done -> replay window
+                torch.cuda._sleep(_PRE_REPLAY_DEBUG_SLEEP_CYCLES)
 
         self.raw_bs = raw_bs
         self.bs = bs
