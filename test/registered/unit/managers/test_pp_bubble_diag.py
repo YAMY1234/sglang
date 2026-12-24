@@ -91,6 +91,24 @@ class TestGapSplit(unittest.TestCase):
             self.assertAlmostEqual(stats["gap"][k], want.get(k, 0.0), places=3, msg=k)
         self.assertEqual(stats["idle_iters"], 1)
 
+    def test_empty_pick_ahead_after_a_launch_is_not_idle(self):
+        # pp_pick_ahead: the iteration launches, then finds no batch for the next
+        # slot. Its time keeps its labels; the next, empty iteration is f.
+        d, clock = _diag()
+        clock.at(1), d.begin_iteration()
+        clock.at(2), d.switch("a")
+        d.n_launch += 1
+        clock.at(12), d.mark_idle()
+        clock.at(13), d.switch("c")
+        clock.at(20), d.begin_iteration()
+        clock.at(22), d.switch("a")
+        clock.at(24), d.mark_idle()
+        host = d._host_totals(2 * MS, 40 * MS)
+        self.assertEqual(
+            {k: v / MS for k, v in host.items() if v}, {"a": 11, "c": 9, "f": 18}
+        )
+        self.assertEqual(d.idle_iters, 1)
+
     def test_parts_add_up_on_random_traces(self):
         rng = random.Random(7)
         for _ in range(50):

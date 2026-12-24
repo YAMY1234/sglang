@@ -56,6 +56,7 @@ class PPBubbleDiag:
         self.label = "o"
         self._idle = False
         self._iter_i = 0
+        self._iter_launch = 0
         self._rec = deque()  # host record times of started device-timer intervals
         self._ready = []  # (record ns, start event, end event)
         self._last_end = None
@@ -105,10 +106,12 @@ class PPBubbleDiag:
         if self.clock() - self._win_t0 >= self.interval_ns:
             self.flush()
         self._iter_i = len(self._t)
+        self._iter_launch = self.n_launch
 
     def mark_idle(self):
-        """The iteration launches nothing with nothing queued: book all of it as f."""
-        if self._idle:
+        """Nothing queued: book the iteration as f, unless it launched a batch
+        (pp_pick_ahead then found none for the next slot; the next one decides)."""
+        if self._idle or self.n_launch != self._iter_launch:
             return
         self._idle = True
         self.idle_iters += 1
