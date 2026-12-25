@@ -1,7 +1,9 @@
 """Unit tests for srt/arg_groups/glm_loop_hook: LoopLM deployment validation."""
 
+import os
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from sglang.srt.arg_groups.glm_loop_hook import (
     apply_glm_loop_autotune_skips,
@@ -369,6 +371,38 @@ class TestGlmLoopServerArgs(CustomTestCase):
             ),
             make_hf_config(),
         )
+
+    def test_half_layer_cuts_reject_what_counts_whole_slots(self):
+        """A half-layer partition gives a stage a first slot that runs only its
+        FFN or a last slot that runs only its attention; routed-expert capture,
+        the training-free stack loop and the three-stage layout count whole slots."""
+        whole_slot_paths = dict(
+            enable_return_routed_experts=False, training_free_loop=None
+        )
+        with patch.dict(os.environ, {"SGLANG_PP_LAYER_PARTITION": "52.5,53.5"}):
+            resolve_and_validate(
+                make_server_args(pp_size=2, **whole_slot_paths), make_hf_config()
+            )
+            for flag, value in (
+                ("enable_return_routed_experts", True),
+                ("training_free_loop", '{"k": 2}'),
+            ):
+                args = make_server_args(pp_size=2, **{**whole_slot_paths, flag: value})
+                with (
+                    self.subTest(flag=flag),
+                    self.assertRaisesRegex(ValueError, "half-layer"),
+                ):
+                    validate_glm_loop_server_args(args, make_hf_config())
+        with (
+            patch.dict(os.environ, {"SGLANG_PP_LAYER_PARTITION": "26.5,56,23.5"}),
+            self.assertRaisesRegex(ValueError, "half-layer"),
+        ):
+            validate_glm_loop_server_args(
+                make_server_args(
+                    pp_size=3, pp_stage_tp_sizes=[2, 4, 2], **whole_slot_paths
+                ),
+                make_hf_config(),
+            )
 
     def test_a_pipeline_that_cuts_the_loop_defaults_to_eager(self):
         """The loop hand-off has no graph input buffers; a decode graph would

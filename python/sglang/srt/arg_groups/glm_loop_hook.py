@@ -241,6 +241,7 @@ def validate_glm_loop_server_args(server_args: ServerArgs, hf_config) -> None:
             )
     elif cfg.pp_size != 1:
         _validate_loop_pipeline(cfg, reject)
+    _validate_half_layer_cuts(cfg, reject)
     if cfg.enable_two_batch_overlap:
         reject(
             "--enable-two-batch-overlap",
@@ -447,6 +448,41 @@ def _validate_loop_pipeline(cfg, reject) -> None:
     ):
         if value:
             reject(flag, value, f"with --pipeline-parallel-size > 1: {requirement}")
+
+
+def _validate_half_layer_cuts(cfg, reject) -> None:
+    """A half-layer count in SGLANG_PP_LAYER_PARTITION gives a stage a first
+    slot that runs only its FFN half or a last slot that runs only its
+    attention half; the paths rejected here assume whole slots on every stage.
+    The one-GPU pipeline checks of _validate_loop_pipeline apply too."""
+    from sglang.srt.distributed.utils import pp_partition_cuts_layers
+
+    if not pp_partition_cuts_layers(cfg.pp_size):
+        return
+    for flag, value, requirement in (
+        (
+            "--pp-stage-tp-sizes",
+            cfg.pp_stage_tp_sizes,
+            "its three stages are cut at the loop region's whole slots",
+        ),
+        (
+            "--enable-return-routed-experts",
+            cfg.enable_return_routed_experts,
+            "a stage captures the routing of the slots it owns KV for, which "
+            "leaves out an FFN half that opens the stage",
+        ),
+        (
+            "--training-free-loop",
+            cfg.training_free_loop,
+            "its loop windows are planned on whole layers",
+        ),
+    ):
+        if value:
+            reject(
+                flag,
+                value,
+                f"with a half-layer SGLANG_PP_LAYER_PARTITION: {requirement}",
+            )
 
 
 def _validate_fp4_kv(cfg, text_config, reject) -> None:

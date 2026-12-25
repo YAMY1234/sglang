@@ -328,6 +328,14 @@ def handle_model_specific_adjustments(server_args: Any):
         and model_arch != "GlmLoopForConditionalGeneration"
     ):
         raise ValueError("--pp-stage-tp-sizes currently supports GLM LoopLM")
+    if model_arch != "GlmLoopForConditionalGeneration":
+        from sglang.srt.distributed.utils import pp_partition_cuts_layers
+
+        if pp_partition_cuts_layers(cfg.pp_size):
+            raise ValueError(
+                "SGLANG_PP_LAYER_PARTITION with a half-layer count currently "
+                "supports GLM LoopLM; give every other model whole layer counts"
+            )
     if model_arch == "GlmLoopForConditionalGeneration":
         from sglang.srt.arg_groups.glm_loop_hook import (
             apply_glm_loop_autotune_skips,
