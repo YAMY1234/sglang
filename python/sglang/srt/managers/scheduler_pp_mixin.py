@@ -837,8 +837,6 @@ class SchedulerPPMixin:
                         self._pp_pd_early_send_last_chunks(
                             cur_batch, result, self.launch_event
                         )
-                    if options.pick_ahead:
-                        self._pp_pick_ahead(next_mb_id)
                 if early_send:
                     self._pp_pd_flush_early_sends()
                 if get_parallel().pp_async_batch_depth == 0:
@@ -848,6 +846,10 @@ class SchedulerPPMixin:
                             next_mb_id,
                         )
                     )
+                if cur_batch and options.pick_ahead:
+                    # Its barrier must not hold the older result's host copy, which
+                    # the next launch waits for.
+                    self._pp_pick_ahead(next_mb_id)
                 if options.relay_before_d2h:
                     # The forward is launched: hand its inputs on before waiting
                     # for an older result.
@@ -1181,7 +1183,7 @@ class SchedulerPPMixin:
         return batch, prefill_plan.running_batch
 
     def _pp_pick_ahead(self: Scheduler, next_mb_id: int) -> None:
-        """SGLANG_ENABLE_PP_PREFILL_PICK_AHEAD, right after a launch on every rank:
+        """SGLANG_ENABLE_PP_PREFILL_PICK_AHEAD, after a launch on every rank:
         the chunk step of the batch just launched, then the next slot's pick."""
         # The chunk step unmaps window rows the launched forward still looks up.
         self._pp_apply_war_barrier()
