@@ -3,7 +3,7 @@ import unittest
 from collections import defaultdict, deque
 from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -404,6 +404,56 @@ class TestPPCommOverlap(CustomTestCase):
                         engaged,
                     )
                 self.assertIn("engaged" if engaged else "declined", logs.output[0])
+
+    def test_comm_streams_avoid_the_streams_the_model_and_cache_hold(self):
+        """SGLANG_ENABLE_PP_COMM_STREAM_AVOID_SIDE_STREAMS: the streams the model's
+        modules, its runner and attention backend and the cache controller hold,
+        which the copy-engine transport's streams avoid too."""
+        streams = [FakeStream(i) for i in range(6)]
+        model = torch.nn.Sequential(torch.nn.Linear(1, 1))
+        model[0].alt_stream = streams[0]
+        model.lanes = [streams[1], "not a stream"]
+        runner = SimpleNamespace(
+            model=model,
+            attn_backend=SimpleNamespace(stream=streams[2]),
+            forward_stream=streams[3],
+        )
+        controller = SimpleNamespace(
+            write_fence_stream=None,
+            l2_transfer_engine=SimpleNamespace(lanes={"h2d": streams[4]}),
+        )
+        scheduler = _make_scheduler(
+            tp_worker=SimpleNamespace(model_runner=runner),
+            tree_cache=SimpleNamespace(cache_controller=controller),
+        )
+        with patch.object(torch.cuda, "Stream", FakeStream):
+            side_streams = scheduler._pp_side_streams()
+            self.assertCountEqual(side_streams, streams[:5])
+            scheduler.tree_cache.cache_controller = None
+            self.assertCountEqual(scheduler._pp_side_streams(), streams[:4])
+
+        scheduler.__dict__.update(
+            device="cuda",
+            device_module=None,
+            pp_group=SimpleNamespace(device_group=None, rank_in_group=0, world_size=2),
+            schedule_stream=None,
+            forward_stream=None,
+            copy_stream=None,
+            pp_comm_stream=streams[5],
+        )
+        parallel = SimpleNamespace(
+            pp_transport_backend="copy_engine", attn_tp_size=1, pp_copy_engine_slot_mb=1
+        )
+        create = Mock()
+        with (
+            patch.object(pp_mod, "get_parallel", return_value=parallel),
+            patch.object(pp_mod, "is_cuda", return_value=True),
+            patch.object(pp_mod, "create_pp_copy_engine_transport", create),
+        ):
+            scheduler._pp_init_copy_engine(side_streams=side_streams)
+        self.assertEqual(
+            create.call_args.kwargs["avoid_streams"], (streams[5], *side_streams)
+        )
 
     def test_recv_tensor_dict_host_part_matches_a_plain_receive(self):
         """The host half takes only the CPU-group messages (metadata, CPU tensors);

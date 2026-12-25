@@ -171,6 +171,19 @@ def _pp_snapshot_forward_batch(batch: ScheduleBatch) -> Optional[ScheduleBatch]:
     return fwd_batch
 
 
+def _pp_streams_held_by(holders) -> Tuple[torch.cuda.Stream, ...]:
+    """The CUDA streams ``holders`` keep as attributes, alone or in a list, tuple
+    or dict."""
+    streams = []
+    for holder in holders:
+        for value in vars(holder).values():
+            if isinstance(value, dict):
+                value = tuple(value.values())
+            items = value if isinstance(value, (list, tuple)) else (value,)
+            streams += [item for item in items if isinstance(item, torch.cuda.Stream)]
+    return tuple(streams)
+
+
 def _pp_proxy_recv_after_forward_engages(
     *, comm_overlap: bool, copy_engine: bool
 ) -> bool:
@@ -1269,6 +1282,11 @@ class SchedulerPPMixin:
         # scheduler stream. Otherwise they stay on the current stream.
         self.pp_comm_stream = None
         self.pp_comm_stream_ctx = nullcontext()
+        side_streams = (
+            self._pp_side_streams()
+            if envs.SGLANG_ENABLE_PP_COMM_STREAM_AVOID_SIDE_STREAMS.get()
+            else ()
+        )
         if (
             envs.SGLANG_PP_COMM_OVERLAP.get()
             and torch.cuda.is_available()
@@ -1276,13 +1294,18 @@ class SchedulerPPMixin:
         ):
             self.pp_comm_stream = allocate_distinct_stream(
                 self.device_module,
-                (self.schedule_stream, self.forward_stream, self.copy_stream),
+                (
+                    self.schedule_stream,
+                    self.forward_stream,
+                    self.copy_stream,
+                    *side_streams,
+                ),
             )
             self.pp_comm_stream_ctx = self.device_module.stream(self.pp_comm_stream)
             logger.info(
                 "PP tensor communication overlap enabled on a dedicated CUDA stream"
             )
-        self._pp_init_copy_engine()
+        self._pp_init_copy_engine(side_streams=side_streams)
         self._pp_proxy_recv_after_forward = (
             envs.SGLANG_ENABLE_PP_PROXY_RECV_AFTER_FORWARD.get()
             # PP rank 0 receives no proxy tensors.
@@ -1421,7 +1444,19 @@ class SchedulerPPMixin:
         event.record(self.pp_comm_stream)
         return event
 
-    def _pp_init_copy_engine(self: Scheduler) -> None:
+    def _pp_side_streams(self: Scheduler) -> Tuple[torch.cuda.Stream, ...]:
+        """The streams the model, its attention backend and the cache controller
+        hold when the PP loop starts; streams they make later are not seen."""
+        runner = self.tp_worker.model_runner
+        holders = [runner, runner.attn_backend, *runner.model.modules()]
+        controller = self.tree_cache.cache_controller
+        if controller is not None:
+            holders += [controller, controller.l2_transfer_engine]
+        return _pp_streams_held_by(holders)
+
+    def _pp_init_copy_engine(
+        self: Scheduler, side_streams: Tuple[torch.cuda.Stream, ...] = ()
+    ) -> None:
         """Set up the copy-engine PP transport when it is selected; collective over
         the PP group, so every rank must take the same branch."""
         self.pp_copy_engine = None
@@ -1451,6 +1486,7 @@ class SchedulerPPMixin:
                     self.forward_stream,
                     self.copy_stream,
                     self.pp_comm_stream,
+                    *side_streams,
                 )
                 if stream is not None
             ),

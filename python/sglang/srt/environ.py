@@ -885,6 +885,9 @@ class Envs:
     # Run PP tensor communication on a dedicated stream so asynchronous sends
     # do not fence the next forward through the scheduler stream.
     SGLANG_PP_COMM_OVERLAP = EnvBool(False)
+    # The PP comm stream and the copy-engine transport's streams also avoid the
+    # streams the model, its attention backend and the cache controller hold.
+    SGLANG_ENABLE_PP_COMM_STREAM_AVOID_SIDE_STREAMS = EnvBool(False)
     # PD prefill under PP: copy each result's sampled ids and EAGLE draft rows to the
     # host on the copy stream, before the result event. False copies them synchronously
     # in result processing, which waits for the forward just launched. Only the last
