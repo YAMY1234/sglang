@@ -9,6 +9,11 @@ import triton.language as tl
 from sglang.kernels.ops.quantization.mxfp8_epilogue import mxfp8_empty, mxfp8_epilogue
 
 
+# 4 warps per row (64 elements a thread at hidden 8192): 8+ rows in flight per SM hide
+# DRAM latency; 32 warps left 1-2 rows per SM and two block-wide reductions per row.
+_NUM_WARPS = 4
+
+
 # The next sublayer's BF16 input (optional) and its MXFP8 bytes and scales from the
 # same BF16 rounding, as `mxfp8_quantize(..., is_sf_swizzled_layout=True)` writes them.
 @triton.jit
@@ -162,7 +167,7 @@ def ergo_norm_residual_norm(
         BLOCK_SIZE=triton.next_power_of_2(hidden_dim),
         MXFP8=mxfp8,
         STORE_NEXT=next_input is not None,
-        num_warps=max(min(triton.next_power_of_2(triton.cdiv(hidden_dim, 256)), 32), 4),
+        num_warps=_NUM_WARPS,
     )
     if mxfp8:
         return residual_output, next_input, (next_q, next_scale)
@@ -184,8 +189,8 @@ def _next_outputs(branch: torch.Tensor, mxfp8: bool, store_next: bool):
 
 # The MoE output norm (`fused_rmsnorm(shared, w, eps, residual=routed)`) and
 # `_ergo_norm_residual_norm_kernel` in one program per row; each part is op for op
-# the kernel it replaces, with the same BLOCK_SIZE / num_warps, so the reduction
-# trees and every intermediate rounding (bf16 norm output, bf16 MoE output) match.
+# the kernel it replaces with every intermediate rounding (bf16 norm output, bf16 MoE
+# output); its 4-warp reduction trees differ from fused_rmsnorm's in the last bit.
 @triton.jit
 def _ergo_moe_out_norm_residual_norm_kernel(
     residual_output_ptr,
@@ -274,8 +279,8 @@ def ergo_moe_out_norm_residual_norm(
 ):
     """`ergo_norm_residual_norm(fused_rmsnorm(shared, shared_norm_weight, eps,
     residual=routed), residual, ..., mxfp8=mxfp8, store_next=store_next)` in one
-    launch, bit-identical to the two. shared and routed: [num_rows, hidden] in the
-    compute dtype, at least one row."""
+    launch, equal to the two up to the last bit of the reductions. shared and
+    routed: [num_rows, hidden] in the compute dtype, at least one row."""
     num_rows, hidden_dim = shared.shape
     if routed.shape != shared.shape or residual.shape != shared.shape:
         raise ValueError(
@@ -302,7 +307,7 @@ def ergo_moe_out_norm_residual_norm(
         BLOCK_SIZE=triton.next_power_of_2(hidden_dim),
         MXFP8=mxfp8,
         STORE_NEXT=next_input is not None,
-        num_warps=max(min(triton.next_power_of_2(triton.cdiv(hidden_dim, 256)), 32), 4),
+        num_warps=_NUM_WARPS,
     )
     if mxfp8:
         return residual_output, next_input, (next_q, next_scale)
