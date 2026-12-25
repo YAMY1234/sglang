@@ -1182,6 +1182,9 @@ class GlmLoopForConditionalGeneration(Glm5NextForConditionalGeneration, StageRea
             and get_exec().kernel.dsa_prefill_backend == "prims_ts",
         )
 
+    def stage_read_sources(self, *, kv_layers) -> Dict[str, torch.Tensor]:
+        return self.model.loop_links.prefix_sources(kv_layers=kv_layers)
+
     def attach_stage_reads(self, reads: StageReads) -> None:
         self.model.loop_links.attach(reads)
 

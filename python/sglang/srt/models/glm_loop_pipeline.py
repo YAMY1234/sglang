@@ -17,6 +17,7 @@ from sglang.srt.configs.glm_loop import GlmLoopLayout, resolve_glm_loop_layout
 from sglang.srt.configs.model_config import dsa_layer_skips_topk, get_dsa_index_topk
 from sglang.srt.distributed import get_pp_indices
 from sglang.srt.distributed.pp_stage_reads import (
+    PREFIX_IDS,
     PREFIX_RING_DEPTH,
     StageField,
     StageReadPlan,
@@ -195,6 +196,8 @@ def loop_stage_read_plan(
             readable.add(name)
         last_use = prefix_uses(layout, start=start, end=end)
         for source, fields in prefixes.items():
+            # The source's pool ids of the batch, which the reader gathers by.
+            by_source[source] = (PREFIX_IDS.name, *by_source.get(source, ()))
             # In the order the source produces them, which both sides count in.
             fields = tuple(sorted(fields, key=lambda f: used[f.name][0]))
             prefixes[source] = fields
@@ -214,6 +217,8 @@ def loop_stage_read_plan(
     if not readable and not any(prefix_wanted):
         return None
     published = [[] for _ in stages]
+    for source in {source for prefixes in prefix_wanted for source in prefixes}:
+        published[source].append(PREFIX_IDS)
     for name in _production_order(layout):
         if name in readable:
             published[produced_by[name]].append(field(name))
@@ -382,10 +387,13 @@ class LoopStageLinks:
         self._reads.begin_batch()
         state.links = self
         state.token_ids = token_ids
+        if self._reads.publishes(PREFIX_IDS.name):
+            self._reads.publish(PREFIX_IDS.name, token_ids)
         if not self._used:
             return proxy
         landed = self._reads.read(
             rows=loc.shape[0],
+            prefix_rows=prefix_rows,
             device=loc.device,
             stores={
                 name: (_row_words(kv_layers, producer), loc)
@@ -401,8 +409,7 @@ class LoopStageLinks:
             # layout is used.
             like = kv_layers.layer(self._prefix_like).key()
             state.prefix_bank.num_rows = prefix_rows
-            landed = self._reads.read_prefix(rows=prefix_rows)
-            self._land_prefix(landed, state=state, like=like)
+            self._land_prefix(self._reads.read_prefix(), state=state, like=like)
         return self._install(proxy, state=state, tensors=tensors)
 
     def _land_prefix(self, landed, *, state: GlmLoopState, like: torch.Tensor) -> None:
@@ -488,8 +495,9 @@ class LoopStageLinks:
         token_ids: Optional[torch.Tensor],
     ) -> None:
         """Offer the Top-K and the KV of a cycle-0 slot that just ran: its new
-        rows ``loc``, or every row of the batch ``token_ids`` when read whole,
-        and the Top-K as rows of that whole prefix when a reader attends it."""
+        rows ``loc``, or, when read whole, its pool for the reader to gather the
+        batch's rows from, and the Top-K as rows of that whole prefix ``token_ids``
+        when a reader attends it."""
         self._publish(topk_field(slot), topk)
         name = topk_rows_field(slot)
         if self._reads.publishes(name):
@@ -500,9 +508,19 @@ class LoopStageLinks:
                 num_slots=kv_layers.layer(slot).key().shape[0],
             )
         name = kv_field(slot)
-        if self._reads.publishes(name):
-            index = token_ids if self._reads.publishes_prefix(name) else loc
-            self._reads.publish(name, _row_words(kv_layers, slot), index=index)
+        if self._reads.publishes_prefix(name):
+            self._reads.publish_prefix(name)
+        elif self._reads.publishes(name):
+            self._reads.publish(name, _row_words(kv_layers, slot), index=loc)
+
+    def prefix_sources(self, *, kv_layers: KVLayerRouter) -> Dict[str, torch.Tensor]:
+        """This stage's pool layer of each cycle-0 slot, as the KV field a later
+        stage may read whole."""
+        return {
+            kv_field(slot): _row_words(kv_layers, slot)
+            for slot in range(self._start, self._end)
+            if self._layout.is_loop_slot(slot) and self._layout.cycle_index(slot) == 0
+        }
 
     def _publish(self, name: str, tensor: Optional[torch.Tensor]) -> None:
         if self._reads.publishes(name):

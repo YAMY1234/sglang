@@ -87,7 +87,7 @@ class TestPagedAllocatorLazyRelease(CustomTestCase):
 def _leased_allocator(batches: int):
     allocator = _make_allocator(need_sort=False)
     lease = PageLease(batches=batches)
-    allocator.page_lease, lease.allocator = lease, allocator
+    allocator.page_lease = lease
     return allocator, lease
 
 

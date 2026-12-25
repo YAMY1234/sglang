@@ -5437,6 +5437,8 @@ class MLATokenToKVPool(KVCache, MLAKVView):
     kv_scale_ue8m0 = False
     fp8_cast_on_write = False
     _backed_view_rows: Optional[int] = None
+    # Owns the buffers under SGLANG_ENABLE_PP_LOOP_PREFIX_READS.
+    _exported_owner: Optional[KvVmmBufferOwner] = None
     rocm_fp8_cast_on_write = False
     # Seg-packed pages for aiter's gfx1250 non-persistent asm MLA decode.
     mla_seg_page_layout = False
@@ -5662,15 +5664,19 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             owner.ensure_prefix(tokens_for(rows))
 
     def _create_buffers(self):
+        shapes = [
+            (self.layer_buffer_rows(i), 1, self.kv_cache_dim)
+            for i in range(self.layer_num)
+        ]
         if self.post_capture_active:
             self.kv_buffer = self._create_post_capture_owner_buffers(
-                [
-                    (self.layer_buffer_rows(i), 1, self.kv_cache_dim)
-                    for i in range(self.layer_num)
-                ],
-                self.store_dtype,
-                tokens_per_row=1,
+                shapes, self.store_dtype, tokens_per_row=1
             )
+            return
+        if envs.SGLANG_ENABLE_PP_LOOP_PREFIX_READS.get():
+            # Later pipeline stages map these and gather cycle-0 KV straight out of
+            # them (distributed/pp_stage_reads.py).
+            self.kv_buffer = self._create_exported_buffers(shapes)
             return
         with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
             with (
@@ -5680,13 +5686,47 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             ):
                 # The padded slot 0 is used for writing dummy outputs from padded tokens.
                 self.kv_buffer = [
-                    torch.zeros(
-                        (self.layer_buffer_rows(i), 1, self.kv_cache_dim),
-                        dtype=self.store_dtype,
-                        device=self.device,
-                    )
-                    for i in range(self.layer_num)
+                    torch.zeros(shape, dtype=self.store_dtype, device=self.device)
+                    for shape in shapes
                 ]
+
+    def _create_exported_buffers(self, shapes: List[tuple]) -> List[torch.Tensor]:
+        """Zeroed buffers that are each one exportable VMM allocation, mapped in
+        full. Mooncake's pool, when on, is not used: it may share allocations."""
+        from sglang.srt.utils.cuda_vmm_utils import vmm_supports_gpu_direct_rdma
+
+        dev = torch.device(self.device)
+        device_id = dev.index if dev.index is not None else torch.cuda.current_device()
+        itemsize = self.store_dtype.itemsize
+        self._exported_owner = KvVmmBufferOwner(
+            device=self.device,
+            device_id=device_id,
+            store_dtype=self.store_dtype,
+            page_size=self.page_size,
+            reserved_num_tokens=self.size,
+            buffer_descs=[
+                KvBufferDesc(
+                    f"mla_exported_{i}",
+                    shape,
+                    row_bytes=int(np.prod(shape[1:])) * itemsize,
+                    tokens_per_row=1,
+                )
+                for i, shape in enumerate(shapes)
+                if shape[0]
+            ],
+            backed_num_tokens=self.size + self.page_size,
+            # A PD prefill registers the pool for RDMA.
+            gpu_direct_rdma=vmm_supports_gpu_direct_rdma(device_id),
+        )
+        owned = iter(self._exported_owner.tensors)
+        return [
+            (
+                next(owned).zero_()
+                if shape[0]
+                else torch.empty(shape, dtype=self.store_dtype, device=self.device)
+            )
+            for shape in shapes
+        ]
 
     def _clear_buffers(self):
         del self.kv_buffer

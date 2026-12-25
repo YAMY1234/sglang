@@ -914,8 +914,6 @@ class Envs:
     # their lengths) under prefix reads: it sizes the read buffers, and the
     # scheduler adds no request past it. Unset: context length + chunk size.
     SGLANG_PP_LOOP_PREFIX_READS_MAX_ROWS = EnvInt(None)
-    # Raise when a source stage frees a KV slot a reader has not fetched yet.
-    SGLANG_DEBUG_PP_LOOP_PREFIX_READS = EnvBool(False)
     SGLANG_NCCL_ALL_GATHER_IN_OVERLAP_SCHEDULER_SYNC_BATCH = EnvBool(False)
     # Opt-in: keep receiving prefill requests while forward results are pending.
     SGLANG_ENABLE_DISAGG_PREFILL_CONTINUOUS_INPUT_POLLING = EnvBool(False)

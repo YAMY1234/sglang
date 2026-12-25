@@ -1,11 +1,11 @@
 """Page frees and tree unlocks that take effect a fixed number of launched
 batches later.
 
-Under PP loop prefix reads (``distributed/pp_stage_reads.py``) a stage gathers
-every page a batch holds, for a later stage, on a stream of its own that follows
-that later stage and is not ordered before this stage's next forwards. A page
-freed, or unlocked and then evicted, and handed to a later batch could be
-overwritten before the gather reads it. Held for as many batches as a stage may
+Under PP loop prefix reads (``distributed/pp_stage_reads.py``) a later stage
+gathers every page a batch holds out of this stage's pool, in its own forward of
+the batch, which is not ordered before this stage's next forwards. A page freed,
+or unlocked and then evicted, and handed to a later batch could be overwritten
+before the gather reads it. Held for as many batches as a stage may
 launch past the last result it waited for, a page comes back only after every
 stage finished the batches that read it. Every stage launches the same batches
 and makes the same frees and unlocks in the same order, so their allocators and
@@ -16,11 +16,10 @@ from __future__ import annotations
 
 from collections import deque
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Callable, Deque, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Deque, Tuple
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.allocator.base import BaseTokenToKVPoolAllocator
-    from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 
 
@@ -31,8 +30,6 @@ class PageLease:
     def __init__(self, batches: int):
         self.batches = batches
         self.launched = 0
-        # The full-attention allocator whose page releases it holds.
-        self.allocator: Optional[PagedTokenToKVPoolAllocator] = None
         # (due launch count, held tokens, action), in hold order.
         self._held: Deque[Tuple[int, int, Callable[[], None]]] = deque()
         self.held_tokens = 0
@@ -110,4 +107,3 @@ def install_page_lease(
         )
     full.page_lease = lease
     tree_cache.page_lease = lease
-    lease.allocator = full

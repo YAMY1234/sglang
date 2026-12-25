@@ -33,11 +33,7 @@ from sglang.srt.distributed.pp_copy_engine import (
     PPCopyEngineTransport,
     create_pp_copy_engine_transport,
 )
-from sglang.srt.distributed.pp_stage_reads import (
-    StageReadModel,
-    StageReads,
-    create_stage_reads,
-)
+from sglang.srt.distributed.pp_stage_reads import StageReadModel, create_stage_reads
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.distributed.utils import get_last_pp_stage_layers, get_pp_indices
 from sglang.srt.environ import InvariantCheckLevel, envs
@@ -181,24 +177,6 @@ def _pp_prefix_batch_rows(*, context_len: int, chunk_tokens: int) -> int:
             f"length {context_len}, so one request could exceed it"
         )
     return rows
-
-
-def _pp_check_frees_against_prefix_reads(lease: PageLease, reads: StageReads) -> None:
-    """Debug: raise when a full-attention page goes back to the free list, past
-    its lease, while a later stage has not fetched a slot of it from this one
-    yet (``StageReads.check_freed``)."""
-    reads.track_unfetched()
-    full = lease.allocator
-    release = full._release_page_ids
-
-    def checked_release(*page_ids):
-        if lease.bypassed:
-            pages = torch.cat(page_ids)
-            offsets = torch.arange(full.page_size, device=pages.device)
-            reads.check_freed((pages[:, None] * full.page_size + offsets).reshape(-1))
-        return release(*page_ids)
-
-    full._release_page_ids = checked_release
 
 
 def _pp_routed_experts_slots(result: GenerationBatchResult) -> Optional[torch.Tensor]:
@@ -1639,22 +1617,21 @@ class SchedulerPPMixin:
         reads = create_stage_reads(
             plan,
             group=self.pp_group.device_group,
+            cpu_group=self.pp_group.cpu_group,
             rank=self.pp_group.rank_in_group,
             device=self.device,
             device_module=self.device_module,
             avoid_streams=[stream for stream in streams if stream is not None],
+            pools=model_runner.model.stage_read_sources(
+                kv_layers=model_runner.token_to_kv_pool.layer_router
+            ),
         )
-        if (
-            self.pp_page_lease is not None
-            and envs.SGLANG_DEBUG_PP_LOOP_PREFIX_READS.get()
-        ):
-            _pp_check_frees_against_prefix_reads(self.pp_page_lease, reads)
         model_runner.model.attach_stage_reads(reads)
         self.pp_stage_reads = reads
 
     def _pp_init_page_lease(self: Scheduler) -> None:
-        """Under prefix reads a stage gathers a batch's pages for later stages
-        after its own forward, on a stream that follows those stages. Hold each
+        """Under prefix reads a later stage gathers a batch's pages out of this
+        stage's pool inside its own forward of the batch. Hold each
         full-attention page a free or a request unlock gives back for
         ``pp_loop_size`` launched batches: a stage picks a batch only after it
         waited for the result of the batch ``pp_loop_size`` launches earlier,
@@ -2024,8 +2001,6 @@ class SchedulerPPMixin:
         self._pp_send_capacity_digest()
         if result is not None:
             self._pp_send_proxy_to_next_stage(result)
-            if self.pp_stage_reads is not None:
-                self.pp_stage_reads.start_prefix_gathers()
 
     def _pp_recv_typed_dict(
         self: Scheduler,

@@ -27,10 +27,18 @@ _DEFAULT_RESERVE_BYTES = 256 * (1024**3)  # 256 GiB virtual; free until committe
 class KvVmmArena:
     """One device's CUDA virtual-memory reservation exposed as a ``torch.cuda.MemPool``."""
 
-    def __init__(self, device_id: int, reserve_bytes: int = _DEFAULT_RESERVE_BYTES):
+    def __init__(
+        self,
+        device_id: int,
+        reserve_bytes: int = _DEFAULT_RESERVE_BYTES,
+        *,
+        gpu_direct_rdma: bool = False,
+    ):
         self.device_id = int(device_id)
         with torch.cuda.device(self.device_id):
-            prop = make_device_allocation_prop(self.device_id)
+            prop = make_device_allocation_prop(
+                self.device_id, gpu_direct_rdma=gpu_direct_rdma
+            )
             self.handle_type = prop.requestedHandleTypes
             self.granularity = get_device_granularity(self.device_id)
 
@@ -157,6 +165,8 @@ class KvVmmBufferOwner:
         page_size: int,
         reserved_num_tokens: int,
         buffer_descs: Sequence[KvBufferDesc],
+        backed_num_tokens: Optional[int] = None,
+        gpu_direct_rdma: bool = False,
     ):
         self.device = device
         self.device_id = int(device_id)
@@ -174,7 +184,11 @@ class KvVmmBufferOwner:
             reserved_spans = [d.reserved_span_bytes(itemsize) for d in buffer_descs]
             aligned = [align_up(s, gran) for s in reserved_spans]
             reserve_bytes = sum(a + _PER_BUFFER_VA_SLACK for a in aligned) + gran
-            self._arena = KvVmmArena(self.device_id, reserve_bytes=reserve_bytes)
+            self._arena = KvVmmArena(
+                self.device_id,
+                reserve_bytes=reserve_bytes,
+                gpu_direct_rdma=gpu_direct_rdma,
+            )
 
             # NORMAL torch tensors through the arena MemPool; torch.empty never touches
             # the unbacked tail.
@@ -209,7 +223,10 @@ class KvVmmBufferOwner:
 
             # Back one page so slot 0 is resident before capture: capture routes every
             # dummy KV write to slot 0 (out_cache_loc is zeros). finalize() backs the rest.
-            self.ensure_prefix(self.page_size)
+            # Backed whole at once, each buffer is one allocation a peer can map.
+            self.ensure_prefix(
+                self.page_size if backed_num_tokens is None else backed_num_tokens
+            )
 
         for t in self.tensors:
             assert t.is_cuda and t.device.index == self.device_id, (

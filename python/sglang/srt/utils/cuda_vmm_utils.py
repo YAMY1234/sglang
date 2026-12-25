@@ -431,6 +431,53 @@ def get_device_granularity(device_id: int) -> int:
     return get_allocation_granularity(make_device_allocation_prop(device_id))
 
 
+@cache
+def vmm_supports_gpu_direct_rdma(device_id: int) -> bool:
+    """Whether VMM allocations on the device can be registered for GPUDirect RDMA."""
+    drv = _get_cuda_driver()
+    device = check_drv(drv.cuDeviceGet(int(device_id)), "cuDeviceGet")
+    attribute = drv.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED
+    return bool(
+        check_drv(drv.cuDeviceGetAttribute(attribute, device), "cuDeviceGetAttribute")
+    )
+
+
+def _allocation_at(address: int) -> Optional[int]:
+    drv = _get_cuda_driver()
+    err, handle = drv.cuMemRetainAllocationHandle(address)
+    if err != drv.CUresult.CUDA_SUCCESS:
+        return None
+    check_drv(drv.cuMemRelease(handle), "cuMemRelease(probe)")
+    return int(handle)
+
+
+def retain_tensor_allocation(tensor: torch.Tensor):
+    """Retain, for export, the handle of the VMM allocation that maps exactly
+    ``tensor``'s bytes rounded up to the device granularity; release it with
+    `release_allocation_handle`."""
+    drv = _get_cuda_driver()
+    start = tensor.data_ptr()
+    end = start + align_up(tensor.nbytes, get_device_granularity(tensor.device.index))
+    handle = check_drv(
+        drv.cuMemRetainAllocationHandle(start), "cuMemRetainAllocationHandle"
+    )
+    own = int(handle)
+    if _allocation_at(end - 1) != own or own in (
+        _allocation_at(start - 1),
+        _allocation_at(end),
+    ):
+        release_allocation_handle(handle)
+        raise RuntimeError(
+            f"the {tensor.nbytes} bytes at {start:#x} are not one VMM allocation "
+            "of their own, so a peer cannot map them alone"
+        )
+    return handle
+
+
+def release_allocation_handle(handle) -> None:
+    check_drv(_get_cuda_driver().cuMemRelease(handle), "cuMemRelease")
+
+
 def align_up(value: int, alignment: int) -> int:
     """Round ``value`` up to a positive byte ``alignment``."""
     return (int(value) + alignment - 1) // alignment * alignment
