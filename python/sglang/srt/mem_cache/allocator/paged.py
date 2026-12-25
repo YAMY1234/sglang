@@ -15,6 +15,7 @@ limitations under the License.
 
 from __future__ import annotations
 
+from functools import partial
 from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
@@ -33,6 +34,7 @@ _is_hip = is_hip()
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.memory_pool import KVCache
+    from sglang.srt.mem_cache.page_lease import PageLease
 
 
 def alloc_extend_naive(
@@ -138,6 +140,8 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
     """
 
     supports_reuse_guard = True
+    # Holds freed pages for a number of launched batches (mem_cache/page_lease.py).
+    page_lease: Optional[PageLease] = None
 
     def __init__(
         self,
@@ -410,6 +414,14 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         assert len(torch.unique(pages)) == len(pages)
 
     def _release_page_ids(self, *page_ids: torch.Tensor):
+        lease = self.page_lease
+        if lease is not None and not lease.bypassed:
+            held = tuple(ids.clone() for ids in page_ids)
+            lease.hold(
+                partial(self._release_page_ids, *held),
+                tokens=sum(ids.numel() for ids in held) * self.page_size,
+            )
+            return
         if self.need_sort:
             self.staged_pages.extend(page_ids)
             self.num_staged_pages += sum(ids.numel() for ids in page_ids)
@@ -445,6 +457,8 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         self.num_staged_pages = 0
         self._reuse_guard_event = None
         self._staged_guard_event = None
+        if self.page_lease is not None:
+            self.page_lease.discard()
 
     def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None, kv=None):
         return self._kvcache.get_cpu_copy(

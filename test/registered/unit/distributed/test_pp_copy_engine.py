@@ -771,6 +771,10 @@ class TestCopyEngineScheduling(CustomTestCase):
             max_running_requests=8,
             model_config=SimpleNamespace(context_len=1000),
             prefill_max_batch_rows=None,
+            pp_loop_size=4,
+            token_to_kv_pool_allocator="allocator",
+            tree_cache="tree",
+            invariant_checker=SimpleNamespace(get_leased_tokens=lambda: 0),
             pp_group=SimpleNamespace(device_group=None, rank_in_group=0),
             schedule_stream=_Stream("schedule"),
             forward_stream=_Stream("forward"),
@@ -789,8 +793,13 @@ class TestCopyEngineScheduling(CustomTestCase):
                 return_value=SimpleNamespace(chunked_prefill_size=64, page_size=16),
             ),
             mock.patch.object(pp_mod, "create_stage_reads", create),
+            mock.patch.object(pp_mod, "install_page_lease") as install,
         ):
             scheduler._pp_init_stage_reads()
+        if scheduler.pp_page_lease is not None:
+            install.assert_called_once_with(
+                scheduler.pp_page_lease, allocator="allocator", tree_cache="tree"
+            )
         return scheduler, runner.model, create
 
     def test_stage_reads_share_no_stream_with_the_loop(self):
@@ -801,6 +810,7 @@ class TestCopyEngineScheduling(CustomTestCase):
         )
         self.assertEqual(model.reads, "reads")
         self.assertIsNone(scheduler.prefill_max_batch_rows)
+        self.assertIsNone(scheduler.pp_page_lease)
         self.assertEqual(
             {stream.name for stream in create.call_args.kwargs["avoid_streams"]},
             {"schedule", "forward", "copy", "send0", "recv0"},
@@ -821,6 +831,8 @@ class TestCopyEngineScheduling(CustomTestCase):
                 )
             self.assertEqual(model.reads, "reads")
             self.assertEqual(scheduler.prefill_max_batch_rows, bound)
+            # Frees wait as many launches as a stage runs ahead of its results.
+            self.assertEqual(scheduler.pp_page_lease.batches, 4)
         with (
             envs.SGLANG_ENABLE_PP_LOOP_PREFIX_READS.override(True),
             envs.SGLANG_PP_LOOP_PREFIX_READS_MAX_ROWS.override(999),

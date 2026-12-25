@@ -475,6 +475,13 @@ def _validate_loop_prefix_reads(cfg, reject) -> None:
             "the RAGGED flashmla_sparse prefill over packed fp8 rows; trtllm and "
             "the PAGED routes read the pool by slot",
         )
+    if envs.SGLANG_PP_SKIP_PURE_CHUNKED_OUTPUT_COMM.get():
+        reject(
+            "SGLANG_PP_SKIP_PURE_CHUNKED_OUTPUT_COMM",
+            True,
+            f"{switch} a stage frees pages a lease of batches after their last "
+            "read, which counts on every result coming over the output ring",
+        )
     if cfg.dsa_prefill_backend == "prims_ts" and not envs.SGLANG_DSA_FUSE_TOPK.get():
         reject(
             "--dsa-prefill-backend",

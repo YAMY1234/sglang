@@ -66,6 +66,7 @@ from sglang.srt.managers.utils import (
 )
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator
 from sglang.srt.mem_cache.kv.alloc.invariants import STAGE_CAPACITY_AGREEMENT
+from sglang.srt.mem_cache.page_lease import PageLease, install_page_lease
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -182,17 +183,22 @@ def _pp_prefix_batch_rows(*, context_len: int, chunk_tokens: int) -> int:
     return rows
 
 
-def _pp_check_frees_against_prefix_reads(allocator, reads: StageReads) -> None:
-    """Debug: raise when a free or an eviction hands back a KV slot that a later
-    stage has not fetched from this one yet (``StageReads.check_freed``)."""
+def _pp_check_frees_against_prefix_reads(lease: PageLease, reads: StageReads) -> None:
+    """Debug: raise when a full-attention page goes back to the free list, past
+    its lease, while a later stage has not fetched a slot of it from this one
+    yet (``StageReads.check_freed``)."""
     reads.track_unfetched()
-    free = allocator.free
+    full = lease.allocator
+    release = full._release_page_ids
 
-    def checked_free(free_index, *args, **kwargs):
-        reads.check_freed(free_index)
-        return free(free_index, *args, **kwargs)
+    def checked_release(*page_ids):
+        if lease.bypassed:
+            pages = torch.cat(page_ids)
+            offsets = torch.arange(full.page_size, device=pages.device)
+            reads.check_freed((pages[:, None] * full.page_size + offsets).reshape(-1))
+        return release(*page_ids)
 
-    allocator.free = checked_free
+    full._release_page_ids = checked_release
 
 
 def _pp_routed_experts_slots(result: GenerationBatchResult) -> Optional[torch.Tensor]:
@@ -636,6 +642,9 @@ class SchedulerPPMixin:
             # Each stage's checksum travels in its own aux.
             and self.kv_checksum_computer is None
             and not self._pp_spec_relay
+            # The page lease of prefix reads counts on each result showing that
+            # every stage finished its batch (_pp_init_page_lease).
+            and not envs.SGLANG_ENABLE_PP_LOOP_PREFIX_READS.get()
             # On any other KV layout a decode's registration cannot show that it
             # pulls the last stage, so those layouts keep the ring.
             and kv_mgr.kv_layout_shows_pulled_layers(
@@ -864,6 +873,8 @@ class SchedulerPPMixin:
                         self.mb_metadata,
                         self.last_rank_comm_queue,
                     )
+                    if self.pp_page_lease is not None:
+                        self.pp_page_lease.on_launch()
                     if early_send:
                         self._pp_pd_early_send_last_chunks(
                             cur_batch, result, self.launch_event
@@ -922,6 +933,10 @@ class SchedulerPPMixin:
             if server_is_idle:
                 self._sched_idled = True
                 if len(self.disagg_prefill_transfer_queue) == 0:
+                    if self.pp_page_lease is not None:
+                        # Every launched batch's result came over the output
+                        # ring: every stage finished it.
+                        self.pp_page_lease.release_all()
                     self.on_idle()
 
     @DynamicGradMode()
@@ -1576,6 +1591,7 @@ class SchedulerPPMixin:
     ) -> None:
         """Connect the stages of a model that reads tensors of stages before the
         previous one; collective over the PP group."""
+        self.pp_page_lease = None
         parallel, model_runner = get_parallel(), self.tp_worker.model_runner
         if parallel.pp_size == 1 or not isinstance(model_runner.model, StageReadModel):
             return
@@ -1601,8 +1617,10 @@ class SchedulerPPMixin:
         if plan is None:
             return
         if any(plan.prefix_wanted):
-            # The plan is the same on every rank, so is the admission bound.
+            # The plan is the same on every rank, so are the admission bound
+            # and the lease.
             self.prefill_max_batch_rows = batch_rows
+            self._pp_init_page_lease()
         streams = (
             self.schedule_stream,
             self.forward_stream,
@@ -1621,9 +1639,28 @@ class SchedulerPPMixin:
             device_module=self.device_module,
             avoid_streams=[stream for stream in streams if stream is not None],
         )
-        if envs.SGLANG_DEBUG_PP_LOOP_PREFIX_READS.get():
-            _pp_check_frees_against_prefix_reads(self.token_to_kv_pool_allocator, reads)
+        if (
+            self.pp_page_lease is not None
+            and envs.SGLANG_DEBUG_PP_LOOP_PREFIX_READS.get()
+        ):
+            _pp_check_frees_against_prefix_reads(self.pp_page_lease, reads)
         model_runner.model.attach_stage_reads(reads)
+
+    def _pp_init_page_lease(self: Scheduler) -> None:
+        """Under prefix reads a stage gathers a batch's pages for later stages
+        after its own forward, on a stream that follows those stages. Hold each
+        full-attention page a free or a request unlock gives back for
+        ``pp_loop_size`` launched batches: a stage picks a batch only after it
+        waited for the result of the batch ``pp_loop_size`` launches earlier,
+        and a result off the output ring shows that every stage finished it."""
+        lease = PageLease(batches=self.pp_loop_size)
+        install_page_lease(
+            lease,
+            allocator=self.token_to_kv_pool_allocator,
+            tree_cache=self.tree_cache,
+        )
+        self.invariant_checker.get_leased_tokens = lambda: lease.held_tokens
+        self.pp_page_lease = lease
 
     def _pp_send_dict_by_copy_engine(
         self: Scheduler,

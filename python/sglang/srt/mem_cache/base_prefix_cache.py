@@ -50,6 +50,7 @@ if TYPE_CHECKING:
     from sglang.srt.managers.kv_hints import KvHintsEnvelope
     from sglang.srt.managers.req import Req, ReqKvInfo
     from sglang.srt.mem_cache.buffer_mode.pipeline import BufferModePipeline
+    from sglang.srt.mem_cache.page_lease import PageLease
     from sglang.srt.mem_cache.prefill_budget import PrefillBudget
     from sglang.srt.mem_cache.radix_cache import RadixKey
     from sglang.srt.mem_cache.storage_prefetch import StoragePrefetchRetries
@@ -521,6 +522,8 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
     storage_prefetch_retries: Optional[StoragePrefetchRetries] = None
     # Set by caches with an L3 storage backend and storage metrics enabled.
     storage_metrics_collector: Optional[StorageMetricsCollector] = None
+    # Holds the request unlocks of `release_kv_cache` (mem_cache/page_lease.py).
+    page_lease: Optional[PageLease] = None
     # Set by caches that publish KV placement events; None means they don't.
     kv_events: Optional[KVCacheEventRecorder] = None
 

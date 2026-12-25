@@ -1303,6 +1303,10 @@ class UnifiedRadixCache(BasePrefixCache):
                 return self._evict(params, demand=demand, satisfied=satisfied)
             finally:
                 self._deferred_free_sink = sink
+        if self.page_lease is not None and not self.page_lease.bypassed:
+            # Its victims were unlocked a lease ago or more (release_kv_cache).
+            with self.page_lease.bypass():
+                return self._evict(params, demand=demand, satisfied=satisfied)
         if self.disable:
             return EvictResult()
         start_time = time.perf_counter()

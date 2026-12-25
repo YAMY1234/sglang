@@ -80,6 +80,8 @@ class SchedulerInvariantChecker:
     get_pp_mbs: Callable = field(default=lambda: ())
     # Whether the idle pool checks skip this idle iteration.
     get_skip_idle_pool_checks: Callable[[], bool] = field(default=lambda: False)
+    # Full-pool tokens freed but held by a page lease (mem_cache/page_lease.py).
+    get_leased_tokens: Callable[[], int] = field(default=lambda: 0)
     reporter: FailureReporter = field(default_factory=FailureReporter)
     # Requests that have not both exited and sent their final output; an ended
     # one leaves at the next idle check.
@@ -232,7 +234,7 @@ class SchedulerInvariantChecker:
             protected,
             session_held,
             total,
-            uncached,
+            uncached + self.get_leased_tokens(),
         )
         msg += class_watermark_msg
         if kv_shard_size > 1:

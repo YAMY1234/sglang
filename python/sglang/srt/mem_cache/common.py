@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from array import array
+from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Optional, cast
 
 import numpy as np
@@ -28,6 +29,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 )
 from sglang.srt.mem_cache.hicache_storage import PoolTransfer
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+from sglang.srt.mem_cache.page_lease import PageLease
 from sglang.srt.mem_cache.prefill_match import MatchScope, PrefixMatchMode
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
@@ -616,7 +618,12 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool)
         [(req.kv.cache_protected_len, owned_kv_len)],
         rotation_base=req.kv_rotation_base,
     )
-    tree_cache.unlock(req.lock)
+    lease = tree_cache.page_lease
+    if isinstance(lease, PageLease):
+        # The prefix stays unevictable while another stage may still read it.
+        lease.hold(partial(tree_cache.unlock, req.lock))
+    else:
+        tree_cache.unlock(req.lock)
     req.lock = None
     _release_overallocated_kv_indices(
         req, owned_kv_len, req.kv.kv_allocated_len, tree_cache
