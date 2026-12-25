@@ -19,6 +19,7 @@ from torch import nn
 
 from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.activation.activation import relu2
+from sglang.kernels.ops.activation.relu2_mxfp8 import relu2_mxfp8
 from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
 from sglang.kernels.ops.layernorm.ergo_norm_residual import (
     ergo_moe_out_norm_residual_norm,
@@ -220,6 +221,12 @@ _draft_fc_rows_logged = False
 # under SGLANG_ERGO_SP_GEMM_COMM: wo, sharded shared down) stay BF16. Prefill only.
 _P_DENSE_MXFP8 = os.environ.get("SGLANG_ERGO_P_DENSE_MXFP8", "0") == "1"
 _MXFP8_BACKEND = os.environ.get("SGLANG_ERGO_P_DENSE_MXFP8_BACKEND", "cutlass")
+# SGLANG_ERGO_P_DENSE_MXFP8_FUSED: in sequence-parallel extends the norms and ReLU^2 before
+# the MXFP8 wqkv / shared up / shared down write MXFP8 rows themselves, and the MoE output
+# norm joins the post-FFN norm-blend-norm (with SGLANG_OPT_ERGO_FUSE_FFN_OUT_NORMS).
+_P_DENSE_MXFP8_FUSED = (
+    _P_DENSE_MXFP8 and os.environ.get("SGLANG_ERGO_P_DENSE_MXFP8_FUSED", "0") == "1"
+)
 _mxfp8_ag_logged = False
 
 
@@ -285,25 +292,26 @@ def _to_mxfp8(linear) -> int:
     return freed
 
 
-def _mxfp8_all_gather_matmul(local: torch.Tensor, linear, group) -> torch.Tensor:
+def _mxfp8_all_gather_matmul(local, linear, group) -> torch.Tensor:
     """`all_gather(local) @ W.T` on MXFP8: each rank quantizes its own rows once, the
     peers' FP8 rows + scales (half the BF16 bytes) arrive by copy engine while the
-    shards already here run their MXFP8 GEMMs (the f27 cuBLAS AG-GEMM schedule)."""
+    shards already here run their MXFP8 GEMMs (the f27 cuBLAS AG-GEMM schedule).
+    `local` may come quantized, as `(q, scale)` (`_takes_mxfp8_rows`)."""
     import cuda.bindings.driver as cuda
 
     from sglang.srt.layers.communication.sp_collective_gemm_workspace import (
         sp_collective_gemm_workspace,
     )
 
-    rows, k = local.shape
+    q, scale = local if isinstance(local, tuple) else _mxfp8_quant(local.contiguous())
+    rows, k = q.shape
     world, rank = group.world_size, group.rank_in_group
-    out = local.new_empty((rows * world, linear.weight.shape[0]))
-    q, scale = _mxfp8_quant(local.contiguous())
+    out = q.new_empty((rows * world, linear.weight.shape[0]), dtype=torch.bfloat16)
     qb, sb = q.numel(), scale.numel() * scale.element_size()
     stride = -(-(qb + sb) // 256) * 256
     # The BF16 AG workspace holds 2 * rows * k bytes per rank: room for both.
     ws = sp_collective_gemm_workspace(
-        "ag", group.device_group, -(-stride // (2 * k)), k, local, 64
+        "ag", group.device_group, -(-stride // (2 * k)), k, out, 64
     )
     storage = ws.storage.view(torch.uint8).view(-1)
     gathered = ws.gathered.view(torch.uint8).view(-1)
@@ -352,6 +360,18 @@ def _mxfp8_all_gather_matmul(local: torch.Tensor, linear, group) -> torch.Tensor
         _mxfp8_gemm(q_peer, scale_peer, linear, out=out[peer * rows : (peer + 1) * rows])
     main.wait_stream(ws.copy_stream)
     return out
+
+
+def _takes_mxfp8_rows(linear, seq_shard) -> bool:
+    """Whether `seq_shard.gather_linear(linear, ...)` may take this rank's rows
+    already in MXFP8 (SGLANG_ERGO_P_DENSE_MXFP8_FUSED)."""
+    return (
+        _P_DENSE_MXFP8_FUSED
+        and seq_shard is not None
+        and seq_shard.gemm_comm
+        and linear is not None
+        and isinstance(linear.quant_method, _ErgoMxfp8LinearMethod)
+    )
 
 
 def _projects_draft_hidden(projector, forward_mode, capture_hidden_mode) -> bool:
@@ -762,6 +782,7 @@ class ErgoModel(nn.Module):
             self.layers[0].attention_norm(residual_stream).to(self.compute_dtype)
         )
         next_norms = [layer.attention_norm for layer in self.layers[1:]] + [self.norm]
+        next_linears = [layer.attention.wqkv for layer in self.layers[1:]] + [None]
         aux_hidden_states = []
         for layer_id, layer in enumerate(self.layers):
             residual_stream, hidden_states = layer(
@@ -771,6 +792,7 @@ class ErgoModel(nn.Module):
                 positions=positions,
                 forward_batch=forward_batch,
                 seq_shard=seq_shard,
+                next_linear=next_linears[layer_id],
             )
             if layer_id in self.aux_capture_layer_ids:
                 aux_hidden_states.append(residual_stream.to(self.compute_dtype))
@@ -988,11 +1010,13 @@ class ErgoForCausalLM(nn.Module):
         if get_parallel().tp_rank == 0:
             logger.info(
                 "SGLANG_ERGO_P_DENSE_MXFP8: dense linears on MXFP8 weights %s, "
-                "(N, K) tuned %s, backend %s, %.2f GiB freed per rank",
+                "(N, K) tuned %s, backend %s, %.2f GiB freed per rank, fused "
+                "producers (SGLANG_ERGO_P_DENSE_MXFP8_FUSED) %s",
                 counts,
                 sorted(shapes),
                 _MXFP8_BACKEND,
                 freed / 2**30,
+                _P_DENSE_MXFP8_FUSED,
             )
 
     def get_input_embeddings(self) -> nn.Module:
@@ -1129,33 +1153,45 @@ class ErgoBlock(nn.Module):
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
         seq_shard: Optional[_SeqShard] = None,
+        next_linear: Optional[nn.Module] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """`attention_input` is `attention_norm` of the residual stream in the
         compute dtype. Returns the new residual stream and `next_norm` of it in
         the compute dtype, the input of whatever follows this block. With
-        `seq_shard`, all three hold this rank's rows only."""
+        `seq_shard`, all three hold this rank's rows only, and the two inputs may
+        be those rows in MXFP8, `(q, scale)`, for `wqkv` and `next_linear`."""
         attention_output = self.attention(
             attention_input,
             positions=positions,
             forward_batch=forward_batch,
             seq_shard=seq_shard,
         )
-        residual_stream, ffn_input = _blend_branch(
+        fuse_moe_out = (
+            _FUSE_FFN_OUT_NORMS
+            and (seq_shard is None or _P_DENSE_MXFP8_FUSED)
+            and isinstance(self.feed_forward, ErgoMoEFeedForward)
+        )
+        residual_stream, ffn_input, ffn_rows = _blend_branch(
             attention_output,
             residual_stream,
             branch_norm=self.post_attention_norm,
             blend=self.post_attention_residual,
             next_norm=self.ffn_norm,
+            mxfp8=fuse_moe_out
+            and seq_shard is not None
+            and self.feed_forward.takes_mxfp8_rows(),
         )
-        if (
-            _FUSE_FFN_OUT_NORMS
-            and seq_shard is None
-            and isinstance(self.feed_forward, ErgoMoEFeedForward)
-            and ffn_input.shape[0] > 0
-        ):
-            shared, routed = self.feed_forward.forward_parts(ffn_input, forward_batch)
+        # The next block's wqkv then reads only the MXFP8 rows: no BF16 copy.
+        next_mxfp8 = _takes_mxfp8_rows(next_linear, seq_shard)
+        if fuse_moe_out and ffn_input.shape[0] > 0:
+            if seq_shard is None:
+                shared, routed = self.feed_forward.forward_parts(ffn_input, forward_batch)
+            else:
+                shared, routed = self.feed_forward.seq_parallel_parts(
+                    ffn_input, seq_shard, ffn_rows
+                )
             if shared.dtype == routed.dtype == ffn_input.dtype:
-                return ergo_moe_out_norm_residual_norm(
+                out = ergo_moe_out_norm_residual_norm(
                     shared,
                     routed,
                     residual_stream,
@@ -1165,7 +1201,10 @@ class ErgoBlock(nn.Module):
                     residual_coefficient=self.post_ffn_residual.residual_coefficient,
                     next_norm_weight=next_norm.weight,
                     eps=self.post_ffn_norm.eps,
+                    mxfp8=next_mxfp8,
+                    store_next=not next_mxfp8,
                 )
+                return (out[0], out[2]) if next_mxfp8 else out
             ffn_output = fused_rmsnorm(
                 shared,
                 self.feed_forward.shared_expert_output_norm.scale,
@@ -1176,13 +1215,16 @@ class ErgoBlock(nn.Module):
             ffn_output = self.feed_forward(
                 ffn_input, forward_batch, seq_shard=seq_shard
             )
-        return _blend_branch(
+        residual_stream, hidden_states, rows = _blend_branch(
             ffn_output,
             residual_stream,
             branch_norm=self.post_ffn_norm,
             blend=self.post_ffn_residual,
             next_norm=next_norm,
+            mxfp8=next_mxfp8,
+            store_next=not next_mxfp8,
         )
+        return residual_stream, rows if next_mxfp8 else hidden_states
 
 
 # Each removes small ATen / Triton launches from the decode graph and is
@@ -1808,10 +1850,35 @@ class ErgoMoEFeedForward(nn.Module):
         (`allocate_mega_moe_buffers`); None without MegaMoE."""
         return allocate_ergo_mega_moe_buffer(self)
 
+    def takes_mxfp8_rows(self) -> bool:
+        """Whether `seq_parallel_parts` may take its input already in MXFP8: the
+        whole shared expert runs on this rank's rows with MXFP8 weights."""
+        return (
+            _P_DENSE_MXFP8_FUSED
+            and not self.shard_shared_expert
+            and isinstance(self.shared_up_proj.quant_method, _ErgoMxfp8LinearMethod)
+        )
+
     def _seq_parallel_forward(
         self, hidden_states: torch.Tensor, seq_shard: _SeqShard
     ) -> torch.Tensor:
         """`forward` of this rank's rows of a sequence-parallel extend pass."""
+        shared, routed = self.seq_parallel_parts(hidden_states, seq_shard)
+        return fused_rmsnorm(
+            shared,
+            self.shared_expert_output_norm.scale,
+            self.rms_norm_eps,
+            residual=routed,
+        ).to(hidden_states.dtype)
+
+    def seq_parallel_parts(
+        self,
+        hidden_states: torch.Tensor,
+        seq_shard: _SeqShard,
+        mxfp8_rows: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """`forward_parts` of this rank's rows of a sequence-parallel extend pass;
+        `mxfp8_rows` are `hidden_states` in MXFP8 when `takes_mxfp8_rows`."""
         replicated_shared = self.prefill_shared_up is not None
         all_rows = (
             seq_shard.gather(hidden_states)
@@ -1833,8 +1900,16 @@ class ErgoMoEFeedForward(nn.Module):
                 self.shared_down_proj, relu2(shared, fast_math=False)
             )
         else:
-            shared, _ = self.shared_up_proj(hidden_states)
-            shared, _ = self.shared_down_proj(relu2(shared, fast_math=False))
+            if mxfp8_rows is None:
+                shared, _ = self.shared_up_proj(hidden_states)
+            else:
+                shared = _mxfp8_gemm(*mxfp8_rows, self.shared_up_proj)
+            if _P_DENSE_MXFP8_FUSED and isinstance(
+                self.shared_down_proj.quant_method, _ErgoMxfp8LinearMethod
+            ):
+                shared = _mxfp8_gemm(*relu2_mxfp8(shared), self.shared_down_proj)
+            else:
+                shared, _ = self.shared_down_proj(relu2(shared, fast_math=False))
         if self.use_mega_moe:
             # This rank's rows in, this rank's rows out: the slice the replicated
             # path routes, with no broadcast of the result.
@@ -1853,12 +1928,7 @@ class ErgoMoEFeedForward(nn.Module):
             routed = seq_shard.pad_rows(
                 self._routed_experts(hidden_states[: seq_shard.num_real_rows])
             )
-        return fused_rmsnorm(
-            shared,
-            self.shared_expert_output_norm.scale,
-            self.rms_norm_eps,
-            residual=routed,
-        ).to(hidden_states.dtype)
+        return shared, routed
 
     def _reduce_allreduce_ep(
         self,
@@ -2291,14 +2361,17 @@ def _blend_branch(
     branch_norm: ErgoRMSNorm,
     blend: ErgoResidual,
     next_norm: ErgoRMSNorm,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    mxfp8: bool = False,
+    store_next: bool = True,
+) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[tuple]]:
     """Blend the normed `branch` into the fp32 residual stream. Returns the new
-    residual stream and `next_norm` of it in the branch's dtype."""
+    residual stream, `next_norm` of it in the branch's dtype (None without
+    `store_next`) and, with `mxfp8`, the latter as MXFP8 `(q, scale)`, else None."""
     # An idle DP rank has no rows, and the kernel cannot launch an empty grid.
     if branch.shape[0] == 0:
         residual_stream = blend(branch_norm(branch), residual_stream)
-        return residual_stream, next_norm(residual_stream).to(branch.dtype)
-    return ergo_norm_residual_norm(
+        return residual_stream, next_norm(residual_stream).to(branch.dtype), None
+    out = ergo_norm_residual_norm(
         branch,
         residual_stream,
         branch_norm_weight=branch_norm.weight,
@@ -2306,7 +2379,10 @@ def _blend_branch(
         residual_coefficient=blend.residual_coefficient,
         next_norm_weight=next_norm.weight,
         eps=branch_norm.eps,
+        mxfp8=mxfp8,
+        store_next=store_next,
     )
+    return out if mxfp8 else (*out, None)
 
 
 def _rms_norm_rows_(
