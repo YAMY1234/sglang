@@ -3,10 +3,12 @@ import unittest
 from unittest.mock import MagicMock
 
 import numpy as np
+import torch
 
 from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll
 from sglang.srt.disaggregation.fake.conn import FakeKVManager, FakeKVSender
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.disaggregation.prefill import _send_takes_host_indices
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
@@ -43,6 +45,16 @@ class TestFakeKVSender(unittest.TestCase):
         a terminal poll state instead of accumulating in the inflight queue."""
         self.sender.init(0, 0)
         self.sender.send(np.array([], dtype=np.int32))
+        self.assertEqual(self.sender.poll(), KVPoll.Success)
+
+    def test_send_takes_indices_still_being_copied(self):
+        """Regression: a sender that wants finished host indices makes the
+        scheduler wait for the running forward at every chunk."""
+        self.assertTrue(_send_takes_host_indices(self.sender))
+        event = MagicMock()
+        self.sender.init(1, 0)
+        self.sender.send(torch.zeros(1), indices_event=event, send_aux=False)
+        event.synchronize.assert_not_called()
         self.assertEqual(self.sender.poll(), KVPoll.Success)
 
     def test_poll_does_not_read_the_timeout_off_the_manager(self):
