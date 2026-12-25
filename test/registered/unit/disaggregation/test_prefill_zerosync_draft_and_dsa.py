@@ -67,6 +67,7 @@ class TestPrefillZeroSyncDraftAndDsa(CustomTestCase):
                 None,
             )
             s.disagg_metadata_buffers = Mock(spec=MetadataBuffers, on_device=on_dev)
+            s.tp_worker = NS(model_runner=NS(model=None))
             with get_context().override_server_args(
                 pp_size=2, disaggregation_mode="prefill"
             ):
