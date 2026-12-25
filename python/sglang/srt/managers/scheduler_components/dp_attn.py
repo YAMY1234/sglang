@@ -54,6 +54,7 @@ from sglang.srt.runtime_context import (
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 if TYPE_CHECKING:
+    from sglang.srt.disaggregation.decode import DecodeLocalPrefillBudget
     from sglang.srt.model_executor.model_runner import ModelRunner
 
 
@@ -178,6 +179,13 @@ class MLPSyncBatchInfo:
     is_shutting_down: bool = False
     # This rank's listener drain state (see DPDrainColumn).
     drain_state: int = 0
+    # DecodeLocalPrefillBudget.local_row: transient peak of the last step with
+    # an extend in the DP batch and the free activation room, in KiB; whether
+    # this rank has a decode batch and decode-local prefill work.
+    local_prefill_peak_kib: int = 0
+    local_prefill_room_kib: int = 0
+    local_prefill_decode: int = 0
+    local_prefill_work: int = 0
 
     # some gathered elements
     tp0_info_cpu: torch.Tensor = None
@@ -209,6 +217,10 @@ class MLPSyncBatchInfo:
                 self.attention_pairs,
                 int(self.is_shutting_down),
                 self.drain_state,
+                self.local_prefill_peak_kib,
+                self.local_prefill_room_kib,
+                self.local_prefill_decode,
+                self.local_prefill_work,
                 # Read as the last column; new fields go before it.
                 int(departure_pending()),
             ],
@@ -232,11 +244,19 @@ class MLPSyncBatchInfo:
                 0,  # attention_pairs
                 0,  # is_shutting_down
                 DRAIN_STATE_NO_LISTENER,  # drain_state
+                0,  # local_prefill_peak_kib
+                0,  # local_prefill_room_kib: none, an absent slot bounds nothing
+                0,  # local_prefill_decode
+                0,  # local_prefill_work
                 0,  # departure_pending: an absent slot cannot post an mlp_sync.
             ],
             device=device,
             dtype=dtype,
         )
+
+    def local_prefill_rows(self) -> torch.Tensor:
+        """Every DP rank's DecodeLocalPrefillBudget.local_row."""
+        return self.tp0_info_cpu[:, 13:17]
 
     def finalize_local(self):
         """Populate gather-derived metadata from the sole attention-DP rank."""
@@ -646,6 +666,7 @@ def prepare_mlp_sync_batch_raw(
     shutdown_vote: Optional[DPShutdownVote] = None,
     drain_column: Optional[DPDrainColumn] = None,
     load_rows: Optional[DPLoadRows] = None,
+    local_prefill_budget: Optional[DecodeLocalPrefillBudget] = None,
 ):
     parallel = get_parallel()
     num_dp_ranks = parallel.num_dp_ranks
@@ -769,6 +790,13 @@ def prepare_mlp_sync_batch_raw(
         is_shutting_down=shutdown_vote is not None and shutdown_vote.local,
         drain_state=drain_column.local if drain_column is not None else 0,
     )
+    if local_prefill_budget is not None:
+        (
+            mlp_sync_info.local_prefill_peak_kib,
+            mlp_sync_info.local_prefill_room_kib,
+            mlp_sync_info.local_prefill_decode,
+            mlp_sync_info.local_prefill_work,
+        ) = local_prefill_budget.local_row()
 
     if num_dp_ranks == 1:
         mlp_sync_info.finalize_local()
@@ -791,6 +819,12 @@ def prepare_mlp_sync_batch_raw(
         if all(m in (ForwardMode.DECODE.value, ForwardMode.IDLE.value) for m in modes):
             load_rows.num_reqs = mlp_sync_info.global_num_tokens
             load_rows.context_tokens = mlp_sync_info.global_attention_pairs
+    if local_prefill_budget is not None and metadata_ready:
+        local_prefill_budget.on_gather(
+            mlp_sync_info.is_extend_in_batch,
+            mlp_sync_info.global_num_tokens,
+            mlp_sync_info.local_prefill_rows(),
+        )
     if metadata_ready:
         mlp_sync_info.tbo_split_seq_index, mlp_sync_info.global_forward_mode = (
             tbo_preparer.compute_output(
@@ -875,6 +909,8 @@ class SchedulerDPAttnAdapter:
     # iteration (see DPDrainColumn).
     get_drain_state: Callable[[], int] = lambda: 0
     on_drain_rows: Optional[Callable[[list[int]], None]] = None
+    # A decode server's DecodeLocalPrefillBudget, which gathers its own row.
+    local_prefill_budget: Optional[DecodeLocalPrefillBudget] = None
     # Set once a gather carried this rank's own shutdown vote.
     shutdown_vote_sent: DPShutdownVoteSent = field(
         default_factory=DPShutdownVoteSent, init=False
@@ -929,6 +965,7 @@ class SchedulerDPAttnAdapter:
             shutdown_vote=shutdown_vote,
             drain_column=drain_column,
             load_rows=self.load_rows,
+            local_prefill_budget=self.local_prefill_budget,
         )
         if drain_column.rows is not None and self.on_drain_rows is not None:
             self.on_drain_rows(drain_column.rows)

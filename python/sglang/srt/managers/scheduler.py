@@ -2952,6 +2952,11 @@ class Scheduler(
             get_shutting_down=lambda: self.gracefully_exit,
             on_peer_shutdown=self.handle_peer_shutdown,
             **self._dp_drain_column_callbacks(),
+            local_prefill_budget=(
+                self.disagg_decode_prealloc_queue.local_prefill_budget
+                if self.disagg_decode_prealloc_queue is not None
+                else None
+            ),
         )
 
     def _dp_drain_column_callbacks(self) -> dict:
