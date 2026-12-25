@@ -31,6 +31,8 @@ _CUH = os.path.join(
 
 # Threads per row's block: per layer at 704 rows, 256: 81.5 us, 512: 82.9, 1024: 87.9.
 _THREADS = 256
+# The side-stream reduce-scatter: 2 blocks of 704 rows took 117 us, MegaMoE 268 us.
+_SIDE_BLOCKS, _SIDE_THREADS = 2, 1024
 
 
 @cache_once
@@ -94,6 +96,7 @@ class DecodeSlices:
         self._slice_rows = slice_rows
         self._comm = None
         self.float_weights: dict = {}
+        self.side_stream: Optional[torch.cuda.Stream] = None
         self.threads = _THREADS
 
     def fits(self, num_rows: int) -> bool:
@@ -107,6 +110,35 @@ class DecodeSlices:
         if self._comm is None:
             self._comm = self.lease.get_communicator(pull_blocks=self._slice_rows)
         return self._comm
+
+    def reduce_aside(self, num_rows: int) -> torch.Tensor:
+        """Start this rank's rows of ``partial[:num_rows]`` summed over the ranks
+        (FP32, rounded to BF16 once) on a side stream; ``join`` before reading
+        them. Two blocks: the SMs that MegaMoE's whole-grid launch leaves free
+        (SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS)."""
+        from sglang.kernels.ops.communication import sp_collective
+
+        if self.side_stream is None:
+            self.side_stream = torch.cuda.Stream()
+            sp_collective.register_comm(self.comm, world_size=self.world_size)
+        rows = torch.empty(
+            (num_rows // self.world_size, self.hidden_size),
+            dtype=torch.bfloat16,
+            device=self.partial.device,
+        )
+        self.side_stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(self.side_stream):
+            sp_collective.reduce_scatter_pull_exact(
+                self.world_size,
+                self.partial[:num_rows],
+                rows,
+                input_peers=self.partial_peers,
+                tuning=sp_collective.Tuning(_SIDE_BLOCKS, _SIDE_THREADS),
+            )
+        return rows
+
+    def join(self) -> None:
+        torch.cuda.current_stream().wait_stream(self.side_stream)
 
     def as_float(self, weight: torch.Tensor) -> torch.Tensor:
         """An FP32 copy of a norm weight, made once (in warmup, before capture)."""
@@ -129,11 +161,13 @@ class DecodeSlices:
         eps: float,
         routed: Optional[torch.Tensor] = None,
         shared_norm_weight: Optional[torch.Tensor] = None,
+        shared_rows: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """``partial[:num_rows]`` summed over the ranks on this rank's rows,
         normed and blended into ``residual`` (this rank's FP32 rows); with
         ``routed`` (this rank's routed rows), the MoE output's shared-expert norm
-        first. Returns this rank's new residual rows and the next sublayer's
+        first; with ``shared_rows`` (``reduce_aside``'s), that sum is not taken
+        again. Returns this rank's new residual rows and the next sublayer's
         input, every row: a view of ``gathered`` that the next call overwrites."""
         residual_out = torch.empty_like(residual)
         _module(self.world_size, self.hidden_size, self.threads).reduce_norm_gather(
@@ -141,6 +175,7 @@ class DecodeSlices:
             self.partial_peers,
             self._gathered.multicast_ptr,
             routed,
+            shared_rows,
             residual,
             residual_out,
             None if shared_norm_weight is None else self.as_float(shared_norm_weight),

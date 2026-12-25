@@ -2878,8 +2878,10 @@ class Envs:
     # its own token slice; wo and the down projections write their TP-partial output
     # into a symmetric buffer and one kernel reduces this rank's rows, runs the norms
     # and blend on them and multicast-gathers the next sublayer's input (instead of an
-    # all-reduce of every row and the norms over every row).
-    SGLANG_ERGO_DECODE_SLICES = EnvBool(False)
+    # all-reduce of every row and the norms over every row). 2: the shared expert's
+    # rows are reduced on a side stream while MegaMoE runs, the kernel after it
+    # only blends and gathers.
+    SGLANG_ERGO_DECODE_SLICES = EnvInt(0)
     # Ergo sequence-parallel EXTEND passes of at least the MIN_TOKENS below: the
     # all-gather before a column-parallel BF16 projection runs as copy-engine peer
     # copies that gate per-shard GEMMs (bit-identical to gather then GEMM), and the

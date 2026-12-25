@@ -6,6 +6,7 @@
 //          order, rounded to BF16 as an all-reduce output),
 //       -> the row-wise epilogue of ergo_norm_residual.py on them (attention / dense FFN: the branch blend;
 //          MoE: the shared-expert norm plus the routed rows first), the new FP32 residual rows stored here,
+//          (MoE: or the shared rows already summed, `shared_rows`, then only the epilogue and the gather),
 //       -> the next sublayer's BF16 input multicast-stored into every rank's gathered [world * rows, hidden].
 //     One block per row (block i barriers on pull semaphore i, as sp_collective's pull kernels do).
 
@@ -30,6 +31,7 @@ namespace ergo_decode_slices {
 struct Params {
   const uint8_t* partial_peers[device::distributed::kMaxWorldSize];
   const bf16_t* routed;
+  const bf16_t* shared_rows;
   const float* residual;
   float* residual_out;
   uint8_t* gathered_mc;
@@ -96,7 +98,15 @@ __global__ void __launch_bounds__(kThreads) reduce_norm_gather_kernel(const __gr
   }
 
   float x[kV][8];
-  {
+  if (p.shared_rows != nullptr) {
+    // The sum is already here: reduced on a side stream while MegaMoE ran.
+#pragma unroll
+    for (uint32_t v = 0; v < kV; ++v) {
+      uint4 raw;
+      device::ptx::ld_global_16B(raw, p.shared_rows + int64_t(row) * kHidden, v * kThreads + threadIdx.x);
+      unpack8(x[v], raw);
+    }
+  } else {
     uint4 raw[kV][kWorldSize];
 #pragma unroll
     for (uint32_t v = 0; v < kV; ++v)
@@ -190,6 +200,7 @@ struct ErgoDecodeSlicesKernel {
       const tvm::ffi::Array<int64_t> partial_peers,
       int64_t gathered_mc,
       std::optional<TensorView> routed,
+      std::optional<TensorView> shared_rows,
       TensorView residual,
       TensorView residual_out,
       std::optional<TensorView> shared_w,
@@ -212,6 +223,10 @@ struct ErgoDecodeSlicesKernel {
         .verify(next_w);
     const bool moe = routed.has_value();
     CHECK_HOST(moe == shared_w.has_value());
+    if (shared_rows.has_value()) {
+      CHECK_HOST(moe) << "reduced shared rows come with the routed rows";
+      TensorMatcher({R, int64_t{kHidden}}).with_dtype<bf16_t>().with_device(device).verify(shared_rows.value());
+    }
     if (moe) {
       TensorMatcher({R, int64_t{kHidden}}).with_dtype<bf16_t>().with_device(device).verify(routed.value());
       TensorMatcher({int64_t{kHidden}}).with_dtype<float>().with_device(device).verify(shared_w.value());
@@ -230,6 +245,7 @@ struct ErgoDecodeSlicesKernel {
       params.partial_peers[i] = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(partial_peers[i]));
     }
     params.routed = moe ? static_cast<const bf16_t*>(routed.value().data_ptr()) : nullptr;
+    params.shared_rows = shared_rows.has_value() ? static_cast<const bf16_t*>(shared_rows.value().data_ptr()) : nullptr;
     params.residual = static_cast<const float*>(residual.data_ptr());
     params.residual_out = static_cast<float*>(residual_out.data_ptr());
     params.gathered_mc = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(gathered_mc));

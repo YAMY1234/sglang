@@ -6,7 +6,8 @@ this rank's rows and the MoE output norm. Replicated path: the group's all-reduc
 Triton norm kernels on every row, with shared and routed packed into one all-reduce (the
 decode's code). Sliced path: ergo_decode_slices. Both against an FP32 reference; the sliced
 path's error must be no worse than the replicated one's, at every decode graph size, full
-and with padding rows. Also prints us per layer of the collective + norm part of both paths.
+and with padding rows; so must the sliced path with the shared rows reduced on a side stream
+(SGLANG_ERGO_DECODE_SLICES=2). Also prints us per layer of the collective + norm part of both paths.
 """
 
 import json
@@ -140,7 +141,7 @@ def _worker(rank, port, out_q, errors):
                 )
             return x, residual
 
-        def sliced(x, residual):
+        def sliced(x, residual, aside=False):
             num_rows = x.shape[0]
             own = slices.own_rows(num_rows)
             partial = slices.partial[:num_rows]
@@ -153,9 +154,12 @@ def _worker(rank, port, out_q, errors):
                     next_norm_weight=w["ffn_norm"], eps=EPS,
                 )
                 torch.mm(relu2(f @ s["up"], fast_math=False), s["down"], out=partial)
+                shared_rows = slices.reduce_aside(num_rows) if aside else None
                 routed = f[own] @ w["routed"]
+                if aside:
+                    slices.join()
                 residual, x = slices.reduce_norm_gather(
-                    num_rows, residual, routed=routed,
+                    num_rows, residual, routed=routed, shared_rows=shared_rows,
                     shared_norm_weight=w["shared_norm"],
                     branch_norm_weight=w["post_ffn_norm"],
                     branch_coefficient=w["ffn_bc"], residual_coefficient=w["ffn_rc"],
@@ -184,6 +188,7 @@ def _worker(rank, port, out_q, errors):
             res_in = torch.empty(num_rows, H, device=dev, dtype=torch.float32)
             g_rep, (x_rep, res_rep) = capture(replicated, x_in, res_in)
             g_sl, (x_sl, res_sl_own) = capture(sliced, x_in, res_in)
+            g_as, (x_as, res_as_own) = capture(sliced, x_in, res_in, True)
             for real_reqs in sorted({bs, max(bs - 1, 1)}):
                 real = real_reqs * ROWS_PER_REQ
                 residual0 = torch.randn(num_rows, H, device=dev, generator=g)
@@ -192,6 +197,10 @@ def _worker(rank, port, out_q, errors):
                 x_in.copy_(x0.bfloat16())
                 res_in.copy_(residual0)
                 g_rep.replay()
+                g_as.replay()
+                torch.cuda.synchronize()
+                res_as = torch.empty_like(res_in)
+                dist.all_gather_into_tensor(res_as, res_as_own.contiguous())
                 g_sl.replay()
                 torch.cuda.synchronize()
                 res_sl = torch.empty_like(res_in)
@@ -209,13 +218,17 @@ def _worker(rank, port, out_q, errors):
                     rep_x=rel(x_rep[:real], ref_x), sl_x=rel(x_sl[:real], ref_x),
                     rep_res=rel(res_rep[:real], ref_res), sl_res=rel(res_sl[:real], ref_res),
                     sl_vs_rep_x=rel(x_sl[:real], x_rep[:real].float()),
+                    aside_x=rel(x_as[:real], ref_x),
+                    aside_res=rel(res_as[:real], ref_res),
                 )
                 assert torch.isfinite(x_sl[:real]).all() and torch.isfinite(res_sl[:real]).all()
                 # no worse than the replicated path, up to 2 % of its own error
                 assert r["sl_x"] <= 1.02 * r["rep_x"] + 1e-6, r
                 assert r["sl_res"] <= 1.02 * r["rep_res"] + 1e-6, r
+                assert r["aside_x"] <= 1.02 * r["rep_x"] + 1e-6, r
+                assert r["aside_res"] <= 1.02 * r["rep_res"] + 1e-6, r
                 results.append(r)
-            del g_rep, g_sl
+            del g_rep, g_sl, g_as
 
         # us per layer of the collective + norm part alone, at the decode's 88 and 96 requests
         timings = []

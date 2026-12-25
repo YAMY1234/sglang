@@ -140,8 +140,11 @@ _ROUTER_GEMV = envs.SGLANG_OPT_ERGO_ROUTER_GEMV.get()
 # The MoE output norm and the post-FFN norm-blend-norm in one launch (bit-identical).
 _FUSE_FFN_OUT_NORMS = envs.SGLANG_OPT_ERGO_FUSE_FFN_OUT_NORMS.get()
 # Decode / target verify: each attention TP rank keeps the residual rows of its own
-# token slice; see ergo_decode_slices.py.
+# token slice; see ergo_decode_slices.py. 2: the shared expert's rows are reduced
+# on a side stream under MegaMoE.
 _DECODE_SLICES = envs.SGLANG_ERGO_DECODE_SLICES.get()
+if _DECODE_SLICES not in (0, 1, 2):
+    raise ValueError(f"SGLANG_ERGO_DECODE_SLICES={_DECODE_SLICES}: expected 0, 1 or 2")
 
 
 def _router_logits(
@@ -868,10 +871,14 @@ def _make_decode_slices(
     if parallel.attn_tp_group.rank_in_group == 0:
         logger.info(
             "SGLANG_ERGO_DECODE_SLICES: residual stream sliced over attention TP%d in "
-            "decode passes of up to %d rows (2 x %.1f MB symmetric)",
+            "decode passes of up to %d rows (2 x %.1f MB symmetric); the shared "
+            "expert's rows reduced %s",
             slices.world_size,
             slices.max_rows,
             slices.partial.numel() * 2 / 2**20,
+            "on a side stream under MegaMoE"
+            if _DECODE_SLICES == 2
+            else "in the kernel",
         )
     return slices
 
@@ -1489,10 +1496,13 @@ class ErgoBlock(nn.Module):
             eps=self.post_attention_norm.eps,
         )
         feed_forward = self.feed_forward
-        routed = shared_norm_weight = None
+        routed = shared_norm_weight = shared_rows = None
         if isinstance(feed_forward, ErgoMoEFeedForward):
-            routed = feed_forward.slice_parts(
-                ffn_input, partial, slices.own_rows(num_rows)
+            routed, shared_rows = feed_forward.slice_parts(
+                ffn_input,
+                partial,
+                slices.own_rows(num_rows),
+                aside=slices if _DECODE_SLICES == 2 else None,
             )
             shared_norm_weight = feed_forward.shared_expert_output_norm.scale
         else:
@@ -1502,6 +1512,7 @@ class ErgoBlock(nn.Module):
             residual_stream,
             routed=routed,
             shared_norm_weight=shared_norm_weight,
+            shared_rows=shared_rows,
             branch_norm_weight=self.post_ffn_norm.weight,
             branch_coefficient=self.post_ffn_residual.branch_coefficient,
             residual_coefficient=self.post_ffn_residual.residual_coefficient,
@@ -2278,21 +2289,32 @@ class ErgoMoEFeedForward(nn.Module):
         return shared, routed
 
     def slice_parts(
-        self, hidden_states: torch.Tensor, partial: torch.Tensor, own_rows: slice
-    ) -> torch.Tensor:
+        self,
+        hidden_states: torch.Tensor,
+        partial: torch.Tensor,
+        own_rows: slice,
+        aside: Optional[DecodeSlices] = None,
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
         """`forward_parts` with the residual stream sliced: the shared expert's
         TP-partial output, unreduced, into `partial`, and the routed experts'
         output of this rank's rows (the slice `_forward_megamoe_or_fallback`
-        routes), returned."""
+        routes). With `aside`, also this rank's rows of the shared sum, reduced
+        on its side stream while MegaMoE runs; else None."""
         shared, _ = self.shared_up_proj(hidden_states)
         self.shared_down_proj(
             relu2(shared, fast_math=False), skip_all_reduce=True, output_tensor=partial
         )
-        return forward_ergo_megamoe(
+        shared_rows = (
+            aside.reduce_aside(hidden_states.shape[0]) if aside is not None else None
+        )
+        routed = forward_ergo_megamoe(
             self,
             hidden_states[own_rows],
             global_num_tokens=self._megamoe_global_num_tokens(hidden_states.shape[0]),
         )
+        if aside is not None:
+            aside.join()
+        return routed, shared_rows
 
     def _megamoe_global_num_tokens(self, num_tokens: int) -> Optional[int]:
         if not is_dp_attention_enabled():
