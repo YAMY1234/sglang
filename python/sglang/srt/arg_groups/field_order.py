@@ -629,5 +629,7 @@ POSITIONAL_FIELD_ORDER = (
     "pp_stage_cp_sizes",
     "pp_stage_ep_sizes",
     "pp_stage_cp_min_tokens",
+    "pp_transport_backend",
+    "pp_copy_engine_slot_mb",
 )
 # fmt: on
