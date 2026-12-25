@@ -6,6 +6,35 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.quantization.mxfp8_epilogue import mxfp8_empty, mxfp8_epilogue
+
+
+# The next sublayer's BF16 input (optional) and its MXFP8 bytes and scales from the
+# same BF16 rounding, as `mxfp8_quantize(..., is_sf_swizzled_layout=True)` writes them.
+@triton.jit
+def _store_next_mxfp8(
+    next_input,
+    row,
+    next_input_ptr,
+    q_ptr,
+    scale_ptr,
+    hidden_dim: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    STORE_NEXT: tl.constexpr,
+):
+    next_input = next_input.to(tl.bfloat16)
+    if STORE_NEXT:
+        offsets = tl.arange(0, BLOCK_SIZE)
+        tl.store(
+            next_input_ptr + row * hidden_dim + offsets,
+            next_input,
+            mask=offsets < hidden_dim,
+        )
+    groups: tl.constexpr = hidden_dim // 32
+    mxfp8_epilogue(
+        next_input, row, q_ptr, scale_ptr, hidden_dim, BLOCK_SIZE, groups, 0, groups
+    )
+
 
 # x * rsqrt(mean(x^2) + eps) * weight, the order F.rms_norm rounds in.
 @triton.jit
@@ -18,11 +47,16 @@ def _ergo_norm_residual_norm_kernel(
     branch_coefficient_ptr,
     residual_coefficient_ptr,
     next_norm_weight_ptr,
+    next_q_ptr,
+    next_scale_ptr,
     eps: tl.constexpr,
     hidden_dim: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    MXFP8: tl.constexpr,
+    STORE_NEXT: tl.constexpr,
 ):
-    row_start = tl.program_id(axis=0).to(tl.int64) * hidden_dim
+    row = tl.program_id(axis=0).to(tl.int64)
+    row_start = row * hidden_dim
     offsets = tl.arange(0, BLOCK_SIZE)
     mask = offsets < hidden_dim
 
@@ -45,14 +79,25 @@ def _ergo_norm_residual_norm_kernel(
     tl.store(residual_output_ptr + row_start + offsets, residual, mask=mask)
 
     next_norm_weight = tl.load(next_norm_weight_ptr + offsets, mask=mask, other=0.0)
-    tl.store(
-        next_input_ptr + row_start + offsets,
-        # Rounded to the next sublayer's dtype by the store.
+    next_input = (
         residual
         * tl.rsqrt(tl.sum(residual * residual, axis=0) / hidden_dim + eps)
-        * next_norm_weight,
-        mask=mask,
+        * next_norm_weight
     )
+    if MXFP8:
+        _store_next_mxfp8(
+            next_input,
+            row,
+            next_input_ptr,
+            next_q_ptr,
+            next_scale_ptr,
+            hidden_dim,
+            BLOCK_SIZE,
+            STORE_NEXT,
+        )
+    else:
+        # Rounded to the next sublayer's dtype by the store.
+        tl.store(next_input_ptr + row_start + offsets, next_input, mask=mask)
 
 
 def ergo_norm_residual_norm(
@@ -64,12 +109,17 @@ def ergo_norm_residual_norm(
     residual_coefficient: torch.Tensor,
     next_norm_weight: torch.Tensor,
     eps: float,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    mxfp8: bool = False,
+    store_next: bool = True,
+):
     """RMS-normalize `branch` in fp32, blend it into the fp32 `residual`, and
     RMS-normalize the result for the next sublayer.
 
     Returns the new residual (fp32) and the next sublayer's input (the branch's
-    dtype), both [num_rows, hidden]. `branch` must have at least one row.
+    dtype), both [num_rows, hidden]. `branch` must have at least one row. With
+    `mxfp8` (BF16 only), also that input's `mxfp8_quantize(...,
+    is_sf_swizzled_layout=True)` bytes and scales, bit-identical, as a third item;
+    the input itself is then None unless `store_next`.
     """
     if branch.shape != residual.shape or branch.dim() != 2:
         raise ValueError(
@@ -95,7 +145,7 @@ def ergo_norm_residual_norm(
             f"{[tuple(tensor.shape) for tensor in fp32_tensors[1:]]}"
         )
     residual_output = torch.empty_like(residual)
-    next_input = torch.empty_like(branch)
+    next_input, next_q, next_scale = _next_outputs(branch, mxfp8, store_next)
     _ergo_norm_residual_norm_kernel[(num_rows,)](
         residual_output,
         next_input,
@@ -105,12 +155,31 @@ def ergo_norm_residual_norm(
         branch_coefficient,
         residual_coefficient,
         next_norm_weight,
+        next_q,
+        next_scale,
         eps=eps,
         hidden_dim=hidden_dim,
         BLOCK_SIZE=triton.next_power_of_2(hidden_dim),
+        MXFP8=mxfp8,
+        STORE_NEXT=next_input is not None,
         num_warps=max(min(triton.next_power_of_2(triton.cdiv(hidden_dim, 256)), 32), 4),
     )
+    if mxfp8:
+        return residual_output, next_input, (next_q, next_scale)
     return residual_output, next_input
+
+
+def _next_outputs(branch: torch.Tensor, mxfp8: bool, store_next: bool):
+    if not mxfp8:
+        return torch.empty_like(branch), None, None
+    num_rows, hidden_dim = branch.shape
+    if branch.dtype != torch.bfloat16 or hidden_dim % 32:
+        raise ValueError(
+            f"MXFP8 output needs BF16 rows of a multiple of 32; got {branch.dtype}, "
+            f"{hidden_dim}"
+        )
+    next_input = torch.empty_like(branch) if store_next else None
+    return next_input, *mxfp8_empty(num_rows, hidden_dim, branch.device)
 
 
 # The MoE output norm (`fused_rmsnorm(shared, w, eps, residual=routed)`) and
@@ -129,11 +198,16 @@ def _ergo_moe_out_norm_residual_norm_kernel(
     branch_coefficient_ptr,
     residual_coefficient_ptr,
     next_norm_weight_ptr,
+    next_q_ptr,
+    next_scale_ptr,
     eps: tl.constexpr,
     hidden_dim: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    MXFP8: tl.constexpr,
+    STORE_NEXT: tl.constexpr,
 ):
-    row_start = tl.program_id(axis=0).to(tl.int64) * hidden_dim
+    row = tl.program_id(axis=0).to(tl.int64)
+    row_start = row * hidden_dim
     offsets = tl.arange(0, BLOCK_SIZE)
     mask = offsets < hidden_dim
 
@@ -164,13 +238,24 @@ def _ergo_moe_out_norm_residual_norm_kernel(
     tl.store(residual_output_ptr + row_start + offsets, residual, mask=mask)
 
     next_norm_weight = tl.load(next_norm_weight_ptr + offsets, mask=mask, other=0.0)
-    tl.store(
-        next_input_ptr + row_start + offsets,
+    next_input = (
         residual
         * tl.rsqrt(tl.sum(residual * residual, axis=0) / hidden_dim + eps)
-        * next_norm_weight,
-        mask=mask,
+        * next_norm_weight
     )
+    if MXFP8:
+        _store_next_mxfp8(
+            next_input,
+            row,
+            next_input_ptr,
+            next_q_ptr,
+            next_scale_ptr,
+            hidden_dim,
+            BLOCK_SIZE,
+            STORE_NEXT,
+        )
+    else:
+        tl.store(next_input_ptr + row_start + offsets, next_input, mask=mask)
 
 
 def ergo_moe_out_norm_residual_norm(
@@ -184,10 +269,13 @@ def ergo_moe_out_norm_residual_norm(
     residual_coefficient: torch.Tensor,
     next_norm_weight: torch.Tensor,
     eps: float,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    mxfp8: bool = False,
+    store_next: bool = True,
+):
     """`ergo_norm_residual_norm(fused_rmsnorm(shared, shared_norm_weight, eps,
-    residual=routed), residual, ...)` in one launch, bit-identical to the two.
-    shared and routed: [num_rows, hidden] in the compute dtype, at least one row."""
+    residual=routed), residual, ..., mxfp8=mxfp8, store_next=store_next)` in one
+    launch, bit-identical to the two. shared and routed: [num_rows, hidden] in the
+    compute dtype, at least one row."""
     num_rows, hidden_dim = shared.shape
     if routed.shape != shared.shape or residual.shape != shared.shape:
         raise ValueError(
@@ -195,7 +283,7 @@ def ergo_moe_out_norm_residual_norm(
             f"{tuple(routed.shape)} and {tuple(residual.shape)}"
         )
     residual_output = torch.empty_like(residual)
-    next_input = torch.empty_like(shared)
+    next_input, next_q, next_scale = _next_outputs(shared, mxfp8, store_next)
     _ergo_moe_out_norm_residual_norm_kernel[(num_rows,)](
         residual_output,
         next_input,
@@ -207,9 +295,15 @@ def ergo_moe_out_norm_residual_norm(
         branch_coefficient,
         residual_coefficient,
         next_norm_weight,
+        next_q,
+        next_scale,
         eps=eps,
         hidden_dim=hidden_dim,
         BLOCK_SIZE=triton.next_power_of_2(hidden_dim),
+        MXFP8=mxfp8,
+        STORE_NEXT=next_input is not None,
         num_warps=max(min(triton.next_power_of_2(triton.cdiv(hidden_dim, 256)), 32), 4),
     )
+    if mxfp8:
+        return residual_output, next_input, (next_q, next_scale)
     return residual_output, next_input
