@@ -57,6 +57,7 @@ class _PPStage:
         s.model_worker = SimpleNamespace(
             last_shared_read_runner=SimpleNamespace(shared_read_done_event=None)
         )
+        s.tp_worker = SimpleNamespace(model_runner=SimpleNamespace(model=None))
         s.spec_algorithm = SpeculativeAlgorithm.NONE
         s.pp_group = SimpleNamespace(is_first_rank=False, is_last_rank=True)
         s.pause_state = PauseState()
