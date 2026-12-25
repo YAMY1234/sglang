@@ -7,6 +7,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, Union
 
+import msgspec
 import torch
 import torch.distributed
 
@@ -212,6 +213,14 @@ class PPBatchMetadata:
     pd_local_result: bool = False
 
 
+class PPPrefillLoopOptions(msgspec.Struct, frozen=True, kw_only=True):
+    """The PP PD prefill loop's switches, fixed when the loop starts."""
+
+    early_send: bool
+    # SGLANG_ENABLE_PP_PREFILL_PICK_AHEAD
+    pick_ahead: bool
+
+
 class SchedulerPPMixin:
     _pp_flush_probe = False
     _pp_checkpoint_step: Optional[CheckpointReqType] = None
@@ -244,6 +253,10 @@ class SchedulerPPMixin:
     # The KV-sharing sources the model splits its PP stages along; set by the PD
     # prefill loop.
     _pp_kv_source_layers: Optional[List[int]] = None
+    # SGLANG_ENABLE_PP_PREFILL_PICK_AHEAD: the batch picked right after the newest
+    # launch, and the chunked request whose chunk step ran before that pick.
+    _pp_ahead: Optional[ScheduleBatch] = None
+    _pp_ahead_chunked: Optional[Req] = None
 
     @DynamicGradMode()
     def event_loop_pp(self: Scheduler):
@@ -571,33 +584,8 @@ class SchedulerPPMixin:
             d2h_event = self._pp_result_done_event(mb_metadata)
         return None, batch_result, d2h_event
 
-    @DynamicGradMode()
-    def event_loop_pp_disagg_prefill(self: Scheduler):
-        """
-        This is the prefill server event loop for pipeline parallelism.
-
-        Notes:
-        1. Following the same rules as the event_loop_pp.
-        2. Adds extra steps for KV transfer process: bootstrap + release.
-
-        Prefill Server Schedule:
-        ====================================================================
-        Stage P
-        recv ith req from previous stage
-        pop bootstrapped reqs (PPConsensusStore + pp_sync polls)
-        recv ith proxy from previous stage
-        run ith batch
-        recv prev (i+1) % mb_size th outputs
-        process batch result of prev (i+1)% mb_size th batch (can be run in parallel with the curr batch GPU computation)
-        release transferred reqs (PPConsensusStore + pp_sync polls)
-        send ith req to next stage
-        send ith proxy to next stage
-        send current stage's outputs to next stage (can be stashed and delayed to send later)
-
-        the above order can be optimized and reordered to minimize communication-related CPU stall and overhead bubbles.
-        ====================================================================
-        """
-        self.init_pp_loop_state()
+    def _pp_init_pd_prefill_options(self: Scheduler) -> PPPrefillLoopOptions:
+        """The PD prefill loop's stage split, startup votes and switches."""
         # Split stages as the model does (deepseek_v2.py): a KV-sharing DSA model
         # keeps each KV provider with its consumers.
         hf_config = self.model_config.hf_config
@@ -643,6 +631,43 @@ class SchedulerPPMixin:
                 "PP PD prefill: each stage sends a request's last KV chunk when its "
                 "own forward ends (SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND)."
             )
+        pick_ahead = envs.SGLANG_ENABLE_PP_PREFILL_PICK_AHEAD.get()
+        if pick_ahead:
+            logger.info(
+                "PP PD prefill picks each micro-batch right after the previous "
+                "launch (SGLANG_ENABLE_PP_PREFILL_PICK_AHEAD)."
+            )
+        return PPPrefillLoopOptions(early_send=early_send, pick_ahead=pick_ahead)
+
+    @DynamicGradMode()
+    def event_loop_pp_disagg_prefill(self: Scheduler):
+        """
+        This is the prefill server event loop for pipeline parallelism.
+
+        Notes:
+        1. Following the same rules as the event_loop_pp.
+        2. Adds extra steps for KV transfer process: bootstrap + release.
+
+        Prefill Server Schedule:
+        ====================================================================
+        Stage P
+        recv ith req from previous stage
+        pop bootstrapped reqs (PPConsensusStore + pp_sync polls)
+        recv ith proxy from previous stage
+        run ith batch
+        recv prev (i+1) % mb_size th outputs
+        process batch result of prev (i+1)% mb_size th batch (can be run in parallel with the curr batch GPU computation)
+        release transferred reqs (PPConsensusStore + pp_sync polls)
+        send ith req to next stage
+        send ith proxy to next stage
+        send current stage's outputs to next stage (can be stashed and delayed to send later)
+
+        the above order can be optimized and reordered to minimize communication-related CPU stall and overhead bubbles.
+        ====================================================================
+        """
+        self.init_pp_loop_state()
+        options = self._pp_init_pd_prefill_options()
+        early_send = options.early_send
 
         while True:
             server_is_idle = True
@@ -671,24 +696,15 @@ class SchedulerPPMixin:
 
                 self.process_bootstrapped_queue()
 
-                self.process_pending_chunked_abort()
-                self.process_prefill_chunk(
-                    last_batch=self.last_batch,
-                    running_batch=self.running_batch,
-                    hold_chunk=(
-                        self.enable_unified_cache_external_linker
-                        and self.chunked_req is not None
-                        and self.chunked_req.pp_linker_verdict_pending
-                    ),
-                )
-                self._process_hicache_events()
-                batch = None
-                if self.pause_state.may_launch():
-                    prefill_plan = self.get_new_batch_prefill(self.running_batch)
-                    batch = prefill_plan.batch_to_run
-                    self.running_batch = prefill_plan.running_batch
-                    self.signal_prefill_start_decode_readiness(batch)
-                    batch = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(batch)
+                if options.pick_ahead:
+                    batch = self._pp_take_picked_ahead()
+                else:
+                    self._pp_prefill_chunk_step(
+                        last_batch=self.last_batch, running_batch=self.running_batch
+                    )
+                    batch, self.running_batch = self._pp_pick_prefill_batch(
+                        self.running_batch
+                    )
                 self.mbs[mb_id] = batch
                 self.running_mbs[mb_id] = self.running_batch
 
@@ -720,6 +736,8 @@ class SchedulerPPMixin:
                         self._pp_pd_early_send_last_chunks(
                             cur_batch, result, self.launch_event
                         )
+                    if options.pick_ahead:
+                        self._pp_pick_ahead(next_mb_id)
                 if early_send:
                     self._pp_pd_flush_early_sends()
                 if get_parallel().pp_async_batch_depth == 0:
@@ -985,7 +1003,9 @@ class SchedulerPPMixin:
     def _pp_ingest_requests(self: Scheduler) -> List:
         """Hold a pause, and the inputs after it, until no micro-batch is
         unprocessed."""
-        has_unprocessed_mb = any(mb is not None for mb in self.mbs)
+        has_unprocessed_mb = self._pp_ahead is not None or any(
+            mb is not None for mb in self.mbs
+        )
         received = self.ingest_requests(stop_at_pause=has_unprocessed_mb)
         if self.pp_group.is_first_rank:
             self._pp_flush_probe = self.flush_wrapper.prepare_pp_probe(
@@ -1018,6 +1038,73 @@ class SchedulerPPMixin:
                 None,
             )
         return received
+
+    def _pp_prefill_chunk_step(
+        self: Scheduler,
+        last_batch: Optional[ScheduleBatch],
+        running_batch: ScheduleBatch,
+    ) -> Optional[Req]:
+        """Cache and send the chunk the newest launch computed; returns the
+        chunked request this step saw."""
+        self.process_pending_chunked_abort()
+        chunked_req = self.chunked_req
+        self.process_prefill_chunk(
+            last_batch=last_batch,
+            running_batch=running_batch,
+            hold_chunk=(
+                self.enable_unified_cache_external_linker
+                and self.chunked_req is not None
+                and self.chunked_req.pp_linker_verdict_pending
+            ),
+        )
+        return chunked_req
+
+    def _pp_pick_prefill_batch(
+        self: Scheduler, running_batch: ScheduleBatch
+    ) -> Tuple[Optional[ScheduleBatch], ScheduleBatch]:
+        """The PD prefill micro-batch to launch next, and the running batch."""
+        self._process_hicache_events()
+        if not self.pause_state.may_launch():
+            return None, running_batch
+        prefill_plan = self.get_new_batch_prefill(running_batch)
+        batch = prefill_plan.batch_to_run
+        self.signal_prefill_start_decode_readiness(batch)
+        batch = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(batch)
+        return batch, prefill_plan.running_batch
+
+    def _pp_pick_ahead(self: Scheduler, next_mb_id: int) -> None:
+        """SGLANG_ENABLE_PP_PREFILL_PICK_AHEAD, right after a launch on every rank:
+        the chunk step of the batch just launched, then the next slot's pick."""
+        running_batch = self.running_mbs[next_mb_id]
+        self._pp_ahead_chunked = self._pp_prefill_chunk_step(
+            last_batch=None, running_batch=running_batch
+        )
+        # The chunk step put this launch's KV slots in the tree, where this
+        # iteration's result checkpoints may rebind a row to them.
+        self.disagg_prefill_result_wait_event = self.launch_event
+        self._pp_ahead, self.running_mbs[next_mb_id] = self._pp_pick_prefill_batch(
+            running_batch
+        )
+
+    def _pp_take_picked_ahead(self: Scheduler) -> Optional[ScheduleBatch]:
+        """SGLANG_ENABLE_PP_PREFILL_PICK_AHEAD, at an iteration's top: the batch
+        picked at the previous launch, which always runs; with none, a regular pick."""
+        batch, self._pp_ahead = self._pp_ahead, None
+        if batch is None:
+            self._pp_prefill_chunk_step(
+                last_batch=self.last_batch, running_batch=self.running_batch
+            )
+            batch, self.running_batch = self._pp_pick_prefill_batch(self.running_batch)
+            return batch
+        # The slot's last batch, filtered as process_prefill_chunk filters it.
+        last_batch = self.last_batch
+        if last_batch and last_batch.forward_mode.is_extend():
+            exclude = {self._pp_ahead_chunked, last_batch.chunked_req} - {None}
+            last_bs = last_batch.batch_size()
+            last_batch.filter_batch(reqs_to_exclude=list(exclude))
+            if last_batch.batch_size() < last_bs:
+                self.running_batch.batch_is_full = False
+        return batch
 
     def _pp_flush_idle(self: Scheduler) -> bool:
         return self.is_fully_idle(ignore_waiting=self.pause_state.paused)
@@ -1091,6 +1178,7 @@ class SchedulerPPMixin:
         )
         self.mbs = [None] * self.pp_loop_size
         self.last_mbs = [None] * self.pp_loop_size
+        self._pp_ahead = self._pp_ahead_chunked = None
         self.running_mbs = [
             ScheduleBatch(reqs=[], batch_is_full=False)
             for _ in range(self.pp_loop_size)

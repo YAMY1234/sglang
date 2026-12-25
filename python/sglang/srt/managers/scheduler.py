@@ -6208,7 +6208,7 @@ class Scheduler(
     def _get_all_pp_reqs(self) -> List[Req]:
         return [
             req
-            for batch in (*self.running_mbs, *self.mbs)
+            for batch in (*self.running_mbs, *self.mbs, self._pp_ahead)
             if batch is not None
             for req in batch.reqs
             if not req.finished()
@@ -7492,7 +7492,7 @@ class Scheduler(
         if get_parallel().pp_size == 1:
             return True
         return all(x.is_empty() for x in self.running_mbs) and all(
-            mb is None or mb.is_empty() for mb in self.mbs
+            mb is None or mb.is_empty() for mb in (*self.mbs, self._pp_ahead)
         )
 
     def attach_hicache_storage_wrapped(
@@ -7836,7 +7836,8 @@ class Scheduler(
         if get_parallel().pp_size == 1:
             inflight_batches = [self.running_batch, self.last_batch]
         else:
-            inflight_batches = [*self.running_mbs, *self.mbs]
+            # A batch picked ahead (SGLANG_ENABLE_PP_PREFILL_PICK_AHEAD), not launched.
+            inflight_batches = [*self.running_mbs, *self.mbs, self._pp_ahead]
         if self.enable_continuous_input_polling and self.inflight_steps:
             # Polling can run intake before the newest queued batch becomes last_batch.
             inflight_batches.extend(step.batch for step in self.inflight_steps)

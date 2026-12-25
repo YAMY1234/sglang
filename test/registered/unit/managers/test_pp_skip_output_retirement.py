@@ -258,6 +258,9 @@ class _LoopStage(mock.Mock):
     real ones, every other step is a no-op."""
 
     event_loop_pp_disagg_prefill = SchedulerPPMixin.event_loop_pp_disagg_prefill
+    _pp_init_pd_prefill_options = SchedulerPPMixin._pp_init_pd_prefill_options
+    _pp_prefill_chunk_step = SchedulerPPMixin._pp_prefill_chunk_step
+    _pp_pick_prefill_batch = SchedulerPPMixin._pp_pick_prefill_batch
     _pp_launch_batch = SchedulerPPMixin._pp_launch_batch
     _pp_commit_send_output_work_and_preprocess_output_tensors = (
         SchedulerPPMixin._pp_commit_send_output_work_and_preprocess_output_tensors
@@ -932,6 +935,144 @@ class TestLocalResultBootstrap(CustomTestCase):
         ):
             MooncakeKVManager._on_transfer_info_ready_locked(manager, 7)
         self.assertEqual(manager.request_status, {})
+
+
+class _SlotBatch:
+    def __init__(self, reqs, chunked_req=None):
+        self.reqs, self.chunked_req = list(reqs), chunked_req
+        self.forward_mode = ForwardMode.EXTEND
+
+    def batch_size(self):
+        return len(self.reqs)
+
+    def filter_batch(self, reqs_to_exclude):
+        self.reqs = [req for req in self.reqs if req not in reqs_to_exclude]
+
+    def is_empty(self):
+        return not self.reqs
+
+
+class _PickStage(SchedulerPPMixin):
+    """What a PD prefill pick touches of the scheduler, every call recorded."""
+
+    def __init__(self, picks):
+        self.calls = []
+        self.picks = list(picks)
+        self.paused = False
+        self.chunked_req = None
+        self.enable_unified_cache_external_linker = False
+        self.launch_event = object()
+        self.running_mbs = [SimpleNamespace(batch_is_full=True) for _ in range(2)]
+        self.running_batch = self.running_mbs[0]
+        self.last_batch = None
+        self.mbs = [None, None]
+        self.pause_state = SimpleNamespace(may_launch=lambda: not self.paused)
+        self.dp_attn_adapter = SimpleNamespace(
+            maybe_prepare_mlp_sync_batch=lambda batch: batch
+        )
+
+    def process_pending_chunked_abort(self):
+        self.calls.append("abort")
+
+    def process_prefill_chunk(self, last_batch, running_batch, hold_chunk):
+        self.calls.append(("chunk", last_batch, running_batch))
+
+    def _process_hicache_events(self):
+        self.calls.append("hicache")
+
+    def get_new_batch_prefill(self, running_batch):
+        self.calls.append(("pick", running_batch))
+        return SimpleNamespace(
+            batch_to_run=self.picks.pop(0),
+            running_batch=SimpleNamespace(batch_is_full=False),
+        )
+
+    def signal_prefill_start_decode_readiness(self, batch):
+        self.calls.append(("signal", batch))
+
+
+class TestPickAhead(CustomTestCase):
+    """SGLANG_ENABLE_PP_PREFILL_PICK_AHEAD: a PD prefill stage picks the next
+    micro-batch right after a launch, before the iteration's result wait."""
+
+    def test_pick_at_launch_runs_the_chunk_step_then_picks_the_next_slot(self):
+        picked = _SlotBatch([object()])
+        stage = _PickStage([picked])
+        stage.chunked_req = chunked = object()
+        running = stage.running_mbs[1]
+        stage._pp_pick_ahead(1)
+        self.assertEqual(
+            stage.calls,
+            [
+                "abort",
+                ("chunk", None, running),
+                "hicache",
+                ("pick", running),
+                ("signal", picked),
+            ],
+        )
+        self.assertIs(stage._pp_ahead, picked)
+        self.assertIs(stage._pp_ahead_chunked, chunked)
+        self.assertIsNot(stage.running_mbs[1], running)
+        # The chunk step put this launch's KV slots in the tree: a result
+        # checkpoint of this iteration may rebind a row onto them.
+        self.assertIs(stage.disagg_prefill_result_wait_event, stage.launch_event)
+
+    def test_take_launches_the_picked_batch_and_filters_the_slot(self):
+        picked = _SlotBatch([object()])
+        chunked, done, slot_chunked = object(), object(), object()
+        last = _SlotBatch([chunked, done, slot_chunked], chunked_req=slot_chunked)
+        stage = _PickStage([])
+        stage._pp_ahead, stage._pp_ahead_chunked = picked, chunked
+        stage.last_batch = last
+        self.assertIs(stage._pp_take_picked_ahead(), picked)
+        self.assertIsNone(stage._pp_ahead)
+        self.assertEqual(last.reqs, [done])
+        self.assertFalse(stage.running_batch.batch_is_full)
+        # The chunk step and the pick already ran at the previous launch.
+        self.assertEqual(stage.calls, [])
+
+    def test_take_without_a_picked_batch_runs_the_regular_pick(self):
+        fresh = _SlotBatch([object()])
+        stage = _PickStage([fresh])
+        stage.paused = True
+        stage._pp_pick_ahead(1)
+        self.assertIsNone(stage._pp_ahead)
+        stage.paused, stage.calls = False, []
+        last, running = _SlotBatch([]), stage.running_batch
+        stage.last_batch = last
+        self.assertIs(stage._pp_take_picked_ahead(), fresh)
+        self.assertEqual(
+            stage.calls,
+            [
+                "abort",
+                ("chunk", last, running),
+                "hicache",
+                ("pick", running),
+                ("signal", fresh),
+            ],
+        )
+        self.assertIsNot(stage.running_batch, running)
+
+    def test_a_picked_batch_counts_as_unprocessed_and_in_flight(self):
+        req = SimpleNamespace(finished=lambda: False)
+        stage = _PickStage([])
+        stage.pp_group = SimpleNamespace(is_first_rank=False)
+        stage.enable_continuous_input_polling = False
+        stage.running_mbs = [_SlotBatch([]), _SlotBatch([])]
+        stage._pp_ahead = _SlotBatch([req])
+        held = []
+        stage.ingest_requests = lambda stop_at_pause: held.append(stop_at_pause) or []
+        stage._pp_ingest_requests()
+        # A pause is held until the picked batch is launched and processed.
+        self.assertEqual(held, [True])
+        with mock.patch(
+            "sglang.srt.managers.scheduler.get_parallel",
+            return_value=SimpleNamespace(pp_size=2),
+        ):
+            self.assertFalse(Scheduler._pp_microbatches_drained(stage))
+            self.assertEqual(Scheduler._get_all_pp_reqs(stage), [req])
+            self.assertIn(stage._pp_ahead, Scheduler._collect_inflight_batches(stage))
 
 
 class TestPrebuiltInnerForward(CustomTestCase):
