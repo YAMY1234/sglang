@@ -17,6 +17,18 @@ is split by what the scheduler thread was doing while it lasted:
   x  this module's own window processing
   u  not covered by the host timeline
 
+Each host period also carries its call site, as ``<letter>.<site>``; the line adds
+``gap_site`` and ``host_site`` (ms per site), and ``gap`` / ``host`` stay per letter:
+
+  a.in intake, a.chunk chunk step, a.hic HiCache events, a.pick admission,
+  a.launch batch build and launch
+  b.req request relay, b.boot bootstrap poll relay, b.tid transferred ids,
+  b.rel release ids, b.proxy proxy tensors (host half), b.out output tensors
+  s.req / s.tid / s.rel / s.proxy / s.out the wait for that send to complete
+  e.prefetch prefetch gate, e.wait / e.finish layer-load counter
+  o.boot bootstrap step (its own send drain), o.tid transfer polls,
+  o.xfer release / transfer queue, o.res result processing
+
 GPU times reach the host clock through one offset per window: an event cannot
 run before it is recorded, so offset = max(host record time - GPU time) over the
 window's forward-start events. Nothing waits or synchronizes: events are read
@@ -89,7 +101,7 @@ class PPBubbleDiag:
         def run(*args, **kwargs):
             if threading.get_ident() != tid:
                 return fn(*args, **kwargs)
-            prev = self.switch(label() if callable(label) else label)
+            prev = self.switch(label(*args, **kwargs) if callable(label) else label)
             try:
                 out = fn(*args, **kwargs)
             finally:
@@ -194,7 +206,8 @@ class PPBubbleDiag:
         prev = self.switch("x")
         now = self.clock()
         last_end = self._process()
-        host = self._host_totals(self._win_t0, now)
+        host_site = self._host_totals(self._win_t0, now)
+        gap, host = _by_letter(self.gap), _by_letter(host_site)
         r = lambda ns: round(ns / 1e6, 3)
         stats = {
             "pp_rank": self.pp_rank,
@@ -206,8 +219,10 @@ class PPBubbleDiag:
             "n_gap": self.n_gap,
             "fwd_ms": round(self.fwd_ms, 3),
             "gap_ms": r(sum(self.gap.values())),
-            "gap": {k: r(self.gap[k]) for k in LABELS},
+            "gap": {k: r(gap[k]) for k in LABELS},
             "host": {k: r(host[k]) for k in LABELS if k in host},
+            "gap_site": {k: r(v) for k, v in sorted(self.gap.items()) if "." in k},
+            "host_site": {k: r(v) for k, v in sorted(host_site.items()) if "." in k},
         }
         logger.info("PP bubble diag: %s", json.dumps(stats, separators=(",", ":")))
         if last_end is not None:
@@ -222,6 +237,27 @@ class PPBubbleDiag:
         self._reset()
         self.switch(prev)
         return stats
+
+
+def _by_letter(totals):
+    out = defaultdict(float)
+    for k, v in totals.items():
+        out[k[0]] += v
+    return out
+
+
+def _tagging(fn, tags, kind_of):
+    """``fn`` with the work list it returns tagged by send kind (for the s.* sites)."""
+
+    def run(*args, **kwargs):
+        out = fn(*args, **kwargs)
+        work = out[0] if isinstance(out, tuple) else out
+        if len(tags) > 4096:
+            tags.clear()
+        tags[id(work)] = kind_of(kwargs)
+        return out
+
+    return run
 
 
 class _TimedReceiver:
@@ -250,7 +286,7 @@ def install(sched):
             d.begin_iteration()
             return wrapped(*args, **kwargs)
 
-        wrapped = d.wrap(fn, "a")
+        wrapped = d.wrap(fn, "a.in")
         return run
 
     def admitted(plan):
@@ -264,34 +300,67 @@ def install(sched):
     def launched(_):
         d.n_launch += 1
 
-    def result_label():
+    def result_label(*args, **kwargs):
         inflight = sum(mb is not None for mb in sched.mbs)
         return "d" if inflight >= d.loop_size else "c"
 
+    def pyobj_label(*args, **kwargs):
+        return "b.tid" if d.label == "o.tid" else "b.rel"
+
+    def dict_label(expected_kind="default", *args, **kwargs):
+        return "b.proxy" if expected_kind == "proxy" else "b.out"
+
+    def object_label(*args, **kwargs):
+        # recv_tensor_dict receives its metadata through recv_object
+        return d.label if d.label.startswith("b.") else "b.boot"
+
+    tags = {}
+
+    def sent_label(*args, **kwargs):
+        work = args[0] if args else kwargs.get("work")
+        return "s." + tags.pop(id(work), "other")
+
     sched._pp_ingest_requests = ingest(sched._pp_ingest_requests)
     for name, label in (
-        ("process_prefill_chunk", "a"),
-        ("_process_hicache_events", "a"),
-        ("_pp_recv_pyobj_from_prev_stage", "b"),
-        ("_pp_recv_typed_dict", "b"),
-        ("_pp_commit_comm_work", "s"),
+        ("process_prefill_chunk", "a.chunk"),
+        ("_process_hicache_events", "a.hic"),
+        ("process_bootstrapped_queue", "o.boot"),
+        ("_pp_pd_get_prefill_transferred_ids", "o.tid"),
+        ("process_disagg_prefill_transfer_queue", "o.xfer"),
+        ("_pp_process_batch_result", "o.res"),
+        ("_pp_recv_pyobj_from_prev_stage", pyobj_label),
+        ("_pp_recv_typed_dict", dict_label),
+        ("_pp_commit_comm_work", sent_label),
     ):
         setattr(sched, name, d.wrap(getattr(sched, name), label))
-    sched.get_new_batch_prefill = d.wrap(sched.get_new_batch_prefill, "a", admitted)
-    sched._pp_launch_batch = d.wrap(sched._pp_launch_batch, "a", launched)
+    for name, kind_of in (
+        ("_pp_send_reqs_to_next_stage", lambda kw: "req"),
+        ("_pp_send_pyobj_to_next_stage", lambda kw: "tid"),
+        ("_pp_pd_send_consensus_release_ids", lambda kw: "rel"),
+        (
+            "_pp_send_dict_to_next_stage",
+            lambda kw: "out" if kw.get("msg_type") == "output" else "proxy",
+        ),
+    ):
+        setattr(sched, name, _tagging(getattr(sched, name), tags, kind_of))
+    sched.pp_group.recv_object = d.wrap(sched.pp_group.recv_object, object_label)
+    sched.get_new_batch_prefill = d.wrap(
+        sched.get_new_batch_prefill, "a.pick", admitted
+    )
+    sched._pp_launch_batch = d.wrap(sched._pp_launch_batch, "a.launch", launched)
     sched._pp_prefill_output_d2h_sync = d.wrap(
         sched._pp_prefill_output_d2h_sync, result_label
     )
     if not sched.pp_group.is_first_rank:
         rr = sched.request_receiver
-        sched.request_receiver = _TimedReceiver(rr, d.wrap(rr.recv_requests, "b"))
+        sched.request_receiver = _TimedReceiver(rr, d.wrap(rr.recv_requests, "b.req"))
     tc = sched.tree_cache
-    tc.check_prefetch_progress = d.wrap(tc.check_prefetch_progress, "e")
+    tc.check_prefetch_progress = d.wrap(tc.check_prefetch_progress, "e.prefetch")
     linker = getattr(tc, "linker", None)
     counter = None if linker is None else linker.layer_done_counter
     if counter is not None:
-        counter.wait_until = d.wrap(counter.wait_until, "e")
-        counter.finish = d.wrap(counter.finish, "e")
+        counter.wait_until = d.wrap(counter.wait_until, "e.wait")
+        counter.finish = d.wrap(counter.finish, "e.finish")
 
     timer = sched.metrics_reporter.forward_pass_device_timer
     gpu = timer is not None and not sched.enable_fpm and timer._observer is None

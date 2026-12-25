@@ -175,6 +175,30 @@ class TestGapSplit(unittest.TestCase):
         # The window processing itself ran inside the gap.
         self.assertAlmostEqual(second["gap"]["o"] + second["gap"]["x"], 10.0)
 
+    def test_call_sites_split_each_letter(self):
+        d, clock = _diag()
+        iv1 = _forward(d, clock, 0, 0, 50)
+        clock.at(50), d.switch("b.rel")
+        clock.at(60), d.switch("o.xfer")
+        clock.at(62), d.switch("b.req")
+        clock.at(70), d.switch("s.proxy")
+        clock.at(71), d.switch("a.launch")
+        iv2 = _forward(d, clock, 75, 75, 150)
+        d.switch("a.pick")
+        d.on_interval_ready(iv1)
+        d.on_interval_ready(iv2)
+        clock.at(160)
+        with patch.object(pp_bubble_diag.logger, "info"):
+            stats = d.flush()
+        self.assertAlmostEqual(stats["gap"]["b"], 18.0)
+        self.assertAlmostEqual(stats["gap"]["a"], 4.0)
+        want = {"b.rel": 10, "o.xfer": 2, "b.req": 8, "s.proxy": 1, "a.launch": 4}
+        self.assertEqual(stats["gap_site"].keys(), want.keys())
+        for k, v in want.items():
+            self.assertAlmostEqual(stats["gap_site"][k], v, places=3, msg=k)
+        self.assertAlmostEqual(stats["host_site"]["a.pick"], 85.0)
+        self.assertAlmostEqual(sum(stats["gap"].values()), stats["gap_ms"], places=3)
+
     def test_one_line_per_window(self):
         d, clock = _diag()
         with patch.object(pp_bubble_diag.logger, "info") as log:
@@ -189,7 +213,9 @@ def _scheduler(first_rank=False):
         return lambda *args, **kwargs: name
 
     sched = SimpleNamespace(
-        pp_group=SimpleNamespace(rank_in_group=1, is_first_rank=first_rank),
+        pp_group=SimpleNamespace(
+            rank_in_group=1, is_first_rank=first_rank, recv_object=method("object")
+        ),
         pp_loop_size=4,
         mbs=[None] * 4,
         waiting_queue=[],
@@ -217,9 +243,21 @@ def _scheduler(first_rank=False):
         "_pp_commit_comm_work",
         "_pp_launch_batch",
         "_pp_prefill_output_d2h_sync",
+        "process_bootstrapped_queue",
+        "process_disagg_prefill_transfer_queue",
+        "_pp_process_batch_result",
     ):
         setattr(sched, name, method(name))
     sched.get_new_batch_prefill = lambda batch: SimpleNamespace(batch_to_run=None)
+    # Senders return their work list, as the real ones do.
+    sched._pp_send_reqs_to_next_stage = lambda reqs: [object()]
+    sched._pp_send_pyobj_to_next_stage = lambda data, async_send=False: [object()]
+    sched._pp_pd_send_consensus_release_ids = lambda *args: ([object()], None)
+    sched._pp_send_dict_to_next_stage = lambda tensors, **kwargs: [object()]
+    # The transferred ids step receives inside itself, as the real one does.
+    sched._pp_pd_get_prefill_transferred_ids = lambda: (
+        sched._pp_recv_pyobj_from_prev_stage()
+    )
     return sched
 
 
@@ -265,6 +303,66 @@ class TestInstall(unittest.TestCase):
         sched.get_new_batch_prefill(None)
         self.assertTrue(d._idle)
         self.assertEqual(d._l[-1], "f")
+
+    def test_on_labels_each_call_site(self):
+        sched = _scheduler()
+        with envs.SGLANG_PP_BUBBLE_DIAG.override(True):
+            d = pp_bubble_diag.install(sched)
+        seen = []
+        orig = d.switch
+        d.switch = lambda label: (seen.append(label), orig(label))[1]
+
+        def first_label(call):
+            seen.clear()
+            call()
+            return seen[0]
+
+        def nested_labels(call):
+            seen.clear()
+            call()
+            return seen[:2]
+
+        self.assertEqual(
+            nested_labels(sched._pp_pd_get_prefill_transferred_ids),
+            ["o.tid", "b.tid"],
+        )
+        self.assertEqual(first_label(sched._pp_recv_pyobj_from_prev_stage), "b.rel")
+        self.assertEqual(
+            first_label(lambda: sched._pp_recv_typed_dict(expected_kind="proxy")),
+            "b.proxy",
+        )
+        self.assertEqual(
+            first_label(lambda: sched._pp_recv_typed_dict("output")), "b.out"
+        )
+        self.assertEqual(
+            first_label(lambda: sched.pp_group.recv_object(src=0)), "b.boot"
+        )
+        # recv_tensor_dict receives its metadata through recv_object: one site.
+        d.switch("b.proxy")
+        self.assertEqual(
+            first_label(lambda: sched.pp_group.recv_object(src=0)), "b.proxy"
+        )
+        d.switch("o")
+        self.assertEqual(first_label(sched.request_receiver.recv_requests), "b.req")
+        self.assertEqual(
+            first_label(lambda: sched.get_new_batch_prefill(None)), "a.pick"
+        )
+        self.assertEqual(first_label(sched._pp_launch_batch), "a.launch")
+        self.assertEqual(first_label(sched.process_bootstrapped_queue), "o.boot")
+        sends = {
+            "s.req": sched._pp_send_reqs_to_next_stage([]),
+            "s.tid": sched._pp_send_pyobj_to_next_stage({}, async_send=True),
+            "s.rel": sched._pp_pd_send_consensus_release_ids([], 0, None, {})[0],
+            "s.proxy": sched._pp_send_dict_to_next_stage({}, msg_type="proxy"),
+            "s.out": sched._pp_send_dict_to_next_stage({}, msg_type="output"),
+        }
+        for site, work in sends.items():
+            self.assertEqual(
+                first_label(lambda: sched._pp_commit_comm_work(work)), site
+            )
+        self.assertEqual(
+            first_label(lambda: sched._pp_commit_comm_work(work=[])), "s.other"
+        )
 
     def test_other_threads_pass_through(self):
         import threading
