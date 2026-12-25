@@ -342,6 +342,9 @@ class StageReads:
         prefix_streams,
         peer_flag_ptrs,
     ) -> None:
+        # The peers' rings stay mapped only while this rank's own staging lives,
+        # also on a rank that serves no reader.
+        self._prefix_staging = prefix_staging
         world_size, ring_bytes = len(plan.published), plan.prefix_ring_bytes
         self._max_prefix_rows = plan.max_prefix_rows
         # A source's ring of each reader, by field; the fields it gathers.

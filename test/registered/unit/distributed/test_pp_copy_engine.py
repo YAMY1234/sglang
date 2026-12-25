@@ -2,6 +2,7 @@ import ctypes
 import pickle
 import sys
 import unittest
+import weakref
 from collections import defaultdict, deque
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
@@ -583,6 +584,21 @@ class TestStageReads(CustomTestCase):
             "the shared slots carry the Top-K only",
         )
         self.assertEqual([op[0] for op in source.pair.ops].count("gather"), 4)
+
+    def test_a_rank_that_serves_no_reader_keeps_its_prefix_staging(self):
+        """A rank's own symmetric allocation holds its mappings of the peers'
+        rings: a pure reader that dropped it crashed in its first prefix copy."""
+        plan = _PrefixRank.PLAN
+        staging, prefix_staging = (
+            [torch.zeros(nbytes, dtype=torch.uint8) for _ in range(3)]
+            for nbytes in (plan.depth * plan.slot_bytes, plan.prefix_staging_bytes)
+        )
+        flags = [torch.zeros(12, dtype=torch.int32) for _ in range(3)]
+        own = weakref.ref(prefix_staging[2])
+        reader = _PrefixRank(2, staging, prefix_staging, flags)
+        self.assertEqual(plan.prefix_readers(2), ())
+        del prefix_staging
+        self.assertIsNotNone(own(), reader)
 
     def test_freeing_a_slot_a_reader_has_not_fetched_is_caught_in_debug(self):
         """Nothing holds a source's pages for its readers yet: a page freed and
