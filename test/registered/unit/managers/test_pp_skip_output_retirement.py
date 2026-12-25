@@ -1093,6 +1093,9 @@ class _PickStage(SchedulerPPMixin):
             maybe_prepare_mlp_sync_batch=lambda batch: batch
         )
 
+    def _apply_war_barrier(self):
+        self.calls.append("barrier")
+
     def process_pending_chunked_abort(self):
         self.calls.append("abort")
 
@@ -1126,6 +1129,8 @@ class TestPickAhead(CustomTestCase):
         self.assertEqual(
             stage.calls,
             [
+                # Without it the chunk step unmaps rows the launched forward reads.
+                "barrier",
                 "abort",
                 ("chunk", None, running),
                 "hicache",
