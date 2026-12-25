@@ -12,6 +12,7 @@ import torch
 from sglang.srt.distributed import pp_copy_engine as ce
 from sglang.srt.distributed.pp_stage_reads import (
     StageField,
+    StageReadModel,
     StageReadPlan,
     StageReads,
 )
@@ -499,6 +500,59 @@ class TestCopyEngineScheduling(CustomTestCase):
                     scheduler._pp_init_copy_engine()
                 self.assertEqual(create.called, selected)
                 self.assertEqual(scheduler.pp_copy_engine is not None, selected)
+
+    def test_stage_reads_share_no_stream_with_the_loop(self):
+        """A flag wait on a stream the forward or the transport also uses stalls
+        it until another stage gets that far."""
+
+        class _Model(StageReadModel):
+            start_layer, reads = 0, None
+
+            def stage_read_plan(self, *, kv_row_bytes, max_rows):
+                return _StageRank.PLAN if (kv_row_bytes, max_rows) == (16, 64) else None
+
+            def attach_stage_reads(self, reads):
+                self.reads = reads
+
+        layer = SimpleNamespace(key=lambda: torch.zeros(3, 1, 4))
+        runner = SimpleNamespace(
+            model=_Model(),
+            token_to_kv_pool=SimpleNamespace(
+                layer_router=SimpleNamespace(layer=lambda layer_id: layer)
+            ),
+        )
+        transport, _ = _ring(2)
+        scheduler = SchedulerPPMixin()
+        scheduler.__dict__.update(
+            tp_worker=SimpleNamespace(model_runner=runner),
+            device="cuda",
+            device_module=None,
+            max_running_requests=8,
+            pp_group=SimpleNamespace(device_group=None, rank_in_group=0),
+            schedule_stream=_Stream("schedule"),
+            forward_stream=_Stream("forward"),
+            copy_stream=_Stream("copy"),
+            pp_comm_stream=None,
+            pp_copy_engine=transport,
+        )
+        create = mock.Mock(return_value="reads")
+        with (
+            mock.patch.object(
+                pp_mod, "get_parallel", return_value=SimpleNamespace(pp_size=3)
+            ),
+            mock.patch.object(
+                pp_mod,
+                "get_schedule",
+                return_value=SimpleNamespace(chunked_prefill_size=64),
+            ),
+            mock.patch.object(pp_mod, "create_stage_reads", create),
+        ):
+            scheduler._pp_init_stage_reads()
+        self.assertEqual(runner.model.reads, "reads")
+        self.assertEqual(
+            {stream.name for stream in create.call_args.kwargs["avoid_streams"]},
+            {"schedule", "forward", "copy", "send0", "recv0"},
+        )
 
 
 if __name__ == "__main__":
