@@ -897,6 +897,9 @@ class Envs:
     # PD prefill under PP: pick each micro-batch right after the previous launch,
     # before that iteration waits for an older micro-batch's result.
     SGLANG_ENABLE_PP_PREFILL_PICK_AHEAD = EnvBool(False)
+    # PD prefill under PP (TP1, async batch depth 0): send the iteration's requests
+    # and proxy to the next stage before waiting for an older micro-batch's result.
+    SGLANG_ENABLE_PP_PREFILL_RELAY_BEFORE_D2H = EnvBool(False)
     SGLANG_NCCL_ALL_GATHER_IN_OVERLAP_SCHEDULER_SYNC_BATCH = EnvBool(False)
     # Opt-in: keep receiving prefill requests while forward results are pending.
     SGLANG_ENABLE_DISAGG_PREFILL_CONTINUOUS_INPUT_POLLING = EnvBool(False)

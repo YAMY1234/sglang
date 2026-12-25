@@ -297,7 +297,7 @@ def _run_loop(is_last_rank, kv_writes, hf_config=None):
     stage.running_mbs, stage.last_mbs = [mock.Mock(), mock.Mock()], [None, None]
     stage.last_rank_comm_queue, stage._pp_local_outputs = deque(), {}
     stage.pp_outputs = stage._pp_skip_output_stream = None
-    stage.enable_staging = False
+    stage.enable_staging = stage._pp_spec_relay = False
     # A receive no send matches, or a send no stage receives, hangs the ring.
     stage._pp_recv_dict_from_prev_stage.side_effect = AssertionError
     stage._pp_send_dict_to_next_stage.side_effect = AssertionError
@@ -332,7 +332,11 @@ def _run_loop(is_last_rank, kv_writes, hf_config=None):
     stage._pp_process_batch_result.side_effect = process_result
     stage.process_disagg_prefill_transfer_queue.side_effect = poll_transfers
     parallel = SimpleNamespace(
-        pp_rank=int(is_last_rank), pp_size=2, pp_async_batch_depth=0
+        pp_rank=int(is_last_rank),
+        pp_size=2,
+        pp_async_batch_depth=0,
+        tp_size=1,
+        attn_dp_enabled=False,
     )
     with (
         mock.patch.object(scheduler_pp_mixin, "get_parallel", return_value=parallel),
@@ -1073,6 +1077,36 @@ class TestPickAhead(CustomTestCase):
             self.assertFalse(Scheduler._pp_microbatches_drained(stage))
             self.assertEqual(Scheduler._get_all_pp_reqs(stage), [req])
             self.assertIn(stage._pp_ahead, Scheduler._collect_inflight_batches(stage))
+
+
+class TestRelayBeforeD2H(CustomTestCase):
+    def test_earlier_stage_relays_before_it_waits_for_an_older_result(self):
+        """SGLANG_ENABLE_PP_PREFILL_RELAY_BEFORE_D2H: an earlier stage hands an
+        iteration's requests and proxy on right after its launch, before result
+        processing; off, after the transfer poll. Either way once an iteration."""
+        steps = ("_pp_relay_to_next_stage", "_pp_process_batch_result")
+        for relay, expected in (
+            (False, ["result", "relay"]),
+            (True, ["relay", "result"]),
+        ):
+            with (
+                self.subTest(relay=relay),
+                envs.SGLANG_ENABLE_PP_PREFILL_RELAY_BEFORE_D2H.override(relay),
+            ):
+                stage, _, _ = _run_loop(False, [])
+                calls = [call for call in stage.mock_calls if call[0] in steps]
+                # Iteration 0 launches the micro-batch; iteration 1 processes it.
+                first, *second = calls
+                self.assertEqual(first[0], "_pp_relay_to_next_stage")
+                self.assertIsNotNone(first.kwargs["result"])
+                self.assertEqual(
+                    [
+                        "relay" if call[0] == "_pp_relay_to_next_stage" else "result"
+                        for call in second
+                    ],
+                    expected,
+                )
+                self.assertIsNone(second[expected.index("relay")].kwargs["result"])
 
 
 class TestPrebuiltInnerForward(CustomTestCase):

@@ -219,6 +219,8 @@ class PPPrefillLoopOptions(msgspec.Struct, frozen=True, kw_only=True):
     early_send: bool
     # SGLANG_ENABLE_PP_PREFILL_PICK_AHEAD
     pick_ahead: bool
+    # SGLANG_ENABLE_PP_PREFILL_RELAY_BEFORE_D2H, on a stage that has a next one.
+    relay_before_d2h: bool
 
 
 class SchedulerPPMixin:
@@ -637,7 +639,23 @@ class SchedulerPPMixin:
                 "PP PD prefill picks each micro-batch right after the previous "
                 "launch (SGLANG_ENABLE_PP_PREFILL_PICK_AHEAD)."
             )
-        return PPPrefillLoopOptions(early_send=early_send, pick_ahead=pick_ahead)
+        relay_before_d2h = envs.SGLANG_ENABLE_PP_PREFILL_RELAY_BEFORE_D2H.get()
+        if relay_before_d2h and (
+            _is_npu
+            or parallel.tp_size != 1
+            or parallel.attn_dp_enabled
+            or parallel.pp_async_batch_depth != 0
+            or self._pp_spec_relay
+        ):
+            raise ValueError(
+                "SGLANG_ENABLE_PP_PREFILL_RELAY_BEFORE_D2H requires TP1, async "
+                "batch depth 0, no attention DP and no PP spec relay"
+            )
+        return PPPrefillLoopOptions(
+            early_send=early_send,
+            pick_ahead=pick_ahead,
+            relay_before_d2h=relay_before_d2h and not self.pp_group.is_last_rank,
+        )
 
     @DynamicGradMode()
     def event_loop_pp_disagg_prefill(self: Scheduler):
@@ -747,6 +765,12 @@ class SchedulerPPMixin:
                             next_mb_id,
                         )
                     )
+                if options.relay_before_d2h:
+                    # The forward is launched: hand its inputs on before waiting
+                    # for an older result.
+                    self._pp_relay_to_next_stage(
+                        recv_reqs=recv_reqs, result=result if cur_batch else None
+                    )
 
                 # post-process the coming microbatch
                 if self.mbs[next_mb_id] is not None:
@@ -762,11 +786,10 @@ class SchedulerPPMixin:
                     self.last_mbs[next_mb_id] = self.mbs[next_mb_id]
 
                 self.process_disagg_prefill_transfer_queue()
-                if not self.pp_group.is_last_rank:
-                    self.send_req_work = self._pp_send_reqs_to_next_stage(recv_reqs)
-                    self._pp_send_capacity_digest()
-                    if cur_batch:
-                        self._pp_send_proxy_to_next_stage(result)
+                if not self.pp_group.is_last_rank and not options.relay_before_d2h:
+                    self._pp_relay_to_next_stage(
+                        recv_reqs=recv_reqs, result=result if cur_batch else None
+                    )
                 self._pp_answer_verdict_requests()
                 self._pp_finish_flush()
                 self._pp_finish_checkpoint()
@@ -1743,6 +1766,18 @@ class SchedulerPPMixin:
                 ready_event=self.launch_event,
             )
         self.send_proxy_requires_forward_fence = result.can_run_cuda_graph
+
+    def _pp_relay_to_next_stage(
+        self: Scheduler,
+        recv_reqs: List,
+        result: Optional[GenerationBatchResult],
+    ) -> None:
+        """Send the iteration's requests, their capacity digest and, with a
+        launched forward, its proxy to the next stage."""
+        self.send_req_work = self._pp_send_reqs_to_next_stage(recv_reqs)
+        self._pp_send_capacity_digest()
+        if result is not None:
+            self._pp_send_proxy_to_next_stage(result)
 
     def _pp_recv_typed_dict(
         self: Scheduler,
