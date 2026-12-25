@@ -447,6 +447,34 @@ def _validate_loop_pipeline(cfg, reject) -> None:
     ):
         if value:
             reject(flag, value, f"with --pipeline-parallel-size > 1: {requirement}")
+    if envs.SGLANG_ENABLE_PP_LOOP_PREFIX_READS.get():
+        _validate_loop_prefix_reads(cfg, reject)
+
+
+def _validate_loop_prefix_reads(cfg, reject) -> None:
+    """A stage that fetches cycle-0 KV whole for each prefill batch leaves its own
+    copy of those layers unfilled; only the routes that read the fetched rows run."""
+    switch = "with SGLANG_ENABLE_PP_LOOP_PREFIX_READS=1"
+    if cfg.disaggregation_mode != "prefill":
+        reject(
+            "--disaggregation-mode",
+            cfg.disaggregation_mode,
+            f"{switch} a later stage fetches cycle-0 KV for prefill batches only, "
+            "and a decode or mixed batch would read its unfilled copy; serve "
+            "--disaggregation-mode prefill or unset the variable",
+        )
+    ragged_packed = (
+        cfg.dsa_prefill_backend == "flashmla_sparse"
+        and cfg.kv_cache_dtype == "fp8_e4m3"
+    )
+    if cfg.dsa_prefill_backend != "prims_ts" and not ragged_packed:
+        reject(
+            "--dsa-prefill-backend",
+            cfg.dsa_prefill_backend,
+            f"{switch} the fetched prefix is read by the prims_ts prefill and by "
+            "the RAGGED flashmla_sparse prefill over packed fp8 rows; trtllm and "
+            "the PAGED routes read the pool by slot",
+        )
 
 
 def _validate_fp4_kv(cfg, text_config, reject) -> None:
