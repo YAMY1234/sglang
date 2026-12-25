@@ -227,6 +227,9 @@ _MXFP8_BACKEND = os.environ.get("SGLANG_ERGO_P_DENSE_MXFP8_BACKEND", "cutlass")
 _P_DENSE_MXFP8_FUSED = (
     _P_DENSE_MXFP8 and os.environ.get("SGLANG_ERGO_P_DENSE_MXFP8_FUSED", "0") == "1"
 )
+# SGLANG_ERGO_P_WO_MXFP8: wo on MXFP8 weights too; under SGLANG_ERGO_SP_GEMM_COMM its
+# input is quantized and the fused GEMM-RS runs the MXFP8 mainloop (BF16 partials).
+_P_WO_MXFP8 = _P_DENSE_MXFP8 and os.environ.get("SGLANG_ERGO_P_WO_MXFP8", "0") == "1"
 _mxfp8_ag_logged = False
 
 
@@ -564,6 +567,28 @@ class _SeqShard:
         symmetric buffer the reduce-scatter reads. Under SGLANG_ERGO_SP_GEMM_COMM
         the reduce-scatter runs inside the GEMM (multicast FP32-accumulated reduce
         of each tile's BF16 partials as the ranks finish it)."""
+        if (
+            self.gemm_comm
+            and _P_WO_MXFP8
+            and linear.weight.shape[1] <= _SP_GEMM_RS_MAX_K
+            and isinstance(linear.quant_method, _ErgoMxfp8LinearMethod)
+        ):
+            from sglang.kernels.ops.communication.sp_collective_gemm import (
+                matmul_reduce_scatter_mxfp8,
+            )
+            from sglang.srt.layers.communication.sp_collective_gemm_workspace import (
+                sp_collective_gemm_workspace,
+            )
+
+            _log_sp_gemm_comm(self)
+            return matmul_reduce_scatter_mxfp8(
+                self.pad(x),
+                linear.weight,
+                linear.mxfp8_weight_scale,
+                self.group.device_group,
+                quantize=_mxfp8_quant,
+                workspace=sp_collective_gemm_workspace,
+            )
         if (
             self.gemm_comm
             and linear.weight.shape[1] <= _SP_GEMM_RS_MAX_K
@@ -976,6 +1001,8 @@ class ErgoForCausalLM(nn.Module):
         for layer in self.model.layers:
             ff = layer.feed_forward
             targets = [("wqkv", layer.attention.wqkv)]
+            if _P_WO_MXFP8:
+                targets.append(("wo", layer.attention.wo))
             if isinstance(ff, ErgoMoEFeedForward):
                 targets.append(("shared_up_proj", ff.shared_up_proj))
                 if not ff.shard_shared_expert:
@@ -1011,12 +1038,14 @@ class ErgoForCausalLM(nn.Module):
             logger.info(
                 "SGLANG_ERGO_P_DENSE_MXFP8: dense linears on MXFP8 weights %s, "
                 "(N, K) tuned %s, backend %s, %.2f GiB freed per rank, fused "
-                "producers (SGLANG_ERGO_P_DENSE_MXFP8_FUSED) %s",
+                "producers (SGLANG_ERGO_P_DENSE_MXFP8_FUSED) %s, wo fused MXFP8 GEMM-RS "
+                "(SGLANG_ERGO_P_WO_MXFP8) %s",
                 counts,
                 sorted(shapes),
                 _MXFP8_BACKEND,
                 freed / 2**30,
                 _P_DENSE_MXFP8_FUSED,
+                _P_WO_MXFP8,
             )
 
     def get_input_embeddings(self) -> nn.Module:
