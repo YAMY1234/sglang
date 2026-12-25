@@ -9,9 +9,15 @@ import triton.language as tl
 from sglang.kernels.ops.quantization.mxfp8_epilogue import mxfp8_empty, mxfp8_epilogue
 
 
-# 4 warps per row (64 elements a thread at hidden 8192): 8+ rows in flight per SM hide
-# DRAM latency; 32 warps left 1-2 rows per SM and two block-wide reductions per row.
-_NUM_WARPS = 4
+# Many rows (a prefill pass): 4 warps per row keep 8+ rows in flight per SM and hide DRAM
+# latency. Few rows (a decode step): one wide program per row finishes the row sooner.
+_MANY_ROWS = 2048
+
+
+def _num_warps(num_rows: int, hidden_dim: int) -> int:
+    if num_rows >= _MANY_ROWS:
+        return 4
+    return max(min(triton.next_power_of_2(triton.cdiv(hidden_dim, 256)), 32), 4)
 
 
 # The next sublayer's BF16 input (optional) and its MXFP8 bytes and scales from the
@@ -167,7 +173,7 @@ def ergo_norm_residual_norm(
         BLOCK_SIZE=triton.next_power_of_2(hidden_dim),
         MXFP8=mxfp8,
         STORE_NEXT=next_input is not None,
-        num_warps=_NUM_WARPS,
+        num_warps=_num_warps(num_rows, hidden_dim),
     )
     if mxfp8:
         return residual_output, next_input, (next_q, next_scale)
@@ -307,7 +313,7 @@ def ergo_moe_out_norm_residual_norm(
         BLOCK_SIZE=triton.next_power_of_2(hidden_dim),
         MXFP8=mxfp8,
         STORE_NEXT=next_input is not None,
-        num_warps=_NUM_WARPS,
+        num_warps=_num_warps(num_rows, hidden_dim),
     )
     if mxfp8:
         return residual_output, next_input, (next_q, next_scale)
