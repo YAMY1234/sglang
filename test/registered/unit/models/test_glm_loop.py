@@ -899,7 +899,7 @@ class _ToyDriver:
 
 def _connect_stages(stages, *, max_rows, max_prefix_rows=None):
     """What the scheduler does once every stage's pool exists; prefix reads
-    take the Top-K as rows, as for prims_ts."""
+    take the Top-K as rows, as for prims_ts. Returns each stage's reads."""
     config, layout = stages[0].config, stages[0].loop_layout
     plan = loop_stage_read_plan(
         layout,
@@ -917,7 +917,7 @@ def _connect_stages(stages, *, max_rows, max_prefix_rows=None):
         prefix_ring_depth=layout.loop_layers,
     )
     if plan is None:
-        return
+        return []
     staging = [
         torch.zeros(plan.depth * plan.slot_bytes, dtype=torch.uint8) for _ in stages
     ]
@@ -925,31 +925,33 @@ def _connect_stages(stages, *, max_rows, max_prefix_rows=None):
         torch.zeros(plan.prefix_staging_bytes, dtype=torch.uint8) for _ in stages
     ]
     flags = [torch.zeros(4 * len(stages), dtype=torch.int32) for _ in stages]
+    connected = []
     for rank, model in enumerate(stages):
         wanted = plan.prefix_wanted[rank]
-        model.loop_links.attach(
-            StageReads(
-                plan=plan,
-                rank=rank,
-                staging=staging[rank],
-                peer_staging_ptrs=[t.data_ptr() for t in staging],
-                flags=flags[rank],
-                peer_flag_ptrs=[t.data_ptr() for t in flags],
-                write_stream=_ToyStream(),
-                read_stream=_ToyStream(),
-                store_stream=_ToyStream(),
-                device_module=_ToyDevice,
-                driver=_ToyDriver(),
-                prefix_staging=prefix_staging[rank],
-                peer_prefix_staging_ptrs=[t.data_ptr() for t in prefix_staging],
-                prefix_rings=torch.zeros(
-                    len(wanted) * plan.prefix_ring_bytes, dtype=torch.uint8
-                ),
-                prefix_streams={
-                    peer: _ToyStream() for peer in (*plan.prefix_readers(rank), *wanted)
-                },
-            )
+        reads = StageReads(
+            plan=plan,
+            rank=rank,
+            staging=staging[rank],
+            peer_staging_ptrs=[t.data_ptr() for t in staging],
+            flags=flags[rank],
+            peer_flag_ptrs=[t.data_ptr() for t in flags],
+            write_stream=_ToyStream(),
+            read_stream=_ToyStream(),
+            store_stream=_ToyStream(),
+            device_module=_ToyDevice,
+            driver=_ToyDriver(),
+            prefix_staging=prefix_staging[rank],
+            peer_prefix_staging_ptrs=[t.data_ptr() for t in prefix_staging],
+            prefix_rings=torch.zeros(
+                len(wanted) * plan.prefix_ring_bytes, dtype=torch.uint8
+            ),
+            prefix_streams={
+                peer: _ToyStream() for peer in (*plan.prefix_readers(rank), *wanted)
+            },
         )
+        model.loop_links.attach(reads)
+        connected.append(reads)
+    return connected
 
 
 class _ToyPipelineLayer(_LoopLayer):
@@ -1060,13 +1062,15 @@ class TestLoopPipelineCuts(CustomTestCase):
             )
             for m in stages
         ]
-        _connect_stages(stages, max_rows=2, max_prefix_rows=8 if prefix_reads else None)
+        reads = _connect_stages(
+            stages, max_rows=2, max_prefix_rows=8 if prefix_reads else None
+        )
         generator = torch.Generator().manual_seed(0)
         outputs = []
         for loc in self.CHUNKS:
             embeds = torch.randn(len(loc), 8, generator=generator)
             proxy = None
-            for model, kv in zip(stages, pools):
+            for rank, (model, kv) in enumerate(zip(stages, pools)):
                 batch = _toy_batch(loc, kv)
                 with patch("sglang.srt.models.glm_loop.get_kv_layers", lambda: kv):
                     out = model.forward(
@@ -1079,6 +1083,8 @@ class TestLoopPipelineCuts(CustomTestCase):
                     proxy = PPProxyTensors(
                         {name: value.clone() for name, value in out.tensors.items()}
                     )
+                    if reads:
+                        reads[rank].start_prefix_gathers()
             outputs.append(out)
         return outputs
 
