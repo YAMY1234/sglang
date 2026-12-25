@@ -231,6 +231,13 @@ _P_DENSE_MXFP8_FUSED = (
 # input is quantized and the fused GEMM-RS runs the MXFP8 mainloop (BF16 partials).
 _P_WO_MXFP8 = _P_DENSE_MXFP8 and os.environ.get("SGLANG_ERGO_P_WO_MXFP8", "0") == "1"
 _wo_mxfp8_logged = False
+# SGLANG_ERGO_P_WO_A2A: wo holds its full MXFP8 weight and, in sequence-parallel passes,
+# each rank pulls its own tokens' attention output (MXFP8) from the peers and runs one
+# GEMM on the full K instead of reduce-scattering full-width partials.
+_P_WO_A2A = (
+    _P_WO_MXFP8 and _SP_GEMM_COMM and os.environ.get("SGLANG_ERGO_P_WO_A2A", "0") == "1"
+)
+_wo_a2a_logged = False
 _mxfp8_ag_logged = False
 
 
@@ -249,6 +256,15 @@ class _ErgoMxfp8LinearMethod:
         return _mxfp8_linear(layer, x, out=out)
 
 
+class _ErgoMxfp8FullKMethod(_ErgoMxfp8LinearMethod):
+    """SGLANG_ERGO_P_WO_A2A: a row-parallel linear that also holds the full
+    [N, world * K] MXFP8 weight; its shard (`layer.weight`) is a column view of it."""
+
+    def __init__(self, weight: torch.Tensor, weight_scale: torch.Tensor) -> None:
+        self.full_weight = weight
+        self.full_weight_scale = weight_scale
+
+
 def _mxfp8_quant(x: torch.Tensor):
     from flashinfer import mxfp8_quantize
 
@@ -260,7 +276,9 @@ def _mxfp8_gemm(q, scale, layer, out=None) -> torch.Tensor:
 
     return mm_mxfp8(
         q,
-        layer.weight.t(),
+        # .contiguous(): the SGLANG_ERGO_P_WO_A2A shard is a column view (cutlass needs
+        # a contiguous B); every other weight is contiguous and passes through.
+        layer.weight.contiguous().t(),
         scale,
         layer.mxfp8_weight_scale,
         out=out,
@@ -293,6 +311,41 @@ def _to_mxfp8(linear) -> int:
     swizzled = block_scale_interleave(scale.contiguous()).contiguous()
     linear.mxfp8_weight_scale = swizzled.t() if swizzled.ndim == 2 else swizzled
     linear.quant_method = _ErgoMxfp8LinearMethod()
+    return freed
+
+
+def _to_full_mxfp8(linear, group) -> int:
+    """SGLANG_ERGO_P_WO_A2A: gather `linear`'s BF16 K shards over the attention TP group
+    into the full [N, world * K] weight and quantize it (the same E4M3 values and
+    scales as each shard alone: 32-blocks never cross a shard). The shard becomes a
+    column view of it. Returns the bytes freed (negative: the full weight is larger)."""
+    from flashinfer import block_scale_interleave, mxfp8_quantize
+
+    w = linear.weight.data
+    n, k = w.shape
+    world, rank = group.world_size, group.rank_in_group
+    shards = w.new_empty((world, n, k))
+    torch.distributed.all_gather_into_tensor(
+        shards, w.contiguous(), group=group.device_group
+    )
+    full = shards.permute(1, 0, 2).reshape(n, world * k)
+    del shards
+    q, scale = mxfp8_quantize(full, is_sf_swizzled_layout=False, alignment=32)
+    del full
+    scale = scale.view(torch.uint8).reshape(n, world * k // 32)
+    full_scale = block_scale_interleave(scale.contiguous()).contiguous()
+    shard_scale = block_scale_interleave(
+        scale[:, rank * k // 32 : (rank + 1) * k // 32].contiguous()
+    ).contiguous()
+    freed = w.numel() * w.element_size() - q.numel() - full_scale.numel()
+    freed -= shard_scale.numel()
+    linear.weight = nn.Parameter(q[:, rank * k : (rank + 1) * k], requires_grad=False)
+    linear.mxfp8_weight_scale = (
+        shard_scale.t() if shard_scale.ndim == 2 else shard_scale
+    )
+    linear.quant_method = _ErgoMxfp8FullKMethod(
+        q, full_scale.t() if full_scale.ndim == 2 else full_scale
+    )
     return freed
 
 
@@ -405,9 +458,10 @@ def _sp_gemm_linear_ok(linear, x: torch.Tensor) -> bool:
     )
 
 
-def _create_sp_gemm_workspaces(group, hidden_size: int, device) -> None:
+def _create_sp_gemm_workspaces(group, hidden_size: int, device, wo_k: int = 0) -> None:
     """A collective: the AG and RS symmetric workspaces at the largest pass, made
-    before the KV cache is sized (they would otherwise grow on the first pass)."""
+    before the KV cache is sized (they would otherwise grow on the first pass); with
+    SGLANG_ERGO_P_WO_A2A also wo's heads-to-tokens workspace (`wo_k`: K per rank)."""
     from sglang.kernels.ops.communication.sp_collective_gemm import (
         _ag_tile,
         _rs_tile,
@@ -437,6 +491,12 @@ def _create_sp_gemm_workspaces(group, hidden_size: int, device) -> None:
         cta_m,
         (cta_m, mma_n),
     )
+    if _P_WO_A2A:
+        from sglang.kernels.ops.communication.sp_heads_to_tokens import (
+            heads_to_tokens_workspace,
+        )
+
+        heads_to_tokens_workspace(group.device_group, rows, wo_k, device)
 
 
 def _log_sp_gemm_comm(seq_shard) -> None:
@@ -567,7 +627,30 @@ class _SeqShard:
         multimem path the GEMM writes its partial sums straight into the
         symmetric buffer the reduce-scatter reads. Under SGLANG_ERGO_SP_GEMM_COMM
         the reduce-scatter runs inside the GEMM (multicast FP32-accumulated reduce
-        of each tile's BF16 partials as the ranks finish it)."""
+        of each tile's BF16 partials as the ranks finish it). Under
+        SGLANG_ERGO_P_WO_A2A a linear with its full MXFP8 weight pulls its rows of every
+        rank's input instead and runs one GEMM on the full K."""
+        if isinstance(linear.quant_method, _ErgoMxfp8FullKMethod):
+            from sglang.kernels.ops.communication.sp_heads_to_tokens import (
+                heads_to_tokens_matmul_mxfp8,
+            )
+
+            global _wo_a2a_logged
+            if not _wo_a2a_logged:
+                _wo_a2a_logged = True
+                if self.group.rank_in_group == 0:
+                    logger.info(
+                        "SGLANG_ERGO_P_WO_A2A: heads-to-tokens MXFP8 %s (copy-engine "
+                        "pull + full-K GEMM); first pass %d tokens",
+                        tuple(linear.quant_method.full_weight.shape),
+                        self.num_tokens,
+                    )
+            return heads_to_tokens_matmul_mxfp8(
+                self.pad(x),
+                linear.quant_method.full_weight,
+                linear.quant_method.full_weight_scale,
+                self.group.device_group,
+            )
         if (
             self.gemm_comm
             and _P_WO_MXFP8
@@ -790,6 +873,7 @@ class ErgoModel(nn.Module):
                     group,
                     config.hidden_size,
                     torch.device("cuda", torch.cuda.current_device()),
+                    config.num_attention_heads * config.head_dim // group.world_size,
                 )
         # Set by speculative decoding (DSpark/DFlash) to the layers whose
         # outputs the draft model conditions on.
@@ -1031,7 +1115,10 @@ class ErgoForCausalLM(nn.Module):
             for name, linear in targets:
                 if linear.bias is not None or linear.weight.dtype != torch.bfloat16:
                     continue
-                freed += _to_mxfp8(linear)
+                if name == "wo" and _P_WO_A2A:
+                    freed += _to_full_mxfp8(linear, get_parallel().attn_tp_group)
+                else:
+                    freed += _to_mxfp8(linear)
                 counts[name] = counts.get(name, 0) + 1
                 shapes.setdefault(tuple(linear.weight.shape), linear)
         from flashinfer.autotuner import autotune
@@ -1050,13 +1137,15 @@ class ErgoForCausalLM(nn.Module):
                 "SGLANG_ERGO_P_DENSE_MXFP8: dense linears on MXFP8 weights %s, "
                 "(N, K) tuned %s, backend %s, %.2f GiB freed per rank, fused "
                 "producers (SGLANG_ERGO_P_DENSE_MXFP8_FUSED) %s, wo fused MXFP8 GEMM-RS "
-                "(SGLANG_ERGO_P_WO_MXFP8) %s",
+                "(SGLANG_ERGO_P_WO_MXFP8) %s, wo heads-to-tokens "
+                "(SGLANG_ERGO_P_WO_A2A) %s",
                 counts,
                 sorted(shapes),
                 _MXFP8_BACKEND,
                 freed / 2**30,
                 _P_DENSE_MXFP8_FUSED,
                 _P_WO_MXFP8,
+                _P_WO_A2A,
             )
 
     def get_input_embeddings(self) -> nn.Module:
