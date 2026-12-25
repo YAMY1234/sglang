@@ -45,6 +45,9 @@ class _Event:
         self.recorded_on = stream
         stream.ops.append(("record", self))
 
+    def query(self):
+        return self.done
+
 
 class _DeviceModule:
     Event = _Event
@@ -103,6 +106,8 @@ def _run(streams):
                     torch.index_select(op[1], 0, op[2], out=op[3])
                 elif op[0] == "scatter":
                     op[1][op[2]] = op[3]
+                elif op[0] == "call":
+                    op[1]()
                 stream.ops.popleft()
                 progress = True
     return [(s.name, s.ops[0]) for s in streams if s.ops]
@@ -314,6 +319,89 @@ def _topk(batch):
     return _TOPK[batch]
 
 
+class _PrefixRank:
+    """One rank of a three-stage pipeline: rank 2 reads rank 0's Top-K through
+    the slots and four of its KV layers whole, through a ring of three buffers."""
+
+    KV = tuple(StageField(f"kv_{layer}", (3,), torch.int64) for layer in range(4))
+    PLAN = StageReadPlan(
+        published=((StageField("topk", (2,), torch.int32),), (), ()),
+        wanted=({}, {}, {0: ("topk",)}),
+        max_rows=2,
+        prefix_wanted=({}, {}, {0: KV}),
+        max_prefix_rows=6,
+    )
+
+    def __init__(self, rank, staging, prefix_staging, flags):
+        self.forward, self.write, *copy_streams, self.pair = (
+            _Stream(f"{name}{rank}")
+            for name in ("forward", "write", "read", "store", "pair")
+        )
+        self.streams = [self.forward, self.write, *copy_streams, self.pair]
+        self.pool = torch.zeros(len(self.KV), 16, 3, dtype=torch.int64)
+        plan = self.PLAN
+        wanted = plan.prefix_wanted[rank]
+        self.reads = StageReads(
+            plan=plan,
+            rank=rank,
+            staging=staging[rank],
+            peer_staging_ptrs=[t.data_ptr() for t in staging],
+            flags=flags[rank],
+            peer_flag_ptrs=[t.data_ptr() for t in flags],
+            write_stream=self.write,
+            read_stream=copy_streams[0],
+            store_stream=copy_streams[1],
+            device_module=SimpleNamespace(
+                Event=_Event,
+                stream=_DeviceModule.stream,
+                current_stream=lambda: self.forward,
+            ),
+            driver=_Driver(),
+            prefix_staging=prefix_staging[rank],
+            peer_prefix_staging_ptrs=[t.data_ptr() for t in prefix_staging],
+            prefix_rings=torch.zeros(
+                len(wanted) * plan.prefix_ring_bytes, dtype=torch.uint8
+            ),
+            prefix_streams={
+                peer: self.pair for peer in (*plan.prefix_readers(rank), *wanted)
+            },
+        )
+
+    @classmethod
+    def pipeline(cls):
+        plan = cls.PLAN
+        staging = [
+            torch.zeros(plan.depth * plan.slot_bytes, dtype=torch.uint8)
+            for _ in range(3)
+        ]
+        prefix_staging = [
+            torch.zeros(plan.prefix_staging_bytes, dtype=torch.uint8) for _ in range(3)
+        ]
+        flags = [torch.zeros(12, dtype=torch.int32) for _ in range(3)]
+        return [cls(rank, staging, prefix_staging, flags) for rank in range(3)]
+
+    def publish(self, batch, token_ids):
+        """A source's forward: the Top-K, then each KV layer over every row the
+        batch's requests hold."""
+        self.reads.begin_batch()
+        self.reads.publish("topk", _topk(batch))
+        for layer, field in enumerate(self.KV):
+            self.reads.publish(field.name, self.pool[layer], index=token_ids)
+
+    def run_forward(self, rows):
+        """A reader's forward: each layer is waited for at its use, copied out
+        when the forward stream gets there, and frees its buffer after."""
+        seen, landed = {}, dict(self.reads.read_prefix(rows=rows))
+        for field in self.KV:
+            buffer, arrived = landed.pop(field.name)
+            self.forward.wait_event(arrived)
+            self.forward.ops.append(
+                ("call", lambda b=buffer, n=field.name: seen.update({n: b[:rows] + 0}))
+            )
+            landed.update(self.reads.release_prefix(field.name))
+        return seen
+
+
 class TestStageReads(CustomTestCase):
     def test_a_source_ahead_waits_for_its_slowest_reader(self):
         """A source laps its staging slots; restaging one before every reader has
@@ -357,6 +445,93 @@ class TestStageReads(CustomTestCase):
         running.done = True
         self.assertEqual(_run(streams), [])
         self.assertEqual(far.pool[:2].unique().tolist(), [7])
+
+    def test_a_prefix_buffer_is_refilled_only_after_its_layer_was_read(self):
+        """Four KV layers a batch pass through rings of three buffers. A source
+        that regathers a buffer the reader has not copied out, or a reader that
+        copies into one its forward has not read, hands an earlier layer's
+        attention a later layer's rows."""
+        source, _, reader = ranks = _PrefixRank.pipeline()
+        streams = [stream for rank in ranks for stream in rank.streams]
+        source.pool.copy_(torch.arange(source.pool.numel()).view_as(source.pool))
+        ids = torch.tensor([3, 1, 4, 0, 5])
+        source.publish(0, ids)
+        self.assertEqual(
+            [(name, op[0]) for name, op in _run(streams)],
+            [("pair0", "wait")],
+            "the fourth layer waits until the reader copied the first out",
+        )
+        reading = _Event()
+        reader.forward.wait_event(reading)
+        seen = reader.run_forward(rows=len(ids))
+        self.assertEqual(
+            sorted((name, op[0]) for name, op in _run(streams)),
+            [("forward2", "wait_event"), ("pair2", "wait_event")],
+            "the fourth layer waits until the forward read the first",
+        )
+        self.assertEqual(seen, {})
+        reading.done = True
+        self.assertEqual(_run(streams), [])
+        for layer, field in enumerate(_PrefixRank.KV):
+            torch.testing.assert_close(seen[field.name], source.pool[layer][ids])
+
+    def test_a_reader_gets_every_row_its_batch_holds_from_the_source_pool(self):
+        """A later cycle attends the whole prefix: the rows earlier chunks cached
+        as well as the new ones, in the batch's request order, as the stage that
+        produced them holds them; the reader's own copy is never filled."""
+        source, _, reader = ranks = _PrefixRank.pipeline()
+        streams = [stream for rank in ranks for stream in rank.streams]
+        source.pool.copy_(
+            torch.randint(
+                1 << 40, source.pool.shape, generator=torch.Generator().manual_seed(0)
+            )
+        )
+        batches = [
+            torch.tensor([7, 2]),
+            # The request's next chunk, over the two rows cached above.
+            torch.tensor([7, 2, 9, 4]),
+            # Two requests sharing that prefix.
+            torch.tensor([7, 2, 9, 7, 2, 11]),
+        ]
+        for batch, ids in enumerate(batches):
+            source.publish(batch, ids)
+        seen = [reader.run_forward(rows=len(ids)) for ids in batches]
+        self.assertEqual(_run(streams), [])
+        for ids, landed in zip(batches, seen):
+            for layer, field in enumerate(_PrefixRank.KV):
+                torch.testing.assert_close(
+                    landed[field.name], source.pool[layer][ids], rtol=0, atol=0
+                )
+        self.assertEqual(int(reader.pool.abs().sum()), 0)
+        with self.assertRaisesRegex(ValueError, "exceeds the 6 rows"):
+            reader.reads.read_prefix(rows=7)
+
+    def test_prefix_fields_take_no_staging_slot(self):
+        """Every rank's shared slots are sized for depth batches of each field;
+        whole prefixes there would cost more than the copy they replace."""
+        source, _, _ = _PrefixRank.pipeline()
+        source.publish(0, torch.arange(6))
+        self.assertEqual(
+            [op[0] for op in source.write.ops],
+            ["wait_event", "copy", "write", "record"],
+            "the shared slots carry the Top-K only",
+        )
+        self.assertEqual([op[0] for op in source.pair.ops].count("gather"), 4)
+
+    def test_freeing_a_slot_a_reader_has_not_fetched_is_caught_in_debug(self):
+        """Nothing holds a source's pages for its readers yet: a page freed and
+        reused before the reader copied it hands that stage another request's
+        KV, silently."""
+        source, _, reader = ranks = _PrefixRank.pipeline()
+        streams = [stream for rank in ranks for stream in rank.streams]
+        source.reads.track_unfetched()
+        source.publish(0, torch.tensor([3, 1]))
+        source.reads.check_freed(torch.tensor([8]))
+        with self.assertRaisesRegex(RuntimeError, r"\[1\] were freed"):
+            source.reads.check_freed(torch.tensor([1, 8]))
+        reader.run_forward(rows=2)
+        self.assertEqual(_run(streams), [])
+        source.reads.check_freed(torch.tensor([1, 8]))
 
 
 class _Transport:

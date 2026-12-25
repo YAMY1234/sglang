@@ -16,6 +16,23 @@ streams of their own, so no hand-off carries the fields and no forward waits for
 copy that is still under way unless it has reached the field's first use.
 Every stage runs the same batches in the same order, so batch numbers alone pair
 the two sides and no CPU message is needed.
+
+A prefix field is read whole for each batch: every pool row the batch's requests
+hold, in their order. It does not go through the slots above. Each (source,
+reader) pair has a ring of ``prefix_ring_depth`` buffers on both sides and a
+stream of its own on both sides; ``k`` counts the pair's fields over all batches:
+
+    source, field k:  wait own free >= k - depth + 1   (reader copied buffer k - depth)
+                      gather the pool rows into buffer k % depth
+                      write the reader's ready = k + 1
+    reader, field k:  wait the forward's last use of field k - depth (an event)
+                      wait own ready >= k + 1
+                      copy buffer k % depth into its own buffer k % depth
+                      write the source's free = k + 1
+
+A reader starts the first ``depth`` fields of a batch when it launches it, and
+each later one when the forward has launched the last use of the field whose
+buffer it takes.
 """
 
 from __future__ import annotations
@@ -23,7 +40,8 @@ from __future__ import annotations
 import logging
 import math
 from abc import ABC, abstractmethod
-from typing import Dict, Mapping, Optional, Sequence, Tuple
+from collections import deque
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 import msgspec
 import torch
@@ -31,6 +49,14 @@ import torch
 from sglang.srt.distributed.pp_copy_engine import _ALIGN_BYTES, _Driver
 
 logger = logging.getLogger(__name__)
+
+# Buffers per side of a prefix ring: one being gathered, one being copied, one
+# in use by the forward.
+PREFIX_RING_DEPTH = 3
+
+
+def _aligned(nbytes: int) -> int:
+    return -(-nbytes // _ALIGN_BYTES) * _ALIGN_BYTES
 
 
 class StageField(msgspec.Struct, frozen=True, array_like=True):
@@ -52,6 +78,11 @@ class StageReadPlan(msgspec.Struct, frozen=True, kw_only=True):
     # By reader rank: per source rank the field names, in the order of first use.
     wanted: Tuple[Dict[int, Tuple[str, ...]], ...]
     max_rows: int
+    # By reader rank: per source rank the fields read whole, every row a batch's
+    # requests hold, in the order the source produces them. Empty without any.
+    prefix_wanted: Tuple[Dict[int, Tuple[StageField, ...]], ...] = ()
+    max_prefix_rows: int = 0
+    prefix_ring_depth: int = PREFIX_RING_DEPTH
 
     @property
     def depth(self) -> int:
@@ -62,7 +93,7 @@ class StageReadPlan(msgspec.Struct, frozen=True, kw_only=True):
             for reader, sources in enumerate(self.wanted)
             for source in sources
         ]
-        return max(distances) + 2
+        return max(distances, default=0) + 2
 
     @property
     def slot_bytes(self) -> int:
@@ -71,11 +102,44 @@ class StageReadPlan(msgspec.Struct, frozen=True, kw_only=True):
     def offsets(self, source: int) -> Dict[str, int]:
         return self._layout(self.published[source])[0]
 
+    def prefix_readers(self, source: int) -> Tuple[int, ...]:
+        return tuple(
+            reader
+            for reader, sources in enumerate(self.prefix_wanted)
+            if source in sources
+        )
+
+    @property
+    def prefix_buffer_bytes(self) -> int:
+        """One ring buffer: one field of ``max_prefix_rows`` rows."""
+        return max(
+            (
+                _aligned(field.nbytes(self.max_prefix_rows))
+                for sources in self.prefix_wanted
+                for fields in sources.values()
+                for field in fields
+            ),
+            default=0,
+        )
+
+    @property
+    def prefix_ring_bytes(self) -> int:
+        return self.prefix_ring_depth * self.prefix_buffer_bytes
+
+    @property
+    def prefix_staging_bytes(self) -> int:
+        """A source's rings, one per reader; every rank maps the same size."""
+        most = max(
+            (len(self.prefix_readers(rank)) for rank in range(len(self.published))),
+            default=0,
+        )
+        return most * self.prefix_ring_bytes
+
     def _layout(self, fields: Sequence[StageField]) -> Tuple[Dict[str, int], int]:
         offsets, offset = {}, 0
         for field in fields:
             offsets[field.name] = offset
-            offset += -(-field.nbytes(self.max_rows) // _ALIGN_BYTES) * _ALIGN_BYTES
+            offset += _aligned(field.nbytes(self.max_rows))
         return offsets, offset
 
 
@@ -113,6 +177,61 @@ class _Source(msgspec.Struct, frozen=True, kw_only=True):
     done: int
 
 
+class _PrefixRing:
+    """One side of a (source, reader) pair's prefix ring."""
+
+    __slots__ = (
+        "stream",
+        "ring",
+        "buffer_bytes",
+        "depth",
+        "ready",
+        "free",
+        "fields",
+        "peer_ring",
+        "count",
+        "base",
+        "rows",
+        "released",
+    )
+
+    def __init__(
+        self,
+        *,
+        stream,
+        ring: torch.Tensor,
+        buffer_bytes: int,
+        depth: int,
+        ready: int,
+        free: int,
+        fields: Tuple[StageField, ...] = (),
+        peer_ring: int = 0,
+    ):
+        self.stream = stream
+        self.ring = ring
+        self.buffer_bytes = buffer_bytes
+        self.depth = depth
+        # Flag addresses: the reader's ready (written by the source) and the
+        # source's free (written by the reader).
+        self.ready = ready
+        self.free = free
+        # A reader's fields in the source's order, and the source's ring.
+        self.fields = fields
+        self.peer_ring = peer_ring
+        # Fields sent or started so far, over all batches.
+        self.count = 0
+        # A reader's batch: its first field's count and its rows.
+        self.base = 0
+        self.rows = 0
+        # By buffer: the forward's last use of the field it holds.
+        self.released: List[Optional[torch.Event]] = [None] * depth
+
+    def buffer(self, count: int, field: StageField, rows: int) -> torch.Tensor:
+        start = count % self.depth * self.buffer_bytes
+        tensor = self.ring[start : start + field.nbytes(rows)]
+        return tensor.view(field.dtype).view(rows, *field.row_shape)
+
+
 class StageReads:
     """One rank's side of the reads: what it publishes and what it reads."""
 
@@ -130,9 +249,14 @@ class StageReads:
         store_stream: torch.cuda.Stream,
         device_module,
         driver=None,
+        prefix_staging: Optional[torch.Tensor] = None,
+        peer_prefix_staging_ptrs: Sequence[int] = (),
+        prefix_rings: Optional[torch.Tensor] = None,
+        prefix_streams: Optional[Mapping[int, torch.cuda.Stream]] = None,
     ):
         self._staging = staging
-        # int32: [ready, by source rank | done, by reader rank]
+        # int32: [ready, by source rank | done, by reader rank |
+        #         prefix ready, by source rank | prefix free, by reader rank]
         self._flags = flags
         self._write_stream = write_stream
         self._read_stream = read_stream
@@ -176,9 +300,77 @@ class StageReads:
                     done=peer_flag_ptrs[source] + (world_size + rank) * word,
                 )
             )
+        self._init_prefix_rings(
+            plan,
+            rank=rank,
+            word=word,
+            prefix_staging=prefix_staging,
+            peer_prefix_staging_ptrs=peer_prefix_staging_ptrs,
+            prefix_rings=prefix_rings,
+            prefix_streams=prefix_streams,
+            peer_flag_ptrs=peer_flag_ptrs,
+        )
+
+    def _init_prefix_rings(
+        self,
+        plan: StageReadPlan,
+        *,
+        rank,
+        word,
+        prefix_staging,
+        peer_prefix_staging_ptrs,
+        prefix_rings,
+        prefix_streams,
+        peer_flag_ptrs,
+    ) -> None:
+        world_size, ring_bytes = len(plan.published), plan.prefix_ring_bytes
+        self._max_prefix_rows = plan.max_prefix_rows
+        # A source's ring of each reader, by field; the fields it gathers.
+        self._prefix_senders: Dict[str, List[_PrefixRing]] = {}
+        self._prefix_fields: Dict[str, StageField] = {}
+        for i, reader in enumerate(plan.prefix_readers(rank)):
+            sender = _PrefixRing(
+                stream=prefix_streams[reader],
+                ring=prefix_staging[i * ring_bytes : (i + 1) * ring_bytes],
+                buffer_bytes=plan.prefix_buffer_bytes,
+                depth=plan.prefix_ring_depth,
+                ready=peer_flag_ptrs[reader] + (2 * world_size + rank) * word,
+                free=self._flags.data_ptr() + (3 * world_size + reader) * word,
+            )
+            for field in plan.prefix_wanted[reader][rank]:
+                self._prefix_senders.setdefault(field.name, []).append(sender)
+                self._prefix_fields[field.name] = field
+        # A reader's ring of each source, and the ring each field lands in.
+        self._prefix_receivers: List[_PrefixRing] = []
+        self._prefix_receiver_of: Dict[str, Tuple[_PrefixRing, int]] = {}
+        wanted = plan.prefix_wanted[rank] if plan.prefix_wanted else {}
+        for i, source in enumerate(sorted(wanted)):
+            receiver = _PrefixRing(
+                stream=prefix_streams[source],
+                ring=prefix_rings[i * ring_bytes : (i + 1) * ring_bytes],
+                buffer_bytes=plan.prefix_buffer_bytes,
+                depth=plan.prefix_ring_depth,
+                ready=self._flags.data_ptr() + (2 * world_size + source) * word,
+                free=peer_flag_ptrs[source] + (3 * world_size + rank) * word,
+                fields=wanted[source],
+                peer_ring=peer_prefix_staging_ptrs[source]
+                + plan.prefix_readers(source).index(rank) * ring_bytes,
+            )
+            self._prefix_receivers.append(receiver)
+            for j, field in enumerate(wanted[source]):
+                self._prefix_receiver_of[field.name] = (receiver, j)
+        # (gather index, gathered event) a reader may not have fetched yet; None
+        # unless the debug check of frees is on.
+        self._unfetched: Optional[deque] = None
 
     def publishes(self, name: str) -> bool:
-        return name in self._fields
+        return name in self._fields or name in self._prefix_senders
+
+    def publishes_prefix(self, name: str) -> bool:
+        return name in self._prefix_senders
+
+    def reads_prefix(self, name: str) -> bool:
+        return name in self._prefix_receiver_of
 
     def begin_batch(self) -> None:
         """Before a batch's forward: rows it overwrites may still be on their way
@@ -190,11 +382,15 @@ class StageReads:
         self, name: str, tensor: torch.Tensor, *, index: Optional[torch.Tensor] = None
     ) -> None:
         """Offer a field of the current batch, or its rows ``index``, once the
-        current stream has produced it. Fields come in the plan's order."""
+        current stream has produced it. Fields come in the plan's order; a
+        prefix field takes every pool row of the batch's requests as ``index``."""
+        if name in self._prefix_senders:
+            self._publish_prefix(name, tensor, index=index)
+            return
         number, field = self._fields[name]
         batch, stream = self._batches_published, self._write_stream
         rows = tensor.shape[0] if index is None else index.shape[0]
-        self._check(field, tensor, rows)
+        self._check(field, tensor, rows, max_rows=self._max_rows)
         slot = batch % self._depth * self._slot_bytes + self._offsets[name]
         produced = self._record(self._device_module.current_stream())
         with self._device_module.stream(stream):
@@ -228,6 +424,109 @@ class StageReads:
             self._published_event = self._record(stream)
             self._batches_published += 1
 
+    def _publish_prefix(
+        self, name: str, tensor: torch.Tensor, *, index: torch.Tensor
+    ) -> None:
+        """Gather rows ``index`` of ``tensor`` into each reader's ring, on that
+        pair's stream; the current stream never waits for it."""
+        field, rows = self._prefix_fields[name], index.shape[0]
+        self._check(field, tensor, rows, max_rows=self._max_prefix_rows)
+        produced = self._record(self._device_module.current_stream())
+        for sender in self._prefix_senders[name]:
+            count, stream = sender.count, sender.stream
+            sender.count += 1
+            with self._device_module.stream(stream):
+                if count >= sender.depth:
+                    self._driver.wait(stream, sender.free, count - sender.depth + 1)
+                stream.wait_event(produced)
+                # Computed at launch from req_to_token, whose rows may be reused
+                # before this stream gets here.
+                self._keep(index, stream)
+                self._driver.gather(
+                    stream, tensor, index, sender.buffer(count, field, rows)
+                )
+                self._driver.write(stream, sender.ready, count + 1)
+            if self._unfetched is not None:
+                self._unfetched.append((index, self._record(stream)))
+
+    def read_prefix(self, *, rows: int) -> Dict[str, Tuple[torch.Tensor, torch.Event]]:
+        """Start the next batch's prefix reads a free buffer can take now; each
+        lands in the first ``rows`` rows of its buffer ``[max_prefix_rows, *row]``,
+        and the current stream waits on its event before it uses the field. The
+        others start in `release_prefix`."""
+        if rows > self._max_prefix_rows:
+            raise ValueError(
+                f"a batch holding {rows} KV rows exceeds the {self._max_prefix_rows} "
+                "rows a pipeline prefix read buffer holds (the context length); "
+                "send fewer or shorter requests per prefill batch, or unset "
+                "SGLANG_ENABLE_PP_LOOP_PREFIX_READS"
+            )
+        landed = {}
+        for receiver in self._prefix_receivers:
+            receiver.base, receiver.rows = receiver.count, rows
+            receiver.count += len(receiver.fields)
+            for number in range(min(receiver.depth, len(receiver.fields))):
+                landed.update(self._pull_prefix(receiver, number))
+        return landed
+
+    def release_prefix(self, name: str) -> Dict[str, Tuple[torch.Tensor, torch.Event]]:
+        """The current stream has launched the last use of ``name`` this batch;
+        start the read that waits for its buffer, as `read_prefix` returns it."""
+        receiver, number = self._prefix_receiver_of[name]
+        count = receiver.base + number
+        receiver.released[count % receiver.depth] = self._record(
+            self._device_module.current_stream()
+        )
+        number += receiver.depth
+        if number >= len(receiver.fields):
+            return {}
+        return self._pull_prefix(receiver, number)
+
+    def _pull_prefix(
+        self, receiver: _PrefixRing, number: int
+    ) -> Dict[str, Tuple[torch.Tensor, torch.Event]]:
+        field, count = receiver.fields[number], receiver.base + number
+        stream, offset = receiver.stream, count % receiver.depth * receiver.buffer_bytes
+        with self._device_module.stream(stream):
+            released = receiver.released[count % receiver.depth]
+            if released is not None:
+                stream.wait_event(released)
+            self._driver.wait(stream, receiver.ready, count + 1)
+            self._driver.copy(
+                stream,
+                receiver.ring.data_ptr() + offset,
+                receiver.peer_ring + offset,
+                field.nbytes(receiver.rows),
+            )
+            self._driver.write(stream, receiver.free, count + 1)
+        buffer = receiver.buffer(count, field, self._max_prefix_rows)
+        return {field.name: (buffer, self._record(stream))}
+
+    def track_unfetched(self) -> None:
+        """Debug: remember the rows each gather reads, for `check_freed`."""
+        if self._prefix_senders:
+            self._unfetched = deque()
+
+    def check_freed(self, slots: torch.Tensor) -> None:
+        """Debug: raise if a reader may still fetch one of the pool ``slots`` a
+        free hands back; synchronizes with the device."""
+        if not self._unfetched:
+            return
+        self._unfetched = deque(
+            (index, gathered)
+            for index, gathered in self._unfetched
+            if not gathered.query()
+        )
+        slots = slots.to(device=self._flags.device, dtype=torch.int64)
+        for index, _ in self._unfetched:
+            hit = torch.isin(slots, index.to(torch.int64))
+            if bool(hit.any()):
+                raise RuntimeError(
+                    "PP loop prefix reads: KV slots "
+                    f"{slots[hit][:8].tolist()} were freed before a later stage "
+                    "fetched them; the next owner's KV would reach that stage"
+                )
+
     def read(
         self,
         *,
@@ -253,7 +552,7 @@ class StageReads:
                     tensor = torch.empty(
                         (rows, *field.row_shape), dtype=field.dtype, device=device
                     )
-                    self._check(field, tensor, rows)
+                    self._check(field, tensor, rows, max_rows=self._max_rows)
                     self._driver.copy(
                         stream,
                         tensor.data_ptr(),
@@ -295,16 +594,19 @@ class StageReads:
         if tensor.is_cuda:
             tensor.record_stream(stream)
 
-    def _check(self, field: StageField, tensor: torch.Tensor, rows: int) -> None:
+    @staticmethod
+    def _check(
+        field: StageField, tensor: torch.Tensor, rows: int, *, max_rows: int
+    ) -> None:
         if (
-            rows > self._max_rows
+            rows > max_rows
             or tensor.shape[1:] != field.row_shape
             or tensor.dtype != field.dtype
         ):
             raise ValueError(
                 f"pipeline stage field {field.name!r} got {rows} rows of "
                 f"{tuple(tensor.shape[1:])} {tensor.dtype}; its slot holds "
-                f"{self._max_rows} rows of {field.row_shape} {field.dtype}"
+                f"{max_rows} rows of {field.row_shape} {field.dtype}"
             )
 
 
@@ -326,27 +628,51 @@ def create_stage_reads(
     staging = symm_mem.empty(
         (plan.depth * plan.slot_bytes,), dtype=torch.uint8, device=device
     )
-    flags = symm_mem.empty((2 * world_size,), dtype=torch.int32, device=device)
+    flags = symm_mem.empty((4 * world_size,), dtype=torch.int32, device=device)
     flags.zero_()
     staging_handle = symm_mem.rendezvous(staging, group)
     flag_handle = symm_mem.rendezvous(flags, group)
+    prefix_wanted = plan.prefix_wanted[rank] if plan.prefix_wanted else {}
+    # A pair's own stream on each side: a ring wait holds back nothing else.
+    peers = (*plan.prefix_readers(rank), *prefix_wanted)
     streams = []
-    for _ in range(3):
+    for _ in range(3 + len(peers)):
         streams.append(
             allocate_distinct_stream(device_module, (*avoid_streams, *streams))
+        )
+    write_stream, read_stream, store_stream, *pair_streams = streams
+    prefix = {}
+    if plan.prefix_staging_bytes:
+        prefix_staging = symm_mem.empty(
+            (plan.prefix_staging_bytes,), dtype=torch.uint8, device=device
+        )
+        prefix = dict(
+            prefix_staging=prefix_staging,
+            peer_prefix_staging_ptrs=list(
+                symm_mem.rendezvous(prefix_staging, group).buffer_ptrs
+            ),
+            prefix_rings=torch.empty(
+                (len(prefix_wanted) * plan.prefix_ring_bytes,),
+                dtype=torch.uint8,
+                device=device,
+            ),
+            prefix_streams=dict(zip(peers, pair_streams)),
         )
     device_module.synchronize()
     flag_handle.barrier(channel=0)
     logger.info(
         "Pipeline stage reads: rank %d publishes %d fields and reads %s, "
-        "%d slots of %d MiB",
+        "%d slots of %d MiB; whole prefixes to %s and from %s, %d buffers of %d MiB",
         rank,
         len(plan.published[rank]),
         {source: len(names) for source, names in plan.wanted[rank].items()},
         plan.depth,
         plan.slot_bytes >> 20,
+        plan.prefix_readers(rank),
+        {source: len(fields) for source, fields in prefix_wanted.items()},
+        plan.prefix_ring_depth,
+        plan.prefix_buffer_bytes >> 20,
     )
-    write_stream, read_stream, store_stream = streams
     return StageReads(
         plan=plan,
         rank=rank,
@@ -358,4 +684,5 @@ def create_stage_reads(
         read_stream=read_stream,
         store_stream=store_stream,
         device_module=device_module,
+        **prefix,
     )
