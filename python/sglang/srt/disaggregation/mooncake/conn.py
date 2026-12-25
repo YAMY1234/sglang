@@ -4330,8 +4330,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         t = self._start_heartbeat_checker_thread()
         self._worker_threads.append(t)
 
-    # Set only after every PP stage votes for local results.
+    # Set only after every PP stage votes for local results, with the number of
+    # full-length KV layers a decode without PP registers.
     pp_local_result_last_stage_layers: Optional[range] = None
+    pp_local_result_num_kv_layers: int = 0
 
     def _on_transfer_info_ready_locked(self, bootstrap_room: int) -> int:
         if self.pp_local_result_last_stage_layers is not None:
@@ -4339,28 +4341,32 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             self.request_status[pp_local_result_key(bootstrap_room)] = int(
                 self.pp_rank == self.pp_size - 1
                 or self.decode_pulls_last_pp_stage(
-                    bootstrap_room, self.pp_local_result_last_stage_layers
+                    bootstrap_room,
+                    self.pp_local_result_last_stage_layers,
+                    num_kv_layers=self.pp_local_result_num_kv_layers,
                 )
             )
         return super()._on_transfer_info_ready_locked(bootstrap_room)
 
-    def kv_layout_shows_pulled_layers(self, stage_layers: range) -> bool:
+    def kv_layout_shows_pulled_layers(self, num_stage_kv_layers: int) -> bool:
         """Whether this stage registers a layout decode_pulls_last_pp_stage can
         read on a peer: entries paired by layer id, or by position with exactly
-        each layer's. Appended draft entries, compressed MLA's buffer groups and a
-        page envelope are not."""
+        those of its ``num_stage_kv_layers`` full-length KV layers. Appended draft
+        entries, compressed MLA's buffer groups and a page envelope are not."""
         if self.kv_args.kv_layer_ids:
             return True
         return len(self.kv_args.kv_data_ptrs) == _positional_kv_entries(
-            self.is_mla_backend, len(stage_layers)
+            self.is_mla_backend, num_stage_kv_layers
         )
 
     def decode_pulls_last_pp_stage(
-        self, bootstrap_room: int, last_stage_layers: range
+        self, bootstrap_room: int, last_stage_layers: range, *, num_kv_layers: int
     ) -> bool:
         """Whether every decode peer of this room also pulls the last prefill PP
         stage, which writes the aux when this stage leaves it out. A decode rank
-        that runs PP may hold only earlier stages' layers and needs aux from here."""
+        that runs PP may hold only earlier stages' layers and needs aux from here.
+        ``num_kv_layers``: the model's full-length KV layers, all a decode without
+        PP registers."""
         infos = self.transfer_infos.get(bootstrap_room)
         if not infos:
             return False
@@ -4380,7 +4386,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 # every stage. Any other count (extra per-layer or draft pointers)
                 # keeps the aux here.
                 pulls_last = len(peer.dst_kv_ptrs) == _positional_kv_entries(
-                    self.is_mla_backend, last_stage_layers.stop
+                    self.is_mla_backend, num_kv_layers
                 )
             if not pulls_last:
                 return False

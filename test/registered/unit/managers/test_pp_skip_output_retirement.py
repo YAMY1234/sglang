@@ -15,13 +15,15 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.configs.glm_loop import GLM_LOOP_ARCHITECTURE, GlmLoopTextConfig
+from sglang.srt.configs.model_config import get_hybrid_layer_ids
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.common.conn import CommonKVManager
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
 from sglang.srt.disaggregation.utils import pp_local_result_key
-from sglang.srt.distributed.utils import get_last_pp_stage_layers
+from sglang.srt.distributed.utils import get_last_pp_stage_layers, get_pp_indices
 from sglang.srt.environ import envs
 from sglang.srt.managers import scheduler_pp_mixin
 from sglang.srt.managers.scheduler import Scheduler
@@ -30,6 +32,9 @@ from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.kv.alloc.forward_steps import ForwardLaunch
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.model_runner_components.layer_setup import (
+    resolve_layer_indices,
+)
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -236,6 +241,36 @@ def _local_stage(is_last_rank):
     return stage
 
 
+def _glm_loop_model_config():
+    """GLM-5.4 as ModelConfig shows it: 106 slots, of which the 28 second-pass
+    ones keep only a sliding window."""
+    config = GlmLoopTextConfig(architectures=[GLM_LOOP_ARCHITECTURE])
+    swa_layer_ids, full_layer_ids = get_hybrid_layer_ids(
+        [GLM_LOOP_ARCHITECTURE], config
+    )
+    return SimpleNamespace(
+        hf_config=config,
+        hf_text_config=config,
+        num_hidden_layers=config.num_hidden_layers,
+        num_attention_layers=config.num_hidden_layers,
+        num_nextn_predict_layers=None,
+        swa_attention_layer_ids=swa_layer_ids,
+        full_attention_layer_ids=full_layer_ids,
+    )
+
+
+def _glm_loop_stage_kv_entries(model_config, *, pp_rank, pp_size):
+    """The MLA KV entries a stage's hybrid pool registers: its full-attention
+    layers without its copies of earlier stages' (SWAKVPool.drop_borrowed_layers)."""
+    start, end = get_pp_indices(model_config.num_hidden_layers, pp_rank, pp_size)
+    layers = resolve_layer_indices(
+        model=SimpleNamespace(start_layer=start, end_layer=end),
+        model_config=model_config,
+        is_draft_worker=False,
+    )
+    return len(layers.full_attention_layer_ids) - len(layers.borrowed_layer_ids)
+
+
 def _exchange(stage, pp_rank, next_first_rank_mb_id, next_mb_id, mbs, metas, queue):
     stage.mb_metadata = metas
     with (
@@ -259,6 +294,7 @@ class _LoopStage(mock.Mock):
 
     event_loop_pp_disagg_prefill = SchedulerPPMixin.event_loop_pp_disagg_prefill
     _pp_init_pd_prefill_options = SchedulerPPMixin._pp_init_pd_prefill_options
+    _pp_last_stage_kv_layers = SchedulerPPMixin._pp_last_stage_kv_layers
     _pp_prefill_chunk_step = SchedulerPPMixin._pp_prefill_chunk_step
     _pp_pick_prefill_batch = SchedulerPPMixin._pp_pick_prefill_batch
     _pp_launch_batch = SchedulerPPMixin._pp_launch_batch
@@ -605,6 +641,11 @@ class TestLocalResult(CustomTestCase):
             layer_ids=[],
             npu=False,
             kv_sources=None,
+            model_config=SimpleNamespace(
+                num_hidden_layers=5,
+                hf_config=SimpleNamespace(),
+                full_attention_layer_ids=None,
+            ),
         )
 
         def vote(**overrides):
@@ -612,7 +653,7 @@ class TestLocalResult(CustomTestCase):
             stage = _Stage()
             stage.kv_checksum_computer = case["checksum"]
             stage._pp_spec_relay = case["spec_relay"]
-            stage.model_config = SimpleNamespace(num_hidden_layers=5)
+            stage.model_config = case["model_config"]
             stage._pp_kv_source_layers = case["kv_sources"]
             kv_manager = SimpleNamespace(
                 is_mla_backend=case["mla"],
@@ -690,6 +731,83 @@ class TestLocalResult(CustomTestCase):
         ):
             with self.subTest(**override):
                 self.assertFalse(vote(**override))
+
+        # GLM-5.4: a stage registers one MLA entry per full-length KV layer it runs.
+        model_config = _glm_loop_model_config()
+        for pp_size in (2, 4):
+            for pp_rank in range(pp_size):
+                with self.subTest(glm_loop_pp_size=pp_size, pp_rank=pp_rank):
+                    kv_entries = _glm_loop_stage_kv_entries(
+                        model_config, pp_rank=pp_rank, pp_size=pp_size
+                    )
+                    self.assertTrue(
+                        vote(
+                            model_config=model_config,
+                            mla=True,
+                            kv_entries=kv_entries,
+                            pp_rank=pp_rank,
+                            pp_size=pp_size,
+                        )
+                    )
+                    self.assertFalse(
+                        vote(
+                            model_config=model_config,
+                            mla=True,
+                            kv_entries=kv_entries + 1,
+                            pp_rank=pp_rank,
+                            pp_size=pp_size,
+                        )
+                    )
+
+    def test_glm_loop_counts_full_length_kv_layers(self):
+        """GLM-5.4 serves a 26 + 2 x 28 + 24 layer loop as 106 slots. The second
+        pass keeps only a sliding window, as SWA state, and a stage cut inside the
+        loop sends none of its copies of earlier stages' layers. Local results must
+        still turn on: each stage's and a decode's entry counts follow the
+        full-length KV layers, which no stage's slot count equals."""
+        model_config = _glm_loop_model_config()
+        decode_entries = _glm_loop_stage_kv_entries(model_config, pp_rank=0, pp_size=1)
+        self.assertEqual(decode_entries, 78)
+        for pp_size in (2, 4):
+            stage_entries = [
+                _glm_loop_stage_kv_entries(model_config, pp_rank=rank, pp_size=pp_size)
+                for rank in range(pp_size)
+            ]
+            self.assertEqual(sum(stage_entries), decode_entries)
+            stage = _Stage()
+            stage.model_config = model_config
+            with mock.patch.object(
+                scheduler_pp_mixin,
+                "get_parallel",
+                return_value=SimpleNamespace(pp_size=pp_size),
+            ):
+                last_stage_layers, num_kv_layers = stage._pp_last_stage_kv_layers()
+            self.assertEqual(num_kv_layers, decode_entries)
+            self.assertLess(num_kv_layers, last_stage_layers.stop)
+            decode = SimpleNamespace(
+                is_mla_backend=True,
+                transfer_infos={
+                    7: {"d": SimpleNamespace(is_dummy=False, mooncake_session_id="d")}
+                },
+                decode_kv_args_table={
+                    "d": SimpleNamespace(
+                        dst_kv_layer_ids=[], dst_kv_ptrs=[0] * decode_entries
+                    )
+                },
+            )
+            with self.subTest(pp_size=pp_size):
+                self.assertTrue(
+                    MooncakeKVManager.decode_pulls_last_pp_stage(
+                        decode, 7, last_stage_layers, num_kv_layers=num_kv_layers
+                    )
+                )
+                # A decode that runs PP registers fewer and keeps the aux there.
+                decode.decode_kv_args_table["d"].dst_kv_ptrs = [0] * stage_entries[0]
+                self.assertFalse(
+                    MooncakeKVManager.decode_pulls_last_pp_stage(
+                        decode, 7, last_stage_layers, num_kv_layers=num_kv_layers
+                    )
+                )
 
     def test_choice_is_frozen_before_forward(self):
         for eligible in (True, False):
@@ -873,7 +991,7 @@ class TestLocalResultBootstrap(CustomTestCase):
     def test_decode_registration_must_prove_it_pulls_last_stage(self):
         manager = mock.Mock(spec=MooncakeKVManager)
         pulls_last = functools.partial(
-            MooncakeKVManager.decode_pulls_last_pp_stage, manager
+            MooncakeKVManager.decode_pulls_last_pp_stage, manager, num_kv_layers=8
         )
         manager.is_mla_backend = False
         manager.decode_kv_args_table = {

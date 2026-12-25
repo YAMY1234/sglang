@@ -1076,7 +1076,9 @@ class _ForwardEvent:
 class _PPEarlySendScheduler(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
     def __init__(self, is_last_rank):
         self.pp_group = SimpleNamespace(is_last_rank=is_last_rank)
-        self.model_config = SimpleNamespace(num_hidden_layers=8)
+        self.model_config = SimpleNamespace(
+            num_hidden_layers=8, hf_config=SimpleNamespace()
+        )
         self.forward_stream_ctx = nullcontext()
         self.device_module = SimpleNamespace(
             Event=_ForwardEvent, current_stream=lambda: None
@@ -1102,7 +1104,9 @@ def _early_req(
 ):
     kv_mgr = SimpleNamespace(
         request_status={room: status},
-        decode_pulls_last_pp_stage=lambda bootstrap_room, layers: pulls_every_stage,
+        decode_pulls_last_pp_stage=lambda room, layers, num_kv_layers: (
+            pulls_every_stage
+        ),
         kv_shard_size=1,
         enable_all_cp_ranks_for_transfer=False,
     )
@@ -1257,7 +1261,7 @@ class TestPPPrefillEarlySend(CustomTestCase):
         # Prefill PP4 over 8 layers: this is stage 0 (0, 1); the last stage has 6, 7.
         def pulls(*peer_layers, room=7):
             return MooncakeKVManager.decode_pulls_last_pp_stage(
-                manager(*peer_layers), room, range(6, 8)
+                manager(*peer_layers), room, range(6, 8), num_kv_layers=8
             )
 
         # Decode without PP holds every layer: it pulls every prefill stage.
@@ -1275,7 +1279,9 @@ class TestPPPrefillEarlySend(CustomTestCase):
         def positional(num_dst_ptrs):
             peer = manager([])
             peer.decode_kv_args_table["s0"].dst_kv_ptrs = [0] * num_dst_ptrs
-            return MooncakeKVManager.decode_pulls_last_pp_stage(peer, 7, range(6, 8))
+            return MooncakeKVManager.decode_pulls_last_pp_stage(
+                peer, 7, range(6, 8), num_kv_layers=8
+            )
 
         self.assertTrue(positional(2 * 8))
         self.assertFalse(positional(2 * 2))  # a PP-matched rank's layers
@@ -1288,12 +1294,15 @@ class TestPPPrefillEarlySend(CustomTestCase):
         asked = []
         req = _early_req("done", 1)
         req.disagg_kv_sender.kv_mgr.decode_pulls_last_pp_stage = (
-            lambda bootstrap_room, layers: asked.append(layers)
+            lambda bootstrap_room, layers, num_kv_layers: asked.append(
+                (layers, num_kv_layers)
+            )
         )
         stage = _PPEarlySendScheduler(is_last_rank=False)
         stage._pp_kv_source_layers = [0, 1, 2, 3, 4, 3, 6, 3]
         stage._pp_pd_early_send_last_chunks(_launched([req], 1), None, _ForwardEvent())
-        self.assertEqual(asked, [range(3, 8)])
+        # Every layer of this model keeps full-length KV, as a decode without PP.
+        self.assertEqual(asked, [(range(3, 8), 8)])
 
     def test_stage_layout_must_show_which_layers_a_decode_pulls(self):
         # A stage's own registration, read as decode's is above: the first of
@@ -1305,7 +1314,7 @@ class TestPPPrefillEarlySend(CustomTestCase):
                     kv_data_ptrs=[0] * num_ptrs, kv_layer_ids=list(layer_ids)
                 ),
             )
-            return MooncakeKVManager.kv_layout_shows_pulled_layers(stage, range(0, 2))
+            return MooncakeKVManager.kv_layout_shows_pulled_layers(stage, 2)
 
         self.assertTrue(shows(2 * 2))  # K and V of each of its layers
         self.assertTrue(shows(2, is_mla=True))  # one region per layer
@@ -1691,7 +1700,7 @@ class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
             deferred_bootstrap=None,
             # Every room has a decode, and it pulls the last stage.
             transfer_infos={},
-            decode_pulls_last_pp_stage=lambda room, last_stage_layers: True,
+            decode_pulls_last_pp_stage=lambda room, layers, num_kv_layers: True,
         )
         self.disagg_prefill_bootstrap_queue = SimpleNamespace(
             queue=[],

@@ -11,7 +11,12 @@ import msgspec
 import torch
 import torch.distributed
 
-from sglang.srt.configs.model_config import dsa_kv_source_layers, is_deepseek_dsa
+from sglang.srt.configs.glm_loop import glm_loop_window_slots
+from sglang.srt.configs.model_config import (
+    ModelConfig,
+    dsa_kv_source_layers,
+    is_deepseek_dsa,
+)
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
 from sglang.srt.disaggregation.prefill import _may_send_last_chunk_early
@@ -108,6 +113,7 @@ _PP_FAILED_LOAD_KEY = "pp_failed_load_rids"
 # on: no transferred state but these, and no MLA beside them. Others keep the
 # result path.
 # Mamba's send reads the request's own slot, which only its release frees.
+# SWA and DSA (GLM-5.4) stay out: nothing shows their sent pages outlive the send.
 _PP_PD_EARLY_SEND_STATE_TYPES: frozenset = frozenset({StateType.MAMBA})
 
 
@@ -169,6 +175,17 @@ def _pp_snapshot_forward_batch(batch: ScheduleBatch) -> Optional[ScheduleBatch]:
     fwd_batch = batch.copy()
     fwd_batch.req_pool_indices = batch.req_pool_indices.clone()
     return fwd_batch
+
+
+def _pp_full_kv_layers(model_config: ModelConfig, layers: range) -> int:
+    """How many of ``layers`` register a full-length KV entry. GLM LoopLM window
+    slots hold SWA state; other models, hybrid SWA unverified, count every layer."""
+    if (
+        glm_loop_window_slots(model_config.hf_config) is None
+        or model_config.full_attention_layer_ids is None
+    ):
+        return len(layers)
+    return sum(layer_id in layers for layer_id in model_config.full_attention_layer_ids)
 
 
 def _pp_streams_held_by(holders) -> Tuple[torch.cuda.Stream, ...]:
@@ -475,17 +492,15 @@ class SchedulerPPMixin:
         if not reqs:
             return
         if not self.pp_group.is_last_rank:
-            last_stage_layers = get_last_pp_stage_layers(
-                self.model_config.num_hidden_layers,
-                get_parallel().pp_size,
-                self._pp_kv_source_layers,
-            )
+            last_stage_layers, num_kv_layers = self._pp_last_stage_kv_layers()
             for _, req in reqs:
                 # A decode rank that never pulls the last stage (decode runs PP)
                 # reads its aux from this stage, so it keeps the result path.
                 sender = req.disagg_kv_sender
                 if sender.kv_mgr.decode_pulls_last_pp_stage(
-                    sender.bootstrap_room, last_stage_layers
+                    sender.bootstrap_room,
+                    last_stage_layers,
+                    num_kv_layers=num_kv_layers,
                 ):
                     self._pp_pd_send_last_chunk_early(req, launch_event, None)
             return
@@ -556,6 +571,17 @@ class SchedulerPPMixin:
             stats["deferred"],
         )
 
+    def _pp_last_stage_kv_layers(self: Scheduler) -> Tuple[range, int]:
+        """The last PP stage's layers, and the model's full-length KV layers, all
+        a decode without PP registers."""
+        num_layers = self.model_config.num_hidden_layers
+        last_stage_layers = get_last_pp_stage_layers(
+            num_layers, get_parallel().pp_size, self._pp_kv_source_layers
+        )
+        return last_stage_layers, _pp_full_kv_layers(
+            self.model_config, range(num_layers)
+        )
+
     def _pp_pd_local_result_enabled(self: Scheduler) -> bool:
         """SGLANG_ENABLE_PP_PD_LOCAL_RESULT, where an earlier stage needs nothing the
         output ring brings and the engine can leave the aux to the last stage (only
@@ -579,7 +605,9 @@ class SchedulerPPMixin:
             and not self._pp_spec_relay
             # On any other KV layout a decode's registration cannot show that it
             # pulls the last stage, so those layouts keep the ring.
-            and kv_mgr.kv_layout_shows_pulled_layers(stage_layers)
+            and kv_mgr.kv_layout_shows_pulled_layers(
+                _pp_full_kv_layers(self.model_config, stage_layers)
+            )
             # Both reach the first stage only over the ring.
             and not get_exec().features.enable_return_routed_experts
             and self.tp_worker.model_runner.sampling_observer is None
@@ -653,11 +681,12 @@ class SchedulerPPMixin:
         early_send = all(vote[0] for vote in votes)
         if all(vote[1] for vote in votes):
             self._pp_pd_local_result_on = True
-            self.disagg_prefill_bootstrap_queue.kv_manager.pp_local_result_last_stage_layers = get_last_pp_stage_layers(
-                self.model_config.num_hidden_layers,
-                get_parallel().pp_size,
-                self._pp_kv_source_layers,
+            kv_manager = self.disagg_prefill_bootstrap_queue.kv_manager
+            last_stage_layers, kv_manager.pp_local_result_num_kv_layers = (
+                self._pp_last_stage_kv_layers()
             )
+            # Last: the KV manager's threads read the count once they see these.
+            kv_manager.pp_local_result_last_stage_layers = last_stage_layers
             logger.info(
                 "PP PD prefill: a micro-batch's result stays on each stage, and "
                 "only the last stage sends decode's aux "
