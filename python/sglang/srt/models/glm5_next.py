@@ -2424,6 +2424,15 @@ class Glm5NextForConditionalGeneration(nn.Module):
                         "ModelOpt FP4 keeps shared experts unquantized while routed "
                         "experts are quantized."
                     )
+        if (
+            quant_config is not None
+            and quant_config.get_name() == "modelopt_mixed"
+            and not quant_config.can_fuse_shared_expert()
+        ):
+            return (
+                "Quantization keeps shared experts at a higher precision than the "
+                "routed experts."
+            )
         if get_parallel().moe_ep_size > 1:
             return (
                 "Shared experts fusion is not supported together with expert "

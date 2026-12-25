@@ -321,6 +321,44 @@ class TestGlm5NextGate(_FusionGateCase):
         )
         self.assertEqual([entry[0].item() for entry in loaded], [1, 2, 3])
 
+    def test_mixed_precision_keeps_bf16_shared_experts_out_of_nvfp4_slots(self):
+        """GLM-5.4-NVFP4 quantizes the routed experts only. On one GPU per MoE
+        (pure PP) the gate fused its BF16 shared expert into the packed 4-bit
+        buffers and the load failed on their shape."""
+        import sglang.srt.models.glm5_next as glm5_next
+        from sglang.srt.layers.quantization.modelopt_quant import (
+            ModelOptMixedPrecisionConfig,
+        )
+
+        self._seed()
+        layer, nvfp4 = "model.language_model.layers.3.mlp", {"quant_algo": "NVFP4"}
+        projs = ("gate_proj", "up_proj", "down_proj")
+        experts = {f"{layer}.experts.0.{proj}": nvfp4 for proj in projs}
+        shared = {f"{layer}.shared_experts.{proj}": nvfp4 for proj in projs}
+
+        def reason(quantized_layers, ignore):
+            quant_config = ModelOptMixedPrecisionConfig.from_config(
+                {
+                    "quant_method": "modelopt_mixed",
+                    "quant_algo": "MIXED_PRECISION",
+                    "group_size": 16,
+                    "quantized_layers": quantized_layers,
+                    "ignore": ignore,
+                }
+            )
+            return self._reason(
+                glm5_next.Glm5NextForConditionalGeneration,
+                self._config(),
+                quant_config,
+            )
+
+        with (
+            self._on_cuda(glm5_next),
+            unittest.mock.patch.object(glm5_next, "_device_sm", 90),
+        ):
+            self.assertIn("higher precision", reason(experts, ["*shared_experts*"]))
+            self.assertIsNone(reason({**experts, **shared}, ["lm_head"]))
+
 
 class TestMiniMaxGates(_FusionGateCase):
     def test_a_quant_config_that_cannot_fuse_blocks_fusion(self):
