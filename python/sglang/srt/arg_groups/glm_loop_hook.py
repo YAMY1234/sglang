@@ -475,6 +475,14 @@ def _validate_loop_prefix_reads(cfg, reject) -> None:
             "the RAGGED flashmla_sparse prefill over packed fp8 rows; trtllm and "
             "the PAGED routes read the pool by slot",
         )
+    if cfg.dsa_prefill_backend == "prims_ts" and not envs.SGLANG_DSA_FUSE_TOPK.get():
+        reject(
+            "--dsa-prefill-backend",
+            cfg.dsa_prefill_backend,
+            f"{switch} the source stage maps the Top-K from pool slots to rows of "
+            "the fetched prefix, and only the fused Top-K holds pool slots; "
+            "keep SGLANG_DSA_FUSE_TOPK=1",
+        )
 
 
 def _validate_fp4_kv(cfg, text_config, reject) -> None:

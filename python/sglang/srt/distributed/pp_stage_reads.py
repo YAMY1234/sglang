@@ -33,6 +33,10 @@ stream of its own on both sides; ``k`` counts the pair's fields over all batches
 A reader starts the first ``depth`` fields of a batch when it launches it, and
 each later one when the forward has launched the last use of the field whose
 buffer it takes.
+
+Pool slots that index such a prefix (a Top-K) go through the slots above as the
+rows they take in it (`StageReads.publish_rows`): the source maps them on its
+write stream, so the reader, the slowest stage, attends with them as they are.
 """
 
 from __future__ import annotations
@@ -167,6 +171,16 @@ class _StageDriver(_Driver):
     def scatter(self, stream, target, index, rows) -> None:
         target[index] = rows
 
+    def number_rows(self, stream, table, index) -> None:
+        # Requests sharing a prefix repeat its ids; their rows hold the same bytes.
+        table[index.long()] = torch.arange(
+            index.shape[0], dtype=table.dtype, device=table.device
+        )
+
+    def map_rows(self, stream, table, slots, out) -> None:
+        rows = table[slots.clamp(min=0).long()]
+        torch.where(slots < 0, slots, rows, out=out)
+
 
 class _Source(msgspec.Struct, frozen=True, kw_only=True):
     """One source rank as a reader sees it, by address."""
@@ -270,6 +284,9 @@ class StageReads:
         self._batches_published = 0
         self._batches_read = 0
         self._published_event: Optional[torch.Event] = None
+        # `publish_rows`: pool slot -> row of the batch numbered ``_rows_batch``.
+        self._row_of_slot: Optional[torch.Tensor] = None
+        self._rows_batch = -1
 
         world_size, word = len(plan.published), flags.element_size()
         self._fields = {f.name: (j, f) for j, f in enumerate(plan.published[rank])}
@@ -286,6 +303,7 @@ class StageReads:
             ]
             for name in self._fields
         }
+        self._read_names = {n for names in plan.wanted[rank].values() for n in names}
         self._sources = []
         for source, names in plan.wanted[rank].items():
             fields = {f.name: (j, f) for j, f in enumerate(plan.published[source])}
@@ -373,6 +391,9 @@ class StageReads:
     def reads_prefix(self, name: str) -> bool:
         return name in self._prefix_receiver_of
 
+    def reads(self, name: str) -> bool:
+        return name in self._read_names or name in self._prefix_receiver_of
+
     def begin_batch(self) -> None:
         """Before a batch's forward: rows it overwrites may still be on their way
         into the previous batch's slot."""
@@ -388,35 +409,63 @@ class StageReads:
         if name in self._prefix_senders:
             self._publish_prefix(name, tensor, index=index)
             return
+        rows = tensor.shape[0] if index is None else index.shape[0]
+
+        def stage(stream, staged):
+            if index is None:
+                source = tensor.contiguous()
+                self._keep(source, stream)
+                self._driver.copy(
+                    stream, staged.data_ptr(), source.data_ptr(), staged.nbytes
+                )
+            else:
+                self._keep(index, stream)
+                self._driver.gather(stream, tensor, index, staged)
+
+        self._stage(name, tensor, rows=rows, stage=stage)
+
+    def publish_rows(
+        self,
+        name: str,
+        slots: torch.Tensor,
+        *,
+        token_ids: torch.Tensor,
+        num_slots: int,
+    ) -> None:
+        """Offer pool ``slots`` (a Top-K, negative where empty) as the rows they
+        take in the batch's whole prefix ``token_ids``, the row ids a reader of
+        that prefix attends with as they are. The write stream builds the
+        slot-to-row table once per batch and maps the field once."""
+
+        def stage(stream, staged):
+            if self._rows_batch != self._batches_published:
+                if self._row_of_slot is None:
+                    self._row_of_slot = torch.empty(
+                        num_slots, dtype=slots.dtype, device=slots.device
+                    )
+                self._keep(token_ids, stream)
+                self._driver.number_rows(stream, self._row_of_slot, token_ids)
+                self._rows_batch = self._batches_published
+            self._keep(slots, stream)
+            self._driver.map_rows(stream, self._row_of_slot, slots, staged)
+
+        self._stage(name, slots, rows=slots.shape[0], stage=stage)
+
+    def _stage(self, name: str, tensor: torch.Tensor, *, rows: int, stage) -> None:
+        """Fill the current batch's slot of field ``name`` on the write stream
+        with ``stage(stream, slot view)``, once the current stream produced it."""
         number, field = self._fields[name]
         batch, stream = self._batches_published, self._write_stream
-        rows = tensor.shape[0] if index is None else index.shape[0]
         self._check(field, tensor, rows, max_rows=self._max_rows)
         slot = batch % self._depth * self._slot_bytes + self._offsets[name]
+        staged = self._staging[slot : slot + field.nbytes(rows)]
         produced = self._record(self._device_module.current_stream())
         with self._device_module.stream(stream):
             if number == 0 and batch >= self._depth:
                 for done in self._own_done:
                     self._driver.wait(stream, done, batch - self._depth + 1)
             stream.wait_event(produced)
-            if index is None:
-                tensor = tensor.contiguous()
-                self._keep(tensor, stream)
-                self._driver.copy(
-                    stream,
-                    self._staging.data_ptr() + slot,
-                    tensor.data_ptr(),
-                    field.nbytes(rows),
-                )
-            else:
-                self._keep(index, stream)
-                staged = self._staging[slot : slot + field.nbytes(rows)]
-                self._driver.gather(
-                    stream,
-                    tensor,
-                    index,
-                    staged.view(field.dtype).view(rows, *field.row_shape),
-                )
+            stage(stream, staged.view(field.dtype).view(rows, *field.row_shape))
             for ready in self._readers_ready[name]:
                 self._driver.write(
                     stream, ready, batch * len(self._fields) + number + 1

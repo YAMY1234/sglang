@@ -15,6 +15,7 @@ from sglang.srt.distributed.pp_stage_reads import (
     StageReadModel,
     StageReadPlan,
     StageReads,
+    _StageDriver,
 )
 from sglang.srt.managers import scheduler_pp_mixin as pp_mod
 from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
@@ -76,6 +77,12 @@ class _Driver:
     def scatter(self, stream, target, index, rows):
         stream.ops.append(("scatter", target, index, rows))
 
+    def number_rows(self, stream, table, index):
+        stream.ops.append(("number_rows", table, index))
+
+    def map_rows(self, stream, table, slots, out):
+        stream.ops.append(("map_rows", table, slots, out))
+
 
 def _flag(address):
     return ctypes.c_int32.from_address(address)
@@ -106,6 +113,8 @@ def _run(streams):
                     torch.index_select(op[1], 0, op[2], out=op[3])
                 elif op[0] == "scatter":
                     op[1][op[2]] = op[3]
+                elif op[0] in ("number_rows", "map_rows"):
+                    getattr(_StageDriver, op[0])(None, None, *op[1:])
                 elif op[0] == "call":
                     op[1]()
                 stream.ops.popleft()
@@ -319,6 +328,24 @@ def _topk(batch):
     return _TOPK[batch]
 
 
+class _RowsRank(_StageRank):
+    """Rank 0 publishes a Top-K of pool slots; rank 1 reads it as it is (its
+    chain) and rank 2 as rows of the prefix it fetches whole."""
+
+    PLAN = StageReadPlan(
+        published=(
+            (
+                StageField("topk", (3,), torch.int32),
+                StageField("topk_rows", (3,), torch.int32),
+            ),
+            (),
+            (),
+        ),
+        wanted=({}, {0: ("topk",)}, {0: ("topk_rows",)}),
+        max_rows=2,
+    )
+
+
 class _PrefixRank:
     """One rank of a three-stage pipeline: rank 2 reads rank 0's Top-K through
     the slots and four of its KV layers whole, through a ring of three buffers."""
@@ -505,6 +532,43 @@ class TestStageReads(CustomTestCase):
         self.assertEqual(int(reader.pool.abs().sum()), 0)
         with self.assertRaisesRegex(ValueError, "exceeds the 6 rows"):
             reader.reads.read_prefix(rows=7)
+
+    def test_a_reader_of_whole_prefixes_gets_the_top_k_as_their_rows(self):
+        """The slowest stage attends the fetched prefix with the Top-K as it
+        lands. The source numbers the batch's rows once per batch and maps each
+        pool slot to the row holding it on its write stream, never its forward
+        stream; an empty slot stays negative and the chain keeps pool slots."""
+        source, near, far = ranks = _RowsRank.pipeline()
+        streams = [stream for rank in ranks for stream in rank.streams]
+        batches = [
+            (torch.tensor([5, 2, 7]), [[7, 5, -1], [2, 7, 5]]),
+            # The request's next chunk over its cached rows, and a second
+            # request sharing them.
+            (torch.tensor([5, 2, 7, 0, 5, 2, 9]), [[0, 7, -1], [9, 2, 5]]),
+        ]
+        for ids, topk in batches:
+            topk = torch.tensor(topk, dtype=torch.int32)
+            source.reads.begin_batch()
+            source.reads.publish("topk", topk)
+            source.reads.publish_rows("topk_rows", topk, token_ids=ids, num_slots=16)
+        self.assertEqual({op[0] for op in source.forward.ops}, {"record"})
+        write_ops = [op[0] for op in source.streams[1].ops]
+        self.assertEqual(write_ops.count("number_rows"), len(batches))
+        self.assertEqual(write_ops.count("map_rows"), len(batches))
+        cpu = torch.device("cpu")
+        landed = {
+            rank: [rank.reads.read(rows=2, device=cpu, stores={}) for _ in batches]
+            for rank in (near, far)
+        }
+        self.assertEqual(_run(streams), [])
+        for batch, (ids, topk) in enumerate(batches):
+            topk = torch.tensor(topk, dtype=torch.int32)
+            torch.testing.assert_close(landed[near][batch]["topk"][0], topk)
+            rows = landed[far][batch]["topk_rows"][0]
+            self.assertTrue(torch.equal(rows < 0, topk < 0))
+            # The row holds the same pool slot, so the same KV bytes.
+            held = ids[rows.clamp(min=0).long()].to(torch.int32)
+            self.assertTrue(torch.equal(torch.where(topk < 0, topk, held), topk))
 
     def test_prefix_fields_take_no_staging_slot(self):
         """Every rank's shared slots are sized for depth batches of each field;

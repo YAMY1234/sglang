@@ -42,6 +42,12 @@ def topk_field(anchor: int) -> str:
     return f"topk_{anchor}"
 
 
+def topk_rows_field(anchor: int) -> str:
+    """The anchor's Top-K as rows of the batch's whole prefix, for a later cycle
+    that attends cycle-0 KV fetched whole from another stage."""
+    return f"topk_rows_{anchor}"
+
+
 def kv_field(slot: int) -> str:
     return f"kv_{slot}"
 
@@ -59,11 +65,18 @@ def cycle0_topk_anchors(config, layout: GlmLoopLayout) -> Dict[int, int]:
 
 
 def loop_fields_used(
-    layout: GlmLoopLayout, anchors: Dict[int, int], *, start: int, end: int
+    layout: GlmLoopLayout,
+    anchors: Dict[int, int],
+    *,
+    start: int,
+    end: int,
+    topk_rows: bool = False,
 ) -> Dict[str, Tuple[int, int]]:
     """The fields the stage ``[start, end)`` reads from earlier ones, in the order
     it uses them: name -> (producing slot, first slot here that uses it). The slot
-    ``first_coda_slot`` stands for the blend that closes the loop."""
+    ``first_coda_slot`` stands for the blend that closes the loop. With
+    ``topk_rows`` a later cycle whose cycle-0 KV is another stage's reads its
+    Top-K as rows of that KV fetched whole; the chain keeps pool slots."""
     used = {}
 
     def use(name, *, producer, slot):
@@ -81,7 +94,9 @@ def loop_fields_used(
         prefix_slot = layout.first_cycle_start + layout.loop_offset(slot)
         anchor = anchors[prefix_slot]
         if layout.cycle_index(slot) > 0:
-            use(topk_field(anchor), producer=anchor, slot=slot)
+            rows = topk_rows and prefix_slot < start
+            name = topk_rows_field(anchor) if rows else topk_field(anchor)
+            use(name, producer=anchor, slot=slot)
             use(kv_field(prefix_slot), producer=prefix_slot, slot=slot)
         elif slot == start:
             # The Top-K chain of the slot before the cut.
@@ -111,6 +126,7 @@ def _production_order(layout: GlmLoopLayout) -> Iterator[str]:
             yield cycle_input_field(layout.cycle_index(slot))
             yield cycle_beta_field(layout.cycle_index(slot))
         yield topk_field(slot)
+        yield topk_rows_field(slot)
         yield kv_field(slot)
 
 
@@ -137,11 +153,16 @@ def loop_stage_read_plan(
     kv_row_bytes: int,
     max_rows: int,
     max_prefix_rows: Optional[int] = None,
+    topk_rows: bool = False,
     prefix_ring_depth: int = PREFIX_RING_DEPTH,
 ) -> Optional[StageReadPlan]:
     """Which stage reads which loop tensor from which, for effective-slot ranges
     ``stages``; None when no cut is inside the loop region. With
-    ``max_prefix_rows`` a stage reads cycle-0 KV as whole prefixes."""
+    ``max_prefix_rows`` a stage reads cycle-0 KV as whole prefixes, and with
+    ``topk_rows`` the Top-K that attends them as their rows (`loop_fields_used`):
+    for kernels whose Top-K holds pool slots."""
+    if topk_rows and max_prefix_rows is None:
+        raise ValueError("Top-K rows index cycle-0 KV read as whole prefixes")
 
     def field(name: str) -> StageField:
         if name.startswith("kv_"):
@@ -161,7 +182,9 @@ def loop_stage_read_plan(
     for start, end in stages:
         by_source: Dict[int, Tuple[str, ...]] = {}
         prefixes: Dict[int, Tuple[StageField, ...]] = {}
-        used = loop_fields_used(layout, anchors, start=start, end=end)
+        used = loop_fields_used(
+            layout, anchors, start=start, end=end, topk_rows=topk_rows
+        )
         for name, (producer, _) in used.items():
             source = owner[producer]
             if max_prefix_rows is not None and name == kv_field(producer):
@@ -212,6 +235,7 @@ def pipeline_loop_read_plan(
     kv_row_bytes: int,
     max_rows: int,
     max_prefix_rows: Optional[int] = None,
+    topk_rows: bool = False,
 ) -> Optional[StageReadPlan]:
     """`loop_stage_read_plan` for the pipeline's layer split."""
     layout = resolve_glm_loop_layout(config)
@@ -230,6 +254,7 @@ def pipeline_loop_read_plan(
         kv_row_bytes=kv_row_bytes,
         max_rows=max_rows,
         max_prefix_rows=max_prefix_rows,
+        topk_rows=topk_rows,
     )
 
 
@@ -264,31 +289,46 @@ class LoopStageLinks:
         self, *, layout: GlmLoopLayout, anchors: Dict[int, int], start: int, end: int
     ):
         self._layout = layout
-        self._used = loop_fields_used(layout, anchors, start=start, end=end)
+        self._anchors = anchors
         self._start = start
-        # A later cycle's slots here whose cycle-0 Top-K an earlier stage selected.
-        self._remote_topk = {
-            layout.loop_offset(slot): topk_field(
-                anchors[layout.first_cycle_start + layout.loop_offset(slot)]
-            )
+        self._end = end
+        # A later cycle's slots here whose cycle-0 KV is an earlier stage's, by
+        # loop offset -> the anchor of their Top-K.
+        self._remote_anchors = {
+            layout.loop_offset(slot): anchors[
+                layout.first_cycle_start + layout.loop_offset(slot)
+            ]
             for slot in range(start, end)
             if layout.is_loop_slot(slot)
             and layout.cycle_index(slot) > 0
             and layout.first_cycle_start + layout.loop_offset(slot) < start
         }
+        self._use_fields(topk_rows=False)
         self._chain_topk = (
             topk_field(anchors[start])
             if start in anchors and anchors[start] < start
             else None
         )
         self._cut_inside_loop = layout.first_cycle_start < end < layout.first_coda_slot
-        self._end = end
         self._reads: Optional[StageReads] = None
         # Slot -> the KV fields read whole whose last use here it is.
         self._prefix_released: Dict[int, Tuple[str, ...]] = {}
         # A pool layer whose row layout the fetched layers take; None without any.
         self._prefix_like: Optional[int] = None
-        self._prefix_publishes = False
+        self._publishes_whole_prefix = False
+
+    def _use_fields(self, *, topk_rows: bool) -> None:
+        self._used = loop_fields_used(
+            self._layout,
+            self._anchors,
+            start=self._start,
+            end=self._end,
+            topk_rows=topk_rows,
+        )
+        name = topk_rows_field if topk_rows else topk_field
+        self._remote_topk = {
+            offset: name(anchor) for offset, anchor in self._remote_anchors.items()
+        }
 
     @property
     def connected(self) -> bool:
@@ -296,11 +336,22 @@ class LoopStageLinks:
 
     @property
     def uses_whole_prefix(self) -> bool:
+        """Whether `open` takes the number of rows of every token the batch holds."""
+        return self._prefix_like is not None or self._publishes_whole_prefix
+
+    @property
+    def publishes_whole_prefix(self) -> bool:
         """Whether `open` takes the pool ids of every token the batch holds."""
-        return self._prefix_like is not None or self._prefix_publishes
+        return self._publishes_whole_prefix
 
     def attach(self, reads: StageReads) -> None:
         self._reads = reads
+        self._use_fields(
+            topk_rows=any(
+                reads.reads(topk_rows_field(anchor))
+                for anchor in self._remote_anchors.values()
+            )
+        )
         released = {}
         last_use = prefix_uses(self._layout, start=self._start, end=self._end)
         for name, slot in last_use.items():
@@ -308,8 +359,9 @@ class LoopStageLinks:
                 released[slot] = (*released.get(slot, ()), name)
                 self._prefix_like = self._used[name][0]
         self._prefix_released = released
-        self._prefix_publishes = any(
+        self._publishes_whole_prefix = any(
             reads.publishes_prefix(kv_field(slot))
+            or reads.publishes(topk_rows_field(slot))
             for slot in range(self._start, self._end)
         )
 
@@ -321,10 +373,12 @@ class LoopStageLinks:
         kv_layers: KVLayerRouter,
         loc: torch.Tensor,
         token_ids: Optional[torch.Tensor] = None,
+        prefix_rows: int = 0,
     ) -> Optional[PPProxyTensors]:
         """Start reading what this forward uses of earlier stages, and return the
-        hand-off the base model's forward reads. ``token_ids`` is
-        `batch_token_ids` when `uses_whole_prefix`."""
+        hand-off the base model's forward reads. ``prefix_rows`` counts every
+        token the batch holds when `uses_whole_prefix`, and ``token_ids`` is
+        their `batch_token_ids` when `publishes_whole_prefix`."""
         self._reads.begin_batch()
         state.links = self
         state.token_ids = token_ids
@@ -344,10 +398,10 @@ class LoopStageLinks:
             state.arrivals.setdefault(self._used[name][1], []).append(arrived)
         if self._prefix_like is not None:
             # The pool still holds this stage's copy of the layer; only its
-            # layout and its slot count are used.
+            # layout is used.
             like = kv_layers.layer(self._prefix_like).key()
-            state.prefix_bank.open(token_ids, num_slots=like.shape[0])
-            landed = self._reads.read_prefix(rows=token_ids.shape[0])
+            state.prefix_bank.num_rows = prefix_rows
+            landed = self._reads.read_prefix(rows=prefix_rows)
             self._land_prefix(landed, state=state, like=like)
         return self._install(proxy, state=state, tensors=tensors)
 
@@ -434,8 +488,17 @@ class LoopStageLinks:
         token_ids: Optional[torch.Tensor],
     ) -> None:
         """Offer the Top-K and the KV of a cycle-0 slot that just ran: its new
-        rows ``loc``, or every row of the batch ``token_ids`` when read whole."""
+        rows ``loc``, or every row of the batch ``token_ids`` when read whole,
+        and the Top-K as rows of that whole prefix when a reader attends it."""
         self._publish(topk_field(slot), topk)
+        name = topk_rows_field(slot)
+        if self._reads.publishes(name):
+            self._reads.publish_rows(
+                name,
+                topk,
+                token_ids=token_ids,
+                num_slots=kv_layers.layer(slot).key().shape[0],
+            )
         name = kv_field(slot)
         if self._reads.publishes(name):
             index = token_ids if self._reads.publishes_prefix(name) else loc

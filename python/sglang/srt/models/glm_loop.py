@@ -75,7 +75,7 @@ from sglang.srt.models.glm_loop_pipeline import (
     cycle0_topk_anchors,
     pipeline_loop_read_plan,
 )
-from sglang.srt.runtime_context import get_parallel, get_platform
+from sglang.srt.runtime_context import get_exec, get_parallel, get_platform
 
 logger = logging.getLogger(__name__)
 
@@ -1124,8 +1124,10 @@ class GlmLoopModel(Glm5NextModel):
             )
         if not self.loop_links.connected:
             return proxy
-        token_ids = None
+        token_ids, prefix_rows = None, 0
         if self.loop_links.uses_whole_prefix:
+            prefix_rows = int(forward_batch.seq_lens_cpu.sum())
+        if self.loop_links.publishes_whole_prefix:
             token_ids = batch_token_ids(
                 forward_batch, req_to_token=get_req_to_token_pool().req_to_token
             )
@@ -1135,6 +1137,7 @@ class GlmLoopModel(Glm5NextModel):
             kv_layers=get_kv_layers(),
             loc=forward_batch.out_cache_loc,
             token_ids=token_ids,
+            prefix_rows=prefix_rows,
         )
 
 
@@ -1174,6 +1177,9 @@ class GlmLoopForConditionalGeneration(Glm5NextForConditionalGeneration, StageRea
             kv_row_bytes=kv_row_bytes,
             max_rows=max_rows,
             max_prefix_rows=max_prefix_rows,
+            # Its fused Top-K holds pool slots; the RAGGED one is in rows already.
+            topk_rows=max_prefix_rows is not None
+            and get_exec().kernel.dsa_prefill_backend == "prims_ts",
         )
 
     def attach_stage_reads(self, reads: StageReads) -> None:

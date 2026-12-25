@@ -19,7 +19,7 @@ from sglang.srt.configs.glm_loop import (
     resolve_glm_loop_stage,
 )
 from sglang.srt.configs.model_config import dsa_layer_skips_topk
-from sglang.srt.distributed.pp_stage_reads import StageReads
+from sglang.srt.distributed.pp_stage_reads import StageReads, _StageDriver
 from sglang.srt.layers.attention.dsa import dsa_loop
 from sglang.srt.layers.attention.dsa.dsa_loop import (
     SPARSE_TOPK_GRANULARITY,
@@ -75,6 +75,8 @@ from sglang.srt.models.glm_loop_pipeline import (
     LoopStageLinks,
     cycle0_topk_anchors,
     loop_stage_read_plan,
+    topk_field,
+    topk_rows_field,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -891,9 +893,13 @@ class _ToyDriver:
     def scatter(self, stream, target, index, rows):
         target[index] = rows
 
+    number_rows = _StageDriver.number_rows
+    map_rows = _StageDriver.map_rows
+
 
 def _connect_stages(stages, *, max_rows, max_prefix_rows=None):
-    """What the scheduler does once every stage's pool exists."""
+    """What the scheduler does once every stage's pool exists; prefix reads
+    take the Top-K as rows, as for prims_ts."""
     config, layout = stages[0].config, stages[0].loop_layout
     plan = loop_stage_read_plan(
         layout,
@@ -905,6 +911,7 @@ def _connect_stages(stages, *, max_rows, max_prefix_rows=None):
         kv_row_bytes=16,
         max_rows=max_rows,
         max_prefix_rows=max_prefix_rows,
+        topk_rows=max_prefix_rows is not None,
         # The toy streams run each call at once, so a source gathers a whole
         # batch before its reader copies any of it.
         prefix_ring_depth=layout.loop_layers,
@@ -959,20 +966,25 @@ class _ToyPipelineLayer(_LoopLayer):
         rows[self.layer_id][batch.out_cache_loc] = hidden[:, None, :4] * self.weight
         # Every token the prompt holds so far, in position order.
         held = _TOY_SLOTS[: int(batch.seq_lens_cpu[0])]
-        bank, fetched = rows[self.layer_id][held], None
+        kv = rows[self.layer_id]
         if self.loop_slot.is_later_cycle:
             attn = self.self_attn.attn_mqa
-            bank = rows[attn.loop_prefix_layer_id][held]
+            kv = rows[attn.loop_prefix_layer_id]
             fetched = dsa_loop.fetched_prefix(attn)
+            if fetched is not None:
+                # The held tokens in order, and the Top-K is in these rows
+                # already, as the prims_ts prefill reads them.
+                kv, held = fetched, torch.arange(len(held))
         elif self.selects_topk:
-            # Offset by slot, so that no two selecting layers pick alike.
-            topk = (hidden.argsort(dim=-1)[:, :2] + self.layer_id) % hidden.shape[1]
-            topk = topk.to(torch.int32)
-        if fetched is not None:
-            # By pool slot, as the prims_ts prefill addresses the fetched bank.
-            bank = fetched[self.self_attn.attn_mqa.loop_prefix_bank.rows_of(held)]
-        bank = bank.mean(dim=(0, 1))
-        picked = hidden.gather(1, topk.long()).sum(dim=-1, keepdim=True)
+            # Pool slots of held tokens, offset by slot so that no two
+            # selecting layers pick alike; the first row's second is empty.
+            picks = (hidden.argsort(dim=-1)[:, :2] + self.layer_id) % len(held)
+            topk = held[picks].to(torch.int32)
+            topk[0, 1] = -1
+        bank = kv[held].mean(dim=(0, 1))
+        selected = kv[topk.clamp(min=0).long()][:, :, 0]
+        picked = torch.where((topk >= 0)[..., None], selected, 0)
+        picked = picked.sum(dim=(1, 2))[:, None]
         # Small steps keep tanh far from saturation, where it would hide an error.
         step = torch.tanh(0.1 * (hidden * self.weight + bank.sum() + picked))
         return hidden + step, topk
@@ -1104,6 +1116,51 @@ class TestLoopPipelineCuts(CustomTestCase):
                             rtol=0,
                             atol=0,
                         )
+
+    def test_only_a_later_cycle_over_fetched_kv_takes_its_top_k_as_rows(self):
+        """Rows index only the prefix fetched whole. The chain into a stage's
+        first slot and a later cycle over a cycle-0 layer the stage holds keep
+        pool slots, so an anchor needed both ways travels as two fields."""
+        config = make_config(3, list(self.INDEXER_TYPES))
+        expand_glm_loop_config(config)
+        layout = resolve_glm_loop_layout(config)
+        anchors = cycle0_topk_anchors(config, layout)
+        end, both = layout.effective_layers, 0
+        for start in range(1, end):
+            plan = loop_stage_read_plan(
+                layout,
+                anchors,
+                stages=[(0, start), (start, end)],
+                hidden_size=8,
+                hidden_dtype=torch.float32,
+                index_topk=2,
+                kv_row_bytes=16,
+                max_rows=2,
+                max_prefix_rows=8,
+                topk_rows=True,
+                prefix_ring_depth=layout.loop_layers,
+            )
+            if plan is None:
+                continue
+            # The anchors read as pool slots and as rows.
+            slots, rows = set(), set()
+            if start in anchors and anchors[start] < start:
+                slots.add(anchors[start])
+            for slot in range(start, end):
+                if layout.is_loop_slot(slot) and layout.cycle_index(slot) > 0:
+                    prefix = layout.first_cycle_start + layout.loop_offset(slot)
+                    if prefix < start:
+                        rows.add(anchors[prefix])
+                    elif anchors[prefix] < start:
+                        slots.add(anchors[prefix])
+            names = plan.wanted[1].get(0, ())
+            with self.subTest(start=start):
+                self.assertEqual(
+                    {n for n in names if n.startswith("topk_")},
+                    {topk_field(a) for a in slots} | {topk_rows_field(a) for a in rows},
+                )
+            both += bool(slots & rows)
+        self.assertGreater(both, 0, "no cut needs an anchor both ways")
 
     def test_a_stage_warms_up_before_the_stages_are_connected(self):
         """Kernel warm-up runs one stage's forward alone, on a hand-off without
