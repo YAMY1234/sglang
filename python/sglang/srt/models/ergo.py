@@ -35,6 +35,7 @@ from sglang.kernels.ops.moe.ep_moe_kernels import (
     expert_rmsnorm_weighted_sum,
     expert_rmsnorm_weighted_sum_indexed,
 )
+from sglang.kernels.ops.communication.ergo_decode_slices import DecodeSlices
 from sglang.kernels.ops.moe.ergo import pack_shared_routed
 from sglang.kernels.ops.moe.ergo_router_gemv import router_gemv, router_gemv_covered
 from sglang.kernels.ops.moe.prims_ts_routes import expert_rmsnorm_permuted_routes
@@ -120,7 +121,7 @@ from sglang.srt.models.ergo_megamoe import (
     ergo_megamoe_token_cap,
     forward_ergo_megamoe,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_exec, get_parallel, get_spec
 
 
 def _ergo_static_expert_map(layer_id: int):
@@ -138,6 +139,9 @@ logger = logging.getLogger(__name__)
 _ROUTER_GEMV = envs.SGLANG_OPT_ERGO_ROUTER_GEMV.get()
 # The MoE output norm and the post-FFN norm-blend-norm in one launch (bit-identical).
 _FUSE_FFN_OUT_NORMS = envs.SGLANG_OPT_ERGO_FUSE_FFN_OUT_NORMS.get()
+# Decode / target verify: each attention TP rank keeps the residual rows of its own
+# token slice; see ergo_decode_slices.py.
+_DECODE_SLICES = envs.SGLANG_ERGO_DECODE_SLICES.get()
 
 
 def _router_logits(
@@ -828,6 +832,56 @@ def _prefill_seq_shard(
     return seq_shard
 
 
+def _make_decode_slices(
+    config: ErgoConfig, layers: nn.ModuleList
+) -> Optional[DecodeSlices]:
+    """SGLANG_ERGO_DECODE_SLICES' buffers on the attention TP group (a collective,
+    before the KV cache is sized and CUDA graphs are captured), or None where the
+    sliced path does not apply: every MoE layer must route this rank's slice through
+    the JIT MegaMoE with the shared expert split over attention TP."""
+    parallel = get_parallel()
+    rows = (get_exec().graph.cuda_graph_config.decode.max_bs or 0) * (
+        get_spec().speculative_num_draft_tokens or 1
+    )
+    feed_forwards = [layer.feed_forward for layer in layers]
+    if not (
+        parallel.attn_tp_size > 1
+        and rows > 0
+        and all(
+            isinstance(f, ErgoReluSquaredFeedForward)
+            or (
+                isinstance(f, ErgoMoEFeedForward)
+                and f.use_megamoe
+                and not (f.use_mega_moe or f.allreduce_ep)
+                and f.shard_shared_expert
+                and f.persistent_experts is None
+            )
+            for f in feed_forwards
+        )
+    ):
+        logger.warning(
+            "SGLANG_ERGO_DECODE_SLICES: needs attention TP > 1, a decode graph size "
+            "and JIT MegaMoE layers with the shared expert on attention TP; off"
+        )
+        return None
+    slices = DecodeSlices(parallel.attn_tp_group, config.hidden_size, rows)
+    if parallel.attn_tp_group.rank_in_group == 0:
+        logger.info(
+            "SGLANG_ERGO_DECODE_SLICES: residual stream sliced over attention TP%d in "
+            "decode passes of up to %d rows (2 x %.1f MB symmetric)",
+            slices.world_size,
+            slices.max_rows,
+            slices.partial.numel() * 2 / 2**20,
+        )
+    return slices
+
+
+def _max_group_tokens(num_tokens: int) -> int:
+    """The largest attention DP group's token count, as the MegaMoE path sizes it."""
+    dp_counts = get_dp_global_num_tokens() if is_dp_attention_enabled() else None
+    return max(dp_counts) if dp_counts else num_tokens
+
+
 class ErgoModel(nn.Module):
     def __init__(
         self,
@@ -875,6 +929,9 @@ class ErgoModel(nn.Module):
                     torch.device("cuda", torch.cuda.current_device()),
                     config.num_attention_heads * config.head_dim // group.world_size,
                 )
+        self.decode_slices = (
+            _make_decode_slices(config, self.layers) if _DECODE_SLICES else None
+        )
         # Set by speculative decoding (DSpark/DFlash) to the layers whose
         # outputs the draft model conditions on.
         self.aux_capture_layer_ids: tuple[int, ...] = ()
@@ -901,6 +958,9 @@ class ErgoModel(nn.Module):
         hidden_states = (
             self.layers[0].attention_norm(residual_stream).to(self.compute_dtype)
         )
+        slices = self._decode_slices(forward_batch, residual_stream.shape[0])
+        if slices is not None:
+            residual_stream = residual_stream[slices.own_rows(residual_stream.shape[0])]
         next_norms = [layer.attention_norm for layer in self.layers[1:]] + [self.norm]
         next_linears = [layer.attention.wqkv for layer in self.layers[1:]] + [None]
         aux_hidden_states = []
@@ -913,6 +973,7 @@ class ErgoModel(nn.Module):
                 forward_batch=forward_batch,
                 seq_shard=seq_shard,
                 next_linear=next_linears[layer_id],
+                slices=slices,
             )
             if layer_id in self.aux_capture_layer_ids:
                 aux_hidden_states.append(residual_stream.to(self.compute_dtype))
@@ -921,6 +982,17 @@ class ErgoModel(nn.Module):
             forward_batch.forward_mode,
             forward_batch.capture_hidden_mode,
         )
+        if slices is not None:
+            # `hidden_states` is a view of the slices' gathered rows, which the next
+            # pass overwrites; the aux captures are this rank's rows.
+            aux = (
+                get_parallel().attn_tp_group.all_gather(
+                    pack_aux_hidden_states(aux_hidden_states).contiguous(), dim=0
+                )
+                if aux_hidden_states
+                else None
+            )
+            return hidden_states.clone(), aux
         if seq_shard is not None:
             if project:
                 return seq_shard.gather_projected_outputs(
@@ -933,6 +1005,26 @@ class ErgoModel(nn.Module):
                 pack_aux_hidden_states(aux_hidden_states)
             )
         return hidden_states, aux_hidden_states or None
+
+    def _decode_slices(self, forward_batch: ForwardBatch, num_tokens: int):
+        """The decode slices for this pass, or None for the replicated residual
+        stream. Every rank of an attention TP group runs the same batch, so all
+        take the same decision."""
+        slices = self.decode_slices
+        mode = forward_batch.forward_mode
+        if (
+            slices is None
+            or not slices.fits(num_tokens)
+            or not (mode.is_decode() or mode.is_target_verify())
+        ):
+            return None
+        moe = next(
+            layer.feed_forward
+            for layer in self.layers
+            if isinstance(layer.feed_forward, ErgoMoEFeedForward)
+        )
+        max_group_tokens = _max_group_tokens(num_tokens)
+        return slices if moe.uses_megamoe_for_tokens(max_group_tokens) else None
 
 
 class ErgoForCausalLM(nn.Module):
@@ -1283,12 +1375,23 @@ class ErgoBlock(nn.Module):
         forward_batch: ForwardBatch,
         seq_shard: Optional[_SeqShard] = None,
         next_linear: Optional[nn.Module] = None,
+        slices: Optional[DecodeSlices] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """`attention_input` is `attention_norm` of the residual stream in the
         compute dtype. Returns the new residual stream and `next_norm` of it in
         the compute dtype, the input of whatever follows this block. With
         `seq_shard`, all three hold this rank's rows only, and the two inputs may
-        be those rows in MXFP8, `(q, scale)`, for `wqkv` and `next_linear`."""
+        be those rows in MXFP8, `(q, scale)`, for `wqkv` and `next_linear`.
+        With `slices`, the residual stream holds this rank's rows only."""
+        if slices is not None:
+            return self._forward_slices(
+                residual_stream,
+                attention_input,
+                next_norm,
+                positions,
+                forward_batch,
+                slices,
+            )
         attention_output = self.attention(
             attention_input,
             positions=positions,
@@ -1354,6 +1457,57 @@ class ErgoBlock(nn.Module):
             store_next=not next_mxfp8,
         )
         return residual_stream, rows if next_mxfp8 else hidden_states
+
+    def _forward_slices(
+        self,
+        residual_stream: torch.Tensor,
+        attention_input: torch.Tensor,
+        next_norm: ErgoRMSNorm,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        slices: DecodeSlices,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """`forward` with the residual stream sliced (SGLANG_ERGO_DECODE_SLICES):
+        each row-parallel projection writes its TP-partial output into the slices'
+        `partial`, and one kernel reduces this rank's rows, blends them in and
+        gathers the next sublayer's input."""
+        num_rows = attention_input.shape[0]
+        partial = slices.partial[:num_rows]
+        self.attention(
+            attention_input,
+            positions=positions,
+            forward_batch=forward_batch,
+            partial_out=partial,
+        )
+        residual_stream, ffn_input = slices.reduce_norm_gather(
+            num_rows,
+            residual_stream,
+            branch_norm_weight=self.post_attention_norm.weight,
+            branch_coefficient=self.post_attention_residual.branch_coefficient,
+            residual_coefficient=self.post_attention_residual.residual_coefficient,
+            next_norm_weight=self.ffn_norm.weight,
+            eps=self.post_attention_norm.eps,
+        )
+        feed_forward = self.feed_forward
+        routed = shared_norm_weight = None
+        if isinstance(feed_forward, ErgoMoEFeedForward):
+            routed = feed_forward.slice_parts(
+                ffn_input, partial, slices.own_rows(num_rows)
+            )
+            shared_norm_weight = feed_forward.shared_expert_output_norm.scale
+        else:
+            feed_forward.partial_into(ffn_input, partial)
+        return slices.reduce_norm_gather(
+            num_rows,
+            residual_stream,
+            routed=routed,
+            shared_norm_weight=shared_norm_weight,
+            branch_norm_weight=self.post_ffn_norm.weight,
+            branch_coefficient=self.post_ffn_residual.branch_coefficient,
+            residual_coefficient=self.post_ffn_residual.residual_coefficient,
+            next_norm_weight=next_norm.weight,
+            eps=self.post_ffn_norm.eps,
+        )
 
 
 # Each removes small ATen / Triton launches from the decode graph and is
@@ -1438,7 +1592,9 @@ class ErgoAttention(nn.Module):
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
         seq_shard: Optional[_SeqShard] = None,
+        partial_out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        """`partial_out`: write `wo`'s TP-partial output there, unreduced."""
         if seq_shard is not None:
             # This rank's rows in, this rank's rows of the output out; the
             # heads in between see every token.
@@ -1476,8 +1632,7 @@ class ErgoAttention(nn.Module):
                 attention_output = self.attn(
                     q, None, None, forward_batch, save_kv_cache=False
                 )
-                output, _ = self.wo(attention_output)
-                return output
+                return self._project_out(attention_output, partial_out)
         if _FUSE_QK_NORM:
             q, k = fused_qk_rmsnorm_from_qkv(
                 qkv,
@@ -1498,8 +1653,16 @@ class ErgoAttention(nn.Module):
         attention_output = self.attn(q, k, v, forward_batch)
         if seq_shard is not None:
             return seq_shard.row_parallel(self.wo, attention_output)
-        output, _ = self.wo(attention_output)
-        return output
+        return self._project_out(attention_output, partial_out)
+
+    def _project_out(
+        self, attention_output: torch.Tensor, partial_out: Optional[torch.Tensor]
+    ) -> torch.Tensor:
+        if partial_out is None:
+            output, _ = self.wo(attention_output)
+            return output
+        self.wo(attention_output, skip_all_reduce=True, output_tensor=partial_out)
+        return partial_out
 
     def _fused_kv_write_target(self, forward_batch: ForwardBatch, extend: bool = False):
         """The backend's fused K/V store target for this layer, or None when it has
@@ -1693,6 +1856,13 @@ class ErgoReluSquaredFeedForward(nn.Module):
         up, _ = self.up(hidden_states)
         output, _ = self.down(relu2(up, fast_math=False))
         return output
+
+    def partial_into(self, hidden_states: torch.Tensor, partial: torch.Tensor) -> None:
+        """`forward`'s TP-partial output, unreduced, into `partial`."""
+        up, _ = self.up(hidden_states)
+        self.down(
+            relu2(up, fast_math=False), skip_all_reduce=True, output_tensor=partial
+        )
 
 
 class ErgoMoEFeedForward(nn.Module):
@@ -2107,6 +2277,33 @@ class ErgoMoEFeedForward(nn.Module):
         routed = group.all_gather(padded_slice, dim=0)[:num_tokens]
         return shared, routed
 
+    def slice_parts(
+        self, hidden_states: torch.Tensor, partial: torch.Tensor, own_rows: slice
+    ) -> torch.Tensor:
+        """`forward_parts` with the residual stream sliced: the shared expert's
+        TP-partial output, unreduced, into `partial`, and the routed experts'
+        output of this rank's rows (the slice `_forward_megamoe_or_fallback`
+        routes), returned."""
+        shared, _ = self.shared_up_proj(hidden_states)
+        self.shared_down_proj(
+            relu2(shared, fast_math=False), skip_all_reduce=True, output_tensor=partial
+        )
+        return forward_ergo_megamoe(
+            self,
+            hidden_states[own_rows],
+            global_num_tokens=self._megamoe_global_num_tokens(hidden_states.shape[0]),
+        )
+
+    def _megamoe_global_num_tokens(self, num_tokens: int) -> Optional[int]:
+        if not is_dp_attention_enabled():
+            return num_tokens
+        dp_counts = get_dp_global_num_tokens()
+        if not dp_counts or get_is_capture_mode():
+            return None
+        return min(
+            int(sum(dp_counts)), get_parallel().moe_ep_size * ergo_megamoe_token_cap()
+        )
+
     def uses_megamoe_for_tokens(self, num_tokens: int) -> bool:
         return (
             is_mega_moe_experts_ready(self.experts)
@@ -2126,23 +2323,11 @@ class ErgoMoEFeedForward(nn.Module):
         if not dp_enabled and num_tokens == 0:
             return shared, hidden_states
 
-        dp_counts = get_dp_global_num_tokens() if dp_enabled else None
-        max_group_tokens = max(dp_counts) if dp_counts else num_tokens
+        max_group_tokens = _max_group_tokens(num_tokens)
         max_slice = -(-max_group_tokens // self.attn_tp_size)
         cap = ergo_megamoe_token_cap()
         if self.uses_megamoe_for_tokens(max_group_tokens):
-            global_num_tokens: Optional[int]
-            if dp_enabled:
-                global_num_tokens = (
-                    None
-                    if not dp_counts or get_is_capture_mode()
-                    else min(
-                        int(sum(dp_counts)),
-                        get_parallel().moe_ep_size * cap,
-                    )
-                )
-            else:
-                global_num_tokens = num_tokens
+            global_num_tokens = self._megamoe_global_num_tokens(num_tokens)
 
             if self.attn_tp_size == 1:
                 routed = forward_ergo_megamoe(

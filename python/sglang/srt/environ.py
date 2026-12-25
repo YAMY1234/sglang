@@ -2874,6 +2874,12 @@ class Envs:
     # is 1-2 BF16 ulps off on ~40 % of the outputs. Checked against the group's NCCL
     # reduce-scatter at plane creation.
     SGLANG_ERGO_SP_EXACT_PULL_RS = EnvBool(False)
+    # Ergo decode and target verify: each attention TP rank keeps the residual rows of
+    # its own token slice; wo and the down projections write their TP-partial output
+    # into a symmetric buffer and one kernel reduces this rank's rows, runs the norms
+    # and blend on them and multicast-gathers the next sublayer's input (instead of an
+    # all-reduce of every row and the norms over every row).
+    SGLANG_ERGO_DECODE_SLICES = EnvBool(False)
     # Ergo sequence-parallel EXTEND passes of at least the MIN_TOKENS below: the
     # all-gather before a column-parallel BF16 projection runs as copy-engine peer
     # copies that gate per-shard GEMMs (bit-identical to gather then GEMM), and the
