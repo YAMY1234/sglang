@@ -1640,6 +1640,7 @@ class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
         self.schedule_stream = order.current_stream()
         self.forward_stream = self.forward_stream_ctx = order.Stream()
         self.copy_stream = self.copy_stream_ctx = order.Stream()
+        self.tp_worker = SimpleNamespace(model_runner=SimpleNamespace(model=None))
         self._fwd_to_sched_event = order.Event()
         self._war_barrier_enabled = True
         self.model_worker = SimpleNamespace(
