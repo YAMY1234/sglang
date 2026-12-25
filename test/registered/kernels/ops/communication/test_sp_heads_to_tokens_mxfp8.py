@@ -87,7 +87,8 @@ def _worker(rank, port, tokens_list, errors):
             x[:tokens] = torch.randn(tokens, K, device=dev, generator=g).bfloat16()
             got = heads_to_tokens_matmul_mxfp8(x, wq, ws, group)
             again = heads_to_tokens_matmul_mxfp8(x, wq, ws, group, chunks=2)
-            third = heads_to_tokens_matmul_mxfp8(x, wq, ws, group, one_stream=True)
+            third = heads_to_tokens_matmul_mxfp8(x, wq, ws, group, pull_stream="one")
+            fourth = heads_to_tokens_matmul_mxfp8(x, wq, ws, group, pull_stream="main")
             xall = [torch.empty_like(x) for _ in range(WORLD)]
             dist.all_gather(xall, x)
             mine = slice(rank * rows, (rank + 1) * rows)
@@ -98,6 +99,7 @@ def _worker(rank, port, tokens_list, errors):
             assert torch.equal(got, ref), float((got == ref).float().mean())
             assert torch.equal(got, again), "chunks=2"
             assert torch.equal(got, third), "one copy stream"
+            assert torch.equal(got, fourth), "pulls on the current stream"
             exact = xcat.double() @ w.double().t()
             rel = float((got.double() - exact).norm() / exact.norm())
             assert rel < 0.05, rel

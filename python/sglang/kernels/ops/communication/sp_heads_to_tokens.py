@@ -143,12 +143,13 @@ def _copy2d(cuda, stream, src, src_pitch, dst, dst_pitch, width, height):
 
 
 def heads_to_tokens_matmul_mxfp8(
-    x, weight, weight_scale, group, *, chunks: int = 1, one_stream: bool = False
+    x, weight, weight_scale, group, *, chunks: int = 1, pull_stream: str = "peer"
 ):
     """This rank's rows of sum_p x_p @ W[:, p-block].T, where `x` [world * rows, K]
     is this rank's K block of every token (shard s = rows [s * rows, (s + 1) * rows)),
     `weight` the full [N, world * K] E4M3 weight and `weight_scale` its swizzled UE8M0
-    scales. Returns [rows, N] BF16."""
+    scales. Returns [rows, N] BF16. `pull_stream`: the pulls run on one side stream
+    per peer ("peer"), one side stream ("one"), or the current stream ("main")."""
     import cuda.bindings.driver as cuda
     from flashinfer import mm_mxfp8
 
@@ -206,8 +207,11 @@ def heads_to_tokens_matmul_mxfp8(
     done = [[] for _ in range(chunks)]
     for step in range(1, world):
         peer = (rank + step) % world
-        stream = ws.streams[0 if one_stream else step - 1]
-        stream.wait_event(start)
+        if pull_stream == "main":
+            stream = main
+        else:
+            stream = ws.streams[0 if pull_stream == "one" else step - 1]
+            stream.wait_event(start)
         h = cuda.CUstream(stream.cuda_stream)
         mine = cuda.CUdeviceptr(ws.flags.data_ptr() + flag + 4 * peer)
         (status,) = cuda.cuStreamWaitValue32(
@@ -241,9 +245,10 @@ def heads_to_tokens_matmul_mxfp8(
                 g4,
                 -(-(r1 - r0) // 128),
             )
-            ev = torch.cuda.Event()
-            ev.record(stream)
-            done[c].append(ev)
+            if stream is not main:
+                ev = torch.cuda.Event()
+                ev.record(stream)
+                done[c].append(ev)
     out = x.new_empty((rows, weight.shape[0]))
     for c in range(chunks):
         r0, r1 = bounds[c], bounds[c + 1]
