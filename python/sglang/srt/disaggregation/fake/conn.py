@@ -22,6 +22,9 @@ logger = logging.getLogger(__name__)
 
 # For warmup reqs, we don't kv transfer, we use the fake manager, sender and receiver
 class FakeKVManager(BaseKVManager):
+    kv_shard_size = 1
+    enable_all_cp_ranks_for_transfer = False
+
     def __init__(
         self,
         args: KVArgs,
@@ -40,6 +43,9 @@ class FakeKVManager(BaseKVManager):
 
 
 class FakeKVSender(BaseKVSender):
+    # As the real senders: a blocking index copy would stall the scheduler.
+    supports_host_tensor_indices = True
+
     def __init__(
         self,
         mgr: BaseKVManager,
@@ -130,11 +136,11 @@ class FakeKVSender(BaseKVSender):
         kv_indices: npt.NDArray[np.int32],
         state_indices: Optional[List] = None,
         num_kv_tokens: Optional[int] = None,
+        indices_event: Optional[object] = None,
+        send_aux: bool = True,
     ):
         self.has_sent = True
-        logger.debug(
-            f"FakeKVSender send with kv_indices: {kv_indices}, state_indices: {state_indices}"
-        )
+        logger.debug(f"FakeKVSender send of {len(kv_indices)} pages")
 
     def failure_exception(self):
         raise Exception("Fake KVSender Exception")
