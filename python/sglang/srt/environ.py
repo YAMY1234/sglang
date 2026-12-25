@@ -906,6 +906,12 @@ class Envs:
     # PD prefill under PP (TP1, async batch depth 0): send the iteration's requests
     # and proxy to the next stage before waiting for an older micro-batch's result.
     SGLANG_ENABLE_PP_PREFILL_RELAY_BEFORE_D2H = EnvBool(False)
+    # GLM LoopLM PD prefill under pure PP: a later cycle reads cycle 0's KV of an
+    # earlier stage from that stage's pool, the whole prefix of each batch, instead
+    # of from its own copy of the layer (which is then left unfilled).
+    SGLANG_ENABLE_PP_LOOP_PREFIX_READS = EnvBool(False)
+    # Raise when a source stage frees a KV slot a reader has not fetched yet.
+    SGLANG_DEBUG_PP_LOOP_PREFIX_READS = EnvBool(False)
     SGLANG_NCCL_ALL_GATHER_IN_OVERLAP_SCHEDULER_SYNC_BATCH = EnvBool(False)
     # Opt-in: keep receiving prefill requests while forward results are pending.
     SGLANG_ENABLE_DISAGG_PREFILL_CONTINUOUS_INPUT_POLLING = EnvBool(False)

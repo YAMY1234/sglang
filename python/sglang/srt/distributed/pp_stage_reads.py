@@ -148,9 +148,10 @@ class StageReadModel(ABC):
 
     @abstractmethod
     def stage_read_plan(
-        self, *, kv_row_bytes: int, max_rows: int
+        self, *, kv_row_bytes: int, max_rows: int, max_prefix_rows: Optional[int]
     ) -> Optional[StageReadPlan]:
-        """The reads between this pipeline's stages, or None without any."""
+        """The reads between this pipeline's stages, or None without any.
+        ``max_prefix_rows`` reads KV as whole prefixes of at most that many rows."""
 
     @abstractmethod
     def attach_stage_reads(self, reads: StageReads) -> None:

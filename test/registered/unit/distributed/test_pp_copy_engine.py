@@ -683,8 +683,10 @@ class TestCopyEngineScheduling(CustomTestCase):
         class _Model(StageReadModel):
             start_layer, reads = 0, None
 
-            def stage_read_plan(self, *, kv_row_bytes, max_rows):
-                return _StageRank.PLAN if (kv_row_bytes, max_rows) == (16, 64) else None
+            def stage_read_plan(self, *, kv_row_bytes, max_rows, max_prefix_rows):
+                if (kv_row_bytes, max_rows, max_prefix_rows) == (16, 64, None):
+                    return _StageRank.PLAN
+                return None
 
             def attach_stage_reads(self, reads):
                 self.reads = reads

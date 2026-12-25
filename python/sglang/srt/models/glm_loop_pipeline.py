@@ -17,6 +17,7 @@ from sglang.srt.configs.glm_loop import GlmLoopLayout, resolve_glm_loop_layout
 from sglang.srt.configs.model_config import dsa_layer_skips_topk, get_dsa_index_topk
 from sglang.srt.distributed import get_pp_indices
 from sglang.srt.distributed.pp_stage_reads import (
+    PREFIX_RING_DEPTH,
     StageField,
     StageReadPlan,
     StageReads,
@@ -25,6 +26,7 @@ from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.kv.router import KVLayerRouter
+    from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang.srt.models.glm_loop import GlmLoopState
 
 
@@ -112,6 +114,18 @@ def _production_order(layout: GlmLoopLayout) -> Iterator[str]:
         yield kv_field(slot)
 
 
+def prefix_uses(layout: GlmLoopLayout, *, start: int, end: int) -> Dict[str, int]:
+    """The KV fields of earlier stages the stage ``[start, end)`` attends ->
+    the last slot here that attends it."""
+    last = {}
+    for slot in range(start, end):
+        if layout.is_loop_slot(slot) and layout.cycle_index(slot) > 0:
+            prefix_slot = layout.first_cycle_start + layout.loop_offset(slot)
+            if prefix_slot < start:
+                last[kv_field(prefix_slot)] = slot
+    return last
+
+
 def loop_stage_read_plan(
     layout: GlmLoopLayout,
     anchors: Dict[int, int],
@@ -122,9 +136,12 @@ def loop_stage_read_plan(
     index_topk: int,
     kv_row_bytes: int,
     max_rows: int,
+    max_prefix_rows: Optional[int] = None,
+    prefix_ring_depth: int = PREFIX_RING_DEPTH,
 ) -> Optional[StageReadPlan]:
     """Which stage reads which loop tensor from which, for effective-slot ranges
-    ``stages``; None when no cut is inside the loop region."""
+    ``stages``; None when no cut is inside the loop region. With
+    ``max_prefix_rows`` a stage reads cycle-0 KV as whole prefixes."""
 
     def field(name: str) -> StageField:
         if name.startswith("kv_"):
@@ -134,7 +151,7 @@ def loop_stage_read_plan(
         width = 1 if name.startswith("cycle_beta_") else hidden_size
         return StageField(name, (width,), hidden_dtype)
 
-    wanted, readable = [], set()
+    wanted, prefix_wanted, readable = [], [], set()
     owner = {
         slot: rank
         for rank, (start, end) in enumerate(stages)
@@ -143,14 +160,35 @@ def loop_stage_read_plan(
     produced_by = {}
     for start, end in stages:
         by_source: Dict[int, Tuple[str, ...]] = {}
+        prefixes: Dict[int, Tuple[StageField, ...]] = {}
         used = loop_fields_used(layout, anchors, start=start, end=end)
         for name, (producer, _) in used.items():
             source = owner[producer]
+            if max_prefix_rows is not None and name == kv_field(producer):
+                prefixes[source] = (*prefixes.get(source, ()), field(name))
+                continue
             by_source[source] = (*by_source.get(source, ()), name)
             produced_by[name] = source
             readable.add(name)
+        last_use = prefix_uses(layout, start=start, end=end)
+        for source, fields in prefixes.items():
+            # In the order the source produces them, which both sides count in.
+            fields = tuple(sorted(fields, key=lambda f: used[f.name][0]))
+            prefixes[source] = fields
+            # A ring buffer takes a field only after the forward's last use of
+            # the one ``depth`` before it, which must precede its own first use.
+            for earlier, later in zip(fields, fields[prefix_ring_depth:]):
+                if last_use[earlier.name] >= used[later.name][1]:
+                    raise ValueError(
+                        f"GLM LoopLM prefix reads: the stage of slots [{start}, "
+                        f"{end}) attends {later.name} before its last use of "
+                        f"{earlier.name}, so a ring of {prefix_ring_depth} "
+                        "buffers cannot hold both; unset "
+                        "SGLANG_ENABLE_PP_LOOP_PREFIX_READS for this layout"
+                    )
         wanted.append(by_source)
-    if not readable:
+        prefix_wanted.append(prefixes)
+    if not readable and not any(prefix_wanted):
         return None
     published = [[] for _ in stages]
     for name in _production_order(layout):
@@ -160,6 +198,9 @@ def loop_stage_read_plan(
         published=tuple(tuple(fields) for fields in published),
         wanted=tuple(wanted),
         max_rows=max_rows,
+        prefix_wanted=tuple(prefix_wanted),
+        max_prefix_rows=max_prefix_rows or 0,
+        prefix_ring_depth=prefix_ring_depth,
     )
 
 
@@ -170,6 +211,7 @@ def pipeline_loop_read_plan(
     hidden_dtype: torch.dtype,
     kv_row_bytes: int,
     max_rows: int,
+    max_prefix_rows: Optional[int] = None,
 ) -> Optional[StageReadPlan]:
     """`loop_stage_read_plan` for the pipeline's layer split."""
     layout = resolve_glm_loop_layout(config)
@@ -187,7 +229,26 @@ def pipeline_loop_read_plan(
         index_topk=get_dsa_index_topk(config),
         kv_row_bytes=kv_row_bytes,
         max_rows=max_rows,
+        max_prefix_rows=max_prefix_rows,
     )
+
+
+def batch_token_ids(
+    forward_batch: ForwardBatch, *, req_to_token: torch.Tensor
+) -> torch.Tensor:
+    """The pool ids of every token the batch's requests hold, request by request
+    from position 0: the RAGGED row order (``dsa_loop._ragged_token_ids``).
+    Built on the device with no host sync."""
+    lens = forward_batch.seq_lens.to(torch.int64)
+    total = int(forward_batch.seq_lens_cpu.sum())
+    starts = torch.cumsum(lens, 0) - lens
+    rows = torch.repeat_interleave(
+        forward_batch.req_pool_indices, lens, output_size=total
+    )
+    positions = torch.arange(total, device=lens.device) - torch.repeat_interleave(
+        starts, lens, output_size=total
+    )
+    return req_to_token[rows, positions]
 
 
 def _row_words(kv_layers: KVLayerRouter, slot: int) -> torch.Tensor:
@@ -221,14 +282,36 @@ class LoopStageLinks:
             else None
         )
         self._cut_inside_loop = layout.first_cycle_start < end < layout.first_coda_slot
+        self._end = end
         self._reads: Optional[StageReads] = None
+        # Slot -> the KV fields read whole whose last use here it is.
+        self._prefix_released: Dict[int, Tuple[str, ...]] = {}
+        # A pool layer whose row layout the fetched layers take; None without any.
+        self._prefix_like: Optional[int] = None
+        self._prefix_publishes = False
 
     @property
     def connected(self) -> bool:
         return self._reads is not None
 
+    @property
+    def uses_whole_prefix(self) -> bool:
+        """Whether `open` takes the pool ids of every token the batch holds."""
+        return self._prefix_like is not None or self._prefix_publishes
+
     def attach(self, reads: StageReads) -> None:
         self._reads = reads
+        released = {}
+        last_use = prefix_uses(self._layout, start=self._start, end=self._end)
+        for name, slot in last_use.items():
+            if reads.reads_prefix(name):
+                released[slot] = (*released.get(slot, ()), name)
+                self._prefix_like = self._used[name][0]
+        self._prefix_released = released
+        self._prefix_publishes = any(
+            reads.publishes_prefix(kv_field(slot))
+            for slot in range(self._start, self._end)
+        )
 
     def open(
         self,
@@ -237,11 +320,14 @@ class LoopStageLinks:
         state: GlmLoopState,
         kv_layers: KVLayerRouter,
         loc: torch.Tensor,
+        token_ids: Optional[torch.Tensor] = None,
     ) -> Optional[PPProxyTensors]:
         """Start reading what this forward uses of earlier stages, and return the
-        hand-off the base model's forward reads."""
+        hand-off the base model's forward reads. ``token_ids`` is
+        `batch_token_ids` when `uses_whole_prefix`."""
         self._reads.begin_batch()
         state.links = self
+        state.token_ids = token_ids
         if not self._used:
             return proxy
         landed = self._reads.read(
@@ -250,13 +336,39 @@ class LoopStageLinks:
             stores={
                 name: (_row_words(kv_layers, producer), loc)
                 for name, (producer, _) in self._used.items()
-                if name == kv_field(producer)
+                if name == kv_field(producer) and not self._reads.reads_prefix(name)
             },
         )
         tensors = {name: tensor for name, (tensor, _) in landed.items()}
-        for name, (_, slot) in self._used.items():
-            state.arrivals.setdefault(slot, []).append(landed[name][1])
+        for name, (_, arrived) in landed.items():
+            state.arrivals.setdefault(self._used[name][1], []).append(arrived)
+        if self._prefix_like is not None:
+            # The pool still holds this stage's copy of the layer; only its
+            # layout and its slot count are used.
+            like = kv_layers.layer(self._prefix_like).key()
+            state.prefix_bank.open(token_ids, num_slots=like.shape[0])
+            landed = self._reads.read_prefix(rows=token_ids.shape[0])
+            self._land_prefix(landed, state=state, like=like)
         return self._install(proxy, state=state, tensors=tensors)
+
+    def _land_prefix(self, landed, *, state: GlmLoopState, like: torch.Tensor) -> None:
+        """Hand the attention each fetched layer, viewed like the pool layer
+        ``like``, and the forward the event to wait on at its first use."""
+        for name, (words, arrived) in landed.items():
+            producer, slot = self._used[name]
+            state.prefix_bank.layers[producer] = words.view(like.dtype).view(
+                -1, *like.shape[1:]
+            )
+            state.arrivals.setdefault(slot, []).append(arrived)
+
+    def release_slot(
+        self, slot: int, *, state: GlmLoopState, kv_layers: KVLayerRouter
+    ) -> None:
+        """After ``slot`` ran: the fields read whole it used last free their
+        buffers for the reads that wait for them."""
+        for name in self._prefix_released.get(slot, ()):
+            like = kv_layers.layer(self._prefix_like).key()
+            self._land_prefix(self._reads.release_prefix(name), state=state, like=like)
 
     def open_dummy(
         self,
@@ -319,12 +431,15 @@ class LoopStageLinks:
         topk: Optional[torch.Tensor],
         kv_layers: KVLayerRouter,
         loc: torch.Tensor,
+        token_ids: Optional[torch.Tensor],
     ) -> None:
-        """Offer the Top-K and the new KV rows of a cycle-0 slot that just ran."""
+        """Offer the Top-K and the KV of a cycle-0 slot that just ran: its new
+        rows ``loc``, or every row of the batch ``token_ids`` when read whole."""
         self._publish(topk_field(slot), topk)
         name = kv_field(slot)
         if self._reads.publishes(name):
-            self._reads.publish(name, _row_words(kv_layers, slot), index=loc)
+            index = token_ids if self._reads.publishes_prefix(name) else loc
+            self._reads.publish(name, _row_words(kv_layers, slot), index=index)
 
     def _publish(self, name: str, tensor: Optional[torch.Tensor]) -> None:
         if self._reads.publishes(name):

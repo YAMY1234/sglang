@@ -828,13 +828,35 @@ class TestLoopDampBlend(CustomTestCase):
 
 
 class _ToyKV:
-    """The KV layers one stage keeps, behind the router's ``layer(slot).key()``."""
+    """The KV layers one stage keeps, behind the router's ``layer(slot).key()``;
+    ``unfilled`` ones start as NaN."""
 
-    def __init__(self, slots, num_token_slots):
+    def __init__(self, slots, num_token_slots, *, unfilled=()):
         self.rows = {slot: torch.zeros(num_token_slots, 1, 4) for slot in slots}
+        for slot in unfilled:
+            self.rows[slot].fill_(float("nan"))
 
     def layer(self, slot):
         return SimpleNamespace(key=lambda: self.rows[slot])
+
+
+# The pool slot of each position of the one prompt: no slot equals its position.
+_TOY_SLOTS = torch.tensor([5, 2, 7, 0, 3, 6, 1, 4])
+
+
+def _toy_batch(positions, kv):
+    """An extend batch of the prompt's ``positions``, the last one of which is
+    the prompt's last token so far."""
+    seq_len = int(positions[-1]) + 1
+    return SimpleNamespace(
+        residual_stream=None,
+        forward_mode=ForwardMode.EXTEND,
+        out_cache_loc=_TOY_SLOTS[positions],
+        req_pool_indices=torch.tensor([0]),
+        seq_lens=torch.tensor([seq_len]),
+        seq_lens_cpu=torch.tensor([seq_len]),
+        kv=kv,
+    )
 
 
 class _ToyStream:
@@ -870,7 +892,7 @@ class _ToyDriver:
         target[index] = rows
 
 
-def _connect_stages(stages, *, max_rows):
+def _connect_stages(stages, *, max_rows, max_prefix_rows=None):
     """What the scheduler does once every stage's pool exists."""
     config, layout = stages[0].config, stages[0].loop_layout
     plan = loop_stage_read_plan(
@@ -882,14 +904,22 @@ def _connect_stages(stages, *, max_rows):
         index_topk=2,
         kv_row_bytes=16,
         max_rows=max_rows,
+        max_prefix_rows=max_prefix_rows,
+        # The toy streams run each call at once, so a source gathers a whole
+        # batch before its reader copies any of it.
+        prefix_ring_depth=layout.loop_layers,
     )
     if plan is None:
         return
     staging = [
         torch.zeros(plan.depth * plan.slot_bytes, dtype=torch.uint8) for _ in stages
     ]
-    flags = [torch.zeros(2 * len(stages), dtype=torch.int32) for _ in stages]
+    prefix_staging = [
+        torch.zeros(plan.prefix_staging_bytes, dtype=torch.uint8) for _ in stages
+    ]
+    flags = [torch.zeros(4 * len(stages), dtype=torch.int32) for _ in stages]
     for rank, model in enumerate(stages):
+        wanted = plan.prefix_wanted[rank]
         model.loop_links.attach(
             StageReads(
                 plan=plan,
@@ -903,6 +933,14 @@ def _connect_stages(stages, *, max_rows):
                 store_stream=_ToyStream(),
                 device_module=_ToyDevice,
                 driver=_ToyDriver(),
+                prefix_staging=prefix_staging[rank],
+                peer_prefix_staging_ptrs=[t.data_ptr() for t in prefix_staging],
+                prefix_rings=torch.zeros(
+                    len(wanted) * plan.prefix_ring_bytes, dtype=torch.uint8
+                ),
+                prefix_streams={
+                    peer: _ToyStream() for peer in (*plan.prefix_readers(rank), *wanted)
+                },
             )
         )
 
@@ -919,14 +957,21 @@ class _ToyPipelineLayer(_LoopLayer):
     def attend(self, hidden, batch, topk):
         rows = batch.kv.rows
         rows[self.layer_id][batch.out_cache_loc] = hidden[:, None, :4] * self.weight
-        bank_slot = self.layer_id
+        # Every token the prompt holds so far, in position order.
+        held = _TOY_SLOTS[: int(batch.seq_lens_cpu[0])]
+        bank, fetched = rows[self.layer_id][held], None
         if self.loop_slot.is_later_cycle:
-            bank_slot = self.self_attn.attn_mqa.loop_prefix_layer_id
+            attn = self.self_attn.attn_mqa
+            bank = rows[attn.loop_prefix_layer_id][held]
+            fetched = dsa_loop.fetched_prefix(attn)
         elif self.selects_topk:
             # Offset by slot, so that no two selecting layers pick alike.
             topk = (hidden.argsort(dim=-1)[:, :2] + self.layer_id) % hidden.shape[1]
             topk = topk.to(torch.int32)
-        bank = rows[bank_slot][: int(batch.out_cache_loc[-1]) + 1].mean(dim=(0, 1))
+        if fetched is not None:
+            # By pool slot, as the prims_ts prefill addresses the fetched bank.
+            bank = fetched[self.self_attn.attn_mqa.loop_prefix_bank.rows_of(held)]
+        bank = bank.mean(dim=(0, 1))
         picked = hidden.gather(1, topk.long()).sum(dim=-1, keepdim=True)
         # Small steps keep tanh far from saturation, where it would hide an error.
         step = torch.tanh(0.1 * (hidden * self.weight + bank.sum() + picked))
@@ -986,32 +1031,31 @@ class TestLoopPipelineCuts(CustomTestCase):
             nn.init.constant_(gate.bias, 0.1)
         return model
 
-    def _run(self, config, cuts):
+    def _run(self, config, cuts, *, prefix_reads=False):
         """The last stage's output for the chunks of one prompt; each stage only
-        has its own KV layers, its hand-off, and what it read of other stages."""
+        has its own KV layers, its hand-off, and what it read of other stages.
+        With ``prefix_reads`` a stage's copies of earlier stages' layers are
+        never filled and hold NaN."""
         bounds = (0, *cuts, resolve_glm_loop_layout(config).effective_layers)
         stages = [
             self._stage(config, start, end) for start, end in zip(bounds, bounds[1:])
         ]
         pools = [
             _ToyKV(
-                (*range(m.start_layer, m.end_layer), *m.loop_stage.borrowed_prefix), 8
+                (*range(m.start_layer, m.end_layer), *m.loop_stage.borrowed_prefix),
+                8,
+                unfilled=m.loop_stage.borrowed_prefix if prefix_reads else (),
             )
             for m in stages
         ]
-        _connect_stages(stages, max_rows=2)
+        _connect_stages(stages, max_rows=2, max_prefix_rows=8 if prefix_reads else None)
         generator = torch.Generator().manual_seed(0)
         outputs = []
         for loc in self.CHUNKS:
             embeds = torch.randn(len(loc), 8, generator=generator)
             proxy = None
             for model, kv in zip(stages, pools):
-                batch = SimpleNamespace(
-                    residual_stream=None,
-                    forward_mode=ForwardMode.EXTEND,
-                    out_cache_loc=loc,
-                    kv=kv,
-                )
+                batch = _toy_batch(loc, kv)
                 with patch("sglang.srt.models.glm_loop.get_kv_layers", lambda: kv):
                     out = model.forward(
                         None, loc, batch, input_embeds=embeds, pp_proxy_tensors=proxy
@@ -1029,7 +1073,8 @@ class TestLoopPipelineCuts(CustomTestCase):
     def test_any_cut_computes_what_one_stage_computes(self):
         """A later cycle on another stage must see the cycle-0 KV of every
         chunk, the paired Top-K, and the open cycle's blend state; missing any
-        of them still generates text, only a wrong one."""
+        of them still generates text, only a wrong one. Read whole from the
+        producing stage, the KV must not come from the reader's own copy."""
         with (
             torch.no_grad(),
             patch.object(Glm5NextModel, "forward", _toy_model_forward),
@@ -1039,16 +1084,25 @@ class TestLoopPipelineCuts(CustomTestCase):
                 lambda: SimpleNamespace(attn_dp_size=1),
             ),
             patch("sglang.srt.models.glm_loop.is_cp_active", return_value=False),
+            patch(
+                "sglang.srt.models.glm_loop.get_req_to_token_pool",
+                lambda: SimpleNamespace(req_to_token=_TOY_SLOTS[None]),
+            ),
         ):
-            for cycles in (2, 3):
+            for cycles, prefix_reads in itertools.product((2, 3), (False, True)):
                 config = make_config(cycles, list(self.INDEXER_TYPES))
                 expand_glm_loop_config(config)
                 slots = resolve_glm_loop_layout(config).effective_layers
                 whole = self._run(config, cuts=())
                 for cuts in itertools.combinations(range(1, slots), 2):
-                    with self.subTest(cycles=cycles, cuts=cuts):
+                    with self.subTest(
+                        cycles=cycles, prefix_reads=prefix_reads, cuts=cuts
+                    ):
                         torch.testing.assert_close(
-                            self._run(config, cuts), whole, rtol=0, atol=0
+                            self._run(config, cuts, prefix_reads=prefix_reads),
+                            whole,
+                            rtol=0,
+                            atol=0,
                         )
 
     def test_a_stage_warms_up_before_the_stages_are_connected(self):
@@ -1076,12 +1130,7 @@ class TestLoopPipelineCuts(CustomTestCase):
                 with self.subTest(start=start, end=end):
                     model = self._stage(config, start, end)
                     kept = (*range(start, end), *model.loop_stage.borrowed_prefix)
-                    batch = SimpleNamespace(
-                        residual_stream=None,
-                        forward_mode=ForwardMode.EXTEND,
-                        out_cache_loc=loc,
-                        kv=_ToyKV(kept, 8),
-                    )
+                    batch = _toy_batch(loc, _ToyKV(kept, 8))
                     proxy = PPProxyTensors(
                         {
                             "hidden_states": torch.ones(2, 8),

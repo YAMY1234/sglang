@@ -33,7 +33,11 @@ from sglang.srt.distributed.pp_copy_engine import (
     PPCopyEngineTransport,
     create_pp_copy_engine_transport,
 )
-from sglang.srt.distributed.pp_stage_reads import StageReadModel, create_stage_reads
+from sglang.srt.distributed.pp_stage_reads import (
+    StageReadModel,
+    StageReads,
+    create_stage_reads,
+)
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.distributed.utils import get_last_pp_stage_layers, get_pp_indices
 from sglang.srt.environ import InvariantCheckLevel, envs
@@ -162,6 +166,19 @@ def _pp_can_skip_output_comm(batch: ScheduleBatch) -> bool:
         and not batch.contains_last_prefill_chunk
         and not batch.return_logprob
     )
+
+
+def _pp_check_frees_against_prefix_reads(allocator, reads: StageReads) -> None:
+    """Debug: raise when a free or an eviction hands back a KV slot that a later
+    stage has not fetched from this one yet (``StageReads.check_freed``)."""
+    reads.track_unfetched()
+    free = allocator.free
+
+    def checked_free(free_index, *args, **kwargs):
+        reads.check_freed(free_index)
+        return free(free_index, *args, **kwargs)
+
+    allocator.free = checked_free
 
 
 def _pp_routed_experts_slots(result: GenerationBatchResult) -> Optional[torch.Tensor]:
@@ -1552,11 +1569,17 @@ class SchedulerPPMixin:
         kv_layer = model_runner.token_to_kv_pool.layer_router.layer(
             model_runner.model.start_layer
         )
+        schedule = get_schedule()
+        max_prefix_rows = None
+        if envs.SGLANG_ENABLE_PP_LOOP_PREFIX_READS.get():
+            # The tokens one request may hold; a whole page so that a fetched
+            # layer has the pool's page layout.
+            page = schedule.page_size
+            max_prefix_rows = -(-self.model_config.context_len // page) * page
         plan = model_runner.model.stage_read_plan(
             kv_row_bytes=kv_layer.key()[0].nbytes,
-            max_rows=max(
-                get_schedule().chunked_prefill_size, self.max_running_requests
-            ),
+            max_rows=max(schedule.chunked_prefill_size, self.max_running_requests),
+            max_prefix_rows=max_prefix_rows,
         )
         if plan is None:
             return
@@ -1570,16 +1593,17 @@ class SchedulerPPMixin:
         transport = self.pp_copy_engine
         if transport is not None:
             streams += (transport.send_stream, transport.recv_stream)
-        model_runner.model.attach_stage_reads(
-            create_stage_reads(
-                plan,
-                group=self.pp_group.device_group,
-                rank=self.pp_group.rank_in_group,
-                device=self.device,
-                device_module=self.device_module,
-                avoid_streams=[stream for stream in streams if stream is not None],
-            )
+        reads = create_stage_reads(
+            plan,
+            group=self.pp_group.device_group,
+            rank=self.pp_group.rank_in_group,
+            device=self.device,
+            device_module=self.device_module,
+            avoid_streams=[stream for stream in streams if stream is not None],
         )
+        if envs.SGLANG_DEBUG_PP_LOOP_PREFIX_READS.get():
+            _pp_check_frees_against_prefix_reads(self.token_to_kv_pool_allocator, reads)
+        model_runner.model.attach_stage_reads(reads)
 
     def _pp_send_dict_by_copy_engine(
         self: Scheduler,

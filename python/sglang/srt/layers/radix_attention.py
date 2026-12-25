@@ -149,6 +149,8 @@ class RadixAttention(nn.Module):
         self.loop_force_mla = False
         # The window slots one forward's later cycles share (dsa_loop).
         self.loop_current_bank = None
+        # Cycle-0 KV fetched from an earlier pipeline stage (dsa_loop).
+        self.loop_prefix_bank = None
         # A query without q_rope is assembled in a head-padded buffer
         # (dsa_loop.PaddedQueryBuffer).
         self.loop_padded_query = False

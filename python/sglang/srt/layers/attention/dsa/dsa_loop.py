@@ -1416,6 +1416,63 @@ class CurrentBankWindow:
         self.leading_in_range = None
 
 
+class FetchedPrefixBank:
+    """Cycle-0 KV of earlier pipeline stages, read for one forward instead of
+    this stage's own copy of those layers.
+
+    ``layers[prefix layer id]`` is a buffer laid out like that layer's pool,
+    whose first ``num_rows`` rows hold every token of the batch's requests,
+    request by request from position 0: the RAGGED row order. Kernels that take
+    pool slots map them to those rows with ``rows_of``. The owner must
+    ``reset`` it after each forward, as for :class:`CurrentBankWindow`.
+    """
+
+    __slots__ = ("layers", "num_rows", "_row_of_slot")
+
+    def __init__(self):
+        self._row_of_slot: Optional[torch.Tensor] = None
+        self.reset()
+
+    def reset(self) -> None:
+        self.layers: Dict[int, torch.Tensor] = {}
+        self.num_rows = 0
+
+    def open(self, token_ids: torch.Tensor, *, num_slots: int) -> None:
+        """Take the batch's pool ids, in the order of the rows the layers get."""
+        table = self._row_of_slot
+        if table is None or table.shape[0] < num_slots:
+            table = torch.zeros(num_slots, dtype=torch.int32, device=token_ids.device)
+            self._row_of_slot = table
+        self.num_rows = token_ids.shape[0]
+        # Requests sharing a prefix repeat its ids; their rows hold the same bytes.
+        table[token_ids.long()] = torch.arange(
+            self.num_rows, dtype=torch.int32, device=token_ids.device
+        )
+
+    def rows_of(self, slots: torch.Tensor) -> torch.Tensor:
+        """The rows of pool ``slots``; a negative empty slot stays negative."""
+        rows = self._row_of_slot[slots.clamp(min=0).long()].to(slots.dtype)
+        return torch.where(slots < 0, slots, rows)
+
+
+def fetched_prefix(layer: RadixAttention) -> Optional[torch.Tensor]:
+    """The later-cycle slot's prefix bank another stage produced, if fetched."""
+    bank = layer.loop_prefix_bank
+    if bank is None:
+        return None
+    return bank.layers.get(layer.loop_prefix_layer_id)
+
+
+def _reject_fetched_prefix(layer: RadixAttention, route: str) -> None:
+    if fetched_prefix(layer) is not None:
+        raise NotImplementedError(
+            f"GLM LoopLM layer {layer.layer_id}: {route} reads the prefix bank by "
+            "pool slot, but it was fetched from an earlier stage; with "
+            "SGLANG_ENABLE_PP_LOOP_PREFIX_READS only the RAGGED packed-fp8 "
+            "flashmla_sparse prefill and the prims_ts prefill read it"
+        )
+
+
 class PaddedQueryBuffer:
     """The head-padded MLA query one forward's slots assemble in place.
 
@@ -1598,9 +1655,23 @@ def _ragged_banks(
     batch's ragged row order, and each query's causal window over that order.
 
     The current bank is read back from the cache like the prefix one, so its
-    keys carry the same rounding a later chunk or a decode step sees.
+    keys carry the same rounding a later chunk or a decode step sees. A
+    prefix fetched from an earlier stage is already in that order.
     """
     full_ids = _ragged_token_ids(backend)
+    fetched = fetched_prefix(layer)
+    prefix_ids = full_ids
+    if fetched is not None:
+        if full_ids.shape[0] != layer.loop_prefix_bank.num_rows:
+            raise RuntimeError(
+                f"GLM LoopLM layer {layer.layer_id}: the batch's RAGGED order has "
+                f"{full_ids.shape[0]} rows, its fetched prefix "
+                f"{layer.loop_prefix_bank.num_rows}"
+            )
+        prefix_kv = fetched
+        prefix_ids = torch.arange(
+            full_ids.shape[0], dtype=full_ids.dtype, device=full_ids.device
+        )
     # A token past the window has no slot there and is read by no query.
     window_ids = _window_slot_ids(
         backend, full_ids, in_window=_in_window_pool(backend, layer)
@@ -1617,7 +1688,7 @@ def _ragged_banks(
     slots = torch.where(logical >= 0, logical + bases.reshape(-1, 1), -1)
     slots = torch.where(valid_rows.reshape(-1, 1), slots, 0).to(dtype)
     return (
-        gather_packed_kv(prefix_kv, full_ids),
+        gather_packed_kv(prefix_kv, prefix_ids),
         gather_packed_kv(current_kv, window_ids),
         slots,
         valid_rows,
@@ -1674,6 +1745,7 @@ def forward_dual_bank(
             dtype=prefix_slots.dtype,
         )
     else:
+        _reject_fetched_prefix(layer, "a PAGED dual-bank call")
         current_slots, valid_rows, _ = _current_bank_window(
             backend,
             layer=layer,
@@ -1892,6 +1964,7 @@ def forward_dual_bank_trtllm(
             device=query.device,
         )
 
+    _reject_fetched_prefix(layer, "the trtllm dual-bank call")
     current_slots, valid_rows, current_lens = _current_bank_window(
         backend,
         layer=layer,
@@ -1928,13 +2001,19 @@ def forward_dual_bank_trtllm(
 def _bank_rows(backend, layer: RadixAttention, prefix_slots, current_slots):
     """``[(kv_cache, row ids)]`` of the prefix and current banks as the raw-fp8
     sparse kernels address them. Each bank's sub-pool has its own entry, so its
-    own slot-to-row scale."""
+    own slot-to-row scale. A prefix fetched from an earlier stage is a buffer of
+    one row per token, addressed by the row each pool slot landed in."""
+    fetched = fetched_prefix(layer)
+    if fetched is not None:
+        prefix_slots = layer.loop_prefix_bank.rows_of(prefix_slots)
     banks = []
-    for layer_id, slots in (
-        (layer.loop_prefix_layer_id, prefix_slots),
-        (layer.layer_id, current_slots),
+    for layer_id, slots, kv_cache in (
+        (layer.loop_prefix_layer_id, prefix_slots, fetched),
+        (layer.layer_id, current_slots, None),
     ):
-        row_cache = backend.sparse_rows(backend.kv_layers.read(layer_id).key())
+        if kv_cache is None:
+            kv_cache = backend.kv_layers.read(layer_id).key()
+        row_cache = backend.sparse_rows(kv_cache)
         banks.append((row_cache.paged, row_cache.row_ids(slots)))
     return banks
 

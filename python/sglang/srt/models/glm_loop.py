@@ -49,6 +49,7 @@ from sglang.srt.distributed.pp_stage_reads import (
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.layers.attention.dsa.dsa_loop import (
     CurrentBankWindow,
+    FetchedPrefixBank,
     PaddedQueryBuffer,
 )
 from sglang.srt.layers.cp.base import get_cp_strategy
@@ -59,7 +60,10 @@ from sglang.srt.layers.logits_processor import get_in_autotune_dummy_run
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptMixedPrecisionConfig
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
-from sglang.srt.model_executor.forward_context import get_kv_layers
+from sglang.srt.model_executor.forward_context import (
+    get_kv_layers,
+    get_req_to_token_pool,
+)
 from sglang.srt.models.glm5_next import (
     Glm5NextDecoderLayer,
     Glm5NextForConditionalGeneration,
@@ -67,6 +71,7 @@ from sglang.srt.models.glm5_next import (
 )
 from sglang.srt.models.glm_loop_pipeline import (
     LoopStageLinks,
+    batch_token_ids,
     cycle0_topk_anchors,
     pipeline_loop_read_plan,
 )
@@ -225,6 +230,8 @@ class GlmLoopState:
     ``query_buffer`` the head-padded query every slot assembles its MLA query in.
     ``links`` is set in a forward whose loop state crosses pipeline stages, and
     ``arrivals[slot]`` holds the events of the reads that slot is the first to use.
+    ``prefix_bank`` holds the cycle-0 layers fetched whole from earlier stages,
+    ``token_ids`` the pool ids of the batch they are fetched for.
     """
 
     __slots__ = (
@@ -235,6 +242,8 @@ class GlmLoopState:
         "query_buffer",
         "links",
         "arrivals",
+        "prefix_bank",
+        "token_ids",
     )
 
     def __init__(self, layout: GlmLoopLayout, *, first_later_slot: Optional[int]):
@@ -246,6 +255,8 @@ class GlmLoopState:
         self.query_buffer = PaddedQueryBuffer()
         self.links: Optional[LoopStageLinks] = None
         self.arrivals: Dict[int, List[torch.Event]] = {}
+        self.prefix_bank = FetchedPrefixBank()
+        self.token_ids: Optional[torch.Tensor] = None
 
     def reset(self) -> None:
         self.cycle0_topk = [None] * len(self.cycle0_topk)
@@ -255,6 +266,8 @@ class GlmLoopState:
         self.query_buffer.reset()
         self.links = None
         self.arrivals = {}
+        self.prefix_bank.reset()
+        self.token_ids = None
 
 
 class GlmLoopSlot:
@@ -719,6 +732,11 @@ class GlmLoopDecoderLayer(Glm5NextDecoderLayer):
                 topk=topk_indices,
                 kv_layers=get_kv_layers(),
                 loc=forward_batch.out_cache_loc,
+                token_ids=self.loop_state.token_ids,
+            )
+        elif links is not None and self.loop_slot.is_later_cycle:
+            links.release_slot(
+                self.layer_id, state=self.loop_state, kv_layers=get_kv_layers()
             )
         return hidden_states, topk_indices
 
@@ -1013,6 +1031,7 @@ class GlmLoopModel(Glm5NextModel):
                 attn.attn_mqa.loop_prefix_layer_id = layout.first_cycle_start + offset
                 attn.attn_mqa.loop_window = self.config.loop_swa_window
                 attn.attn_mqa.loop_current_bank = self.loop_state.current_bank
+                attn.attn_mqa.loop_prefix_bank = self.loop_state.prefix_bank
         if self._uses_index_share():
             self._force_mla_on_every_slot()
 
@@ -1105,11 +1124,17 @@ class GlmLoopModel(Glm5NextModel):
             )
         if not self.loop_links.connected:
             return proxy
+        token_ids = None
+        if self.loop_links.uses_whole_prefix:
+            token_ids = batch_token_ids(
+                forward_batch, req_to_token=get_req_to_token_pool().req_to_token
+            )
         return self.loop_links.open(
             proxy,
             state=self.loop_state,
             kv_layers=get_kv_layers(),
             loc=forward_batch.out_cache_loc,
+            token_ids=token_ids,
         )
 
 
@@ -1137,7 +1162,7 @@ class GlmLoopForConditionalGeneration(Glm5NextForConditionalGeneration, StageRea
         return GlmLoopModel(text_config, quant_config, prefix=prefix)
 
     def stage_read_plan(
-        self, *, kv_row_bytes: int, max_rows: int
+        self, *, kv_row_bytes: int, max_rows: int, max_prefix_rows: Optional[int]
     ) -> Optional[StageReadPlan]:
         parallel = get_parallel()
         if self.model is None or parallel.pp_stage_tp_sizes:
@@ -1148,6 +1173,7 @@ class GlmLoopForConditionalGeneration(Glm5NextForConditionalGeneration, StageRea
             hidden_dtype=self.model.loop_damp_gates[0].weight.dtype,
             kv_row_bytes=kv_row_bytes,
             max_rows=max_rows,
+            max_prefix_rows=max_prefix_rows,
         )
 
     def attach_stage_reads(self, reads: StageReads) -> None:
