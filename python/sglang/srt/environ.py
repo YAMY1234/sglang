@@ -779,6 +779,9 @@ class Envs:
     # Opt-in, PP prefill (PD): PP0's HiCache ready counts ride the request relay
     # instead of a blocking PP0 -> PP1 -> ... send/recv chain.
     SGLANG_PP_HICACHE_COUNTS_PIGGYBACK = EnvBool(False)
+    # Opt-in, PP prefill (PD): N iterations of host slack between the stages. Host
+    # sends are waited N iterations later; every stage applies the release consensus N later.
+    SGLANG_PP_PREFILL_HOST_SLACK = EnvInt(0)
     # PP PD prefill diagnostics: per stage and window, the GPU gap between forwards
     # (device timer events) split by what the scheduler thread was doing.
     SGLANG_PP_BUBBLE_DIAG = EnvBool(False)

@@ -435,6 +435,10 @@ class SchedulerPPMixin:
                 "PP prefill streams a request's finish once every stage sent its KV "
                 "(SGLANG_OPT_DISAGG_PP_PREFILL_EARLY_FINISH)"
             )
+        slack = self._pp_init_host_slack()
+        # Un-waited host send rounds per kind; the release receives still skipped.
+        host_sends = defaultdict(deque)
+        release_skip = slack
 
         while True:
             server_is_idle = True
@@ -455,12 +459,15 @@ class SchedulerPPMixin:
                 recv_reqs = self._pp_ingest_requests()
 
                 if not self.pp_group.is_last_rank:
-                    self._pp_commit_comm_work(self.send_req_work)
+                    self._pp_commit_host_sends(
+                        host_sends["req"], self.send_req_work, slack
+                    )
 
                 self.process_bootstrapped_queue()
 
                 transferred_rids = self._pp_pd_get_prefill_transferred_ids()
-                self._pp_commit_comm_work(send_transfer_work)
+                self._pp_commit_host_sends(host_sends["tid"], send_transfer_work, slack)
+                send_transfer_work = []
                 tmbs[mb_id] = transferred_rids
 
                 if pick_ahead:
@@ -492,7 +499,7 @@ class SchedulerPPMixin:
                             next_mb_id,
                         )
                     )
-                self._pp_commit_proxy_send_work()
+                self._pp_commit_proxy_sends(host_sends["proxy"], slack)
                 if cur_batch:
                     if self.enable_staging:
                         self.maybe_prefetch_staging_for_batch(cur_batch)
@@ -520,11 +527,13 @@ class SchedulerPPMixin:
                     )
                 )
 
-                if tmbs[next_mb_id] is not None:
+                if tmbs[next_mb_id] is not None and release_skip:
+                    release_skip -= 1
+                elif tmbs[next_mb_id] is not None:
                     next_release_rids = self._pp_recv_pyobj_from_prev_stage()
                     if self._pp_lagged_drain and self.pp_group.is_first_rank:
                         next_release_rids = self._pp_take_lag_mark(next_release_rids)
-                self._pp_commit_comm_work(send_release_work)
+                self._pp_commit_host_sends(host_sends["rel"], send_release_work, slack)
                 # The current forward is already submitted. Publish its inputs
                 # after the release protocol, before waiting on the OLD result.
                 if self._pp_prefill_relay_before_d2h and not self.pp_group.is_last_rank:
@@ -543,7 +552,7 @@ class SchedulerPPMixin:
                     )
                     self.last_mbs[next_mb_id] = self.mbs[next_mb_id]
 
-                if tmbs[next_mb_id] is not None:
+                if next_release_rids is not None:
                     self.process_disagg_prefill_transfer_queue(next_release_rids)
                 if stream_early_finish:
                     self.stream_pp_transferred_finish()
@@ -1261,6 +1270,44 @@ class SchedulerPPMixin:
             fence_next_forward=self.send_proxy_requires_forward_fence,
         )
         self.send_proxy_requires_forward_fence = False
+
+    def _pp_init_host_slack(self: Scheduler) -> int:
+        """SGLANG_PP_PREFILL_HOST_SLACK for the PP PD prefill loop (0: off)."""
+        slack = envs.SGLANG_PP_PREFILL_HOST_SLACK.get()
+        if slack < 0 or slack and self._pp_lagged_drain:
+            raise ValueError(
+                f"SGLANG_PP_PREFILL_HOST_SLACK={slack} needs a value >= 0 and no "
+                "SGLANG_HICACHE_PP_LAGGED_DRAIN"
+            )
+        if slack:
+            self.disagg_prefill_bootstrap_queue.pp_poll_sync_window = slack + 1
+            logger.info(
+                "PP prefill host slack %d: host sends are waited %d iterations later "
+                "and the release consensus applies %d iterations later "
+                "(SGLANG_PP_PREFILL_HOST_SLACK)",
+                slack,
+                slack,
+                slack,
+            )
+        return slack
+
+    def _pp_commit_host_sends(
+        self: Scheduler, rounds: deque, work: List[P2PWork], keep: int
+    ) -> None:
+        """Wait the sends of every round but the newest ``keep`` (0: ``work`` now)."""
+        rounds.append(work)
+        while len(rounds) > keep:
+            self._pp_commit_comm_work(rounds.popleft())
+
+    def _pp_commit_proxy_sends(self: Scheduler, rounds: deque, keep: int) -> None:
+        if keep and not self.send_proxy_requires_forward_fence:
+            self._pp_commit_host_sends(rounds, self.send_proxy_work, keep)
+            self.send_proxy_work = []
+            return
+        # A graph forward's proxy fence covers every send still in flight.
+        while rounds:
+            self._pp_commit_comm_work(rounds.popleft())
+        self._pp_commit_proxy_send_work()
 
     def _pp_wait_forward_dependencies(self: Scheduler) -> None:
         self.forward_stream.wait_stream(self.schedule_stream)

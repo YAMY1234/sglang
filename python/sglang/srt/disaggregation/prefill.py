@@ -317,6 +317,8 @@ class PrefillBootstrapQueue:
         )
         self.transfer_backend = transfer_backend
         self.pp_poll_sync_work_list: List = []
+        # Rounds of bootstrap poll sends left un-waited (SGLANG_PP_PREFILL_HOST_SLACK + 1).
+        self.pp_poll_sync_window = 1
         # Retraction recomputes whose room's previous request has not been
         # released yet; see add().
         self.room_waiters = IndexedReqList(
@@ -688,6 +690,7 @@ class PrefillBootstrapQueue:
                 self.pp_rank,
                 self.pp_size,
                 self.pp_poll_sync_work_list,
+                self.pp_poll_sync_window,
             )
         else:
             polls = poll_and_all_reduce_attn_cp_tp_group(
@@ -2387,6 +2390,7 @@ class SchedulerDisaggregationPrefillMixin:
                 bootstrap_queue.pp_rank,
                 bootstrap_queue.pp_size,
                 bootstrap_queue.pp_poll_sync_work_list,
+                bootstrap_queue.pp_poll_sync_window,
             )
         )
         self._drop_failed_waiting_bootstrap(waiting=waiting, polls=waiting_polls)
@@ -2436,6 +2440,7 @@ class SchedulerDisaggregationPrefillMixin:
                 bootstrap_queue.pp_size,
                 bootstrap_queue.pp_poll_sync_work_list,
                 veto=veto,
+                window=bootstrap_queue.pp_poll_sync_window,
             )
         )
         self._drop_failed_waiting_bootstrap(waiting=waiting, polls=waiting_polls)
