@@ -224,6 +224,9 @@ _LOCAL_PREFILL_PRIOR_BYTES_PER_TOKEN = 1.5 * (1 << 20)
 # what a step's first run at a new size allocates beyond the measured scaling
 # (lazily loaded kernels and communicator buffers, grown caches).
 _LOCAL_PREFILL_ROOM_SHARE = 0.9
+# Largest step over the largest measured one: each larger shape is measured
+# before the next grows past it.
+_LOCAL_PREFILL_GROWTH = 1.25
 
 
 class DecodeLocalPrefillBudget:
@@ -236,17 +239,25 @@ class DecodeLocalPrefillBudget:
     `local_row`) its transient peak in that step and its free activation room,
     so every rank holds the same observations and picks the same chunk: the
     largest whose every-rank-full step fits the smallest room
-    (`per_rank_tokens`), at most twice the largest step measured.
+    (`per_rank_tokens`).
+
+    A step larger than the largest measured is a probe: the prediction is
+    extrapolated, so it needs a margin that grows with the distance, the step
+    grows by at most `_LOCAL_PREFILL_GROWTH`, and every rank reads the room
+    again right before it (`probe`).
 
     Local steps never share a DP step with a decode: `turn` is set, the same on
     every rank, only when the last gather showed local work on some rank and a
     decode batch on none. A decode batch that arrives during a turn waits it out.
     """
 
-    def __init__(self, room_bytes: int, dp_size: int, page_size: int):
+    def __init__(self, room_bytes: int, dp_size: int, page_size: int, cpu_group=None):
         self.dp_size = dp_size
         self.page_size = page_size
+        self.cpu_group = cpu_group
         self.room = room_bytes
+        # Whether the room was read again since the last measured step.
+        self._probed = False
         # Measured steps as (transient bytes, chunk tokens per byte), keeping
         # only those no other step beats on both.
         self.steps: List[Tuple[int, float]] = []
@@ -268,15 +279,37 @@ class DecodeLocalPrefillBudget:
                 f"prefill off."
             )
 
-    @classmethod
-    def measure(cls, cpu_group, dp_size: int, page_size: int):
-        """Collective over ``cpu_group``: every rank calls it at init."""
+    @staticmethod
+    def _read_room(cpu_group) -> int:
+        """Free plus cached-unused device memory, the minimum over ``cpu_group``."""
         free, _ = torch.cuda.mem_get_info()
         room = free + torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
         room = torch.tensor([room], dtype=torch.int64)
         if cpu_group is not None and dist.get_world_size(group=cpu_group) > 1:
             dist.all_reduce(room, op=dist.ReduceOp.MIN, group=cpu_group)
-        return cls(int(room.item()), dp_size, page_size)
+        return int(room.item())
+
+    @classmethod
+    def measure(cls, cpu_group, dp_size: int, page_size: int):
+        """Collective over ``cpu_group``: every rank calls it at init."""
+        return cls(cls._read_room(cpu_group), dp_size, page_size, cpu_group)
+
+    def probe(self) -> None:
+        """Collective over ``cpu_group``: every rank calls it on a local turn.
+        Before a step larger than any measured, read the room again."""
+        if self._probed or self.per_rank_tokens() <= self._largest:
+            return
+        self._probed = True
+        before = self.per_rank_tokens()
+        self.room = self._read_room(self.cpu_group)
+        logger.info(
+            "Decode local prefill budget: probe above the largest measured step "
+            "(%d tokens per DP rank): room %.2f GiB, %d -> %d tokens per DP rank.",
+            self._largest,
+            self.room / (1 << 30),
+            before,
+            self.per_rank_tokens(),
+        )
 
     def per_rank_tokens(self) -> int:
         share = self.room * _LOCAL_PREFILL_ROOM_SHARE
@@ -290,8 +323,18 @@ class DecodeLocalPrefillBudget:
         fit = self._fit()
         if fit is not None:
             f, a, b = fit
-            tokens = max(tokens, (share / (1 << 30) - f) / (a + b * self.dp_size) * 1024)
-        tokens = min(tokens, 2 * self._largest)
+            k, room_gib = a + b * self.dp_size, share / (1 << 30)
+            tokens = max(tokens, (room_gib - f) / k * 1024)
+        largest = self._largest
+        if tokens > largest:
+            # Past the measured shapes the predicted transient p(c) gets the margin
+            # p(c) * (c / largest - 1): p(c) * c / largest fits the share.
+            tokens = (share * q * largest) ** 0.5
+            if fit is not None:
+                c = (f * f + 4 * k * room_gib * largest / 1024) ** 0.5 - f
+                tokens = max(tokens, c / (2 * k) * 1024)
+            growth = max(_LOCAL_PREFILL_GROWTH * largest, largest + self.page_size)
+            tokens = min(tokens, growth)
         return int(tokens) // self.page_size * self.page_size
 
     def chunk(self, cap: int) -> int:
@@ -330,6 +373,7 @@ class DecodeLocalPrefillBudget:
         if self._armed is not None:
             gathered = self._armed[1]
             self._armed = None
+            self._probed = False
             memory = rows[:, :2].tolist()
             before = self.per_rank_tokens()
             self.room = min((room for _, room in memory if room > 0), default=0) << 10
@@ -4943,6 +4987,8 @@ class SchedulerDisaggregationDecodeMixin:
         budget = self.disagg_decode_prealloc_queue.local_prefill_budget
         if budget is not None and not self.require_mlp_sync:
             budget.turn = running_batch.is_empty()
+        if budget is not None and budget.turn:
+            budget.probe()
         local_plan = self.get_new_local_prefill_batch(running_batch)
         if local_plan is not None:
             running_batch = local_plan.running_batch

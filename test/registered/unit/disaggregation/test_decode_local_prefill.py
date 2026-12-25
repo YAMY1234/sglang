@@ -87,6 +87,24 @@ def _run_step(budgets, global_num_tokens, peaks, rooms):
             budget.on_gather(True, global_num_tokens, rows)
 
 
+def _n8xr1201_budgets(last_room):
+    """Replay n8xr1201's three measured DEP16 steps (rooms 20.09, 20.06 GiB,
+    then ``last_room``) with peaks from its fit."""
+
+    def peak(own, gathered):
+        return int((0.849 + 0.2345 * own / 1024 + 0.2007 * gathered / 1024) * GIB)
+
+    budgets = [DecodeLocalPrefillBudget(int(20.09 * GIB), 16, 128)]
+    for own, room in (
+        ([768] * 12 + [0] * 4, 20.09 * GIB),
+        ([1536] * 16, 20.06 * GIB),
+        ([3072] * 16, last_room),
+    ):
+        peaks = [peak(o, sum(own)) for o in own]
+        _run_step(budgets, own, peaks, [int(room)] * 16)
+    return budgets
+
+
 def _scheduler():
     scheduler = Scheduler.__new__(Scheduler)
     scheduler.disaggregation_mode = DisaggregationMode.DECODE
@@ -274,10 +292,55 @@ class TestDecodeLocalPrefill(CustomTestCase):
         tokens = int(12 * GIB * 0.9 * 512 / (5 * GIB)) // 128 * 128
         self.assertEqual(budget.per_rank_tokens(), tokens)
 
-    def test_growth_is_at_most_twice_the_largest_step(self):
+    def test_growth_is_at_most_a_quarter_over_the_largest_step(self):
         budgets = [DecodeLocalPrefillBudget(18 * GIB, 4, 128)]
         _run_step(budgets, [1024] * 4, [GIB // 8] * 4, [18 * GIB] * 4)
-        self.assertEqual(budgets[0].chunk(32768), 2048)
+        self.assertEqual(budgets[0].chunk(32768), 1280)
+
+    def test_n8xr1201_steps_do_not_jump_to_the_step_that_ran_out(self):
+        # n8xr1201 D budget lines at DEP16: steps of 768 (12 ranks), 1536 and
+        # 3072 per rank, fit to f, a, b = 0.849, 0.2345, 0.2007.
+        budgets = _n8xr1201_budgets(last_room=20.00 * GIB)
+        f, a, b = budgets[0]._fit()
+        self.assertAlmostEqual(f, 0.849, places=2)
+        self.assertAlmostEqual(a, 0.2345, places=3)
+        self.assertAlmostEqual(b, 0.2007, places=3)
+        # Extrapolated without a margin, the next step was 4992 per rank at a
+        # predicted 17.64 GiB; it needed at least 21.2 GiB of the 20.00 GiB room.
+        k = a + 16 * b
+        self.assertEqual(int((18.0 - f) / k * 1024) // 128 * 128, 4992)
+        chunk = budgets[0].chunk(32768)
+        self.assertEqual(chunk, 3840)
+        self.assertLessEqual((f + k * chunk / 1024) * chunk / 3072, 18.0)
+
+    def test_a_probe_reads_the_room_again_before_a_larger_step(self):
+        budgets = _n8xr1201_budgets(last_room=20.00 * GIB)
+        budget = budgets[0]
+        with _cuda(allocated=250 * GIB, free=2 * GIB, reserved=265 * GIB) as cuda:
+            budget.probe()
+            budget.probe()
+        cuda.mem_get_info.assert_called_once_with()
+        self.assertEqual(budget.room, 17 * GIB)
+        chunk = budget.chunk(32768)
+        self.assertGreater(chunk, 3072)
+        self.assertLess(chunk, 3840)
+        # The probe step is measured: the next larger step reads again.
+        peak = int((0.849 + 0.2345 * chunk / 1024 + 0.2007 * 16 * chunk / 1024) * GIB)
+        _run_step(budgets, [chunk] * 16, [peak] * 16, [17 * GIB] * 16)
+        with _cuda(allocated=250 * GIB, free=2 * GIB, reserved=265 * GIB) as cuda:
+            budget.probe()
+        cuda.mem_get_info.assert_called_once_with()
+
+    def test_a_step_within_the_measured_shapes_is_chosen_as_before(self):
+        budgets = _n8xr1201_budgets(last_room=12 * GIB)
+        budget = budgets[0]
+        f, a, b = budget._fit()
+        tokens = int((12 * 0.9 - f) / (a + 16 * b) * 1024) // 128 * 128
+        self.assertLessEqual(tokens, 3072)
+        with _cuda() as cuda:
+            budget.probe()
+        cuda.mem_get_info.assert_not_called()
+        self.assertEqual(budget.chunk(32768), tokens)
 
     def test_ranks_that_gather_the_same_rows_pick_the_same_chunk(self):
         budgets = [DecodeLocalPrefillBudget(18 * GIB, 4, 128) for _ in range(4)]
@@ -296,7 +359,8 @@ class TestDecodeLocalPrefill(CustomTestCase):
         for dp, room in ((4, int(18.95 * GIB)), (16, int(14.97 * GIB))):
             budgets = [DecodeLocalPrefillBudget(room, dp, 128)]
             chunk = budgets[0].chunk(32768)
-            for _ in range(6):
+            # A step grows by at most a quarter over the largest measured.
+            for _ in range(14):
                 self.assertLessEqual(peak(chunk, dp * chunk), room)
                 full = peak(chunk, dp * chunk)
                 _run_step(budgets, [chunk] * dp, [full] * dp, [room] * dp)
@@ -315,7 +379,7 @@ class TestDecodeLocalPrefill(CustomTestCase):
         room = int(14.97 * GIB)
         budgets = [DecodeLocalPrefillBudget(room, 16, 128)]
         chunk = budgets[0].chunk(8192)
-        for _ in range(6):
+        for _ in range(14):
             own = [chunk] + [0] * 15
             _run_step(budgets, own, [peak(o, chunk) for o in own], [room] * 16)
             chunk = budgets[0].chunk(8192)
@@ -338,9 +402,9 @@ class TestDecodeLocalPrefill(CustomTestCase):
     def test_the_smallest_room_of_any_rank_binds(self):
         budgets = [DecodeLocalPrefillBudget(18 * GIB, 4, 128)]
         rooms = [18 * GIB, 18 * GIB, 9 * GIB, 18 * GIB]
-        _run_step(budgets, [4096] * 4, [5 * GIB] * 4, rooms)
+        _run_step(budgets, [8192] * 4, [10 * GIB] * 4, rooms)
         self.assertEqual(budgets[0].room, 9 * GIB)
-        tokens = int(9 * GIB * 0.9 * 4096 / (5 * GIB)) // 128 * 128
+        tokens = int(9 * GIB * 0.9 * 8192 / (10 * GIB)) // 128 * 128
         self.assertEqual(budgets[0].per_rank_tokens(), tokens)
 
     def test_a_room_with_no_page_per_rank_raises(self):
@@ -380,6 +444,8 @@ class TestDecodeLocalPrefill(CustomTestCase):
         budget.note_work.assert_called_once_with(True, False)
         budget.turn = False
         self.assertIs(_next_batch(scheduler).batch_to_run, scheduler.running)
+        # Only a local turn may read the room again.
+        budget.probe.assert_called_once_with()
 
     def test_the_cached_room_is_released_when_the_local_steps_end(self):
         budget = DecodeLocalPrefillBudget(15 * GIB, dp_size=4, page_size=128)
