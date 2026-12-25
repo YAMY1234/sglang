@@ -350,6 +350,10 @@ class StageReads:
         # A source's ring of each reader, by field; the fields it gathers.
         self._prefix_senders: Dict[str, List[_PrefixRing]] = {}
         self._prefix_fields: Dict[str, StageField] = {}
+        # (name, source tensor, rows, produced event) not gathered yet.
+        self._published_prefixes: List[
+            Tuple[str, torch.Tensor, torch.Tensor, torch.Event]
+        ] = []
         for i, reader in enumerate(plan.prefix_readers(rank)):
             sender = _PrefixRing(
                 stream=prefix_streams[reader],
@@ -480,27 +484,46 @@ class StageReads:
     def _publish_prefix(
         self, name: str, tensor: torch.Tensor, *, index: torch.Tensor
     ) -> None:
-        """Gather rows ``index`` of ``tensor`` into each reader's ring, on that
-        pair's stream; the current stream never waits for it."""
-        field, rows = self._prefix_fields[name], index.shape[0]
-        self._check(field, tensor, rows, max_rows=self._max_prefix_rows)
+        """Note the rows ``index`` of ``tensor`` each reader takes; they are
+        gathered by `start_prefix_gathers`."""
+        self._check(
+            self._prefix_fields[name],
+            tensor,
+            index.shape[0],
+            max_rows=self._max_prefix_rows,
+        )
         produced = self._record(self._device_module.current_stream())
-        for sender in self._prefix_senders[name]:
-            count, stream = sender.count, sender.stream
-            sender.count += 1
-            with self._device_module.stream(stream):
-                if count >= sender.depth:
-                    self._driver.wait(stream, sender.free, count - sender.depth + 1)
-                stream.wait_event(produced)
-                # Computed at launch from req_to_token, whose rows may be reused
-                # before this stream gets here.
-                self._keep(index, stream)
-                self._driver.gather(
-                    stream, tensor, index, sender.buffer(count, field, rows)
-                )
-                self._driver.write(stream, sender.ready, count + 1)
-            if self._unfetched is not None:
-                self._unfetched.append((index, self._record(stream)))
+        self._published_prefixes.append((name, tensor, index, produced))
+
+    def start_prefix_gathers(self) -> None:
+        """Gather the prefix fields published since the last call into each
+        reader's ring, on that pair's stream. Call it once the batch's message is
+        on its way to the next stage: a gather waits on the device for a buffer
+        the reader frees in this batch's forward, and until that message is sent
+        a host call that drains the device (a kernel's first launch) would wait
+        for a reader that has not started."""
+        for name, tensor, index, produced in self._published_prefixes:
+            field, rows = self._prefix_fields[name], index.shape[0]
+            for sender in self._prefix_senders[name]:
+                self._gather_prefix(sender, field, tensor, index, rows, produced)
+        self._published_prefixes.clear()
+
+    def _gather_prefix(self, sender, field, tensor, index, rows, produced) -> None:
+        count, stream = sender.count, sender.stream
+        sender.count += 1
+        with self._device_module.stream(stream):
+            if count >= sender.depth:
+                self._driver.wait(stream, sender.free, count - sender.depth + 1)
+            stream.wait_event(produced)
+            # Computed at launch from req_to_token, whose rows may be reused
+            # before this stream gets here.
+            self._keep(index, stream)
+            self._driver.gather(
+                stream, tensor, index, sender.buffer(count, field, rows)
+            )
+            self._driver.write(stream, sender.ready, count + 1)
+        if self._unfetched is not None:
+            self._unfetched.append((index, self._record(stream)))
 
     def read_prefix(self, *, rows: int) -> Dict[str, Tuple[torch.Tensor, torch.Event]]:
         """Start the next batch's prefix reads a free buffer can take now; each
@@ -563,7 +586,7 @@ class StageReads:
     def check_freed(self, slots: torch.Tensor) -> None:
         """Debug: raise if a reader may still fetch one of the pool ``slots`` a
         free hands back; synchronizes with the device."""
-        if not self._unfetched:
+        if self._unfetched is None:
             return
         self._unfetched = deque(
             (index, gathered)
@@ -571,7 +594,8 @@ class StageReads:
             if not gathered.query()
         )
         slots = slots.to(device=self._flags.device, dtype=torch.int64)
-        for index, _ in self._unfetched:
+        published = [index for _, _, index, _ in self._published_prefixes]
+        for index in (*(index for index, _ in self._unfetched), *published):
             hit = torch.isin(slots, index.to(torch.int64))
             if bool(hit.any()):
                 raise RuntimeError(

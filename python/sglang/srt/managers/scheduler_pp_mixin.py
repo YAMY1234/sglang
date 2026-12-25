@@ -1592,6 +1592,7 @@ class SchedulerPPMixin:
         """Connect the stages of a model that reads tensors of stages before the
         previous one; collective over the PP group."""
         self.pp_page_lease = None
+        self.pp_stage_reads = None
         parallel, model_runner = get_parallel(), self.tp_worker.model_runner
         if parallel.pp_size == 1 or not isinstance(model_runner.model, StageReadModel):
             return
@@ -1645,6 +1646,7 @@ class SchedulerPPMixin:
         ):
             _pp_check_frees_against_prefix_reads(self.pp_page_lease, reads)
         model_runner.model.attach_stage_reads(reads)
+        self.pp_stage_reads = reads
 
     def _pp_init_page_lease(self: Scheduler) -> None:
         """Under prefix reads a stage gathers a batch's pages for later stages
@@ -2018,6 +2020,8 @@ class SchedulerPPMixin:
         self._pp_send_capacity_digest()
         if result is not None:
             self._pp_send_proxy_to_next_stage(result)
+            if self.pp_stage_reads is not None:
+                self.pp_stage_reads.start_prefix_gathers()
 
     def _pp_recv_typed_dict(
         self: Scheduler,

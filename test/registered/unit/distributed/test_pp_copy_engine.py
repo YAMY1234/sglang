@@ -409,13 +409,15 @@ class _PrefixRank:
         flags = [torch.zeros(12, dtype=torch.int32) for _ in range(3)]
         return [cls(rank, staging, prefix_staging, flags) for rank in range(3)]
 
-    def publish(self, batch, token_ids):
+    def publish(self, batch, token_ids, *, sent=True):
         """A source's forward: the Top-K, then each KV layer over every row the
         batch's requests hold."""
         self.reads.begin_batch()
         self.reads.publish("topk", _topk(batch))
         for layer, field in enumerate(self.KV):
             self.reads.publish(field.name, self.pool[layer], index=token_ids)
+        if sent:
+            self.reads.start_prefix_gathers()
 
     def run_forward(self, rows):
         """A reader's forward: each layer is waited for at its use, copied out
@@ -583,6 +585,17 @@ class TestStageReads(CustomTestCase):
             ["wait_event", "copy", "write", "record"],
             "the shared slots carry the Top-K only",
         )
+        self.assertEqual([op[0] for op in source.pair.ops].count("gather"), 4)
+
+    def test_a_prefix_gather_starts_only_after_the_batch_was_sent_on(self):
+        """The fourth gather waits on the device for a buffer the reader frees in
+        this batch's forward. Launched before the batch's message was sent, that
+        wait hung the server: the source's first 16K kernel load drains the
+        device, and the reader had nothing to run."""
+        source, _, _ = _PrefixRank.pipeline()
+        source.publish(0, torch.arange(6), sent=False)
+        self.assertEqual(source.pair.ops, [])
+        source.reads.start_prefix_gathers()
         self.assertEqual([op[0] for op in source.pair.ops].count("gather"), 4)
 
     def test_a_rank_that_serves_no_reader_keeps_its_prefix_staging(self):
