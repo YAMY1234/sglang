@@ -594,7 +594,7 @@ class TestStageReads(CustomTestCase):
         device, and the reader had nothing to run."""
         source, _, _ = _PrefixRank.pipeline()
         source.publish(0, torch.arange(6), sent=False)
-        self.assertEqual(source.pair.ops, [])
+        self.assertFalse(source.pair.ops)
         source.reads.start_prefix_gathers()
         self.assertEqual([op[0] for op in source.pair.ops].count("gather"), 4)
 
