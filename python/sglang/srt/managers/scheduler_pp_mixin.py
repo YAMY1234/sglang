@@ -880,7 +880,7 @@ class SchedulerPPMixin:
                 self._pp_finish_checkpoint()
 
                 self.pp_outputs = next_pp_outputs
-                if cur_batch:
+                if cur_batch and not options.pick_ahead:
                     self._pp_apply_war_barrier()
 
                 self.running_batch.batch_is_full = False
@@ -1183,6 +1183,8 @@ class SchedulerPPMixin:
     def _pp_pick_ahead(self: Scheduler, next_mb_id: int) -> None:
         """SGLANG_ENABLE_PP_PREFILL_PICK_AHEAD, right after a launch on every rank:
         the chunk step of the batch just launched, then the next slot's pick."""
+        # The chunk step unmaps window rows the launched forward still looks up.
+        self._pp_apply_war_barrier()
         running_batch = self.running_mbs[next_mb_id]
         self._pp_ahead_chunked = self._pp_prefill_chunk_step(
             last_batch=None, running_batch=running_batch
