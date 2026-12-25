@@ -72,6 +72,7 @@ class _Adder(PrefillAdder):
 
     def __init__(self, *args, **kwargs):
         self.memory_budget = SimpleNamespace(has_state_slots=False)
+        self.max_batch_rows = None
         self.can_run_list = []
         self.counted_reqs = []
         self.preempt_list = []
