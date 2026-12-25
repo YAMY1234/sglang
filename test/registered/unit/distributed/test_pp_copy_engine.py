@@ -10,6 +10,11 @@ from unittest import mock
 import torch
 
 from sglang.srt.distributed import pp_copy_engine as ce
+from sglang.srt.distributed.pp_stage_reads import (
+    StageField,
+    StageReadPlan,
+    StageReads,
+)
 from sglang.srt.managers import scheduler_pp_mixin as pp_mod
 from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -61,6 +66,12 @@ class _Driver:
     def wait(self, stream, address, value):
         stream.ops.append(("wait", address, value))
 
+    def gather(self, stream, source, index, out):
+        stream.ops.append(("gather", source, index, out))
+
+    def scatter(self, stream, target, index, rows):
+        stream.ops.append(("scatter", target, index, rows))
+
 
 def _flag(address):
     return ctypes.c_int32.from_address(address)
@@ -87,6 +98,10 @@ def _run(streams):
                     _flag(op[1]).value = op[2]
                 elif op[0] == "record":
                     op[1].done = True
+                elif op[0] == "gather":
+                    torch.index_select(op[1], 0, op[2], out=op[3])
+                elif op[0] == "scatter":
+                    op[1][op[2]] = op[3]
                 stream.ops.popleft()
                 progress = True
     return [(s.name, s.ops[0]) for s in streams if s.ops]
@@ -225,6 +240,122 @@ class TestCopyEngineProtocol(CustomTestCase):
         self.assertEqual(
             [entry.dtype for entry in restored.entries], [torch.bfloat16, torch.int64]
         )
+
+
+class _StageRank:
+    """One rank of a three-stage pipeline: rank 0 publishes a tensor and rows of
+    its pool, rank 1 reads the tensor and rank 2 reads both."""
+
+    PLAN = StageReadPlan(
+        published=(
+            (
+                StageField("topk", (2,), torch.int32),
+                StageField("kv", (3,), torch.int64),
+            ),
+            (),
+            (),
+        ),
+        wanted=({}, {0: ("topk",)}, {0: ("topk", "kv")}),
+        max_rows=2,
+    )
+
+    def __init__(self, rank, staging, flags):
+        self.forward, *copy_streams = (
+            _Stream(f"{name}{rank}") for name in ("forward", "write", "read", "store")
+        )
+        self.streams = [self.forward, *copy_streams]
+        self.pool = torch.zeros(16, 3, dtype=torch.int64)
+        self.reads = StageReads(
+            plan=self.PLAN,
+            rank=rank,
+            staging=staging[rank],
+            peer_staging_ptrs=[t.data_ptr() for t in staging],
+            flags=flags[rank],
+            peer_flag_ptrs=[t.data_ptr() for t in flags],
+            write_stream=copy_streams[0],
+            read_stream=copy_streams[1],
+            store_stream=copy_streams[2],
+            device_module=SimpleNamespace(
+                Event=_Event,
+                stream=_DeviceModule.stream,
+                current_stream=lambda: self.forward,
+            ),
+            driver=_Driver(),
+        )
+
+    @classmethod
+    def pipeline(cls):
+        plan = cls.PLAN
+        staging = [
+            torch.zeros(plan.depth * plan.slot_bytes, dtype=torch.uint8)
+            for _ in range(3)
+        ]
+        flags = [torch.zeros(6, dtype=torch.int32) for _ in range(3)]
+        return [cls(rank, staging, flags) for rank in range(3)]
+
+    def publish(self, batch):
+        loc = torch.tensor([2 * batch, 2 * batch + 1])
+        self.reads.begin_batch()
+        self.reads.publish("topk", _topk(batch))
+        self.reads.publish("kv", self.pool, index=loc)
+
+    def read(self, batch):
+        loc = torch.tensor([2 * batch, 2 * batch + 1])
+        return self.reads.read(
+            rows=2, device=torch.device("cpu"), stores={"kv": (self.pool, loc)}
+        )
+
+
+_TOPK = [torch.full((2, 2), 100 + batch, dtype=torch.int32) for batch in range(8)]
+
+
+def _topk(batch):
+    return _TOPK[batch]
+
+
+class TestStageReads(CustomTestCase):
+    def test_a_source_ahead_waits_for_its_slowest_reader(self):
+        """A source laps its staging slots; restaging one before every reader has
+        copied it hands a later batch's Top-K or KV to an earlier batch."""
+        source, near, far = ranks = _StageRank.pipeline()
+        streams = [stream for rank in ranks for stream in rank.streams]
+        source.pool.copy_(torch.arange(48).reshape(16, 3))
+        batches = range(_StageRank.PLAN.depth + 3)
+        for batch in batches:
+            source.publish(batch)
+        landed = {near: [near.read(batch) for batch in batches]}
+        self.assertIn("write0", dict(_run(streams)), "the far reader copied nothing")
+        landed[far] = [far.read(batch) for batch in batches]
+        self.assertEqual(_run(streams), [])
+        for reads in landed.values():
+            for batch in batches:
+                torch.testing.assert_close(reads[batch]["topk"][0], _topk(batch))
+        rows = 2 * len(batches)
+        torch.testing.assert_close(far.pool[:rows], source.pool[:rows])
+
+    def test_rows_in_use_by_an_earlier_forward_are_left_alone(self):
+        """A pool may hand a finished request's rows to the next batch while an
+        earlier forward still reads them, or their copy has not left the pool."""
+        source, _, far = ranks = _StageRank.pipeline()
+        streams = [stream for rank in ranks for stream in rank.streams]
+        running, held = _Event(), _Event()
+        far.forward.wait_event(running)
+        source.streams[1].wait_event(held)
+        source.pool[:2] = 7
+        source.publish(0)
+        source.reads.begin_batch()
+        overwritten = _Event()
+        overwritten.record(source.forward)
+        far.read(0)
+        _run(streams)
+        self.assertFalse(overwritten.done, "the rows are not staged yet")
+        held.done = True
+        _run(streams)
+        self.assertTrue(overwritten.done)
+        self.assertEqual(int(far.pool.sum()), 0, "the earlier forward still runs")
+        running.done = True
+        self.assertEqual(_run(streams), [])
+        self.assertEqual(far.pool[:2].unique().tolist(), [7])
 
 
 class _Transport:

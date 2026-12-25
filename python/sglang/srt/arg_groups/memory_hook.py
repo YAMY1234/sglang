@@ -7,6 +7,8 @@ import copy
 import logging
 from typing import Any, Optional, Sequence
 
+import torch
+
 from sglang.srt.arg_groups.arg_utils import with_fallback
 from sglang.srt.arg_groups.auto_kv_sizing import (
     auto_kv_sizing_candidate,
@@ -23,6 +25,7 @@ from sglang.srt.arg_groups.overrides import (
     caller_supplied,
     declare_resolution,
 )
+from sglang.srt.configs.glm_loop import is_glm_loop_config
 from sglang.srt.distributed.pp_copy_engine import NUM_SLOTS as PP_COPY_ENGINE_NUM_SLOTS
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase
@@ -315,6 +318,7 @@ def handle_mem_fraction_static(server_args: Any):
             reserved_mem = 1536
             reserved_mem += cfg.tp_size * cfg.pp_size / 8 * 1024
             reserved_mem += reserve_for_pp_copy_engine_mb(server_args)
+            reserved_mem += reserve_for_pp_stage_reads_mb(server_args, model_config)
         else:
             # Tokens the activation working set scales with (per serving mode).
             if cfg.disaggregation_mode == "decode":
@@ -349,6 +353,7 @@ def handle_mem_fraction_static(server_args: Any):
             # Reserve headroom for DeepEP all-to-all buffers on top of the floor.
             reserved_mem += reserve_for_deepep_a2a_mb(server_args)
             reserved_mem += reserve_for_pp_copy_engine_mb(server_args)
+            reserved_mem += reserve_for_pp_stage_reads_mb(server_args, model_config)
             # XPU: oneDNN allocates scratch space for matmul when
             # M is not a power-of-2-aligned value (e.g. M=2100).  Reserve extra
             # headroom so non-aligned prefill lengths don't hit OOM.
@@ -480,6 +485,26 @@ def reserve_for_pp_copy_engine_mb(server_args: Any) -> float:
     if cfg.pp_transport_backend == "copy_engine" and cfg.pp_size > 1:
         return PP_COPY_ENGINE_NUM_SLOTS * cfg.pp_copy_engine_slot_mb
     return 0.0
+
+
+def reserve_for_pp_stage_reads_mb(server_args: Any, model_config: Any) -> float:
+    # Symmetric memory allocated after KV-cache sizing, like the staging slots above.
+    cfg = resolving_view(server_args)
+    if cfg.pp_size == 1 or cfg.pp_stage_tp_sizes:
+        return 0.0
+    if not is_glm_loop_config(model_config.hf_config):
+        return 0.0
+    from sglang.srt.models.glm_loop_pipeline import pipeline_loop_read_plan
+
+    # Two bytes per KV element bounds every KV dtype.
+    plan = pipeline_loop_read_plan(
+        model_config.hf_text_config,
+        pp_size=cfg.pp_size,
+        hidden_dtype=torch.bfloat16,
+        kv_row_bytes=2 * (model_config.kv_lora_rank + model_config.qk_rope_head_dim),
+        max_rows=max(cfg.chunked_prefill_size or 0, cfg.max_running_requests or 0),
+    )
+    return 0.0 if plan is None else plan.depth * plan.slot_bytes / (1 << 20)
 
 
 def _is_hy4_vl(architectures: Optional[Sequence[str]]) -> bool:

@@ -1,34 +1,47 @@
 """Loop state that crosses a pipeline cut inside GLM LoopLM's loop region.
 
-A cut there separates a later cycle from the cycle-0 slots it attends. The
-hand-off then carries, besides the residual stream, the open cycle's input and
-damp coefficient, and for every cycle-0 slot a later stage still attends, the
-Top-K it selected and the KV rows this batch wrote. The attending stage stores
-the rows in its own copy of that KV layer, at the same token slots.
+A cut there separates a later cycle from the cycle-0 slots it attends, and leaves
+a cycle's damp blend open. The stage that produces such a tensor publishes it as
+soon as it exists, and the stage that uses it reads it directly
+(``distributed/pp_stage_reads.py``). The stages between never see it, and the
+hand-off to the next stage stays that of a model without a loop.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, Iterator, Optional, Sequence, Tuple
 
 import torch
 
-from sglang.srt.configs.glm_loop import GlmLoopLayout, GlmLoopStage
-from sglang.srt.configs.model_config import dsa_layer_skips_topk
+from sglang.srt.configs.glm_loop import GlmLoopLayout, resolve_glm_loop_layout
+from sglang.srt.configs.model_config import dsa_layer_skips_topk, get_dsa_index_topk
+from sglang.srt.distributed import get_pp_indices
+from sglang.srt.distributed.pp_stage_reads import (
+    StageField,
+    StageReadPlan,
+    StageReads,
+)
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.kv.router import KVLayerRouter
     from sglang.srt.models.glm_loop import GlmLoopState
 
-CYCLE_INPUT = "loop_cycle_input"
-CYCLE_BETA = "loop_beta"
-# [num_tokens, num_incoming_slots, row_bytes / 8], int64 words of the KV rows.
-PREFIX_KV = "loop_prefix_kv"
+
+def cycle_input_field(cycle: int) -> str:
+    return f"cycle_input_{cycle}"
+
+
+def cycle_beta_field(cycle: int) -> str:
+    return f"cycle_beta_{cycle}"
 
 
 def topk_field(anchor: int) -> str:
-    return f"loop_topk_{anchor}"
+    return f"topk_{anchor}"
+
+
+def kv_field(slot: int) -> str:
+    return f"kv_{slot}"
 
 
 def cycle0_topk_anchors(config, layout: GlmLoopLayout) -> Dict[int, int]:
@@ -43,138 +56,276 @@ def cycle0_topk_anchors(config, layout: GlmLoopLayout) -> Dict[int, int]:
     return anchors
 
 
+def loop_fields_used(
+    layout: GlmLoopLayout, anchors: Dict[int, int], *, start: int, end: int
+) -> Dict[str, Tuple[int, int]]:
+    """The fields the stage ``[start, end)`` reads from earlier ones, in the order
+    it uses them: name -> (producing slot, first slot here that uses it). The slot
+    ``first_coda_slot`` stands for the blend that closes the loop."""
+    used = {}
+
+    def use(name, *, producer, slot):
+        if producer < start:
+            used.setdefault(name, (producer, slot))
+
+    for slot in range(start, end + 1):
+        if slot in _closing_boundaries(layout, start=start, end=end):
+            opened = slot - layout.loop_layers
+            cycle = layout.cycle_index(opened)
+            use(cycle_input_field(cycle), producer=opened, slot=slot)
+            use(cycle_beta_field(cycle), producer=opened, slot=slot)
+        if slot == end or not layout.is_loop_slot(slot):
+            continue
+        prefix_slot = layout.first_cycle_start + layout.loop_offset(slot)
+        anchor = anchors[prefix_slot]
+        if layout.cycle_index(slot) > 0:
+            use(topk_field(anchor), producer=anchor, slot=slot)
+            use(kv_field(prefix_slot), producer=prefix_slot, slot=slot)
+        elif slot == start:
+            # The Top-K chain of the slot before the cut.
+            use(topk_field(anchor), producer=anchor, slot=slot)
+    return used
+
+
+def _closing_boundaries(
+    layout: GlmLoopLayout, *, start: int, end: int
+) -> Tuple[int, ...]:
+    """The boundaries where this stage commits the cycle that ends there. A stage
+    that ends at the coda commits the last cycle itself."""
+    return tuple(
+        slot
+        for slot in layout.region_boundaries[1:]
+        if (
+            start <= slot < end
+            if slot < layout.first_coda_slot
+            else start < slot <= end
+        )
+    )
+
+
+def _production_order(layout: GlmLoopLayout) -> Iterator[str]:
+    for slot in range(layout.first_cycle_start, layout.first_coda_slot):
+        if slot in layout.cycle_starts:
+            yield cycle_input_field(layout.cycle_index(slot))
+            yield cycle_beta_field(layout.cycle_index(slot))
+        yield topk_field(slot)
+        yield kv_field(slot)
+
+
+def loop_stage_read_plan(
+    layout: GlmLoopLayout,
+    anchors: Dict[int, int],
+    *,
+    stages: Sequence[Tuple[int, int]],
+    hidden_size: int,
+    hidden_dtype: torch.dtype,
+    index_topk: int,
+    kv_row_bytes: int,
+    max_rows: int,
+) -> Optional[StageReadPlan]:
+    """Which stage reads which loop tensor from which, for effective-slot ranges
+    ``stages``; None when no cut is inside the loop region."""
+
+    def field(name: str) -> StageField:
+        if name.startswith("kv_"):
+            return StageField(name, (kv_row_bytes // 8,), torch.int64)
+        if name.startswith("topk_"):
+            return StageField(name, (index_topk,), torch.int32)
+        width = 1 if name.startswith("cycle_beta_") else hidden_size
+        return StageField(name, (width,), hidden_dtype)
+
+    wanted, readable = [], set()
+    owner = {
+        slot: rank
+        for rank, (start, end) in enumerate(stages)
+        for slot in range(start, end)
+    }
+    produced_by = {}
+    for start, end in stages:
+        by_source: Dict[int, Tuple[str, ...]] = {}
+        used = loop_fields_used(layout, anchors, start=start, end=end)
+        for name, (producer, _) in used.items():
+            source = owner[producer]
+            by_source[source] = (*by_source.get(source, ()), name)
+            produced_by[name] = source
+            readable.add(name)
+        wanted.append(by_source)
+    if not readable:
+        return None
+    published = [[] for _ in stages]
+    for name in _production_order(layout):
+        if name in readable:
+            published[produced_by[name]].append(field(name))
+    return StageReadPlan(
+        published=tuple(tuple(fields) for fields in published),
+        wanted=tuple(wanted),
+        max_rows=max_rows,
+    )
+
+
+def pipeline_loop_read_plan(
+    config,
+    *,
+    pp_size: int,
+    hidden_dtype: torch.dtype,
+    kv_row_bytes: int,
+    max_rows: int,
+) -> Optional[StageReadPlan]:
+    """`loop_stage_read_plan` for the pipeline's layer split."""
+    layout = resolve_glm_loop_layout(config)
+    if layout is None or layout.cycles <= 1:
+        return None
+    return loop_stage_read_plan(
+        layout,
+        cycle0_topk_anchors(config, layout),
+        stages=[
+            get_pp_indices(layout.effective_layers, rank, pp_size)
+            for rank in range(pp_size)
+        ],
+        hidden_size=config.hidden_size,
+        hidden_dtype=hidden_dtype,
+        index_topk=get_dsa_index_topk(config),
+        kv_row_bytes=kv_row_bytes,
+        max_rows=max_rows,
+    )
+
+
 def _row_words(kv_layers: KVLayerRouter, slot: int) -> torch.Tensor:
     """The layer's KV as ``[token slots, row_bytes / 8]`` int64 words."""
     return kv_layers.layer(slot).key().flatten(1).view(torch.int64)
 
 
-class LoopHandoff:
-    """One stage's side of the loop hand-off; idle when neither of its cuts is
-    inside the loop region."""
+class LoopStageLinks:
+    """One stage's side of the loop state that crosses stages; idle when no cut is
+    inside the loop region and in warm-up forwards, which run stage by stage."""
 
     def __init__(
-        self,
-        *,
-        layout: GlmLoopLayout,
-        stage: GlmLoopStage,
-        topk_anchors: Dict[int, int],
+        self, *, layout: GlmLoopLayout, anchors: Dict[int, int], start: int, end: int
     ):
         self._layout = layout
-        self._stage = stage
-        self._anchors = topk_anchors
-        self._receives = stage.receives_cycle
-        self._sends = stage.sends_cycle
-        # The outgoing slots an earlier stage ran are the tail of the incoming ones.
-        self._relayed = tuple(
-            slot for slot in stage.outgoing_prefix if slot in stage.incoming_prefix
+        self._used = loop_fields_used(layout, anchors, start=start, end=end)
+        self._start = start
+        # A later cycle's slots here whose cycle-0 Top-K an earlier stage selected.
+        self._remote_topk = {
+            layout.loop_offset(slot): topk_field(
+                anchors[layout.first_cycle_start + layout.loop_offset(slot)]
+            )
+            for slot in range(start, end)
+            if layout.is_loop_slot(slot)
+            and layout.cycle_index(slot) > 0
+            and layout.first_cycle_start + layout.loop_offset(slot) < start
+        }
+        self._chain_topk = (
+            topk_field(anchors[start])
+            if start in anchors and anchors[start] < start
+            else None
         )
-        self._local = stage.outgoing_prefix[len(self._relayed) :]
+        self._cut_inside_loop = layout.first_cycle_start < end < layout.first_coda_slot
+        self._reads: Optional[StageReads] = None
 
-    def receive(
+    @property
+    def connected(self) -> bool:
+        return self._reads is not None
+
+    def attach(self, reads: StageReads) -> None:
+        self._reads = reads
+
+    def open(
         self,
-        proxy: PPProxyTensors,
+        proxy: Optional[PPProxyTensors],
         *,
         state: GlmLoopState,
         kv_layers: KVLayerRouter,
         loc: torch.Tensor,
-    ) -> PPProxyTensors:
-        """Open the received cycle on ``state``, store the borrowed KV rows, and
-        return the hand-off the base model's forward reads."""
-        if not self._receives:
+    ) -> Optional[PPProxyTensors]:
+        """Start reading what this forward uses of earlier stages, and return the
+        hand-off the base model's forward reads."""
+        self._reads.begin_batch()
+        state.links = self
+        if not self._used:
             return proxy
-        tensors = dict(proxy.tensors)
-        state.cycle_input = tensors.pop(CYCLE_INPUT)
-        state.beta = tensors.pop(CYCLE_BETA)
-        state.incoming_kv = tensors.pop(PREFIX_KV)
-        incoming = self._stage.incoming_prefix
-        topk = {
-            anchor: tensors.pop(topk_field(anchor))
-            for anchor in self._anchors_of(incoming)
-        }
-        for slot in incoming:
-            state.cycle0_topk[self._layout.loop_offset(slot)] = topk[
-                self._anchors[slot]
-            ]
-        for slot in self._stage.borrowed_prefix:
-            _row_words(kv_layers, slot)[loc] = state.incoming_kv[
-                :, incoming.index(slot)
-            ]
-        first = self._stage.start
-        if self._anchors.get(first, first) != first:
-            tensors["topk_indices"] = topk[self._anchors[first]]
-        return PPProxyTensors(tensors)
+        landed = self._reads.read(
+            rows=loc.shape[0],
+            device=loc.device,
+            stores={
+                name: (_row_words(kv_layers, producer), loc)
+                for name, (producer, _) in self._used.items()
+                if name == kv_field(producer)
+            },
+        )
+        tensors = {name: tensor for name, (tensor, _) in landed.items()}
+        for name, (_, slot) in self._used.items():
+            state.arrivals.setdefault(slot, []).append(landed[name][1])
+        return self._install(proxy, state=state, tensors=tensors)
 
-    def send(
+    def open_dummy(
         self,
-        proxy: PPProxyTensors,
+        proxy: Optional[PPProxyTensors],
         *,
         state: GlmLoopState,
+        index_topk: int,
+    ) -> Optional[PPProxyTensors]:
+        """Zeros instead of the reads, for a warm-up forward."""
+        if not self._used:
+            return proxy
+        hidden = proxy["hidden_states"]
+        rows = hidden.shape[0]
+        tensors = {}
+        for name in self._used:
+            if name.startswith("topk_"):
+                tensors[name] = hidden.new_zeros((rows, index_topk), dtype=torch.int32)
+            elif name.startswith("cycle_input_"):
+                tensors[name] = torch.zeros_like(hidden)
+            elif name.startswith("cycle_beta_"):
+                tensors[name] = hidden.new_zeros((rows, 1))
+        return self._install(proxy, state=state, tensors=tensors)
+
+    def _install(self, proxy, *, state, tensors) -> PPProxyTensors:
+        for name, tensor in tensors.items():
+            if name.startswith("cycle_input_"):
+                state.cycle_input = tensor
+            elif name.startswith("cycle_beta_"):
+                state.beta = tensor
+        for offset, name in self._remote_topk.items():
+            state.cycle0_topk[offset] = tensors[name]
+        if self._chain_topk is None:
+            return proxy
+        return PPProxyTensors(
+            {**proxy.tensors, "topk_indices": tensors[self._chain_topk]}
+        )
+
+    def trim(self, proxy: PPProxyTensors) -> None:
+        """The next stage reads the Top-K chain from the stage that selected it."""
+        if self._cut_inside_loop:
+            proxy.tensors.pop("topk_indices", None)
+
+    def await_slot(self, slot: int, *, state: GlmLoopState) -> None:
+        """Hold the forward stream until the fields first used at ``slot`` are here."""
+        for event in state.arrivals.pop(slot, ()):
+            self._reads.wait(event)
+
+    def publish_cycle(self, slot: int, *, state: GlmLoopState) -> None:
+        """Offer the blend state of the cycle that opens at ``slot``."""
+        if slot == self._layout.first_coda_slot:
+            return
+        cycle = self._layout.cycle_index(slot)
+        self._publish(cycle_input_field(cycle), state.cycle_input)
+        self._publish(cycle_beta_field(cycle), state.beta)
+
+    def publish_slot(
+        self,
+        slot: int,
+        *,
+        topk: Optional[torch.Tensor],
         kv_layers: KVLayerRouter,
         loc: torch.Tensor,
     ) -> None:
-        """Add the open cycle and the prefix a later stage attends to ``proxy``."""
-        if not self._sends:
-            return
-        tensors = proxy.tensors
-        # The next stage finds it among the cycle-0 Top-K.
-        tensors.pop("topk_indices", None)
-        tensors[CYCLE_INPUT] = state.cycle_input
-        tensors[CYCLE_BETA] = state.beta
-        tensors[PREFIX_KV] = self._outgoing_rows(
-            incoming_kv=state.incoming_kv, kv_layers=kv_layers, loc=loc
-        )
-        for slot in self._stage.outgoing_prefix:
-            tensors[topk_field(self._anchors[slot])] = state.cycle0_topk[
-                self._layout.loop_offset(slot)
-            ]
+        """Offer the Top-K and the new KV rows of a cycle-0 slot that just ran."""
+        self._publish(topk_field(slot), topk)
+        name = kv_field(slot)
+        if self._reads.publishes(name):
+            self._reads.publish(name, _row_words(kv_layers, slot), index=loc)
 
-    def dummy_fields(
-        self,
-        hidden_states: torch.Tensor,
-        *,
-        kv_layers: KVLayerRouter,
-        index_topk: int,
-    ) -> Dict[str, torch.Tensor]:
-        """Zero loop fields for a warm-up forward, whose generic hand-off has none."""
-        if not self._receives:
-            return {}
-        rows = hidden_states.shape[0]
-        incoming = self._stage.incoming_prefix
-        # A loop slot's window rows and full-length rows share one layout.
-        words = _row_words(kv_layers, self._stage.start).shape[1]
-        fields = {
-            CYCLE_INPUT: torch.zeros_like(hidden_states),
-            CYCLE_BETA: hidden_states.new_zeros((rows, 1)),
-            PREFIX_KV: hidden_states.new_zeros(
-                (rows, len(incoming), words), dtype=torch.int64
-            ),
-        }
-        for anchor in self._anchors_of(incoming):
-            fields[topk_field(anchor)] = hidden_states.new_zeros(
-                (rows, index_topk), dtype=torch.int32
-            )
-        return fields
-
-    def _anchors_of(self, slots: Tuple[int, ...]) -> Tuple[int, ...]:
-        return tuple(dict.fromkeys(self._anchors[slot] for slot in slots))
-
-    def _outgoing_rows(
-        self,
-        *,
-        incoming_kv: Optional[torch.Tensor],
-        kv_layers: KVLayerRouter,
-        loc: torch.Tensor,
-    ) -> torch.Tensor:
-        # Materialized on the forward stream: the send runs on another stream
-        # and must not copy out of a buffer this one may reuse.
-        parts = []
-        if self._relayed:
-            first = self._stage.incoming_prefix.index(self._relayed[0])
-            parts.append(incoming_kv[:, first:])
-        if self._local:
-            parts.append(
-                torch.stack(
-                    [_row_words(kv_layers, slot)[loc] for slot in self._local], dim=1
-                )
-            )
-        return torch.cat(parts, dim=1).contiguous()
+    def _publish(self, name: str, tensor: Optional[torch.Tensor]) -> None:
+        if self._reads.publishes(name):
+            self._reads.publish(name, tensor)

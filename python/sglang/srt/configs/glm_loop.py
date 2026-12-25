@@ -647,15 +647,8 @@ class GlmLoopStage(msgspec.Struct, frozen=True, kw_only=True):
     alias_pairs: Tuple[Tuple[int, int], ...]
     # first local slot past cycle 0; it builds the window the others reuse
     first_later_slot: Optional[int]
-    # cycle-0 slots whose Top-K and new KV rows arrive from the previous stage
-    # and leave for the next one
-    incoming_prefix: Tuple[int, ...]
-    outgoing_prefix: Tuple[int, ...]
-    # the incoming slots a local later-cycle slot attends
+    # earlier stages' cycle-0 slots that a local later-cycle slot attends
     borrowed_prefix: Tuple[int, ...]
-    # an open cycle's input and damp coefficient cross the cut
-    receives_cycle: bool
-    sends_cycle: bool
 
 
 def resolve_glm_loop_stage(
@@ -675,35 +668,14 @@ def resolve_glm_loop_stage(
     attended = {
         layout.first_cycle_start + layout.loop_offset(slot) for slot in later_slots
     }
-    incoming = _open_prefix_slots(layout, cut=start)
     return GlmLoopStage(
         start=start,
         end=end,
         first_local=first_local,
         alias_pairs=tuple(alias_pairs),
         first_later_slot=later_slots[0] if later_slots else None,
-        incoming_prefix=incoming,
-        outgoing_prefix=_open_prefix_slots(layout, cut=end),
-        borrowed_prefix=tuple(slot for slot in incoming if slot in attended),
-        receives_cycle=_cycle_is_open(layout, cut=start),
-        sends_cycle=_cycle_is_open(layout, cut=end),
+        borrowed_prefix=tuple(sorted(slot for slot in attended if slot < start)),
     )
-
-
-def _open_prefix_slots(layout: GlmLoopLayout, *, cut: int) -> Tuple[int, ...]:
-    """The cycle-0 slots before ``cut`` that a later cycle still attends after it."""
-    last_repeat = (layout.cycles - 1) * layout.loop_layers
-    first = layout.first_cycle_start
-    return tuple(
-        slot
-        for slot in range(first, first + layout.loop_layers)
-        if slot < cut <= slot + last_repeat
-    )
-
-
-def _cycle_is_open(layout: GlmLoopLayout, *, cut: int) -> bool:
-    # At the first coda slot the loop stage commits the last cycle itself.
-    return layout.cycles > 1 and layout.first_cycle_start < cut < layout.first_coda_slot
 
 
 def glm_loop_borrowed_prefix_slots(config, *, start: int, end: int) -> Tuple[int, ...]:
