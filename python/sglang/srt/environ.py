@@ -972,6 +972,9 @@ class Envs:
     # known before admission to pull the last prefill stage and needs no ring data.
     # Other micro-batches keep the output ring. Set to 0 as a kill switch.
     SGLANG_ENABLE_PP_PD_LOCAL_RESULT = EnvBool(True)
+    # PP PD prefill: the first stage streams a request's finish once every stage's KV
+    # transfer succeeded; the PP release consensus still frees its KV later.
+    SGLANG_ENABLE_PP_PREFILL_EARLY_FINISH = EnvBool(False)
     SGLANG_DISAGGREGATION_ZMQ_MAX_SOCKETS = EnvInt(16384)
     SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER = EnvBool(False)
     SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK = EnvBool(False)

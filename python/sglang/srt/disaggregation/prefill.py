@@ -2228,6 +2228,48 @@ class SchedulerDisaggregationPrefillMixin:
 
         return done_reqs
 
+    @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_QUEUE)
+    def stream_pp_transferred_finish(self: Scheduler) -> None:
+        """PP first stage: stream the finish of each request every stage has sent,
+        ahead of the PP release consensus, which still frees its KV later and
+        skips the stream as the request's finished output was sent."""
+        reqs = [
+            req
+            for req in self.disagg_prefill_transfer_queue
+            if not req.pending_bootstrap
+            and not req.finished()
+            # Routed experts are collected at release, before the stream.
+            and not req.return_routed_experts
+            and isinstance(req.disagg_kv_sender, CommonKVSender)
+            and not answered_by_prefill(
+                req,
+                disaggregation_mode=self.disaggregation_mode,
+                transfer_backend=self.transfer_backend,
+            )
+        ]
+        if not reqs:
+            return
+        polls = all_reduce_attn_tp_cp(
+            [
+                int(
+                    req.disagg_kv_sender.kv_mgr.check_status_pp_consensus(
+                        req.disagg_kv_sender.bootstrap_room
+                    )
+                )
+                for req in reqs
+            ],
+            self.attn_cp_cpu_group,
+            self.attn_tp_cpu_group,
+        )
+        done_reqs = [req for req, poll in zip(reqs, polls) if poll == KVPoll.Success]
+        if not done_reqs:
+            return
+        for req in done_reqs:
+            req.finish_outside_step(FINISH_LENGTH(length=0))
+        self.output_streamer.stream_output(
+            done_reqs, any(req.return_logprob for req in done_reqs)
+        )
+
     def _release_transferred_req(self: Scheduler, req: Req) -> None:
         self._apply_deferred_frees(req)
         self.request_retirer.release(req, checkpoint=True)

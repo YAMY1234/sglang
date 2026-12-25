@@ -257,6 +257,8 @@ class PPPrefillLoopOptions(msgspec.Struct, frozen=True, kw_only=True):
     pick_ahead: bool
     # SGLANG_ENABLE_PP_PREFILL_RELAY_BEFORE_D2H, on a stage that has a next one.
     relay_before_d2h: bool
+    # SGLANG_ENABLE_PP_PREFILL_EARLY_FINISH, on the first stage.
+    early_finish: bool
 
 
 class SchedulerPPMixin:
@@ -689,10 +691,22 @@ class SchedulerPPMixin:
                 "SGLANG_ENABLE_PP_PREFILL_RELAY_BEFORE_D2H requires TP1, async "
                 "batch depth 0, no attention DP and no PP spec relay"
             )
+        # A peer stage reports Success before its staging chunks land.
+        early_finish = (
+            envs.SGLANG_ENABLE_PP_PREFILL_EARLY_FINISH.get()
+            and self.pp_group.is_first_rank
+            and not self.enable_staging
+        )
+        if early_finish:
+            logger.info(
+                "PP PD prefill streams a request's finish once every stage sent its "
+                "KV (SGLANG_ENABLE_PP_PREFILL_EARLY_FINISH)."
+            )
         return PPPrefillLoopOptions(
             early_send=early_send,
             pick_ahead=pick_ahead,
             relay_before_d2h=relay_before_d2h and not self.pp_group.is_last_rank,
+            early_finish=early_finish,
         )
 
     @DynamicGradMode()
@@ -824,6 +838,8 @@ class SchedulerPPMixin:
                     self.last_mbs[next_mb_id] = self.mbs[next_mb_id]
 
                 self.process_disagg_prefill_transfer_queue()
+                if options.early_finish:
+                    self.stream_pp_transferred_finish()
                 if not self.pp_group.is_last_rank and not options.relay_before_d2h:
                     self._pp_relay_to_next_stage(
                         recv_reqs=recv_reqs, result=result if cur_batch else None

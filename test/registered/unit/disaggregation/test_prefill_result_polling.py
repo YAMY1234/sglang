@@ -32,7 +32,7 @@ from sglang.srt.managers.io_struct import (
     TokenizedGenerateReqInput,
 )
 from sglang.srt.managers.req import Req
-from sglang.srt.managers.req_types import FINISH_ABORT
+from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
 from sglang.srt.managers.schedule_batch import NextBatchPlan, ScheduleBatch
 from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
 from sglang.srt.managers.scheduler import Scheduler, _dispatch_event_loop_once
@@ -1429,6 +1429,73 @@ class TestPPPrefillEarlySend(CustomTestCase):
                 CommonKVSender.send(sender, [1], send_aux=send_aux)
                 kwargs = sender.kv_mgr.add_transfer_request.call_args.kwargs
                 self.assertEqual(kwargs["aux_index"], aux_index)
+
+
+class _ConsensusSender(CommonKVSender):
+    def __init__(self, status):
+        self.bootstrap_room = 7
+        self.kv_mgr = SimpleNamespace(check_status_pp_consensus=lambda room: status)
+
+
+class _FinishReq(SimpleNamespace):
+    def finished(self):
+        return self.finished_reason is not None
+
+    def finish_outside_step(self, reason):
+        self.finished_reason = reason
+
+
+class TestPPPrefillEarlyFinish(CustomTestCase):
+    def test_first_stage_streams_the_finish_once_every_stage_sent(self):
+        """SGLANG_ENABLE_PP_PREFILL_EARLY_FINISH: a request every stage reports
+        sent finishes and streams now; the release consensus frees it later."""
+
+        def req(rid, status, **overrides):
+            fields = dict(
+                rid=rid,
+                pending_bootstrap=False,
+                return_routed_experts=False,
+                return_logprob=False,
+                finished_reason=None,
+                disagg_kv_sender=_ConsensusSender(status),
+            )
+            return _FinishReq(**{**fields, **overrides})
+
+        done = req("done", KVPoll.Success)
+        others = [
+            req("moving", KVPoll.Transferring),
+            req("parked", KVPoll.Success, pending_bootstrap=True),
+            # Its own response, sent when the release consensus streams it.
+            req("own", KVPoll.Success),
+            # Routed experts are collected at release, before the stream.
+            req("experts", KVPoll.Success, return_routed_experts=True),
+            req("fake", KVPoll.Success, disagg_kv_sender=SimpleNamespace()),
+        ]
+        scheduler = SimpleNamespace(
+            disagg_prefill_transfer_queue=[done, *others],
+            attn_tp_cpu_group=None,
+            attn_cp_cpu_group=None,
+            disaggregation_mode=DisaggregationMode.PREFILL,
+            transfer_backend=TransferBackend.MOONCAKE,
+            output_streamer=Mock(),
+            scheduler_stage_metrics=None,
+        )
+        with (
+            patch(
+                "sglang.srt.disaggregation.prefill.all_reduce_attn_tp_cp",
+                side_effect=lambda flags, cp_group, tp_group: flags,
+            ),
+            patch(
+                "sglang.srt.disaggregation.prefill.answered_by_prefill",
+                side_effect=lambda req, **kwargs: req.rid == "own",
+            ),
+        ):
+            SchedulerDisaggregationPrefillMixin.stream_pp_transferred_finish(scheduler)
+            # Streamed requests are finished: a second pass streams nothing.
+            SchedulerDisaggregationPrefillMixin.stream_pp_transferred_finish(scheduler)
+        scheduler.output_streamer.stream_output.assert_called_once_with([done], False)
+        self.assertIsInstance(done.finished_reason, FINISH_LENGTH)
+        self.assertEqual([r.finished_reason for r in others], [None] * len(others))
 
 
 class TestIntermediateChunkSend(CustomTestCase):
