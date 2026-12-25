@@ -23,6 +23,7 @@ the Top-K the paired cycle-0 slot selected instead of running the indexer.
 from __future__ import annotations
 
 import copy
+import functools
 import logging
 import re
 from typing import Dict, Iterable, Iterator, List, Optional, Tuple, Union
@@ -41,10 +42,15 @@ from sglang.srt.configs.glm_loop import (
     resolve_glm_loop_stage,
 )
 from sglang.srt.configs.model_config import dsa_layer_skips_topk, get_dsa_index_topk
+from sglang.srt.configs.pp_partition import LayerHalves, PPStageSpan
+from sglang.srt.distributed import get_pp_stage_span
 from sglang.srt.distributed.pp_stage_reads import (
     StageReadModel,
     StageReadPlan,
     StageReads,
+)
+from sglang.srt.eplb.expert_distribution import (
+    get_global_expert_distribution_recorder,
 )
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.layers.attention.dsa.dsa_loop import (
@@ -53,11 +59,16 @@ from sglang.srt.layers.attention.dsa.dsa_loop import (
 )
 from sglang.srt.layers.cp.base import get_cp_strategy
 from sglang.srt.layers.cp.utils import is_cp_active
+from sglang.srt.layers.layer_boundary.factories import (
+    check_declared_stages,
+    layer_stack,
+)
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.linear import LinearBase
 from sglang.srt.layers.logits_processor import get_in_autotune_dummy_run
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptMixedPrecisionConfig
+from sglang.srt.layers.utils.common import PPMissingLayer, add_prefix
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_context import get_kv_layers
 from sglang.srt.models.glm5_next import (
@@ -114,16 +125,33 @@ def remap_glm_loop_weight_name(name: str, layout: GlmLoopLayout) -> Optional[str
     return name
 
 
+# The decoder-layer children each half of a layer owns, and so loads.
+_HALF_MODULES = {
+    LayerHalves.ATTENTION: ("self_attn", "input_layernorm"),
+    LayerHalves.FFN: ("mlp", "post_attention_layernorm"),
+}
+
+
+def _owned_by(name: str, half: LayerHalves) -> bool:
+    """Whether the layer-relative parameter ``name`` belongs to ``half``."""
+    return half is LayerHalves.FULL or name.split(".", 1)[0] in _HALF_MODULES[half]
+
+
 def stage_weight_name(
     name: str, *, layout: GlmLoopLayout, stage: GlmLoopStage
 ) -> Optional[str]:
     """The local parameter a remapped tensor fills on this pipeline stage, or
-    ``None``. A stage without a layer's cycle-0 slot loads its first later one."""
+    ``None``. A stage without a layer's cycle-0 slot loads its first later one,
+    and a half of the layer from the first slot that runs that half here."""
     layer_match = LAYER_NAME_RE.match(name)
     if layer_match is None:
         return name
     slot, suffix = int(layer_match.group(1)), layer_match.group(2)
-    local = stage.first_local.get(layout.effective_to_physical[slot])
+    physical = layout.effective_to_physical[slot]
+    local = stage.first_attention.get(physical)
+    ffn_local = stage.first_ffn.get(physical)
+    if local != ffn_local and not _owned_by(suffix, LayerHalves.ATTENTION):
+        local = ffn_local
     if local is None:
         return None
     # A later cycle reuses cycle 0's Top-K and builds no indexer.
@@ -377,8 +405,10 @@ def serve_block_fp8_experts_as_mxfp8(quant_config) -> None:
         quant_config.block_fp8_moe_as_mxfp8 = get_parallel().moe_ep_size > 1
 
 
-def alias_module_parameters(dst: nn.Module, src: nn.Module) -> None:
-    """Point every registered Parameter of ``dst`` at ``src``'s Parameter.
+def alias_module_parameters(
+    dst: nn.Module, src: nn.Module, *, half: LayerHalves = LayerHalves.FULL
+) -> None:
+    """Point every registered Parameter of ``dst``'s ``half`` at ``src``'s Parameter.
 
     Only parameters are shared; the module objects (and so layer ids,
     RadixAttention state and KV cache layer ids) stay independent.
@@ -388,9 +418,16 @@ def alias_module_parameters(dst: nn.Module, src: nn.Module) -> None:
     src_params = {
         name: parameter
         for name, parameter in src.named_parameters(remove_duplicate=False)
-        if not (name.startswith("self_attn.indexer.") and dst.self_attn.indexer is None)
+        if _owned_by(name, half)
+        and not (
+            name.startswith("self_attn.indexer.") and dst.self_attn.indexer is None
+        )
     }
-    dst_params = dict(dst.named_parameters(remove_duplicate=False))
+    dst_params = {
+        name: parameter
+        for name, parameter in dst.named_parameters(remove_duplicate=False)
+        if _owned_by(name, half)
+    }
     if src_params.keys() != dst_params.keys():
         raise RuntimeError(
             "GLM LoopLM alias layers have different parameter trees: "
@@ -584,20 +621,26 @@ class GlmLoopSharedSlots:
     """
 
     def __init__(
-        self, layers: nn.ModuleList, alias_pairs: Iterable[Tuple[int, int]]
+        self,
+        layers: nn.ModuleList,
+        alias_pairs: Iterable[Tuple[int, int]],
+        half_alias_pairs: Iterable[Tuple[int, int, LayerHalves]] = (),
     ) -> None:
         self._layers = layers
-        self._alias_pairs = tuple(alias_pairs)
+        # (alias slot, source slot, the half they share)
+        self._alias_pairs = tuple(
+            (dst, src, LayerHalves.FULL) for dst, src in alias_pairs
+        ) + tuple(half_alias_pairs)
         self._source_states: Optional[dict] = None
-        for dst_slot, _ in self._alias_pairs:
-            for module in layers[dst_slot].modules():
+        for dst_slot, _, half in self._alias_pairs:
+            for _, module in _half_modules(layers[dst_slot], half):
                 module.quantized_parameters_are_shared = True
 
     def snapshot_sources(self) -> None:
         """Record each quantized source module once the checkpoint is loaded."""
         self._source_states = {}
-        for _, src_slot in self._alias_pairs:
-            for src in self._layers[src_slot].modules():
+        for _, src_slot, half in self._alias_pairs:
+            for _, src in _half_modules(self._layers[src_slot], half):
                 if getattr(src, "quant_method", None) is not None:
                     self._source_states[id(src)] = (
                         dict(vars(src)),
@@ -610,11 +653,11 @@ class GlmLoopSharedSlots:
                 "GLM LoopLM alias rebind needs the pre-postprocess snapshot "
                 "that load_weights takes"
             )
-        for dst_slot, src_slot in self._alias_pairs:
+        for dst_slot, src_slot, half in self._alias_pairs:
             src_layer, dst_layer = self._layers[src_slot], self._layers[dst_slot]
             # Later cycles reuse Top-K and have no indexer, even when their
             # paired cycle-0 layer owns one.
-            for name, dst in dst_layer.named_modules():
+            for name, dst in _half_modules(dst_layer, half):
                 src = src_layer.get_submodule(name) if name else src_layer
                 # Copy the registration dicts, not the module: layer ids,
                 # streams and KV cache layer ids stay independent.
@@ -635,9 +678,22 @@ class GlmLoopSharedSlots:
                 dispatcher = getattr(dst, "dispatcher", None)
                 if dispatcher is not None:
                     dispatcher.set_quant_config(src.dispatcher.quant_config)
-            _sync_moe_correction_bias(dst_layer)
-            _sync_mla_derived_tensors(dst_layer.self_attn, src_layer.self_attn)
+            if half.runs_ffn:
+                _sync_moe_correction_bias(dst_layer)
+            if half.runs_attention:
+                _sync_mla_derived_tensors(dst_layer.self_attn, src_layer.self_attn)
         self._source_states = None
+
+
+def _half_modules(
+    layer: nn.Module, half: LayerHalves
+) -> Iterator[Tuple[str, nn.Module]]:
+    """``layer``'s modules that hold ``half``'s parameters, by layer-relative name."""
+    if half is LayerHalves.FULL:
+        yield from layer.named_modules()
+        return
+    for child in _HALF_MODULES[half]:
+        yield from getattr(layer, child).named_modules(prefix=child)
 
 
 # Shared or re-registered by GlmLoopSharedSlots.rebind itself.
@@ -702,7 +758,7 @@ class GlmLoopDecoderLayer(Glm5NextDecoderLayer):
                 links.publish_cycle(self.layer_id, state=self.loop_state)
         attended_topk = self.loop_slot.before(prev_topk_indices)
 
-        hidden_states, topk_indices = super().forward(
+        hidden_states, topk_indices = self._run_halves(
             positions,
             hidden_states,
             forward_batch,
@@ -721,6 +777,14 @@ class GlmLoopDecoderLayer(Glm5NextDecoderLayer):
                 loc=forward_batch.out_cache_loc,
             )
         return hidden_states, topk_indices
+
+    def _run_halves(self, *args, **kwargs):
+        """Run the halves of the slot this stage holds: both, for this class."""
+        return super().forward(*args, **kwargs)
+
+    def receive_pipeline_input(self, proxy, forward_batch):
+        """Open the stage on the previous stage's hand-off, which this slot reads first."""
+        return self.attn_boundary.from_pp(proxy, forward_batch)
 
     def _enter_region(
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
@@ -843,6 +907,52 @@ class GlmLoopDecoderLayer(Glm5NextDecoderLayer):
         return residual_batch.set_written(hidden_states, forward_batch)
 
 
+class GlmLoopAttentionHalf(GlmLoopDecoderLayer):
+    """The last slot of a stage cut after its attention. It keeps the slot's loop
+    role, KV and Top-K, and hands its output on with the residual still apart."""
+
+    def _run_halves(
+        self,
+        positions,
+        hidden_states,
+        forward_batch,
+        zero_allocator,
+        gemm_output_zero_allocator,
+        *,
+        prev_topk_indices,
+        capture_output,
+    ):
+        return self.forward_attention(
+            positions,
+            hidden_states,
+            forward_batch,
+            zero_allocator,
+            prev_topk_indices=prev_topk_indices,
+            capture_output=capture_output,
+        )
+
+
+class GlmLoopFfnHalf(GlmLoopDecoderLayer):
+    """The first slot of a stage cut before its FFN. It has no KV and no loop
+    role: Top-K, KV and a region's blend all sit at attention halves."""
+
+    def receive_pipeline_input(self, proxy, forward_batch):
+        """Finish the slot on the hand-off before the stage's first attention."""
+        hidden_states = self.ffn_boundary.from_pp(proxy, forward_batch)
+        recorder = get_global_expert_distribution_recorder()
+        with recorder.with_current_layer(self.layer_id):
+            return self.forward_ffn(
+                forward_batch.positions, hidden_states, forward_batch
+            )
+
+
+_SLOT_CLASSES = {
+    LayerHalves.FULL: GlmLoopDecoderLayer,
+    LayerHalves.ATTENTION: GlmLoopAttentionHalf,
+    LayerHalves.FFN: GlmLoopFfnHalf,
+}
+
+
 def _cycle0_topk(
     topk_indices: Optional[torch.Tensor],
     *,
@@ -882,27 +992,28 @@ class GlmLoopModel(Glm5NextModel):
         self.loop_layout = resolve_glm_loop_layout(config)
         if self.loop_layout is None:
             raise ValueError("GlmLoopModel requires a GLM LoopLM config")
-        # Physical loop layer -> its first slot built here, which holds the
-        # parameters; read by _build_layer during super().__init__().
-        self._loop_alias_sources: dict = {}
-        super().__init__(config, quant_config=quant_config, prefix=prefix)
-        self._loop_alias_sources.clear()
-
         self.loop_stage = resolve_glm_loop_stage(
-            self.loop_layout, start=self.start_layer, end=self.end_layer
+            self.loop_layout, span=self._pipeline_span()
         )
+        # Loop slot -> its layer, for _build_layer to alias a slot onto the
+        # earlier local slots it shares parameters with during super().__init__().
+        self._built_slots: dict = {}
+        super().__init__(config, quant_config=quant_config, prefix=prefix)
+        self._built_slots.clear()
+
         self.loop_state = GlmLoopState(
             self.loop_layout, first_later_slot=self.loop_stage.first_later_slot
         )
         self.loop_links = LoopStageLinks(
             layout=self.loop_layout,
             anchors=cycle0_topk_anchors(config, self.loop_layout),
-            start=self.start_layer,
-            end=self.end_layer,
+            span=self.loop_stage.span,
         )
         self.loop_damp_gates = self._build_damp_gates(config)
         self._configure_loop_slots()
-        self.shared_slots = GlmLoopSharedSlots(self.layers, self.loop_stage.alias_pairs)
+        self.shared_slots = GlmLoopSharedSlots(
+            self.layers, self.loop_stage.alias_pairs, self.loop_stage.half_alias_pairs
+        )
 
     def pipeline_layer_range(self):
         if not get_parallel().pp_stage_tp_sizes:
@@ -917,8 +1028,70 @@ class GlmLoopModel(Glm5NextModel):
         stage = get_parallel().pp_rank
         return cuts[stage], cuts[stage + 1]
 
+    def _pipeline_span(self) -> PPStageSpan:
+        layer_range = self.pipeline_layer_range()
+        if layer_range is not None:
+            return PPStageSpan.whole(*layer_range)
+        parallel = get_parallel()
+        return get_pp_stage_span(
+            self.loop_layout.effective_layers, parallel.pp_rank, parallel.pp_size
+        )
+
+    def _make_layers(self, quant_config, prefix: str):
+        if not self.loop_stage.span.cuts_a_layer:
+            return super()._make_layers(quant_config, prefix)
+        return self._make_cut_layers(quant_config, prefix)
+
+    def _make_cut_layers(self, quant_config, prefix: str):
+        """make_layers for a stage whose first slot runs only its FFN half or
+        whose last runs only its attention half. The neighbouring stages are
+        found half by half, so the slot a cut splits binds across the two ranks."""
+        span = self.loop_stage.span
+        num_slots = self.loop_layout.effective_layers
+
+        def declared(slot, halves):
+            attn, ffn = Glm5NextDecoderLayer.stage_facts(
+                self.config, slot, cp_moe_fp8_transport=self.cp_moe_fp8_transport
+            )
+            stages = (attn,) if halves.runs_attention else ()
+            return (stages + (ffn,)) if halves.runs_ffn else stages
+
+        def neighbour(half):
+            halves = LayerHalves.FFN if half % 2 else LayerHalves.ATTENTION
+            return functools.partial(declared, half // 2, halves)
+
+        def build(stack, slot):
+            halves = span.halves_of(slot)
+            appended = len(stack.appends)
+            layer = self._build_layer(
+                slot, add_prefix(slot, prefix), quant_config, halves=halves
+            )
+            # Another rank binds this slot's stages from the declaration alone.
+            check_declared_stages(
+                stack, appended, declared(slot, halves), f"layer {slot}"
+            )
+            return layer
+
+        from sglang.srt.layers.offloader import get_offloader
+
+        with layer_stack(
+            previous_layers=[neighbour(h) for h in reversed(range(span.start_half))],
+            next_layers=[neighbour(h) for h in range(span.end_half, 2 * num_slots)],
+        ) as stack:
+            layers = nn.ModuleList(
+                [PPMissingLayer() for _ in range(span.layers.start)]
+                + get_offloader().wrap_modules(
+                    build(stack, slot) for slot in span.layers
+                )
+                + [PPMissingLayer() for _ in range(span.layers.stop, num_slots)]
+            )
+        return layers, span.start_layer, span.end_layer
+
+    def local_layer_ids(self) -> range:
+        return self.loop_stage.span.layers
+
     def receive_pipeline_input(self, proxy, forward_batch):
-        if self.start_layer == self.loop_layout.first_coda_slot:
+        if self.loop_stage.starts_at_coda:
             # The middle stage already committed the final cycle's damp gate.
             residual_batch.start(forward_batch)
             hidden_states = proxy["hidden_states"]
@@ -931,27 +1104,34 @@ class GlmLoopModel(Glm5NextModel):
                     target_rows=target_rows,
                 )
             return hidden_states
-        return super().receive_pipeline_input(proxy, forward_batch)
+        first_slot = self.layers[self.loop_stage.span.layers.start]
+        return first_slot.receive_pipeline_input(proxy, forward_batch)
 
-    def _build_layer(self, idx: int, prefix: str, quant_config) -> nn.Module:
-        layer = GlmLoopDecoderLayer(
+    def _build_layer(
+        self,
+        idx: int,
+        prefix: str,
+        quant_config,
+        halves: LayerHalves = LayerHalves.FULL,
+    ) -> nn.Module:
+        layer = _SLOT_CLASSES[halves](
             config=self.config,
             layer_id=idx,
             quant_config=quant_config,
             prefix=prefix,
             alt_stream=self.alt_stream,
             cp_moe_fp8_transport=self.cp_moe_fp8_transport,
+            halves=halves,
         )
         if not self.loop_layout.is_loop_slot(idx):
             return layer
-        source = self._loop_alias_sources.setdefault(
-            self.loop_layout.effective_to_physical[idx], layer
-        )
-        if source is not layer:
+        self._built_slots[idx] = layer
+        for source, half in self.loop_stage.sources_of(idx):
             # One duplicate layer is allocated transiently before its
             # parameters are dropped for the first slot's storage.
-            alias_module_parameters(layer, source)
-            _sync_moe_correction_bias(layer)
+            alias_module_parameters(layer, self._built_slots[source], half=half)
+            if half.runs_ffn:
+                _sync_moe_correction_bias(layer)
         return layer
 
     def _build_damp_gates(self, config: GlmLoopTextConfig) -> Optional[nn.ModuleList]:
@@ -972,6 +1152,10 @@ class GlmLoopModel(Glm5NextModel):
         for slot, layer in enumerate(self.layers):
             if not isinstance(layer, GlmLoopDecoderLayer):
                 continue
+            if layer.self_attn is None:
+                # The slot's loop role is its attention half's, on another stage.
+                enable_small_m_gemv(layer)
+                continue
             layer.loop_state = self.loop_state
             layer.loop_layout = layout
             # Keep the gates registered only on the model so named_parameters
@@ -980,7 +1164,9 @@ class GlmLoopModel(Glm5NextModel):
             layer.loop_region_entry = (
                 layout.cycles > 1
                 and slot in layout.region_boundaries
-                and not (slot == self.start_layer == layout.first_coda_slot)
+                and not (
+                    slot == layout.first_coda_slot and self.loop_stage.starts_at_coda
+                )
             )
             cycle = (
                 layout.cycle_index(slot)
@@ -1036,7 +1222,7 @@ class GlmLoopModel(Glm5NextModel):
         IndexShare, so a short prefill also takes the same kernels as there.
         """
         for layer in self.layers:
-            if isinstance(layer, GlmLoopDecoderLayer):
+            if isinstance(layer, GlmLoopDecoderLayer) and layer.self_attn is not None:
                 layer.self_attn.loop_force_mla = True
                 layer.self_attn.attn_mqa.loop_force_mla = True
 
@@ -1051,9 +1237,8 @@ class GlmLoopModel(Glm5NextModel):
         # Normalize every token field of the hand-off to this stage's row
         # layout before parent forward reads hidden states, residual and Top-K.
         if pp_proxy_tensors is not None:
-            shard_cp = (
-                self.start_layer != self.loop_layout.first_coda_slot
-                and is_cp_active(forward_batch)
+            shard_cp = not self.loop_stage.starts_at_coda and is_cp_active(
+                forward_batch
             )
             pp_proxy_tensors = _normalize_pipeline_input(
                 pp_proxy_tensors, positions, forward_batch, shard_cp=shard_cp
@@ -1069,10 +1254,7 @@ class GlmLoopModel(Glm5NextModel):
                 input_embeds=input_embeds,
                 pp_proxy_tensors=pp_proxy_tensors,
             )
-            if (
-                self.end_layer == self.loop_layout.first_coda_slot
-                and not self.pp_group.is_last_rank
-            ):
+            if self.loop_stage.ends_at_coda and not self.pp_group.is_last_rank:
                 # Keep both cycles, their Top-K snapshots, and their gate input on
                 # the loop stage. The coda consumes one materialized residual.
                 hidden = result["hidden_states"]
@@ -1080,7 +1262,9 @@ class GlmLoopModel(Glm5NextModel):
                 if residual is not None:
                     hidden = hidden + residual
                 if self.loop_layout.cycles > 1:
-                    self.loop_links.await_slot(self.end_layer, state=self.loop_state)
+                    self.loop_links.await_slot(
+                        self.loop_layout.first_coda_slot, state=self.loop_state
+                    )
                     hidden = blend_cycle_output(
                         hidden, self.loop_state.cycle_input, self.loop_state.beta
                     )
@@ -1237,7 +1421,7 @@ class GlmLoopForConditionalGeneration(Glm5NextForConditionalGeneration, StageRea
             self.config.hidden_size, torch.bfloat16
         )
         skip_input_layers = skip_q_layers = mega_prequant_layers = 0
-        for layer_id in range(self.start_layer, self.end_layer):
+        for layer_id in self.model.local_layer_ids():
             layer = self.model.layers[layer_id]
             attn = layer.self_attn
             if (

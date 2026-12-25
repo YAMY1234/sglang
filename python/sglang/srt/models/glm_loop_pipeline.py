@@ -15,7 +15,8 @@ import torch
 
 from sglang.srt.configs.glm_loop import GlmLoopLayout, resolve_glm_loop_layout
 from sglang.srt.configs.model_config import dsa_layer_skips_topk, get_dsa_index_topk
-from sglang.srt.distributed import get_pp_indices
+from sglang.srt.configs.pp_partition import PPStageSpan
+from sglang.srt.distributed import get_pp_stage_span
 from sglang.srt.distributed.pp_stage_reads import (
     StageField,
     StageReadPlan,
@@ -57,11 +58,13 @@ def cycle0_topk_anchors(config, layout: GlmLoopLayout) -> Dict[int, int]:
 
 
 def loop_fields_used(
-    layout: GlmLoopLayout, anchors: Dict[int, int], *, start: int, end: int
+    layout: GlmLoopLayout, anchors: Dict[int, int], *, span: PPStageSpan
 ) -> Dict[str, Tuple[int, int]]:
-    """The fields the stage ``[start, end)`` reads from earlier ones, in the order
+    """The fields the stage running ``span`` reads from earlier ones, in the order
     it uses them: name -> (producing slot, first slot here that uses it). The slot
-    ``first_coda_slot`` stands for the blend that closes the loop."""
+    ``first_coda_slot`` stands for the blend that closes the loop. Every field is
+    produced and used by an attention half, at a slot the stage owns KV for."""
+    start, end = span.start_layer, span.end_layer
     used = {}
 
     def use(name, *, producer, slot):
@@ -69,7 +72,7 @@ def loop_fields_used(
             used.setdefault(name, (producer, slot))
 
     for slot in range(start, end + 1):
-        if slot in _closing_boundaries(layout, start=start, end=end):
+        if slot in _closing_boundaries(layout, span=span):
             opened = slot - layout.loop_layers
             cycle = layout.cycle_index(opened)
             use(cycle_input_field(cycle), producer=opened, slot=slot)
@@ -87,18 +90,17 @@ def loop_fields_used(
     return used
 
 
-def _closing_boundaries(
-    layout: GlmLoopLayout, *, start: int, end: int
-) -> Tuple[int, ...]:
-    """The boundaries where this stage commits the cycle that ends there. A stage
-    that ends at the coda commits the last cycle itself."""
+def _closing_boundaries(layout: GlmLoopLayout, *, span: PPStageSpan) -> Tuple[int, ...]:
+    """The boundaries where this stage commits the cycle that ends there: a cycle
+    at the attention half that opens the next one, the last cycle on the stage
+    that runs the FFN half of the last loop slot."""
     return tuple(
         slot
         for slot in layout.region_boundaries[1:]
         if (
-            start <= slot < end
+            span.runs_attention(slot)
             if slot < layout.first_coda_slot
-            else start < slot <= end
+            else span.runs_ffn(slot - 1)
         )
     )
 
@@ -116,15 +118,15 @@ def loop_stage_read_plan(
     layout: GlmLoopLayout,
     anchors: Dict[int, int],
     *,
-    stages: Sequence[Tuple[int, int]],
+    stages: Sequence[PPStageSpan],
     hidden_size: int,
     hidden_dtype: torch.dtype,
     index_topk: int,
     kv_row_bytes: int,
     max_rows: int,
 ) -> Optional[StageReadPlan]:
-    """Which stage reads which loop tensor from which, for effective-slot ranges
-    ``stages``; None when no cut is inside the loop region."""
+    """Which stage reads which loop tensor from which, for the slot halves each of
+    ``stages`` runs; None when no cut is inside the loop region."""
 
     def field(name: str) -> StageField:
         if name.startswith("kv_"):
@@ -137,13 +139,13 @@ def loop_stage_read_plan(
     wanted, readable = [], set()
     owner = {
         slot: rank
-        for rank, (start, end) in enumerate(stages)
-        for slot in range(start, end)
+        for rank, span in enumerate(stages)
+        for slot in range(span.start_layer, span.end_layer)
     }
     produced_by = {}
-    for start, end in stages:
+    for span in stages:
         by_source: Dict[int, Tuple[str, ...]] = {}
-        used = loop_fields_used(layout, anchors, start=start, end=end)
+        used = loop_fields_used(layout, anchors, span=span)
         for name, (producer, _) in used.items():
             source = owner[producer]
             by_source[source] = (*by_source.get(source, ()), name)
@@ -179,7 +181,7 @@ def pipeline_loop_read_plan(
         layout,
         cycle0_topk_anchors(config, layout),
         stages=[
-            get_pp_indices(layout.effective_layers, rank, pp_size)
+            get_pp_stage_span(layout.effective_layers, rank, pp_size)
             for rank in range(pp_size)
         ],
         hidden_size=config.hidden_size,
@@ -200,10 +202,11 @@ class LoopStageLinks:
     inside the loop region and in warm-up forwards, which run stage by stage."""
 
     def __init__(
-        self, *, layout: GlmLoopLayout, anchors: Dict[int, int], start: int, end: int
+        self, *, layout: GlmLoopLayout, anchors: Dict[int, int], span: PPStageSpan
     ):
+        start, end = span.start_layer, span.end_layer
         self._layout = layout
-        self._used = loop_fields_used(layout, anchors, start=start, end=end)
+        self._used = loop_fields_used(layout, anchors, span=span)
         self._start = start
         # A later cycle's slots here whose cycle-0 Top-K an earlier stage selected.
         self._remote_topk = {

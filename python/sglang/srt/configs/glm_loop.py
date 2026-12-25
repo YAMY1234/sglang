@@ -37,6 +37,8 @@ from typing import Dict, List, Optional, Tuple, Union
 import msgspec
 from transformers.configuration_utils import PretrainedConfig
 
+from sglang.srt.configs.pp_partition import LayerHalves, PPStageSpan
+
 GLM_LOOP_ARCHITECTURE = "GlmLoopForConditionalGeneration"
 GLM_LOOP_NEXTN_ARCHITECTURE = "GlmLoopForConditionalGenerationNextN"
 
@@ -636,30 +638,60 @@ def glm_loop_window_slots(config) -> Optional[Tuple[int, ...]]:
 
 
 class GlmLoopStage(msgspec.Struct, frozen=True, kw_only=True):
-    """What one pipeline stage ``[start, end)`` of effective slots shares and
-    exchanges when the pipeline is cut inside the loop region."""
+    """What one pipeline stage shares and exchanges when the pipeline is cut
+    inside the loop region. ``span`` is the slot halves it runs; it keeps KV for
+    the slots whose attention it runs, ``[span.start_layer, span.end_layer)``."""
 
-    start: int
-    end: int
-    # physical checkpoint layer -> the first local slot running it
-    first_local: Dict[int, int]
+    span: PPStageSpan
+    # physical checkpoint layer -> the first local slot running its attention half
+    first_attention: Dict[int, int]
+    # physical checkpoint layer -> the first local slot running its FFN half
+    first_ffn: Dict[int, int]
     # (later local slot, first local slot) pairs that run one physical layer
     alias_pairs: Tuple[Tuple[int, int], ...]
+    # (local slot, first local slot, half) pairs that share only one half: the
+    # stage runs the other half of one of the two slots elsewhere or not at all
+    half_alias_pairs: Tuple[Tuple[int, int, LayerHalves], ...]
     # first local slot past cycle 0; it builds the window the others reuse
     first_later_slot: Optional[int]
     # earlier stages' cycle-0 slots that a local later-cycle slot attends
     borrowed_prefix: Tuple[int, ...]
+    # the stage starts, or ends, on the whole-slot cut at the first coda slot
+    starts_at_coda: bool
+    ends_at_coda: bool
+
+    def sources_of(self, slot: int) -> Tuple[Tuple[int, LayerHalves], ...]:
+        """The earlier local slots ``slot`` takes parameters from, and which half."""
+        whole = tuple(
+            (src, LayerHalves.FULL) for dst, src in self.alias_pairs if dst == slot
+        )
+        return whole + tuple(
+            (src, half) for dst, src, half in self.half_alias_pairs if dst == slot
+        )
 
 
-def resolve_glm_loop_stage(
-    layout: GlmLoopLayout, *, start: int, end: int
-) -> GlmLoopStage:
-    """The stage running effective slots ``[start, end)`` of ``layout``."""
-    first_local, alias_pairs = {}, []
-    for slot in range(start, end):
-        primary = first_local.setdefault(layout.effective_to_physical[slot], slot)
-        if primary != slot:
-            alias_pairs.append((slot, primary))
+def resolve_glm_loop_stage(layout: GlmLoopLayout, *, span: PPStageSpan) -> GlmLoopStage:
+    """The stage running the slot halves ``span`` of ``layout``."""
+    first_attention, first_ffn = {}, {}
+    alias_pairs, half_alias_pairs = [], []
+    for slot in span.layers:
+        halves = span.halves_of(slot)
+        physical = layout.effective_to_physical[slot]
+        sources = {}
+        if halves.runs_attention:
+            sources[LayerHalves.ATTENTION] = first_attention.setdefault(physical, slot)
+        if halves.runs_ffn:
+            sources[LayerHalves.FFN] = first_ffn.setdefault(physical, slot)
+        if halves is LayerHalves.FULL and len(set(sources.values())) == 1:
+            if sources[LayerHalves.ATTENTION] != slot:
+                alias_pairs.append((slot, sources[LayerHalves.ATTENTION]))
+        else:
+            half_alias_pairs.extend(
+                (slot, source, half)
+                for half, source in sources.items()
+                if source != slot
+            )
+    start, end = span.start_layer, span.end_layer
     later_slots = [
         slot
         for slot in range(start, end)
@@ -668,23 +700,28 @@ def resolve_glm_loop_stage(
     attended = {
         layout.first_cycle_start + layout.loop_offset(slot) for slot in later_slots
     }
+    coda_half = 2 * layout.first_coda_slot
     return GlmLoopStage(
-        start=start,
-        end=end,
-        first_local=first_local,
+        span=span,
+        first_attention=first_attention,
+        first_ffn=first_ffn,
         alias_pairs=tuple(alias_pairs),
+        half_alias_pairs=tuple(half_alias_pairs),
         first_later_slot=later_slots[0] if later_slots else None,
         borrowed_prefix=tuple(sorted(slot for slot in attended if slot < start)),
+        starts_at_coda=span.start_half == coda_half,
+        ends_at_coda=span.end_half == coda_half,
     )
 
 
 def glm_loop_borrowed_prefix_slots(config, *, start: int, end: int) -> Tuple[int, ...]:
-    """Cycle-0 slots of earlier stages whose KV the stage ``[start, end)`` keeps
-    a copy of; empty for any other model."""
+    """Cycle-0 slots of earlier stages whose KV the stage owning the KV of slots
+    ``[start, end)`` keeps a copy of; empty for any other model."""
     layout = resolve_glm_loop_layout(config)
     if layout is None:
         return ()
-    return resolve_glm_loop_stage(layout, start=start, end=end).borrowed_prefix
+    span = PPStageSpan.whole(start, end)
+    return resolve_glm_loop_stage(layout, span=span).borrowed_prefix
 
 
 def expand_glm_loop_config(text_config: GlmLoopTextConfig) -> GlmLoopLayout:

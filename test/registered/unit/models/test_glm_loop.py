@@ -19,6 +19,7 @@ from sglang.srt.configs.glm_loop import (
     resolve_glm_loop_stage,
 )
 from sglang.srt.configs.model_config import dsa_layer_skips_topk
+from sglang.srt.configs.pp_partition import LayerHalves, PPStageSpan
 from sglang.srt.distributed.pp_stage_reads import StageReads
 from sglang.srt.layers.attention.dsa import dsa_loop
 from sglang.srt.layers.attention.dsa.dsa_loop import (
@@ -53,7 +54,9 @@ from sglang.srt.models.glm5_next import (
     swiglu_clamped,
 )
 from sglang.srt.models.glm_loop import (
+    GlmLoopAttentionHalf,
     GlmLoopDecoderLayer,
+    GlmLoopFfnHalf,
     GlmLoopForConditionalGeneration,
     GlmLoopModel,
     GlmLoopSharedSlots,
@@ -210,7 +213,51 @@ class _Block(nn.Module):
         self.layer_id = layer_id
 
 
+class _HalfBlock(nn.Module):
+    """A decoder-layer-shaped stand-in whose attention half may be absent."""
+
+    def __init__(self, layer_id: int, *, attention: bool = True):
+        super().__init__()
+        self.self_attn = _Attention() if attention else None
+        self.input_layernorm = nn.LayerNorm(4) if attention else None
+        self.mlp = _MoE()
+        self.mlp.experts = _Experts(layer_id)
+        self.post_attention_layernorm = nn.LayerNorm(4)
+        self.layer_id = layer_id
+
+
 class TestLoopParameterAliasing(CustomTestCase):
+    def test_a_half_alias_shares_only_that_half(self):
+        """A stage cut inside a slot may run a physical layer's FFN half in its
+        first slot and the whole layer in a later one: the later slot's FFN must
+        follow the first slot's storage and postprocess, and its attention keep
+        its own, which the checkpoint fills there."""
+        source, alias = _HalfBlock(4, attention=False), _HalfBlock(8)
+        own_kv_b = alias.self_attn.kv_b_proj.weight
+        alias_module_parameters(alias, source, half=LayerHalves.FFN)
+        layers = nn.ModuleList([source, alias])
+        shared = GlmLoopSharedSlots(layers, (), [(1, 0, LayerHalves.FFN)])
+
+        for name, module in alias.named_modules():
+            flag = getattr(module, "quantized_parameters_are_shared", False)
+            self.assertEqual(flag, name.startswith(("mlp", "post_attention")), name)
+        shared.snapshot_sources()
+        _postprocess(source.mlp.experts)
+        source.post_attention_layernorm.weight = nn.Parameter(torch.full((4,), 2.0))
+        shared.rebind()
+
+        self.assertIs(alias.mlp.experts._kernel_alpha, source.mlp.experts._kernel_alpha)
+        self.assertIs(
+            alias.post_attention_layernorm.weight,
+            source.post_attention_layernorm.weight,
+        )
+        self.assertIs(
+            alias.mlp.topk.topk_config.correction_bias,
+            source.mlp.gate.e_score_correction_bias,
+        )
+        self.assertIs(alias.self_attn.kv_b_proj.weight, own_kv_b)
+        self.assertIsNone(alias.self_attn.w_kc)
+
     def test_alias_shares_storage_but_not_slot_state(self):
         """A later cycle runs the cycle-0 weights with its own KV layer id."""
         source, alias = _Block(0), _Block(1)
@@ -371,23 +418,30 @@ class _LoopModel(GlmLoopModel):
         self.start_layer, self.end_layer = start_layer, end_layer
 
 
-def _wire_loop(model):
+def _wire_loop(model, span=None):
     """What GlmLoopModel.__init__ installs after the layers are built."""
     layout = model.loop_layout
-    model.loop_stage = resolve_glm_loop_stage(
-        layout, start=model.start_layer, end=model.end_layer
-    )
+    if span is None:
+        span = PPStageSpan.whole(model.start_layer, model.end_layer)
+    model.loop_stage = resolve_glm_loop_stage(layout, span=span)
     model.loop_state = GlmLoopState(
         layout, first_later_slot=model.loop_stage.first_later_slot
     )
     model.loop_links = LoopStageLinks(
         layout=layout,
         anchors=cycle0_topk_anchors(model.config, layout),
-        start=model.start_layer,
-        end=model.end_layer,
+        span=span,
     )
     model.loop_damp_gates = model._build_damp_gates(model.config)
     model._configure_loop_slots()
+
+
+def _place(model, start, end):
+    """Move a wired model onto the stage owning the whole slots [start, end)."""
+    model.start_layer, model.end_layer = start, end
+    model.loop_stage = resolve_glm_loop_stage(
+        model.loop_layout, span=PPStageSpan.whole(start, end)
+    )
 
 
 class _LoopLayer(GlmLoopDecoderLayer):
@@ -417,8 +471,8 @@ class TestLoopDampBlend(CustomTestCase):
         from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 
         model = self._wired_model()
-        model.start_layer = model.loop_layout.first_cycle_start
-        model.end_layer = model.loop_layout.first_coda_slot
+        layout = model.loop_layout
+        _place(model, layout.first_cycle_start, layout.first_coda_slot)
         model.pp_group = SimpleNamespace(is_last_rank=False)
         hidden = torch.tensor([[4.0, 5.0]])
         residual = torch.tensor([[2.0, 3.0]])
@@ -439,7 +493,7 @@ class TestLoopDampBlend(CustomTestCase):
         self.assertIs(output["topk_indices"], indices)
         self.assertIsNone(model.loop_state.cycle_input)
 
-        model.start_layer = model.loop_layout.first_coda_slot
+        _place(model, layout.first_coda_slot, layout.effective_layers)
         model._configure_loop_slots()
         self.assertFalse(model.layers[model.start_layer].loop_region_entry)
         batch = SimpleNamespace(residual_stream=None)
@@ -456,8 +510,8 @@ class TestLoopDampBlend(CustomTestCase):
         from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 
         model = self._wired_model()
-        model.start_layer = model.loop_layout.first_cycle_start
-        model.end_layer = model.loop_layout.first_coda_slot
+        layout = model.loop_layout
+        _place(model, layout.first_cycle_start, layout.first_coda_slot)
         model.pp_group = SimpleNamespace(is_last_rank=False)
         rows = 7
         hidden = torch.arange(8 * 2, dtype=torch.float32).reshape(8, 2)
@@ -514,6 +568,8 @@ class TestLoopDampBlend(CustomTestCase):
                 self.seen = seen
                 self.attn_boundary = _Boundary()
 
+            receive_pipeline_input = GlmLoopDecoderLayer.receive_pipeline_input
+
             def forward(self, pos, hidden, b, *args, prev_topk_indices=None, **kwargs):
                 self.seen["hidden"] = hidden[:, 0].tolist()
                 self.seen["positions"] = pos.tolist()
@@ -569,6 +625,11 @@ class TestLoopDampBlend(CustomTestCase):
 
                         model = _LoopModel(1, 2)
                         model.loop_layout = SimpleNamespace(first_coda_slot=4)
+                        model.loop_stage = SimpleNamespace(
+                            span=PPStageSpan.whole(1, 2),
+                            starts_at_coda=False,
+                            ends_at_coda=False,
+                        )
                         model.loop_links = SimpleNamespace(
                             connected=False, trim=lambda proxy: None
                         )
@@ -634,8 +695,8 @@ class TestLoopDampBlend(CustomTestCase):
         from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 
         model = self._wired_model()
-        model.start_layer = model.loop_layout.first_coda_slot
-        model.end_layer = model.loop_layout.effective_layers
+        layout = model.loop_layout
+        _place(model, layout.first_coda_slot, layout.effective_layers)
         model.pp_group = SimpleNamespace(is_first_rank=False, is_last_rank=True)
 
         # Direct coda receive_pipeline_input pads 7 logical rows to 8 positions.
@@ -876,7 +937,7 @@ def _connect_stages(stages, *, max_rows):
     plan = loop_stage_read_plan(
         layout,
         cycle0_topk_anchors(config, layout),
-        stages=[(m.start_layer, m.end_layer) for m in stages],
+        stages=[m.loop_stage.span for m in stages],
         hidden_size=config.hidden_size,
         hidden_dtype=torch.float32,
         index_topk=2,
@@ -907,6 +968,10 @@ def _connect_stages(stages, *, max_rows):
         )
 
 
+# A hand-off whose stream the toy layers keep complete.
+_TOY_BOUNDARY = SimpleNamespace(from_pp=lambda proxy, batch: proxy["hidden_states"])
+
+
 class _ToyPipelineLayer(_LoopLayer):
     """Reads and writes what a real slot does: its physical layer's weight, its
     own KV rows, cycle 0's KV for a later cycle, and the Top-K it is handed."""
@@ -915,6 +980,7 @@ class _ToyPipelineLayer(_LoopLayer):
         super().__init__(slot)
         self.weight = 0.3 + 0.1 * physical
         self.selects_topk = selects_topk
+        self.attn_boundary = self.ffn_boundary = _TOY_BOUNDARY
 
     def attend(self, hidden, batch, topk):
         rows = batch.kv.rows
@@ -932,12 +998,62 @@ class _ToyPipelineLayer(_LoopLayer):
         step = torch.tanh(0.1 * (hidden * self.weight + bank.sum() + picked))
         return hidden + step, topk
 
+    def feed_forward(self, hidden):
+        return hidden + torch.tanh(0.1 * hidden.roll(1, dims=-1) * (self.weight + 0.5))
 
-def _toy_layer_forward(layer, _, hidden, batch, *args, prev_topk_indices, **kwargs):
+
+class _ToyAttentionHalf(_ToyPipelineLayer, GlmLoopAttentionHalf):
+    pass
+
+
+class _ToyFfnHalf(_ToyPipelineLayer, GlmLoopFfnHalf):
+    def __init__(self, slot, **kwargs):
+        super().__init__(slot, **kwargs)
+        self.self_attn = None
+
+
+_TOY_SLOTS = {
+    LayerHalves.FULL: _ToyPipelineLayer,
+    LayerHalves.ATTENTION: _ToyAttentionHalf,
+    LayerHalves.FFN: _ToyFfnHalf,
+}
+
+
+class _LayerRecorder:
+    """The expert-distribution recorder's view: the slot an MoE runs under."""
+
+    current = None
+
+    @contextlib.contextmanager
+    def with_current_layer(self, layer_id):
+        self.current = layer_id
+        yield
+        self.current = None
+
+
+_RECORDER = _LayerRecorder()
+
+
+def _toy_attention(layer, _, hidden, batch, *args, prev_topk_indices, **kwargs):
     hidden, topk = layer.attend(hidden, batch, prev_topk_indices)
     # The toy stream is always complete: no residual is left to add.
     residual_batch.start(batch)
     return hidden, topk
+
+
+def _toy_ffn(layer, _, hidden, batch):
+    if isinstance(layer, GlmLoopFfnHalf):
+        # EPLB and the routed-expert stats index an MoE by its own slot.
+        assert _RECORDER.current == layer.layer_id, (_RECORDER.current, layer)
+    residual_batch.start(batch)
+    return layer.feed_forward(hidden)
+
+
+def _toy_layer_forward(layer, positions, hidden, batch, *args, prev_topk_indices, **kw):
+    hidden, topk = _toy_attention(
+        layer, positions, hidden, batch, prev_topk_indices=prev_topk_indices
+    )
+    return _toy_ffn(layer, positions, hidden, batch), topk
 
 
 def _toy_model_forward(model, _, positions, batch, *, input_embeds, pp_proxy_tensors):
@@ -945,7 +1061,7 @@ def _toy_model_forward(model, _, positions, batch, *, input_embeds, pp_proxy_ten
     residual_batch.start(batch)
     hidden, topk = input_embeds, None
     if pp_proxy_tensors is not None:
-        hidden = pp_proxy_tensors["hidden_states"]
+        hidden = model.receive_pipeline_input(pp_proxy_tensors, batch)
         topk = pp_proxy_tensors.tensors.get("topk_indices")
     for slot in range(model.start_layer, model.end_layer):
         hidden, topk = model.layers[slot](
@@ -959,39 +1075,73 @@ def _toy_model_forward(model, _, positions, batch, *, input_embeds, pp_proxy_ten
     return proxy
 
 
+@contextlib.contextmanager
+def _toy_stages(*, autotune=False):
+    with (
+        torch.no_grad(),
+        patch.object(Glm5NextModel, "forward", _toy_model_forward),
+        patch.object(Glm5NextDecoderLayer, "forward", _toy_layer_forward),
+        patch.object(Glm5NextDecoderLayer, "forward_attention", _toy_attention),
+        patch.object(Glm5NextDecoderLayer, "forward_ffn", _toy_ffn),
+        patch(
+            "sglang.srt.models.glm_loop.get_parallel",
+            lambda: SimpleNamespace(attn_dp_size=1),
+        ),
+        patch("sglang.srt.models.glm_loop.is_cp_active", return_value=False),
+        patch(
+            "sglang.srt.models.glm_loop.get_global_expert_distribution_recorder",
+            return_value=_RECORDER,
+        ),
+        patch(
+            "sglang.srt.models.glm_loop.get_in_autotune_dummy_run",
+            return_value=autotune,
+        ),
+    ):
+        yield
+
+
 class TestLoopPipelineCuts(CustomTestCase):
     # The loop opens on the prelude's Top-K and one group ends mid-loop.
     INDEXER_TYPES = ["full", "shared", "full", "shared", "full", "shared", "full"]
     INDEXER_TYPES += ["full", "shared"]
     CHUNKS = tuple(torch.arange(0, 8).split([2, 1, 1, 1, 1, 1, 1]))
 
-    def _stage(self, config, start, end):
+    def _config(self, cycles):
+        config = make_config(cycles, list(self.INDEXER_TYPES))
+        expand_glm_loop_config(config)
+        return config
+
+    def _stage(self, config, span):
         layout = resolve_glm_loop_layout(config)
-        model = _LoopModel(start, end)
+        model = _LoopModel(span.start_layer, span.end_layer)
         model.config, model.loop_layout = config, layout
-        model.pp_group = SimpleNamespace(is_last_rank=end == layout.effective_layers)
+        model.pp_group = SimpleNamespace(
+            is_last_rank=span.end_half == 2 * layout.effective_layers
+        )
         model.layers = nn.ModuleList(
-            _ToyPipelineLayer(
+            nn.Identity()
+            if span.halves_of(slot) is None
+            else _TOY_SLOTS[span.halves_of(slot)](
                 slot,
                 physical=layout.effective_to_physical[slot],
                 selects_topk=not dsa_layer_skips_topk(config, slot),
             )
-            if start <= slot < end
-            else nn.Identity()
             for slot in range(layout.effective_layers)
         )
-        _wire_loop(model)
+        _wire_loop(model, span)
         for cycle, gate in enumerate(model.loop_damp_gates):
             nn.init.constant_(gate.weight, 0.2 + 0.3 * cycle)
             nn.init.constant_(gate.bias, 0.1)
         return model
 
     def _run(self, config, cuts):
-        """The last stage's output for the chunks of one prompt; each stage only
-        has its own KV layers, its hand-off, and what it read of other stages."""
-        bounds = (0, *cuts, resolve_glm_loop_layout(config).effective_layers)
+        """The last stage's output for the chunks of one prompt, the pipeline cut
+        at ``cuts`` in slot halves; each stage only has its own KV layers, its
+        hand-off, and what it read of other stages."""
+        bounds = (0, *cuts, 2 * resolve_glm_loop_layout(config).effective_layers)
         stages = [
-            self._stage(config, start, end) for start, end in zip(bounds, bounds[1:])
+            self._stage(config, PPStageSpan(start, end))
+            for start, end in zip(bounds, bounds[1:])
         ]
         pools = [
             _ToyKV(
@@ -1010,6 +1160,7 @@ class TestLoopPipelineCuts(CustomTestCase):
                     residual_stream=None,
                     forward_mode=ForwardMode.EXTEND,
                     out_cache_loc=loc,
+                    positions=loc,
                     kv=kv,
                 )
                 with patch("sglang.srt.models.glm_loop.get_kv_layers", lambda: kv):
@@ -1030,56 +1181,62 @@ class TestLoopPipelineCuts(CustomTestCase):
         """A later cycle on another stage must see the cycle-0 KV of every
         chunk, the paired Top-K, and the open cycle's blend state; missing any
         of them still generates text, only a wrong one."""
-        with (
-            torch.no_grad(),
-            patch.object(Glm5NextModel, "forward", _toy_model_forward),
-            patch.object(Glm5NextDecoderLayer, "forward", _toy_layer_forward),
-            patch(
-                "sglang.srt.models.glm_loop.get_parallel",
-                lambda: SimpleNamespace(attn_dp_size=1),
-            ),
-            patch("sglang.srt.models.glm_loop.is_cp_active", return_value=False),
-        ):
+        with _toy_stages():
             for cycles in (2, 3):
-                config = make_config(cycles, list(self.INDEXER_TYPES))
-                expand_glm_loop_config(config)
+                config = self._config(cycles)
                 slots = resolve_glm_loop_layout(config).effective_layers
                 whole = self._run(config, cuts=())
                 for cuts in itertools.combinations(range(1, slots), 2):
                     with self.subTest(cycles=cycles, cuts=cuts):
                         torch.testing.assert_close(
-                            self._run(config, cuts), whole, rtol=0, atol=0
+                            self._run(config, tuple(2 * cut for cut in cuts)),
+                            whole,
+                            rtol=0,
+                            atol=0,
+                        )
+
+    def test_any_half_cut_computes_what_one_stage_computes(self):
+        """A cut between a slot's attention and its FFN, anywhere: in the
+        prelude's dense slots, inside cycle 0 or a later cycle, next to a cycle
+        boundary or in the coda. Top-K and KV must stay with the attention half
+        and a cycle's blend must follow the FFN half of its last slot; a half on
+        the wrong side still generates text, only a wrong one."""
+        with _toy_stages():
+            for cycles in (2, 3):
+                config = self._config(cycles)
+                halves = 2 * resolve_glm_loop_layout(config).effective_layers
+                whole = self._run(config, cuts=())
+                # Two stages cut at every half; three with both cuts inside a
+                # slot, so that one stage opens on an FFN and ends on an attention.
+                cuts = [(cut,) for cut in range(2, halves - 1)]
+                cuts += itertools.combinations(range(3, halves - 2, 2), 2)
+                for cut in cuts:
+                    with self.subTest(cycles=cycles, cuts=cut):
+                        torch.testing.assert_close(
+                            self._run(config, cut), whole, rtol=0, atol=0
                         )
 
     def test_a_stage_warms_up_before_the_stages_are_connected(self):
         """Kernel warm-up runs one stage's forward alone, on a hand-off without
         loop fields; a stage that waits for or misses them cannot boot."""
-        config = make_config(CYCLES, list(self.INDEXER_TYPES))
-        expand_glm_loop_config(config)
-        slots = resolve_glm_loop_layout(config).effective_layers
+        config = self._config(CYCLES)
+        halves = 2 * resolve_glm_loop_layout(config).effective_layers
         loc = torch.arange(2)
-        with (
-            torch.no_grad(),
-            patch.object(Glm5NextModel, "forward", _toy_model_forward),
-            patch.object(Glm5NextDecoderLayer, "forward", _toy_layer_forward),
-            patch(
-                "sglang.srt.models.glm_loop.get_parallel",
-                lambda: SimpleNamespace(attn_dp_size=1),
-            ),
-            patch("sglang.srt.models.glm_loop.is_cp_active", return_value=False),
-            patch(
-                "sglang.srt.models.glm_loop.get_in_autotune_dummy_run",
-                return_value=True,
-            ),
-        ):
-            for start, end in itertools.combinations(range(1, slots + 1), 2):
+        with _toy_stages(autotune=True):
+            for start, end in itertools.combinations(range(1, halves + 1), 2):
+                if end - start < 2:
+                    continue
                 with self.subTest(start=start, end=end):
-                    model = self._stage(config, start, end)
-                    kept = (*range(start, end), *model.loop_stage.borrowed_prefix)
+                    model = self._stage(config, PPStageSpan(start, end))
+                    kept = (
+                        *range(model.start_layer, model.end_layer),
+                        *model.loop_stage.borrowed_prefix,
+                    )
                     batch = SimpleNamespace(
                         residual_stream=None,
                         forward_mode=ForwardMode.EXTEND,
                         out_cache_loc=loc,
+                        positions=loc,
                         kv=_ToyKV(kept, 8),
                     )
                     proxy = PPProxyTensors(
@@ -1092,38 +1249,62 @@ class TestLoopPipelineCuts(CustomTestCase):
 
     def test_each_stage_loads_every_layer_it_runs_once(self):
         """A stage that runs a layer only in a later cycle has no cycle-0 slot
-        for the checkpoint's name; dropping that tensor leaves the layer on
-        uninitialized weights."""
+        for the checkpoint's name, and a stage cut inside a slot holds only one
+        half's modules there: a tensor dropped there leaves the half on
+        uninitialized weights, one loaded twice overwrites a shared half."""
         layout = make_layout()
-        cuts = (0, 5, 8, 10, layout.effective_layers)
+        suffixes = (
+            "self_attn.kv_b_proj.weight",
+            "self_attn.indexer.wq_b.weight",
+            "input_layernorm.weight",
+            "mlp.gate.weight",
+            "post_attention_layernorm.weight",
+        )
         names = [
             f"model.language_model.layers.{physical}.{suffix}"
             for physical in range(layout.physical_layers)
-            for suffix in ("mlp.gate.weight", "self_attn.indexer.wq_b.weight")
+            for suffix in suffixes
         ]
-        for start, end in zip(cuts, cuts[1:]):
-            stage = resolve_glm_loop_stage(layout, start=start, end=end)
-            aliases = {slot for slot, _ in stage.alias_pairs}
-            loaded = [
-                stage_weight_name(name, layout=layout, stage=stage)
-                for name, _ in iter_glm_loop_weights(
-                    ((name, None) for name in names), layout
-                )
-            ]
-            loaded = [name for name in loaded if name is not None]
-            self.assertEqual(
-                sorted(name for name in loaded if name.endswith("gate.weight")),
-                sorted(
-                    f"model.layers.{slot}.mlp.gate.weight"
-                    for slot in range(start, end)
-                    if slot not in aliases
-                ),
-            )
-            for name in loaded:
-                if "indexer" in name:
-                    slot = int(name.split(".")[2])
-                    self.assertFalse(
+        # Whole cuts, then cuts after the attention of slots 4 and 9: the middle
+        # stage opens on slot 4's FFN, runs slot 8 (also physical 4) whole and
+        # ends on slot 9's attention (physical 5, which slot 5 runs whole).
+        for cuts in ((0, 10, 16, 20, 26), (0, 9, 19, 26)):
+            for start, end in zip(cuts, cuts[1:]):
+                span = PPStageSpan(start, end)
+                stage = resolve_glm_loop_stage(layout, span=span)
+                loaded = [
+                    stage_weight_name(name, layout=layout, stage=stage)
+                    for name, _ in iter_glm_loop_weights(
+                        ((name, None) for name in names), layout
+                    )
+                ]
+                expected = []
+                for physical, suffix in itertools.product(
+                    range(layout.physical_layers), suffixes
+                ):
+                    runs = (
+                        span.runs_attention
+                        if suffix.startswith(("self_attn.", "input_layernorm."))
+                        else span.runs_ffn
+                    )
+                    slot = next(
+                        (
+                            slot
+                            for slot in span.layers
+                            if layout.effective_to_physical[slot] == physical
+                            and runs(slot)
+                        ),
+                        None,
+                    )
+                    later = slot is not None and (
                         layout.is_loop_slot(slot) and layout.cycle_index(slot) > 0
+                    )
+                    if slot is not None and not (later and "indexer" in suffix):
+                        expected.append(f"model.layers.{slot}.{suffix}")
+                with self.subTest(cuts=cuts, start=start, end=end):
+                    self.assertEqual(
+                        sorted(name for name in loaded if name is not None),
+                        sorted(expected),
                     )
 
 
