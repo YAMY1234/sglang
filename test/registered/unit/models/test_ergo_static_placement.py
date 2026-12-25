@@ -105,6 +105,7 @@ class TestErgoStaticPlacement(CustomTestCase):
         m.local_expert_norm_scale_buf = m.expert_output_norm.scale.index_select(0, m.local_logical_expert_ids)
         m.experts = SimpleNamespace(mega_l1_weights=None, mega_l2_weights=None)
         m.rms_norm_eps = 1e-6
+        m.local_expert_norm_scale = lambda: ergo.ErgoMoEFeedForward.local_expert_norm_scale(m)
         seen = {}
         fake_dg = SimpleNamespace(fp8_fp4_mega_moe=lambda *a, **kw: seen.update(kw))
         with patch.dict("sys.modules", {"deep_gemm": fake_dg}), patch.object(
