@@ -230,6 +230,7 @@ _P_DENSE_MXFP8_FUSED = (
 # SGLANG_ERGO_P_WO_MXFP8: wo on MXFP8 weights too; under SGLANG_ERGO_SP_GEMM_COMM its
 # input is quantized and the fused GEMM-RS runs the MXFP8 mainloop (BF16 partials).
 _P_WO_MXFP8 = _P_DENSE_MXFP8 and os.environ.get("SGLANG_ERGO_P_WO_MXFP8", "0") == "1"
+_wo_mxfp8_logged = False
 _mxfp8_ag_logged = False
 
 
@@ -580,6 +581,16 @@ class _SeqShard:
                 sp_collective_gemm_workspace,
             )
 
+            global _wo_mxfp8_logged
+            if not _wo_mxfp8_logged:
+                _wo_mxfp8_logged = True
+                if self.group.rank_in_group == 0:
+                    logger.info(
+                        "SGLANG_ERGO_P_WO_MXFP8: fused MXFP8 GEMM-RS for %s; first pass "
+                        "%d tokens",
+                        tuple(linear.weight.shape),
+                        self.num_tokens,
+                    )
             _log_sp_gemm_comm(self)
             return matmul_reduce_scatter_mxfp8(
                 self.pad(x),
