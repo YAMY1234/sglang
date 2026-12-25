@@ -97,6 +97,7 @@ def make_server_args(**overrides):
         enable_unified_memory=False,
         enable_hisparse=False,
         enable_dynamic_chunking=False,
+        chunked_prefill_size=16384,
         speculative_algorithm=None,
         cuda_graph_config=graphs_off(),
     )

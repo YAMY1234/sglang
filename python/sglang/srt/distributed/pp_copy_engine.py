@@ -159,6 +159,10 @@ class PPCopyEngineTransport:
     def send_stream(self) -> torch.cuda.Stream:
         return self._send_stream
 
+    @property
+    def recv_stream(self) -> torch.cuda.Stream:
+        return self._recv_stream
+
     def send(
         self,
         tensors: Sequence[Tuple[str, torch.Tensor]],

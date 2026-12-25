@@ -1,6 +1,8 @@
 """Unit tests for srt/models/glm_loop: the LoopLM slot sharing and schedule."""
 
+import contextlib
 import copy
+import ctypes
 import itertools
 import sys
 from types import SimpleNamespace
@@ -17,6 +19,7 @@ from sglang.srt.configs.glm_loop import (
     resolve_glm_loop_stage,
 )
 from sglang.srt.configs.model_config import dsa_layer_skips_topk
+from sglang.srt.distributed.pp_stage_reads import StageReads
 from sglang.srt.layers.attention.dsa import dsa_loop
 from sglang.srt.layers.attention.dsa.dsa_loop import (
     SPARSE_TOPK_GRANULARITY,
@@ -68,7 +71,11 @@ from sglang.srt.models.glm_loop import (
     stage_weight_name,
 )
 from sglang.srt.models.glm_loop_nextn import GlmLoopForConditionalGenerationNextN
-from sglang.srt.models.glm_loop_pipeline import LoopHandoff, cycle0_topk_anchors
+from sglang.srt.models.glm_loop_pipeline import (
+    LoopStageLinks,
+    cycle0_topk_anchors,
+    loop_stage_read_plan,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -373,10 +380,11 @@ def _wire_loop(model):
     model.loop_state = GlmLoopState(
         layout, first_later_slot=model.loop_stage.first_later_slot
     )
-    model.loop_handoff = LoopHandoff(
+    model.loop_links = LoopStageLinks(
         layout=layout,
-        stage=model.loop_stage,
-        topk_anchors=cycle0_topk_anchors(model.config, layout),
+        anchors=cycle0_topk_anchors(model.config, layout),
+        start=model.start_layer,
+        end=model.end_layer,
     )
     model.loop_damp_gates = model._build_damp_gates(model.config)
     model._configure_loop_slots()
@@ -561,8 +569,8 @@ class TestLoopDampBlend(CustomTestCase):
 
                         model = _LoopModel(1, 2)
                         model.loop_layout = SimpleNamespace(first_coda_slot=4)
-                        model.loop_stage = SimpleNamespace(
-                            receives_cycle=False, sends_cycle=False
+                        model.loop_links = SimpleNamespace(
+                            connected=False, trim=lambda proxy: None
                         )
                         model.loop_state = SimpleNamespace(reset=lambda: None)
                         model.pp_group = SimpleNamespace(
@@ -829,6 +837,76 @@ class _ToyKV:
         return SimpleNamespace(key=lambda: self.rows[slot])
 
 
+class _ToyStream:
+    cuda_stream = 0
+
+    def wait_event(self, event):
+        pass
+
+
+class _ToyDevice:
+    """A device whose streams run every call at once, in call order."""
+
+    stream = staticmethod(lambda stream: contextlib.nullcontext())
+    current_stream = staticmethod(_ToyStream)
+    Event = staticmethod(lambda: SimpleNamespace(record=lambda stream: None))
+
+
+class _ToyDriver:
+    def copy(self, stream, dst, src, nbytes):
+        ctypes.memmove(dst, src, nbytes)
+
+    def write(self, stream, address, value):
+        ctypes.c_int32.from_address(address).value = value
+
+    def wait(self, stream, address, value):
+        reached = ctypes.c_int32.from_address(address).value
+        assert reached >= value, f"waits for {value}, which nothing before it writes"
+
+    def gather(self, stream, source, index, out):
+        torch.index_select(source, 0, index, out=out)
+
+    def scatter(self, stream, target, index, rows):
+        target[index] = rows
+
+
+def _connect_stages(stages, *, max_rows):
+    """What the scheduler does once every stage's pool exists."""
+    config, layout = stages[0].config, stages[0].loop_layout
+    plan = loop_stage_read_plan(
+        layout,
+        cycle0_topk_anchors(config, layout),
+        stages=[(m.start_layer, m.end_layer) for m in stages],
+        hidden_size=config.hidden_size,
+        hidden_dtype=torch.float32,
+        index_topk=2,
+        kv_row_bytes=16,
+        max_rows=max_rows,
+    )
+    if plan is None:
+        return
+    staging = [
+        torch.zeros(plan.depth * plan.slot_bytes, dtype=torch.uint8) for _ in stages
+    ]
+    flags = [torch.zeros(2 * len(stages), dtype=torch.int32) for _ in stages]
+    for rank, model in enumerate(stages):
+        model.loop_links.attach(
+            StageReads(
+                plan=plan,
+                rank=rank,
+                staging=staging[rank],
+                peer_staging_ptrs=[t.data_ptr() for t in staging],
+                flags=flags[rank],
+                peer_flag_ptrs=[t.data_ptr() for t in flags],
+                write_stream=_ToyStream(),
+                read_stream=_ToyStream(),
+                store_stream=_ToyStream(),
+                device_module=_ToyDevice,
+                driver=_ToyDriver(),
+            )
+        )
+
+
 class _ToyPipelineLayer(_LoopLayer):
     """Reads and writes what a real slot does: its physical layer's weight, its
     own KV rows, cycle 0's KV for a later cycle, and the Top-K it is handed."""
@@ -885,7 +963,7 @@ class TestLoopPipelineCuts(CustomTestCase):
     # The loop opens on the prelude's Top-K and one group ends mid-loop.
     INDEXER_TYPES = ["full", "shared", "full", "shared", "full", "shared", "full"]
     INDEXER_TYPES += ["full", "shared"]
-    CHUNKS = (torch.arange(0, 5), torch.arange(5, 8))
+    CHUNKS = tuple(torch.arange(0, 8).split([2, 1, 1, 1, 1, 1, 1]))
 
     def _stage(self, config, start, end):
         layout = resolve_glm_loop_layout(config)
@@ -909,8 +987,8 @@ class TestLoopPipelineCuts(CustomTestCase):
         return model
 
     def _run(self, config, cuts):
-        """The last stage's output for two chunks of one prompt; each stage only
-        has the KV layers and the tensors its own hand-off gave it."""
+        """The last stage's output for the chunks of one prompt; each stage only
+        has its own KV layers, its hand-off, and what it read of other stages."""
         bounds = (0, *cuts, resolve_glm_loop_layout(config).effective_layers)
         stages = [
             self._stage(config, start, end) for start, end in zip(bounds, bounds[1:])
@@ -921,6 +999,7 @@ class TestLoopPipelineCuts(CustomTestCase):
             )
             for m in stages
         ]
+        _connect_stages(stages, max_rows=2)
         generator = torch.Generator().manual_seed(0)
         outputs = []
         for loc in self.CHUNKS:
@@ -938,6 +1017,9 @@ class TestLoopPipelineCuts(CustomTestCase):
                         None, loc, batch, input_embeds=embeds, pp_proxy_tensors=proxy
                     )
                 if isinstance(out, PPProxyTensors):
+                    self.assertLessEqual(
+                        out.tensors.keys(), {"hidden_states", "topk_indices"}
+                    )
                     proxy = PPProxyTensors(
                         {name: value.clone() for name, value in out.tensors.items()}
                     )
@@ -968,6 +1050,45 @@ class TestLoopPipelineCuts(CustomTestCase):
                         torch.testing.assert_close(
                             self._run(config, cuts), whole, rtol=0, atol=0
                         )
+
+    def test_a_stage_warms_up_before_the_stages_are_connected(self):
+        """Kernel warm-up runs one stage's forward alone, on a hand-off without
+        loop fields; a stage that waits for or misses them cannot boot."""
+        config = make_config(CYCLES, list(self.INDEXER_TYPES))
+        expand_glm_loop_config(config)
+        slots = resolve_glm_loop_layout(config).effective_layers
+        loc = torch.arange(2)
+        with (
+            torch.no_grad(),
+            patch.object(Glm5NextModel, "forward", _toy_model_forward),
+            patch.object(Glm5NextDecoderLayer, "forward", _toy_layer_forward),
+            patch(
+                "sglang.srt.models.glm_loop.get_parallel",
+                lambda: SimpleNamespace(attn_dp_size=1),
+            ),
+            patch("sglang.srt.models.glm_loop.is_cp_active", return_value=False),
+            patch(
+                "sglang.srt.models.glm_loop.get_in_autotune_dummy_run",
+                return_value=True,
+            ),
+        ):
+            for start, end in itertools.combinations(range(1, slots + 1), 2):
+                with self.subTest(start=start, end=end):
+                    model = self._stage(config, start, end)
+                    kept = (*range(start, end), *model.loop_stage.borrowed_prefix)
+                    batch = SimpleNamespace(
+                        residual_stream=None,
+                        forward_mode=ForwardMode.EXTEND,
+                        out_cache_loc=loc,
+                        kv=_ToyKV(kept, 8),
+                    )
+                    proxy = PPProxyTensors(
+                        {
+                            "hidden_states": torch.ones(2, 8),
+                            "topk_indices": torch.zeros(2, 2, dtype=torch.int32),
+                        }
+                    )
+                    model.forward(None, loc, batch, pp_proxy_tensors=proxy)
 
     def test_each_stage_loads_every_layer_it_runs_once(self):
         """A stage that runs a layer only in a later cycle has no cycle-0 slot

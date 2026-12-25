@@ -33,6 +33,7 @@ from sglang.srt.distributed.pp_copy_engine import (
     PPCopyEngineTransport,
     create_pp_copy_engine_transport,
 )
+from sglang.srt.distributed.pp_stage_reads import StageReadModel, create_stage_reads
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.distributed.utils import get_last_pp_stage_layers, get_pp_indices
 from sglang.srt.environ import InvariantCheckLevel, envs
@@ -70,6 +71,7 @@ from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
     get_parallel,
+    get_schedule,
     get_spec,
     has_unequal_pipeline,
     stage_first_rank,
@@ -1351,6 +1353,7 @@ class SchedulerPPMixin:
                 "PP tensor communication overlap enabled on a dedicated CUDA stream"
             )
         self._pp_init_copy_engine(side_streams=side_streams)
+        self._pp_init_stage_reads(side_streams=side_streams)
         self._pp_proxy_recv_after_forward = (
             envs.SGLANG_ENABLE_PP_PROXY_RECV_AFTER_FORWARD.get()
             # PP rank 0 receives no proxy tensors.
@@ -1535,6 +1538,47 @@ class SchedulerPPMixin:
                 )
                 if stream is not None
             ),
+        )
+
+    def _pp_init_stage_reads(
+        self: Scheduler, side_streams: Tuple[torch.cuda.Stream, ...] = ()
+    ) -> None:
+        """Connect the stages of a model that reads tensors of stages before the
+        previous one; collective over the PP group."""
+        parallel, model_runner = get_parallel(), self.tp_worker.model_runner
+        if parallel.pp_size == 1 or not isinstance(model_runner.model, StageReadModel):
+            return
+        # A token's row has the same size in every layer of the pool.
+        kv_layer = model_runner.token_to_kv_pool.layer_router.layer(
+            model_runner.model.start_layer
+        )
+        plan = model_runner.model.stage_read_plan(
+            kv_row_bytes=kv_layer.key()[0].nbytes,
+            max_rows=max(
+                get_schedule().chunked_prefill_size, self.max_running_requests
+            ),
+        )
+        if plan is None:
+            return
+        streams = (
+            self.schedule_stream,
+            self.forward_stream,
+            self.copy_stream,
+            self.pp_comm_stream,
+            *side_streams,
+        )
+        transport = self.pp_copy_engine
+        if transport is not None:
+            streams += (transport.send_stream, transport.recv_stream)
+        model_runner.model.attach_stage_reads(
+            create_stage_reads(
+                plan,
+                group=self.pp_group.device_group,
+                rank=self.pp_group.rank_in_group,
+                device=self.device,
+                device_module=self.device_module,
+                avoid_streams=[stream for stream in streams if stream is not None],
+            )
         )
 
     def _pp_send_dict_by_copy_engine(

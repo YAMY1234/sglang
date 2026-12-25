@@ -433,6 +433,13 @@ def _validate_loop_pipeline(cfg, reject) -> None:
             "a HiSparse buffer row is addressed through its own translation",
         ),
         (
+            "--chunked-prefill-size",
+            None
+            if cfg.chunked_prefill_size is None or cfg.chunked_prefill_size > 0
+            else cfg.chunked_prefill_size,
+            "a stage read's staging slot holds one chunk",
+        ),
+        (
             "--enable-dynamic-chunking",
             cfg.enable_dynamic_chunking,
             "its profiling forwards carry no loop state",
