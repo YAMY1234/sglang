@@ -9,6 +9,7 @@
 import dataclasses
 import itertools
 import logging
+import math
 import os
 import pickle
 import time
@@ -25,6 +26,7 @@ except ImportError:  # older torch builds only have the *_tensor names
     from torch.distributed import all_gather_into_tensor as _all_gather_single
     from torch.distributed import reduce_scatter_tensor as _reduce_scatter_single
 
+from sglang.srt.distributed import pp_partition
 from sglang.srt.runtime_context import get_resources
 
 all_gather_single = _all_gather_single
@@ -150,9 +152,11 @@ def _balanced_stage_sizes(span_sizes: Sequence[int], pp_size: int) -> list[int]:
     return sizes[::-1]
 
 
-def get_pp_layer_partition(pp_size: int) -> Optional[Tuple[int, ...]]:
+def get_pp_layer_partition(
+    pp_size: int,
+) -> Optional[Tuple[pp_partition.LayerCount, ...]]:
     """The layer count of each pipeline stage set by SGLANG_PP_LAYER_PARTITION,
-    or None for the even split."""
+    or None for the even split. A count may end in .5 (see pp_partition)."""
     # partition_list_str can be set to None in sglang
     partition_list_str = os.getenv("SGLANG_PP_LAYER_PARTITION", None)
     if pp_size == 1:
@@ -161,15 +165,12 @@ def get_pp_layer_partition(pp_size: int) -> Optional[Tuple[int, ...]]:
         partition_list_str = None
     if partition_list_str is None:
         return None
-    try:
-        partitions = tuple(int(layer) for layer in partition_list_str.split(","))
-    except ValueError as err:
-        raise ValueError(
-            "Invalid partition string: {}".format(partition_list_str)
-        ) from err
-    if len(partitions) != pp_size:
-        raise ValueError(f"{len(partitions)=} does not match {pp_size=}.")
-    return partitions
+    return pp_partition.parse_pp_layer_partition(partition_list_str, pp_size)
+
+
+def pp_partition_cuts_layers(pp_size: int) -> bool:
+    """Whether SGLANG_PP_LAYER_PARTITION puts a stage boundary inside a layer."""
+    return pp_partition.cuts_layers(get_pp_layer_partition(pp_size))
 
 
 def get_last_pp_stage_layers(
@@ -230,9 +231,23 @@ def get_pp_indices(
             end_layer = start_layer + base_layers
         return (start_layer, end_layer)
 
-    start_layer = sum(partitions[:pp_rank])
-    end_layer = start_layer + partitions[pp_rank]
+    # A stage whose boundary falls inside a layer owns that layer's KV only
+    # where it runs the layer's attention.
+    start_layer = math.ceil(sum(partitions[:pp_rank]))
+    end_layer = math.ceil(sum(partitions[: pp_rank + 1]))
     return (start_layer, end_layer)
+
+
+def get_pp_stage_span(
+    num_hidden_layers: int, pp_rank: int, pp_size: int
+) -> pp_partition.PPStageSpan:
+    """The layer halves this stage runs; whole layers unless the partition sets
+    a half count."""
+    start_layer, end_layer = get_pp_indices(num_hidden_layers, pp_rank, pp_size)
+    partitions = get_pp_layer_partition(pp_size)
+    if not pp_partition.cuts_layers(partitions):
+        return pp_partition.PPStageSpan.whole(start_layer, end_layer)
+    return pp_partition.stage_span(partitions, pp_rank)
 
 
 @dataclasses.dataclass
