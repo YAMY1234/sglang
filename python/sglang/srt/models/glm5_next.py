@@ -35,6 +35,7 @@ from sglang.srt.batch_overlap.two_batch_overlap import (
 from sglang.srt.configs.glm5_next import Glm5NextConfig, Glm5NextTextConfig
 from sglang.srt.configs.mamba_utils import mamba2_state_dtype
 from sglang.srt.configs.model_config import dsa_layer_skips_topk, is_deepseek_dsa
+from sglang.srt.distributed.pp_partition import LayerHalves
 from sglang.srt.distributed.utils import divide
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import (
@@ -1106,6 +1107,7 @@ class Glm5NextDecoderLayer(nn.Module):
         prefix: str = "",
         alt_stream: Optional[torch.cuda.Stream] = None,
         cp_moe_fp8_transport: bool = False,
+        halves: LayerHalves = LayerHalves.FULL,
     ) -> None:
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -1119,11 +1121,16 @@ class Glm5NextDecoderLayer(nn.Module):
         self.layer_id = layer_id
         self.is_nextn = is_nextn
         self.is_linear_attn = config.is_kda_layer(layer_id)
+        # A pipeline cut inside the layer builds only the half this stage runs;
+        # the other half's modules stay None.
+        self.halves = halves
         # DSA layer-split KV prefetch: global id of the next local
         # full-attention layer, wired by the model after make_pp_layers.
         self.next_full_attention_layer_id: Optional[int] = None
 
-        if self.is_linear_attn:
+        if not halves.runs_attention:
+            self.self_attn = None
+        elif self.is_linear_attn:
             self.self_attn = Glm5NextLinearAttention(
                 layer_idx=layer_id,
                 hidden_size=config.hidden_size,
@@ -1166,7 +1173,9 @@ class Glm5NextDecoderLayer(nn.Module):
             config, layer_id, is_nextn=is_nextn
         )
 
-        if self.is_layer_sparse:
+        if not halves.runs_ffn:
+            self.mlp = None
+        elif self.is_layer_sparse:
             self.mlp = Glm5NextMoE(
                 config=config,
                 quant_config=moe_quant_config_override or quant_config,
@@ -1191,9 +1200,15 @@ class Glm5NextDecoderLayer(nn.Module):
                 allow_fused_down=False,
             )
 
-        self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.post_attention_layernorm = RMSNorm(
-            config.hidden_size, eps=config.rms_norm_eps
+        self.input_layernorm = (
+            RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+            if halves.runs_attention
+            else None
+        )
+        self.post_attention_layernorm = (
+            RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+            if halves.runs_ffn
+            else None
         )
 
         if self.config.mhc:
@@ -1238,6 +1253,9 @@ class Glm5NextDecoderLayer(nn.Module):
             cp_moe_fp8_transport=cp_moe_fp8_transport,
             moe=self.mlp,
         )
+        if halves is not LayerHalves.FULL:
+            self._declare_half(attn if halves.runs_attention else ffn)
+            return
         fusion_options = {}
         if _uses_push_ar_fusion() and not is_nextn and not config.mhc:
             fusion_options["fusions"] = CustomAllReduceFusion(
@@ -1272,6 +1290,26 @@ class Glm5NextDecoderLayer(nn.Module):
             ),
             (ffn, self.post_attention_layernorm, fusion_options),
         )
+
+    def _declare_half(self, stage) -> None:
+        """Declare the one stage a layer cut by a pipeline boundary runs here; the
+        other is declared on the neighbouring rank."""
+        if self.config.mhc or _uses_push_ar_fusion() or _uses_dp_add_norm_fusion():
+            # Each spans both stages of one layer on one rank.
+            raise NotImplementedError(
+                "a pipeline cut inside a layer runs without mHC and without the "
+                "push all-reduce and DP add-norm boundary fusions"
+            )
+        self.attn_boundary = self.ffn_boundary = None
+        if self.halves.runs_attention:
+            latent = None if self.is_linear_attn else self.self_attn.prepare_qkv_latent
+            (self.attn_boundary,) = append_stages(
+                (stage, self.input_layernorm, {"qkv_latent_func": latent})
+            )
+        else:
+            (self.ffn_boundary,) = append_stages(
+                (stage, self.post_attention_layernorm, {})
+            )
 
     def _oproj_push_scope(self, forward_batch, *, sp_active: bool):
         """The attention -> FFN-input span over which this forward's MLA o_proj pushes
@@ -1475,60 +1513,143 @@ class Glm5NextDecoderLayer(nn.Module):
         sp_active = get_forward().sp_active
 
         with self._oproj_push_scope(forward_batch, sp_active=sp_active):
-            if sp_active:
-                hidden_states, topk_indices = self._run_attn_sp(
-                    positions=positions,
-                    hidden_states=hidden_states,
-                    forward_batch=forward_batch,
-                    zero_allocator=zero_allocator,
-                    prev_topk_indices=prev_topk_indices,
-                )
-            else:
-                hidden_states, topk_indices = self._run_attn(
-                    positions=positions,
-                    hidden_states=hidden_states,
-                    forward_batch=forward_batch,
-                    zero_allocator=zero_allocator,
-                    input_on_attn_tp_slices=self.attn_boundary.input_on_attn_tp_slices,
-                    prev_topk_indices=prev_topk_indices,
-                )
-            get_attn_tp_context().clear_attn_inputs()
+            hidden_states, topk_indices = self._attend(
+                positions,
+                hidden_states,
+                forward_batch,
+                zero_allocator=zero_allocator,
+                prev_topk_indices=prev_topk_indices,
+                sp_active=sp_active,
+            )
+            hidden_states = self._prepare_ffn(
+                hidden_states, forward_batch, sp_active=sp_active
+            )
+        hidden_states = self._run_ffn(
+            positions,
+            hidden_states,
+            forward_batch,
+            gemm_output_zero_allocator=gemm_output_zero_allocator,
+            hidden_states_orig=hidden_states_orig,
+            sp_active=sp_active,
+        )
+        return hidden_states, topk_indices
 
-            hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
-            if (
-                not sp_active
-                and isinstance(self.mlp, Glm5NextMoE)
-                and get_parallel().attn_cp_size > 1
-            ):
-                from sglang.srt.layers.layer_boundary.prepare import (
-                    attn_cp_gather_override,
-                )
+    def forward_attention(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        zero_allocator: Optional[BumpAllocator] = None,
+        prev_topk_indices: Optional[torch.Tensor] = None,
+        capture_output=None,
+    ):
+        """The attention half alone, on a stage a pipeline cut ends after it: its
+        contribution stays pending on the residual stream for the hand-off."""
+        hidden_states = self.attn_boundary.prepare(
+            hidden_states, forward_batch, capture=capture_output
+        )
+        return self._attend(
+            positions,
+            hidden_states,
+            forward_batch,
+            zero_allocator=zero_allocator,
+            prev_topk_indices=prev_topk_indices,
+            sp_active=get_forward().sp_active,
+        )
 
-                with attn_cp_gather_override(
-                    forward_batch, self.mlp.cp_pre_gather_mxfp8
-                ):
-                    hidden_states = self.ffn_boundary.prepare(
-                        hidden_states, forward_batch
-                    )
-            elif (
-                not sp_active
-                and self.is_layer_sparse
-                and not self.config.mhc
-                and not torch.compiler.is_compiling()
-                and self.mlp.supports_mxfp8_dp_gather
-            ):
-                hidden_states = self.ffn_boundary.prepare(
-                    hidden_states,
-                    forward_batch,
-                    dp_operand_gather=self.mlp.gather_prefill_operand,
-                )
-            else:
-                hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+    def forward_ffn(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ):
+        """The FFN half alone, on the attention output and residual a pipeline
+        hand-off restored through its boundary."""
+        sp_active = get_forward().sp_active
+        hidden_states = self._prepare_ffn(
+            hidden_states, forward_batch, sp_active=sp_active
+        )
+        return self._run_ffn(
+            positions,
+            hidden_states,
+            forward_batch,
+            gemm_output_zero_allocator=None,
+            hidden_states_orig=None,
+            sp_active=sp_active,
+        )
 
+    def _attend(
+        self,
+        positions,
+        hidden_states,
+        forward_batch,
+        *,
+        zero_allocator,
+        prev_topk_indices,
+        sp_active: bool,
+    ):
+        if sp_active:
+            hidden_states, topk_indices = self._run_attn_sp(
+                positions=positions,
+                hidden_states=hidden_states,
+                forward_batch=forward_batch,
+                zero_allocator=zero_allocator,
+                prev_topk_indices=prev_topk_indices,
+            )
+        else:
+            hidden_states, topk_indices = self._run_attn(
+                positions=positions,
+                hidden_states=hidden_states,
+                forward_batch=forward_batch,
+                zero_allocator=zero_allocator,
+                input_on_attn_tp_slices=self.attn_boundary.input_on_attn_tp_slices,
+                prev_topk_indices=prev_topk_indices,
+            )
+        get_attn_tp_context().clear_attn_inputs()
+
+        hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
+        return hidden_states, topk_indices
+
+    def _prepare_ffn(self, hidden_states, forward_batch, *, sp_active: bool):
+        if (
+            not sp_active
+            and isinstance(self.mlp, Glm5NextMoE)
+            and get_parallel().attn_cp_size > 1
+        ):
+            from sglang.srt.layers.layer_boundary.prepare import (
+                attn_cp_gather_override,
+            )
+
+            with attn_cp_gather_override(forward_batch, self.mlp.cp_pre_gather_mxfp8):
+                return self.ffn_boundary.prepare(hidden_states, forward_batch)
+        if (
+            not sp_active
+            and self.is_layer_sparse
+            and not self.config.mhc
+            and not torch.compiler.is_compiling()
+            and self.mlp.supports_mxfp8_dp_gather
+        ):
+            return self.ffn_boundary.prepare(
+                hidden_states,
+                forward_batch,
+                dp_operand_gather=self.mlp.gather_prefill_operand,
+            )
+        return self.ffn_boundary.prepare(hidden_states, forward_batch)
+
+    def _run_ffn(
+        self,
+        positions,
+        hidden_states,
+        forward_batch,
+        *,
+        gemm_output_zero_allocator,
+        hidden_states_orig,
+        sp_active: bool,
+    ):
         if isinstance(hidden_states, GatheredMxfp8MoEInput):
             with self.ffn_boundary.exit(forward_batch) as ffn_exit:
                 hidden_states = self.mlp.forward_gathered_mxfp8(hidden_states)
-            return ffn_exit.finish(hidden_states), topk_indices
+            return ffn_exit.finish(hidden_states)
 
         if isinstance(self.mlp, Glm5NextMLP):
             gemm_output_zero_allocator = None
@@ -1542,7 +1663,7 @@ class Glm5NextDecoderLayer(nn.Module):
                 output_is_tp_partial=self._sp_mlp_output_is_tp_partial(),
                 total_rows=positions.shape[-1],
             )
-            return self.ffn_boundary.finish(hidden_states, forward_batch), topk_indices
+            return self.ffn_boundary.finish(hidden_states, forward_batch)
 
         if self.ffn_boundary.uses_row_transport(forward_batch):
             transport = self.ffn_boundary.transport_context(forward_batch)
@@ -1550,7 +1671,7 @@ class Glm5NextDecoderLayer(nn.Module):
                 hidden_states = output.finish(
                     transport.forward(gemm_output_zero_allocator)
                 )
-            return (hidden_states, topk_indices)
+            return hidden_states
 
         if (
             isinstance(self.mlp, Glm5NextMoE)
@@ -1609,9 +1730,7 @@ class Glm5NextDecoderLayer(nn.Module):
             hidden_states = self.mlp(
                 hidden_states, forward_batch, gemm_output_zero_allocator, **extra
             )
-        hidden_states = ffn_exit.finish(hidden_states)
-
-        return (hidden_states, topk_indices)
+        return ffn_exit.finish(hidden_states)
 
     def _run_attn(self, **kwargs):
         forward_batch = kwargs.get("forward_batch")
@@ -1709,14 +1828,8 @@ class Glm5NextModel(nn.Module):
         )
 
         self.cp_moe_fp8_transport = cp_moe_fp8_transport_supported()
-        self.layers, self.start_layer, self.end_layer = make_pp_layers(
-            config.num_hidden_layers,
-            lambda idx, prefix: self._build_layer(idx, prefix, quant_config),
-            prefix=add_prefix("layers", prefix),
-            stage_facts=lambda idx: Glm5NextDecoderLayer.stage_facts(
-                config, idx, cp_moe_fp8_transport=self.cp_moe_fp8_transport
-            ),
-            layer_range=self.pipeline_layer_range(),
+        self.layers, self.start_layer, self.end_layer = self._make_layers(
+            quant_config, add_prefix("layers", prefix)
         )
         # Layer split: each KDA layer kicks the next full-attention layer's
         # owner-broadcast; the full-attention layers themselves must not (it would
@@ -1790,6 +1903,23 @@ class Glm5NextModel(nn.Module):
 
     def pipeline_layer_range(self):
         return None
+
+    def _make_layers(self, quant_config, prefix: str):
+        """This pipeline stage's layers and the range of layers whose KV it owns;
+        the extension point of a model whose stages may cut inside a layer."""
+        return make_pp_layers(
+            self.config.num_hidden_layers,
+            lambda idx, prefix: self._build_layer(idx, prefix, quant_config),
+            prefix=prefix,
+            stage_facts=lambda idx: Glm5NextDecoderLayer.stage_facts(
+                self.config, idx, cp_moe_fp8_transport=self.cp_moe_fp8_transport
+            ),
+            layer_range=self.pipeline_layer_range(),
+        )
+
+    def local_layer_ids(self) -> range:
+        """The layers this stage runs any part of."""
+        return range(self.start_layer, self.end_layer)
 
     def receive_pipeline_input(self, proxy, forward_batch):
         return self.layers[self.start_layer].attn_boundary.from_pp(proxy, forward_batch)
@@ -2009,7 +2139,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
         mxfp8_attn_layers = mxfp8_ffn_layers = mxfp8_q_a_layers = 0
         mxfp8_input_norm_layers = mxfp8_post_norm_layers = 0
         fusion = None
-        for layer_id in range(self.start_layer, self.end_layer):
+        for layer_id in self.model.local_layer_ids():
             layer = self.model.layers[layer_id]
             enable = getattr(layer.self_attn, "enable_q_a_norm_fp8", None)
             if enable is not None and enable(_FP8_INPUT_MIN_ROWS):
