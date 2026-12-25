@@ -35,7 +35,7 @@ from sglang.srt.batch_overlap.two_batch_overlap import (
 from sglang.srt.configs.glm5_next import Glm5NextConfig, Glm5NextTextConfig
 from sglang.srt.configs.mamba_utils import mamba2_state_dtype
 from sglang.srt.configs.model_config import dsa_layer_skips_topk, is_deepseek_dsa
-from sglang.srt.distributed.pp_partition import LayerHalves
+from sglang.srt.configs.pp_partition import LayerHalves
 from sglang.srt.distributed.utils import divide
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import (
