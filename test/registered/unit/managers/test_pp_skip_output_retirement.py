@@ -1145,6 +1145,35 @@ class TestPickAhead(CustomTestCase):
         # checkpoint of this iteration may rebind a row onto them.
         self.assertIs(stage.disagg_prefill_result_wait_event, stage.launch_event)
 
+    def test_older_result_copy_is_queued_before_the_pick(self):
+        """Regression: behind the pick's barrier the copy waits for the forward
+        just launched, and the next launch waits for the copy."""
+        order = []
+        commit = (
+            SchedulerPPMixin._pp_commit_send_output_work_and_preprocess_output_tensors
+        )
+
+        def record_commit(stage, *args):
+            order.append("copy")
+            return commit(stage, *args)
+
+        with (
+            envs.SGLANG_ENABLE_PP_PREFILL_PICK_AHEAD.override(True),
+            mock.patch.multiple(
+                _LoopStage,
+                create=True,
+                _pp_commit_send_output_work_and_preprocess_output_tensors=(
+                    record_commit
+                ),
+                _pp_pick_ahead=lambda stage, mb_id: order.append("pick"),
+                _pp_take_picked_ahead=lambda stage: (
+                    stage._pp_pick_prefill_batch(None)[0]
+                ),
+            ),
+        ):
+            _run_loop(is_last_rank=True, kv_writes=[])
+        self.assertEqual(order[:2], ["copy", "pick"])
+
     def test_take_launches_the_picked_batch_and_filters_the_slot(self):
         picked = _SlotBatch([object()])
         chunked, done, slot_chunked = object(), object(), object()
