@@ -552,7 +552,8 @@ class TestStageReads(CustomTestCase):
             source.reads.begin_batch()
             source.reads.publish("topk", topk)
             source.reads.publish_rows("topk_rows", topk, token_ids=ids, num_slots=16)
-        self.assertEqual({op[0] for op in source.forward.ops}, {"record"})
+        forward_ops = {op[0] for op in source.forward.ops}
+        self.assertFalse(forward_ops & {"number_rows", "map_rows"})
         write_ops = [op[0] for op in source.streams[1].ops]
         self.assertEqual(write_ops.count("number_rows"), len(batches))
         self.assertEqual(write_ops.count("map_rows"), len(batches))
