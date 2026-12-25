@@ -1742,6 +1742,9 @@ class Scheduler(
         self.is_mixed_chunk = (
             self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
         )
+        # The most tokens a prefill batch's requests hold together; set by
+        # `_pp_init_stage_reads` under PP prefix reads.
+        self.prefill_max_batch_rows: Optional[int] = None
 
     def maybe_init_dynamic_chunk_sizer(self) -> None:
         """Profile a PP prefill latency model that sizes chunks per stage."""
@@ -5802,6 +5805,7 @@ class Scheduler(
             max_prefill_bs=int(self.max_prefill_bs),
             max_running_requests=self.get_max_running_requests(),
             prefill_max_requests=get_schedule().prefill_max_requests,
+            max_batch_rows=self.prefill_max_batch_rows,
             prefill_delayer_single_pass=prefill_delayer_single_pass,
             waiting_queue_len=len(self.waiting_queue),
             prefill_tile_block_m=prefill_tile_block_m,

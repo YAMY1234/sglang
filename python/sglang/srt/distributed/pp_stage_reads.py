@@ -507,9 +507,9 @@ class StageReads:
         if rows > self._max_prefix_rows:
             raise ValueError(
                 f"a batch holding {rows} KV rows exceeds the {self._max_prefix_rows} "
-                "rows a pipeline prefix read buffer holds (the context length); "
-                "send fewer or shorter requests per prefill batch, or unset "
-                "SGLANG_ENABLE_PP_LOOP_PREFIX_READS"
+                "rows a pipeline prefix read buffer holds; prefill admission keeps "
+                "a batch within SGLANG_PP_LOOP_PREFIX_READS_MAX_ROWS, so a path "
+                "added rows past it"
             )
         landed = {}
         for receiver in self._prefix_receivers:

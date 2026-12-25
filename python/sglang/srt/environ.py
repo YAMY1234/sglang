@@ -910,6 +910,10 @@ class Envs:
     # earlier stage from that stage's pool, the whole prefix of each batch, instead
     # of from its own copy of the layer (which is then left unfilled).
     SGLANG_ENABLE_PP_LOOP_PREFIX_READS = EnvBool(False)
+    # The most tokens one prefill batch's requests hold together (the sum of
+    # their lengths) under prefix reads: it sizes the read buffers, and the
+    # scheduler adds no request past it. Unset: context length + chunk size.
+    SGLANG_PP_LOOP_PREFIX_READS_MAX_ROWS = EnvInt(None)
     # Raise when a source stage frees a KV slot a reader has not fetched yet.
     SGLANG_DEBUG_PP_LOOP_PREFIX_READS = EnvBool(False)
     SGLANG_NCCL_ALL_GATHER_IN_OVERLAP_SCHEDULER_SYNC_BATCH = EnvBool(False)

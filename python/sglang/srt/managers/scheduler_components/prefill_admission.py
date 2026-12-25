@@ -217,6 +217,7 @@ class PrefillAdder:
         max_prefill_bs: int = 0,
         max_running_requests: Optional[int] = None,
         prefill_max_requests: Optional[int] = None,
+        max_batch_rows: Optional[int] = None,
         prefill_delayer_single_pass: Optional[PrefillDelayerSinglePassExecutor] = None,
         block_tokens: Optional[int] = None,
         waiting_queue_len: int = 0,
@@ -319,6 +320,10 @@ class PrefillAdder:
             else self.logical_page_size
         )
         self.prefill_max_requests = prefill_max_requests
+        # The most tokens the batch's requests may hold together (the sum of
+        # their lengths, prefix included); the first request is admitted anyway.
+        self.max_batch_rows = max_batch_rows
+        self.batch_rows = 0
         self.prefill_delayer_single_pass = prefill_delayer_single_pass
         self.max_prefill_bs = max_prefill_bs
         # Snapshot of scheduler waiting_queue length at the start of this
@@ -378,6 +383,8 @@ class PrefillAdder:
     def _admit(self, req: Req) -> None:
         self.can_run_list.append(req)
         self.counted_reqs.append(req)
+        if self.max_batch_rows is not None:
+            self.batch_rows += req.extend_end
 
     @property
     def rem_total_tokens(self):
@@ -1031,6 +1038,19 @@ class PrefillAdder:
                 if admission is AddReqResult.NO_TOKEN:
                     self._defer_staged_for_capacity_if_idle(req, pool="prefill_budget")
                 return _REJECTED[admission]
+            rows = admission.prefix_len + admission.extend_len
+            if (
+                self.max_batch_rows is not None
+                and self.can_run_list
+                and self.batch_rows + rows > self.max_batch_rows
+            ):
+                req.time_stats.record_admission_wait(
+                    "prefill_max_batch_rows",
+                    batch_rows=self.batch_rows,
+                    request_rows=rows,
+                    max_batch_rows=self.max_batch_rows,
+                )
+                return _REJECTED[AddReqResult.OTHER]
 
             # A rejected candidate must not report prefillable or queue H2D.
             if (self.prefill_delayer_single_pass is not None) and (

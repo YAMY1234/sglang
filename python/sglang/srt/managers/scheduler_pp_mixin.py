@@ -168,6 +168,20 @@ def _pp_can_skip_output_comm(batch: ScheduleBatch) -> bool:
     )
 
 
+def _pp_prefix_batch_rows(*, context_len: int, chunk_tokens: int) -> int:
+    """The most tokens one prefill batch's requests hold together under prefix
+    reads (SGLANG_PP_LOOP_PREFIX_READS_MAX_ROWS); every request fits alone."""
+    rows = envs.SGLANG_PP_LOOP_PREFIX_READS_MAX_ROWS.get()
+    if rows is None:
+        return context_len + chunk_tokens
+    if rows < context_len:
+        raise ValueError(
+            f"SGLANG_PP_LOOP_PREFIX_READS_MAX_ROWS={rows} is below the context "
+            f"length {context_len}, so one request could exceed it"
+        )
+    return rows
+
+
 def _pp_check_frees_against_prefix_reads(allocator, reads: StageReads) -> None:
     """Debug: raise when a free or an eviction hands back a KV slot that a later
     stage has not fetched from this one yet (``StageReads.check_freed``)."""
@@ -1570,12 +1584,15 @@ class SchedulerPPMixin:
             model_runner.model.start_layer
         )
         schedule = get_schedule()
-        max_prefix_rows = None
+        batch_rows = max_prefix_rows = None
         if envs.SGLANG_ENABLE_PP_LOOP_PREFIX_READS.get():
-            # The tokens one request may hold; a whole page so that a fetched
-            # layer has the pool's page layout.
+            batch_rows = _pp_prefix_batch_rows(
+                context_len=self.model_config.context_len,
+                chunk_tokens=schedule.chunked_prefill_size,
+            )
+            # A whole page, so that a fetched layer has the pool's page layout.
             page = schedule.page_size
-            max_prefix_rows = -(-self.model_config.context_len // page) * page
+            max_prefix_rows = -(-batch_rows // page) * page
         plan = model_runner.model.stage_read_plan(
             kv_row_bytes=kv_layer.key()[0].nbytes,
             max_rows=max(schedule.chunked_prefill_size, self.max_running_requests),
@@ -1583,6 +1600,9 @@ class SchedulerPPMixin:
         )
         if plan is None:
             return
+        if any(plan.prefix_wanted):
+            # The plan is the same on every rank, so is the admission bound.
+            self.prefill_max_batch_rows = batch_rows
         streams = (
             self.schedule_stream,
             self.forward_stream,

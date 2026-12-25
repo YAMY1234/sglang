@@ -170,6 +170,7 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
         sched.enable_metrics = False
         sched.min_free_slots_delayer = None
         sched.dynamic_chunk_sizer = None
+        sched.prefill_max_batch_rows = None
         sched.processed_tokens_counter = 0
         sched.dllm_config = None
         sched.lora_drainer = None

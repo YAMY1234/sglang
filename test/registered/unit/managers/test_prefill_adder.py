@@ -414,6 +414,51 @@ class TestPrefillAdder(CustomTestCase):
                 _add_req(adder, short, has_chunked_req=True)
                 self.assertEqual([r.rid for r in adder.can_run_list], admitted)
 
+    def test_batch_rows_bound_stops_admission_past_it(self):
+        """Under PP prefix reads a later stage fetches every token a prefill
+        batch's requests hold, cached prefix included, into buffers of
+        max_batch_rows rows; a batch past them stops the server. The bound
+        counts each request's whole length and closes the pass, the same on
+        every stage, and the first request is admitted whatever its length."""
+        self.create_shortest_prefill_adder()
+        self.mock_token_allocator.available_size.return_value = 32768
+
+        def waiting(rid, tokens):
+            req = self.create_mock_req(rid, priority=0, max_new_tokens=1)
+            req.origin_input_ids = req.full_untruncated_fill_ids = list(range(tokens))
+            return req
+
+        def admitted(bound, *, chunked):
+            adder = self.create_adder(
+                page_size=64, rem_chunk_tokens=1024, max_batch_rows=1 << 30
+            )
+            first = waiting("first", 6100 if chunked else 256)
+            if chunked:
+                first.prefix_len = 1024
+                self.assertIs(adder.add_chunked_req(first, 512), first)
+            else:
+                _add_req(adder, first)
+            self.assertEqual(adder.batch_rows, first.extend_end)
+            adder.max_batch_rows = bound(adder.batch_rows)
+            for req in (waiting("fits", 256), waiting("past", 64)):
+                _add_req(adder, req, has_chunked_req=chunked)
+            return [r.rid for r in adder.can_run_list]
+
+        for chunked in (True, False):
+            with self.subTest(chunked=chunked):
+                self.assertEqual(
+                    admitted(lambda rows: rows + 256, chunked=chunked),
+                    ["first", "fits"],
+                )
+                self.assertEqual(
+                    admitted(lambda rows: 1 << 30, chunked=chunked),
+                    ["first", "fits", "past"],
+                )
+                # Alone above the bound.
+                self.assertEqual(
+                    admitted(lambda rows: rows - 1, chunked=chunked), ["first"]
+                )
+
     def test_shortest_prefill_limit_leaves_room_for_waiting_requests(self):
         """The continuation's chunk limit leaves room for the shorter waiting
         requests, encoder replay rows of a hit included, so each is admitted

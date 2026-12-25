@@ -17,6 +17,7 @@ from sglang.srt.distributed.pp_stage_reads import (
     StageReads,
     _StageDriver,
 )
+from sglang.srt.environ import envs
 from sglang.srt.managers import scheduler_pp_mixin as pp_mod
 from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -740,17 +741,16 @@ class TestCopyEngineScheduling(CustomTestCase):
                 self.assertEqual(create.called, selected)
                 self.assertEqual(scheduler.pp_copy_engine is not None, selected)
 
-    def test_stage_reads_share_no_stream_with_the_loop(self):
-        """A flag wait on a stream the forward or the transport also uses stalls
-        it until another stage gets that far."""
+    @staticmethod
+    def _init_stage_reads(plans):
+        """`_pp_init_stage_reads` of rank 0 of three, for a model whose plan is
+        ``plans[(kv_row_bytes, max_rows, max_prefix_rows)]``."""
 
         class _Model(StageReadModel):
             start_layer, reads = 0, None
 
             def stage_read_plan(self, *, kv_row_bytes, max_rows, max_prefix_rows):
-                if (kv_row_bytes, max_rows, max_prefix_rows) == (16, 64, None):
-                    return _StageRank.PLAN
-                return None
+                return plans.get((kv_row_bytes, max_rows, max_prefix_rows))
 
             def attach_stage_reads(self, reads):
                 self.reads = reads
@@ -769,6 +769,8 @@ class TestCopyEngineScheduling(CustomTestCase):
             device="cuda",
             device_module=None,
             max_running_requests=8,
+            model_config=SimpleNamespace(context_len=1000),
+            prefill_max_batch_rows=None,
             pp_group=SimpleNamespace(device_group=None, rank_in_group=0),
             schedule_stream=_Stream("schedule"),
             forward_stream=_Stream("forward"),
@@ -784,16 +786,47 @@ class TestCopyEngineScheduling(CustomTestCase):
             mock.patch.object(
                 pp_mod,
                 "get_schedule",
-                return_value=SimpleNamespace(chunked_prefill_size=64),
+                return_value=SimpleNamespace(chunked_prefill_size=64, page_size=16),
             ),
             mock.patch.object(pp_mod, "create_stage_reads", create),
         ):
             scheduler._pp_init_stage_reads()
-        self.assertEqual(runner.model.reads, "reads")
+        return scheduler, runner.model, create
+
+    def test_stage_reads_share_no_stream_with_the_loop(self):
+        """A flag wait on a stream the forward or the transport also uses stalls
+        it until another stage gets that far."""
+        scheduler, model, create = self._init_stage_reads(
+            {(16, 64, None): _StageRank.PLAN}
+        )
+        self.assertEqual(model.reads, "reads")
+        self.assertIsNone(scheduler.prefill_max_batch_rows)
         self.assertEqual(
             {stream.name for stream in create.call_args.kwargs["avoid_streams"]},
             {"schedule", "forward", "copy", "send0", "recv0"},
         )
+
+    def test_prefix_reads_bound_their_buffers_and_the_prefill_batch_alike(self):
+        """A prefill batch's requests may hold more tokens together than the
+        context length. One bound sizes the read buffers, rounded to a page, and
+        the prefill admission of every rank, which shares the plan; it may not
+        be below the context length, so a request always fits alone."""
+        for rows, buffer_rows, bound in ((None, 1072, 1064), (1500, 1504, 1500)):
+            with (
+                envs.SGLANG_ENABLE_PP_LOOP_PREFIX_READS.override(True),
+                envs.SGLANG_PP_LOOP_PREFIX_READS_MAX_ROWS.override(rows),
+            ):
+                scheduler, model, _ = self._init_stage_reads(
+                    {(16, 64, buffer_rows): _PrefixRank.PLAN}
+                )
+            self.assertEqual(model.reads, "reads")
+            self.assertEqual(scheduler.prefill_max_batch_rows, bound)
+        with (
+            envs.SGLANG_ENABLE_PP_LOOP_PREFIX_READS.override(True),
+            envs.SGLANG_PP_LOOP_PREFIX_READS_MAX_ROWS.override(999),
+            self.assertRaisesRegex(ValueError, "below the context length"),
+        ):
+            self._init_stage_reads({})
 
 
 if __name__ == "__main__":
