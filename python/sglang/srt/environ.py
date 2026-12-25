@@ -894,6 +894,9 @@ class Envs:
     # PP rank 0 posts its output recv only after its own forward. Enable it if PP
     # hangs or stalls on kernels that need every SM (e.g. flashinfer MLA).
     SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD = EnvBool(False)
+    # A later PP stage posts its next proxy receive only after its forward in flight;
+    # needs SGLANG_PP_COMM_OVERLAP, and the copy-engine transport declines it.
+    SGLANG_ENABLE_PP_PROXY_RECV_AFTER_FORWARD = EnvBool(False)
     # PD prefill under PP: pick each micro-batch right after the previous launch,
     # before that iteration waits for an older micro-batch's result.
     SGLANG_ENABLE_PP_PREFILL_PICK_AHEAD = EnvBool(False)

@@ -171,6 +171,29 @@ def _pp_snapshot_forward_batch(batch: ScheduleBatch) -> Optional[ScheduleBatch]:
     return fwd_batch
 
 
+def _pp_proxy_recv_after_forward_engages(
+    *, comm_overlap: bool, copy_engine: bool
+) -> bool:
+    """Whether SGLANG_ENABLE_PP_PROXY_RECV_AFTER_FORWARD takes effect; logs why."""
+    if copy_engine:
+        logger.info(
+            "SGLANG_ENABLE_PP_PROXY_RECV_AFTER_FORWARD declined: a copy-engine "
+            "proxy receive holds no SMs while it waits"
+        )
+        return False
+    if not comm_overlap:
+        logger.info(
+            "SGLANG_ENABLE_PP_PROXY_RECV_AFTER_FORWARD declined: it needs "
+            "SGLANG_PP_COMM_OVERLAP on a CUDA device"
+        )
+        return False
+    logger.info(
+        "SGLANG_ENABLE_PP_PROXY_RECV_AFTER_FORWARD engaged: a stage posts its next "
+        "proxy receive after its forward in flight"
+    )
+    return True
+
+
 def _pp_exchange_outputs_before_forward(
     cur_batch: Optional[ScheduleBatch],
     spec_relay: bool,
@@ -243,6 +266,8 @@ class SchedulerPPMixin:
     # the staging-done event of the proxy message sent since the last commit.
     pp_copy_engine: Optional[PPCopyEngineTransport] = None
     _pp_copy_engine_proxy_staged: Optional[torch.Event] = None
+    # SGLANG_ENABLE_PP_PROXY_RECV_AFTER_FORWARD engaged (`init_pp_loop_state`).
+    _pp_proxy_recv_after_forward: bool = False
     # Unified memory under PP with invariant checks: the allocator whose decisions
     # the stages compare, and their digest up to this iteration (`init_pp_loop_state`).
     _pp_checked_allocator: Optional[ChainAllocator] = None
@@ -1258,6 +1283,15 @@ class SchedulerPPMixin:
                 "PP tensor communication overlap enabled on a dedicated CUDA stream"
             )
         self._pp_init_copy_engine()
+        self._pp_proxy_recv_after_forward = (
+            envs.SGLANG_ENABLE_PP_PROXY_RECV_AFTER_FORWARD.get()
+            # PP rank 0 receives no proxy tensors.
+            and not self.pp_group.is_first_rank
+            and _pp_proxy_recv_after_forward_engages(
+                comm_overlap=self.pp_comm_stream is not None,
+                copy_engine=self.pp_copy_engine is not None,
+            )
+        )
 
         self._pp_tensor_dict_inbox: Dict[
             str, deque[Tuple[Dict[str, torch.Tensor], Optional[torch.Event]]]
@@ -1822,6 +1856,14 @@ class SchedulerPPMixin:
     def _pp_recv_proxy_tensors(self: Scheduler) -> Optional[PPProxyTensors]:
         pp_proxy_tensors = None
         if not self.pp_group.is_first_rank:
+            if (
+                self._pp_proxy_recv_after_forward
+                and self.launch_event is not None
+                and not self._pp_tensor_dict_inbox.get("proxy")
+            ):
+                # A posted NCCL receive holds SMs until the previous stage sends; a
+                # cooperative kernel of the forward in flight would wait behind it.
+                self.pp_comm_stream.wait_event(self.launch_event)
             tensor_dict, self.pp_proxy_recv_event = self._pp_recv_typed_dict(
                 expected_kind="proxy",
                 all_gather_group=(self.attn_tp_group),

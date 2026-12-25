@@ -349,6 +349,62 @@ class TestPPCommOverlap(CustomTestCase):
             torch.testing.assert_close(proxy.tensors["hidden_states"], expected_gather)
             self.assertTrue(all(not queue for queue in mailboxes.values()))
 
+    def test_proxy_receive_posts_after_the_forward_in_flight(self):
+        """SGLANG_ENABLE_PP_PROXY_RECV_AFTER_FORWARD: the comm stream waits for the
+        newest launch before the receive is posted; a stashed proxy needs none."""
+        order = []
+        launch_event = object()
+        comm_stream = SimpleNamespace(
+            wait_event=lambda event: order.append(("wait", event))
+        )
+
+        def recv_tensor_dict(all_gather_group):
+            order.append("recv")
+            return {"__msg_type__": "proxy", "hidden_states": torch.zeros(1)}
+
+        for engaged, stashed, expected in (
+            (True, False, [("wait", launch_event), "recv"]),
+            (True, True, []),
+            (False, False, ["recv"]),
+        ):
+            with self.subTest(engaged=engaged, stashed=stashed):
+                order.clear()
+                inbox = defaultdict(deque)
+                if stashed:
+                    inbox["proxy"].append(({"hidden_states": torch.zeros(1)}, None))
+                scheduler = _make_scheduler(
+                    pp_group=SimpleNamespace(
+                        is_first_rank=False, recv_tensor_dict=recv_tensor_dict
+                    ),
+                    _pp_proxy_recv_after_forward=engaged,
+                    launch_event=launch_event,
+                    _pp_tensor_dict_inbox=inbox,
+                    pp_comm_stream=comm_stream,
+                    pp_comm_stream_ctx=nullcontext(),
+                    attn_tp_group=None,
+                    device_module=SimpleNamespace(Event=FakeEvent),
+                )
+                proxy = scheduler._pp_recv_proxy_tensors()
+                self.assertEqual(order, expected)
+                self.assertIn("hidden_states", proxy.tensors)
+
+    def test_proxy_receive_after_forward_engages_only_where_it_helps(self):
+        # A copy-engine receive pulls with copy engines and holds no SMs.
+        for comm_overlap, copy_engine, engaged in (
+            (True, False, True),
+            (False, False, False),
+            (True, True, False),
+        ):
+            with self.subTest(comm_overlap=comm_overlap, copy_engine=copy_engine):
+                with self.assertLogs(pp_mod.logger, level="INFO") as logs:
+                    self.assertEqual(
+                        pp_mod._pp_proxy_recv_after_forward_engages(
+                            comm_overlap=comm_overlap, copy_engine=copy_engine
+                        ),
+                        engaged,
+                    )
+                self.assertIn("engaged" if engaged else "declined", logs.output[0])
+
     def test_recv_tensor_dict_host_part_matches_a_plain_receive(self):
         """The host half takes only the CPU-group messages (metadata, CPU tensors);
         the device half then receives the device tensors and returns the same dict
