@@ -93,6 +93,7 @@ def make_server_args(**overrides):
         hicache_storage_backend=None,
         enable_lmcache=False,
         enable_unified_cache_external_linker=False,
+        unified_cache_external_linker_backend="mooncake",
         swa_full_tokens_ratio=None,
         disable_hybrid_swa_memory=False,
         disaggregation_mode="null",
@@ -363,10 +364,13 @@ class TestGlmLoopServerArgs(CustomTestCase):
 
     def test_one_gpu_stages_may_cut_the_loop(self):
         resolve_and_validate(make_server_args(pp_size=8), make_hf_config())
-        resolve_and_validate(
-            make_server_args(pp_size=8, enable_hierarchical_cache=True),
-            make_hf_config(),
-        )
+        for cache in (
+            "enable_hierarchical_cache",
+            "enable_unified_cache_external_linker",
+        ):
+            resolve_and_validate(
+                make_server_args(pp_size=8, **{cache: True}), make_hf_config()
+            )
         resolve_and_validate(
             make_server_args(
                 pp_size=8,
@@ -455,7 +459,11 @@ class TestGlmLoopServerArgs(CustomTestCase):
                     enable_hierarchical_cache=True,
                     hicache_storage_backend="file",
                 ),
-                dict(pp_size=2, enable_unified_cache_external_linker=True),
+                dict(
+                    pp_size=2,
+                    enable_unified_cache_external_linker=True,
+                    unified_cache_external_linker_backend="mori",
+                ),
                 dict(
                     pp_size=2,
                     cuda_graph_config=with_phase(

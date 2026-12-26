@@ -1,5 +1,6 @@
 """Unit tests for the Mooncake direct linker's grouped, concurrent layer loads."""
 
+import ctypes
 import threading
 import time
 import unittest
@@ -9,14 +10,28 @@ from queue import Queue
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
+import torch
+
+from sglang.srt.mem_cache.hicache_storage import (
+    PoolHitPolicy,
+    PoolName,
+    PoolTransfer,
+)
+from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
+    resolve_hybrid_device_pool_group,
+)
+from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool, MLATokenToKVPool
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
     MooncakeDirectLinker,
 )
+from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import MooncakeStore
+from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
     LayerWiseLoadCounter,
     TransferReady,
 )
+from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -454,6 +469,241 @@ class TestPPLookup(CustomTestCase):
         kv = transfer(PoolName.KV, ["k0", "k1"])
         self.assertEqual(linker.lookup("rid", [kv]), [1, 2])
         self.assertEqual(queried, [["k0", "k1"]])
+
+
+PAGE = 64
+
+
+class ByteStore:
+    """Objects by key, with Mooncake's ranged get."""
+
+    def __init__(self):
+        self.objects = {}
+
+    def batch_get_session_start(self, keys):
+        return [0 if key in self.objects else -704 for key in keys]
+
+    def batch_get_session_end(self, keys):
+        pass
+
+    def batch_get_into_multi_buffer_ranges(self, keys, ptrs, sizes, offsets):
+        for key, *ranges in zip(keys, ptrs, sizes, offsets):
+            for ptr, size, offset in zip(*ranges):
+                data = self.objects[key][offset : offset + size]
+                ctypes.memmove(ptr, data, len(data))
+        return [sum(item) for item in sizes]
+
+
+class ByteStorage(MooncakeStore):
+    """Mooncake's object keys over a ByteStore."""
+
+    def __init__(self, store, *, suffix):
+        self.store = store
+        self.mla_suffix = suffix
+        self.pool_suffixes = {}
+        self.unified_suffixes = None
+
+    def _tag_keys(self, keys):
+        return keys
+
+    def _batch_exist(self, keys):
+        return [int(key in self.store.objects) for key in keys]
+
+    def batch_set_v2(self, transfers, extra_info=None):
+        for transfer in transfers:
+            entry = self.registered_pools[transfer.name]
+            keys, _ = self._get_hybrid_page_component_keys(transfer.keys, transfer)
+            ptrs, sizes = entry.get_page_buffer_meta(transfer.host_indices)
+            parts = [ctypes.string_at(*part) for part in zip(ptrs, sizes)]
+            width = len(parts) // len(keys)
+            for i, key in enumerate(keys):
+                assert key not in self.store.objects, key
+                self.store.objects[key] = b"".join(parts[i * width : (i + 1) * width])
+        return {}
+
+
+class LoopStage:
+    """A pipeline stage's pool, cut inside a two-cycle loop, and its linker."""
+
+    def __init__(self, store, *, rank, full, window, borrowed):
+        mla = dict(
+            page_size=PAGE,
+            kv_lora_rank=8,
+            qk_rope_head_dim=8,
+            device="cpu",
+            enable_memory_saver=False,
+        )
+        self.full_layers = [*borrowed, *full]
+        self.pool = SWAKVPool(
+            size=4 * PAGE,
+            size_swa=4 * PAGE,
+            page_size=PAGE,
+            dtype=torch.bfloat16,
+            head_num=1,
+            head_dim=16,
+            swa_attention_layer_ids=window,
+            full_attention_layer_ids=self.full_layers,
+            borrowed_layer_readers=borrowed,
+            device="cpu",
+            full_kv_pool_class=DSATokenToKVPool,
+            swa_kv_pool_class=MLATokenToKVPool,
+            full_kv_pool_kwargs=dict(
+                **mla,
+                index_head_dim=128,
+                kv_cache_dim=16,
+                skip_topk_layers=[layer in borrowed for layer in self.full_layers],
+            ),
+            swa_kv_pool_kwargs=mla,
+        )
+        for buffers, layers, _ in self._layers():
+            for buffer, layer in zip(buffers, layers, strict=True):
+                rows = torch.arange(buffer.shape[0]).view(-1, *[1] * (buffer.dim() - 1))
+                buffer.copy_(rows % 4 + 4 * layer)
+        linker = object.__new__(MooncakeDirectLinker)
+        linker.pool_group = resolve_hybrid_device_pool_group(
+            kvcache=self.pool,
+            page_size=PAGE,
+            params=SimpleNamespace(mtp_draft_device_pools=()),
+            components={ComponentType.FULL, ComponentType.SWA},
+        )
+        linker.pools = linker.pool_group.entry_map
+        linker.num_layers = linker.pool_group.num_layers
+        linker.page_size = PAGE
+        linker.pp_rank = rank
+        linker.storage = ByteStorage(store, suffix=f"pp{rank}")
+        linker.storage.registered_pools = linker.pools
+        linker.offload_pools = {n for n, p in linker.pools.items() if p.stored}
+        linker.offload_queue, linker.offload_results = Queue(), Queue()
+        linker.pending_loads, linker.stats = {}, defaultdict(int)
+        linker.gc_frozen = True
+        linker.load_layer_group, linker.load_threads = 2, 2
+        linker.staging = None
+        linker.layer_done_counter = RecordingCounter(linker.num_layers)
+        linker.record_transfer_ready = lambda: SimpleNamespace(
+            synchronize=lambda: None, synchronize_indices=lambda: None
+        )
+        self.linker = linker
+        self.report = (
+            {n: f"pp{rank}" if p.stored else None for n, p in linker.pools.items()},
+            linker.pool_group.kv_layer_ids,
+        )
+
+    def _layers(self):
+        full, swa = self.pool.full_kv_pool, self.pool.swa_kv_pool
+        yield full.kv_buffer, self.full_layers, PAGE
+        yield full.index_k_with_scale_buffer, self.full_layers, 1
+        yield (
+            swa.kv_buffer,
+            [
+                layer
+                for layer, (_, window) in self.pool.layers_mapping.items()
+                if window
+            ],
+            PAGE,
+        )
+
+    def rows(self, page):
+        """Every layer's rows of one page, index keys included."""
+        return [
+            buffer[page * rows : (page + 1) * rows].clone()
+            for buffers, _, rows in self._layers()
+            for buffer in buffers
+            if buffer.numel()
+        ]
+
+
+class TestLoopPipeline(CustomTestCase):
+    """Slots 0-2, then the loop 3-6 run again as 7-10, then 11."""
+
+    def setUp(self):
+        super().setUp()
+        self.enterContext(get_parallel().override(attn_dcp_size=1))
+        self.store = ByteStore()
+        cuts = [
+            dict(full=[0, 1, 2], window=[], borrowed={}),
+            dict(full=[3, 4], window=[], borrowed={}),
+            dict(full=[5, 6], window=[7], borrowed={3: 7}),
+            dict(full=[], window=[8, 9, 10], borrowed={4: 8, 5: 9, 6: 10}),
+            dict(full=[11], window=[], borrowed={}),
+        ]
+        self.stages = [
+            LoopStage(self.store, rank=rank, **cut) for rank, cut in enumerate(cuts)
+        ]
+        reports = [stage.report for stage in self.stages]
+
+        def all_gather_object(gathered, local, group):
+            self.assertIn(local, reports)
+            gathered[:] = reports
+
+        params = SimpleNamespace(pp_size=len(cuts), pp_cache_group=None)
+        for stage in self.stages:
+            linker = stage.linker
+            with patch.object(
+                torch.distributed, "all_gather_object", all_gather_object
+            ):
+                linker.pp_stage_suffixes = linker._gather_pp_stage_suffixes(
+                    params, stage.report[0]
+                )
+            linker.load_io_executor = ThreadPoolExecutor(2)
+            self.addCleanup(linker.load_io_executor.shutdown)
+
+    def _transfers(self, *, page, keys):
+        rows = torch.arange(page * PAGE, (page + len(keys)) * PAGE)
+        return [
+            PoolTransfer(PoolName.KV, device_indices=rows, keys=keys),
+            PoolTransfer(
+                PoolName.SWA,
+                device_indices=rows[-PAGE:],
+                keys=keys[-1:],
+                hit_policy=PoolHitPolicy.TRAILING_PAGES,
+            ),
+        ]
+
+    def _offload(self, keys):
+        for stage in self.stages:
+            linker = stage.linker
+            self.assertTrue(linker.offload(self._transfers(page=0, keys=keys)))
+            linker.offload_queue.put(None)
+            linker.offload_thread_func()
+            self.assertTrue(linker.pop_completed_offload())
+
+    def test_each_layer_is_stored_once_and_every_stage_restores_its_copies(self):
+        self._offload(["a"])
+        kv_bytes = sum(
+            len(data) for key, data in self.store.objects.items() if key.endswith("_k")
+        )
+        # Eight full-length layers of 16 bf16 values a row.
+        self.assertEqual(kv_bytes, 8 * PAGE * 16 * 2)
+        for rank, stage in enumerate(self.stages):
+            with self.subTest(stage=rank):
+                expected = stage.rows(0)
+                for buffers, _, rows in stage._layers():
+                    for buffer in buffers:
+                        buffer[2 * rows : 3 * rows] = 0
+                linker = stage.linker
+                self.assertTrue(linker.load("r", self._transfers(page=2, keys=["a"])))
+                index = linker.layer_done_counter.update_producer()
+                linker.load_layer_wise(index, list(linker.pending_loads.values()))
+                self.assertTrue(linker.layer_done_counter.finish(index))
+                for loaded, source in zip(stage.rows(2), expected, strict=True):
+                    torch.testing.assert_close(loaded, source)
+
+    def test_first_stage_needs_the_window_pages_it_has_no_layer_for(self):
+        self._offload(["a"])
+        first = self.stages[0].linker
+        transfers = self._transfers(page=0, keys=["a"])
+        self.assertEqual(first.lookup("r", transfers), [1])
+        del self.store.objects["a_pp3_swa"]
+        self.assertEqual(first.lookup("r", transfers), [])
+
+    def test_a_borrowed_layer_is_waited_for_with_the_layer_reading_it(self):
+        waited = []
+        pool = self.stages[3].pool
+        pool.register_layer_transfer_counter(SimpleNamespace(wait_until=waited.append))
+        for layer in (4, 6, 9):
+            pool.layer_router.read(layer)
+        pool.get_key_buffer(5)
+        self.assertEqual(waited, [0, 2, 1, 1])
 
 
 if __name__ == "__main__":

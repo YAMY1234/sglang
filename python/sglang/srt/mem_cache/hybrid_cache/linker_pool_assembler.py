@@ -8,6 +8,7 @@ from dataclasses import replace
 from functools import partial
 from typing import Any
 
+import msgspec
 import numpy as np
 import torch
 
@@ -34,6 +35,15 @@ def _compact_indexer_key_tag(active_indices: Sequence[int], total_buffers: int) 
     return f"c{len(active_indices)}_{digest}"
 
 
+class BorrowedKVLayer(msgspec.Struct, frozen=True, kw_only=True):
+    """A KV layer another pipeline stage computes and stores; this one only reads it."""
+
+    layer_id: int
+    # The transfer layer it loads with: that of the first local layer reading it.
+    load_layer: int
+    buffer: torch.Tensor
+
+
 class DevicePoolEntry:
     """Zero-copy linker view over one physical device pool."""
 
@@ -53,6 +63,8 @@ class DevicePoolEntry:
         index_mapper: Callable[[torch.Tensor], torch.Tensor] | None = None,
         key_tag: str = "",
         draft_buffer_owners: Sequence[Any] = (),
+        allow_empty: bool = False,
+        source_offsets: Sequence[int] | None = None,
     ):
         from sglang.srt.mem_cache.page_interleave_pool import (
             PageInterleaveKVPoolMixin,
@@ -80,16 +92,24 @@ class DevicePoolEntry:
         self._page_offsets = torch.arange(page_size)
         self._row_span = 1 if rows_are_pages else page_size
 
-        if not self.components or any(not component for component in self.components):
+        if not allow_empty and (
+            not self.components or any(not component for component in self.components)
+        ):
             raise ValueError(f"Device pool {name} has no storage buffers.")
         self.kv_buffer = [buffer for group in self.components for buffer in group]
+        self.object_name = (
+            "k" if name == PoolName.KV or source_offsets is not None else name
+        )
+        # Whether this rank's pages are objects of their own: not for a pool with
+        # no layer on this stage, nor for one read from another stage's objects.
+        self.stored = bool(self.kv_buffer) and source_offsets is None
         num_target_buffers = len(self.kv_buffer) - len(draft_buffer_owners)
         if num_target_buffers < 0:
             raise ValueError(f"Device pool {name} has more draft owners than buffers.")
         self.buffer_owners = [device_pool] * num_target_buffers + list(
             draft_buffer_owners
         )
-        self._row_count = min(buffer.shape[0] for buffer in self.kv_buffer)
+        self._row_count = min((buffer.shape[0] for buffer in self.kv_buffer), default=0)
 
         self.buffer_meta = [
             [
@@ -113,6 +133,8 @@ class DevicePoolEntry:
                 offsets.append(offset)
                 offset += size
             self._component_offsets.append(offsets)
+        if source_offsets is not None:
+            self._component_offsets = [list(source_offsets)]
 
     @property
     def objects_per_page(self) -> int:
@@ -261,7 +283,12 @@ class DevicePoolGroup:
         *,
         rank_replicated: bool = False,
         restores_sidecar_drafts: bool = False,
+        kv_layer_ids: Sequence[int] = (),
+        borrowed_kv: Sequence[BorrowedKVLayer] = (),
     ):
+        # The model layers a KV object packs, in order.
+        self.kv_layer_ids = tuple(kv_layer_ids)
+        self.borrowed_kv = tuple(borrowed_kv)
         self.entries = list(entries)
         self.entry_map = {entry.name: entry for entry in entries}
         if len(self.entries) != len(self.entry_map):
@@ -272,6 +299,39 @@ class DevicePoolGroup:
         self.rank_replicated = rank_replicated
         self.restores_sidecar_drafts = restores_sidecar_drafts
         self.kv_buffer = None
+
+    def add_source_stage(
+        self, stage: int, layer_ids: Sequence[int]
+    ) -> DevicePoolEntry | None:
+        """Read the borrowed layers ``stage`` runs out of its own KV objects, which
+        pack ``layer_ids`` in order, so the store holds each layer once."""
+        layers = [layer for layer in self.borrowed_kv if layer.layer_id in layer_ids]
+        if not layers:
+            return None
+        kv = self.entry_map[PoolName.KV]
+        layer_bytes = {
+            layer.buffer.nbytes // layer.buffer.shape[0] * kv.page_size
+            for layer in layers
+        }
+        # Every full-length layer of the model has one row format.
+        (page_layer_bytes,) = layer_bytes
+        entry = DevicePoolEntry(
+            name=f"{PoolName.KV.value}_from_pp{stage}",
+            indices_from_pool=PoolName.KV,
+            device_pool=kv.device_pool,
+            components=[[layer.buffer for layer in layers]],
+            layer_mapping={layer.load_layer: i for i, layer in enumerate(layers)},
+            page_size=kv.page_size,
+            rows_are_pages=False,
+            tp_replicated=kv.tp_replicated,
+            source_offsets=[
+                layer_ids.index(layer.layer_id) * page_layer_bytes for layer in layers
+            ],
+        )
+        self.entries.append(entry)
+        self.entry_map[entry.name] = entry
+        self.sources[entry.name] = PoolName.KV
+        return entry
 
     def resolve_transfers(
         self,
@@ -506,13 +566,16 @@ def _build_dsa_device_pool_group(
     mtp_draft_device_pools: tuple[Any, ...] = (),
     *,
     layer_mapping: dict[int, int] | None = None,
+    num_borrowed: int = 0,
 ) -> DevicePoolGroup:
+    """``num_borrowed`` leading layers of the pool are copies that another pipeline
+    stage stores; ``layer_mapping`` indexes the layers after them."""
     if kvcache.page_size != page_size:
         raise ValueError(
             "DSA KV page size must match the tree page size: "
             f"{kvcache.page_size} != {page_size}."
         )
-    num_layers = kvcache.layer_num
+    num_layers = kvcache.layer_num - num_borrowed
     if any(pool.page_size != page_size for pool in mtp_draft_device_pools):
         raise ValueError("DSA MTP page size must match the tree page size.")
     draft_kv_buffers = [
@@ -539,18 +602,22 @@ def _build_dsa_device_pool_group(
             name=PoolName.KV,
             indices_from_pool=PoolName.KV,
             device_pool=kvcache,
-            components=[[*kvcache.kv_buffer, *draft_kv_buffers]],
+            components=[[*kvcache.kv_buffer[num_borrowed:], *draft_kv_buffers]],
             draft_buffer_owners=[
                 pool for pool in mtp_draft_device_pools for _ in pool.kv_buffer
             ],
             layer_mapping=layer_mapping,
             page_size=page_size,
             rows_are_pages=False,
+            allow_empty=num_layers == 0,
         ),
     ]
     # Shared-topk slots have zero-row placeholders. Only owning layers have
     # index keys to transfer; draft index keys travel with draft latent KV.
-    index_buffers = [*kvcache.index_k_with_scale_buffer, *draft_indexer_buffers]
+    index_buffers = [
+        *kvcache.index_k_with_scale_buffer[num_borrowed:],
+        *draft_indexer_buffers,
+    ]
     active = {
         index: packed
         for packed, index in enumerate(
@@ -583,7 +650,7 @@ def _build_dsa_device_pool_group(
             )
         )
     return DevicePoolGroup(
-        entries, max(layer_mapping) + 1, page_size, rank_replicated=True
+        entries, max(layer_mapping, default=-1) + 1, page_size, rank_replicated=True
     )
 
 
@@ -608,8 +675,19 @@ def _build_dsa_swa_device_pool_group(
     if swa.page_size != page_size:
         raise ValueError("SWA KV page size must match the tree page size.")
     full_mapping, swa_mapping = _swa_layer_mappings(kvcache)
+    readers = kvcache.borrowed_layer_readers
+    # The pool's leading layers are the borrowed ones.
+    full_mapping = {
+        layer: index - len(readers)
+        for layer, index in full_mapping.items()
+        if index >= len(readers)
+    }
     entries = _build_dsa_device_pool_group(
-        full, page_size, drafts, layer_mapping=full_mapping
+        full,
+        page_size,
+        drafts,
+        layer_mapping=full_mapping,
+        num_borrowed=len(readers),
     ).entries
     for entry in entries:
         entry.tp_replicated = True
@@ -623,6 +701,8 @@ def _build_dsa_swa_device_pool_group(
             page_size=page_size,
             rows_are_pages=False,
             tp_replicated=True,
+            # A pipeline stage before the loop runs no window layer.
+            allow_empty=True,
         )
     )
     return DevicePoolGroup(
@@ -630,6 +710,15 @@ def _build_dsa_swa_device_pool_group(
         max(full_mapping.keys() | swa_mapping.keys()) + 1,
         page_size,
         rank_replicated=True,
+        kv_layer_ids=[kvcache.start_layer + layer for layer in full_mapping],
+        borrowed_kv=[
+            BorrowedKVLayer(
+                layer_id=layer_id,
+                load_layer=reader - kvcache.start_layer,
+                buffer=buffer,
+            )
+            for (layer_id, reader), buffer in zip(readers.items(), full.kv_buffer)
+        ],
     )
 
 

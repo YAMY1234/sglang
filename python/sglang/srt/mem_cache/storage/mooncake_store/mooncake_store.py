@@ -1313,8 +1313,10 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
 
         specs = {spec.pool_name: spec for spec in sidecar_pool_specs}
         trailing_pages = {PoolName.MAMBA: 1, **window_trailing_pages}
-        for pool_name in self.registered_pools:
+        for pool_name, pool in self.registered_pools.items():
             if pool_name == PoolName.KV and kv_described:
+                continue
+            if isinstance(pool, DevicePoolEntry) and not pool.stored:
                 continue
             spec = specs.get(pool_name)
             policy = (
@@ -1388,12 +1390,11 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
 
         if isinstance(host_pool, DevicePoolEntry):
             # A direct-linker entry packs every buffer of a page into one object.
-            object_name = "k" if transfer.name == PoolName.KV else transfer.name
             if pool_suffix is None:
                 pool_suffix = getattr(self, "pool_suffixes", {}).get(
                     transfer.name, self.mla_suffix
                 )
-            suffix = f"_{pool_suffix}_{object_name}"
+            suffix = f"_{pool_suffix}_{host_pool.object_name}"
             return [f"{page_key}{suffix}" for page_key in page_keys], 1
 
         # Suffix order must match get_page_buffer_meta() for one page, because

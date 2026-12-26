@@ -33,6 +33,7 @@ def _sharing(dcp_size=1, **kwargs):
         name: SimpleNamespace(
             tp_replicated=name in _REPLICATED,
             dcp_sharded=dcp_size > 1 and name in _REPLICATED,
+            stored=True,
         )
         for name in (*_REPLICATED, PoolName.MAMBA)
     }

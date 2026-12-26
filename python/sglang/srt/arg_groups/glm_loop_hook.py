@@ -434,10 +434,13 @@ def _validate_loop_pipeline(cfg, reject) -> None:
             "the storage counts of the others",
         ),
         (
-            "--enable-unified-cache-external-linker",
-            cfg.enable_unified_cache_external_linker,
-            "a load covers only the layers a stage runs, not its copies of an "
-            "earlier stage's layers",
+            "--unified-cache-external-linker-backend",
+            cfg.unified_cache_external_linker_backend
+            if cfg.enable_unified_cache_external_linker
+            and cfg.unified_cache_external_linker_backend != "mooncake"
+            else None,
+            "only the Mooncake linker loads a stage's copies of an earlier "
+            "stage's layers",
         ),
         (
             "--enable-hisparse",

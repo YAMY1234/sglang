@@ -136,8 +136,9 @@ def _storage_sharing(
     }
     offload_pools = {
         name
-        for name in pools
+        for name, pool in pools.items()
         if offload_owner
+        and pool.stored
         and (
             name not in tp_shared or tp_rank < (dcp_size if name in dcp_sharded else 1)
         )
@@ -291,7 +292,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.pp_rank = params.pp_rank
         local_suffixes = {
             name: self.storage.pool_suffixes.get(name, storage_suffix)
-            for name in self.pools
+            if pool.stored
+            else None
+            for name, pool in self.pools.items()
         }
         # PP0 probes every stage's keys, so it records each stage's suffixes.
         self.pp_stage_suffixes = self._gather_pp_stage_suffixes(params, local_suffixes)
@@ -420,9 +423,15 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             return None
         gathered: list = [None] * params.pp_size
         torch.distributed.all_gather_object(
-            gathered, local_suffixes, group=params.pp_cache_group
+            gathered,
+            (local_suffixes, self.pool_group.kv_layer_ids),
+            group=params.pp_cache_group,
         )
-        return gathered
+        for stage, (suffixes, layer_ids) in enumerate(gathered):
+            entry = self.pool_group.add_source_stage(stage, layer_ids)
+            if entry is not None:
+                self.storage.pool_suffixes[entry.name] = suffixes[PoolName.KV]
+        return [suffixes for suffixes, _ in gathered]
 
     def _attn_group_keys_are_uniform(
         self, params: CacheInitParams, local_suffixes: dict
@@ -468,7 +477,11 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 for transfer in expanded:
                     stage_suffix = stage_suffixes.get(transfer.name)
                     if stage_suffix is None:
-                        if transfer.name == PoolName.INDEXER:
+                        # A stage reports None for a pool none of its layers use.
+                        if (
+                            transfer.name == PoolName.INDEXER
+                            or transfer.name in stage_suffixes
+                        ):
                             continue
                         raise KeyError(transfer.name)
                     component_keys, _ = self.storage._get_hybrid_page_component_keys(
@@ -571,7 +584,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             return False
         if rid in self.pending_loads:
             raise RuntimeError(f"Mooncake load for rid={rid} is already queued.")
-        self.pending_loads[rid] = expanded
+        # A stage with no layer to load still counts the load, as its peers do.
+        self.pending_loads[rid] = [t for t in expanded if self.pools[t.name].kv_buffer]
         return True
 
     def prefetch(self, transfers: list[PoolTransfer]) -> Future[bool] | None:
