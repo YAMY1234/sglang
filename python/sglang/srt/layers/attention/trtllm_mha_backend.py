@@ -13,6 +13,7 @@ Sliding window and attention sink features are supported.
 """
 
 import contextlib
+import functools
 import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
@@ -41,6 +42,7 @@ from sglang.srt.layers.attention.flashinfer_backend import (
 )
 from sglang.srt.layers.attention.trtllm_mha_decode_groups import (
     DecodeGroupPlans,
+    group_sizes,
     run_planned_groups,
 )
 from sglang.srt.layers.attention.trtllm_mha_prims_ts import (
@@ -156,6 +158,33 @@ def _full_attn_kv_split_sm_count(
     return splits * base_ctas
 
 
+@functools.lru_cache(maxsize=None)
+def _decode_request_schedule(
+    num_requests: int, num_kv_heads: int, num_sms: int
+) -> tuple[int, bool]:
+    """(length groups, longest first) of a full-attention decode call of this size.
+
+    trtllm-gen gives each (request, KV head) max(1, sms // (requests * kv_heads)) CTAs,
+    so the longest request of a launch sets its time. Above the SM count the persistent
+    kernel takes requests in order, and longest first shortens its tail. Below it, the
+    fewest groups whose CTA shape costs within 6% of the best on equal lengths."""
+    units = num_requests * num_kv_heads
+    if units > num_sms:
+        return 1, True
+    if num_requests <= 16:
+        return 1, False
+
+    def shape_cost(num_splits: int) -> float:
+        cost = 0.0
+        for size in group_sizes(num_requests, num_splits):
+            ctas = max(1, num_sms // (size * num_kv_heads))
+            cost += -(-size * num_kv_heads * ctas // num_sms) / ctas
+        return cost
+
+    costs = [shape_cost(n) for n in range(1, min(num_requests, 8) + 1)]
+    return next(n for n, c in enumerate(costs, 1) if c <= min(costs) * 1.06), False
+
+
 @contextlib.contextmanager
 def _trtllm_decode_sm_count(sm_count: int):
     # FlashInfer has no per-call KV split yet; it reads get_device_sm_count per call.
@@ -248,9 +277,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
     _model_dtype_kv_layer_ids: frozenset = frozenset()
 
     supports_ragged_verify_graph: bool = True
-    # Set in __init__ when decode length-group plans are reused within a forward.
-    decode_split_hoist: bool = False
     _decode_group_plans: Optional[DecodeGroupPlans] = None
+    _auto_decode_schedule: bool = False
     _draft_kv_ring: Optional[DFlashDraftKVRing] = None
     _ring_page_cols: Optional[torch.Tensor] = None
     _encoder_only_reads_swa: bool = False
@@ -534,14 +562,18 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         )
         if self._full_attn_kv_splits > 1:
             self._init_full_attn_kv_splits(v_head_dim=config.v_head_dim)
-        self.decode_split_hoist = (
-            self.decode_seq_len_splits > 1
-            and envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
-            and envs.SGLANG_ENABLE_NV_MEGA_PDDEC_RUNTIME_OPTIMIZATION.get()
+        self._decode_group_plans = DecodeGroupPlans()
+        # Measured on SM103 trtllm-gen only; a static split count keeps its groups.
+        self._auto_decode_schedule = (
+            not self.is_xqa_impl
+            and self.decode_seq_len_splits == 1
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_capability(self.device) == (10, 3)
         )
-        self._decode_group_plans = (
-            DecodeGroupPlans() if self.decode_split_hoist else None
-        )
+        if self._auto_decode_schedule:
+            self._decode_sm_count = flashinfer.utils.get_device_sm_count(
+                torch.device(self.device)
+            )
         self._xqa_spec_dec_mask = None
         if self.is_xqa_impl and self.speculative_num_draft_tokens:
             draft_len = self.speculative_num_draft_tokens
@@ -1578,8 +1610,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         forward_batch: ForwardBatch,
         in_capture: bool = False,
     ):
-        if self.decode_split_hoist:
-            self._decode_group_plans.reset()
+        self._decode_group_plans.reset()
         bs = forward_batch.batch_size
         forward_mode = forward_batch.forward_mode
         spec_info = forward_batch.spec_info
@@ -1719,8 +1750,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 )
 
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch):
-        if self.decode_split_hoist:
-            self._decode_group_plans.reset()
+        self._decode_group_plans.reset()
         self._apply_cuda_graph_metadata(
             bs=forward_batch.batch_size,
             req_pool_indices=forward_batch.req_pool_indices,
@@ -1734,8 +1764,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Initialize the metadata for a forward pass."""
 
-        if self.decode_split_hoist:
-            self._decode_group_plans.reset()
+        self._decode_group_plans.reset()
 
         metadata = TRTLLMMHAMetadata()
         seqlens_in_batch = self._ring_seq_lens(
@@ -2054,53 +2083,31 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         num_requests = seq_lens.shape[0]
         # A sliding-window layer reads at most window_left + 1 tokens per request, so
         # its requests are already balanced and length groups only add launches.
-        num_splits = (
-            1 if window_left >= 0 else min(self.decode_seq_len_splits, num_requests)
-        )
-        if num_splits == 1:
+        if window_left >= 0:
+            num_splits, descending = 1, False
+        elif self._auto_decode_schedule:
+            k_cache = kv_cache[0] if isinstance(kv_cache, (tuple, list)) else kv_cache
+            num_splits, descending = _decode_request_schedule(
+                num_requests, k_cache.shape[-3], self._decode_sm_count  # HND
+            )
+        else:
+            num_splits = min(self.decode_seq_len_splits, num_requests)
+            descending = False
+        if num_splits == 1 and not descending:
             return run_group(query, block_tables, seq_lens, out)
 
-        if self.decode_split_hoist:
-            plan = self._decode_group_plans.get(
-                block_tables=block_tables, seq_lens=seq_lens
-            )
-            return run_planned_groups(
-                query=query,
-                plan=plan,
-                num_splits=num_splits,
-                q_len_per_req=q_len_per_req,
-                out=out,
-                out_dtype=resolved_out_dtype,
-                run_group=run_group,
-            )
-
-        order = torch.argsort(seq_lens)
-        query_by_request = query.view(
-            num_requests, q_len_per_req, query.shape[-2], query.shape[-1]
+        plan = self._decode_group_plans.get(
+            block_tables=block_tables, seq_lens=seq_lens, descending=descending
         )
-        output_by_request = (
-            out.view_as(query_by_request)
-            if out is not None
-            else torch.empty(
-                query_by_request.shape,
-                dtype=resolved_out_dtype,
-                device=query.device,
-            )
+        return run_planned_groups(
+            query=query,
+            plan=plan,
+            num_splits=num_splits,
+            q_len_per_req=q_len_per_req,
+            out=out,
+            out_dtype=resolved_out_dtype,
+            run_group=run_group,
         )
-        for indices in torch.tensor_split(order, num_splits):
-            group_output = run_group(
-                query_by_request.index_select(0, indices).reshape(
-                    -1, query.shape[-2], query.shape[-1]
-                ),
-                block_tables.index_select(0, indices),
-                seq_lens.index_select(0, indices),
-            )
-            output_by_request.index_copy_(
-                0,
-                indices,
-                group_output.view(-1, q_len_per_req, query.shape[-2], query.shape[-1]),
-            )
-        return output_by_request.view(-1, query.shape[-2], query.shape[-1])
 
     def _get_nvfp4_decode_kv_cache(
         self, layer: RadixAttention
@@ -2790,6 +2797,5 @@ class TRTLLMHAAttnMultiStepDraftBackend(FlashInferMultiStepDraftBackend):
         # so each graph records its own grouping tensors.
         for i in range(steps - 1):
             b = self.attn_backends[i]
-            if b.decode_split_hoist:
-                b._decode_group_plans.reset()
+            b._decode_group_plans.reset()
             b.forward_metadata = b.decode_cuda_graph_metadata[bs]

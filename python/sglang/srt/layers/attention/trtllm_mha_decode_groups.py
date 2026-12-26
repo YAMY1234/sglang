@@ -1,8 +1,8 @@
 """Length-sorted request groups for TRT-LLM decode attention, built once per forward.
 
-With ``SGLANG_TRTLLM_MHA_DECODE_SEQ_LEN_SPLITS`` above one, every full-attention decode
-call sorts the requests by KV length and gathers the query, block table and seq lens of
-each group before its FMHA launch. Only the query depends on the layer: the order and the
+A full-attention decode call that splits its requests into length groups, or reorders
+them longest first, sorts the requests by KV length and gathers the query, block table
+and seq lens before its FMHA launches. Only the query depends on the layer: the order and the
 gathered block tables and seq lens are the same for every call of a forward.
 ``DecodeGroupPlans`` builds them at the first call and later calls reuse them, so a call
 keeps one query gather, the FMHA launches on contiguous slices, and one output scatter.
@@ -17,7 +17,7 @@ import torch
 
 
 class DecodeGroupPlan(NamedTuple):
-    # [bs] request indices sorted by KV length (torch.argsort, as the stock path).
+    # [bs] request indices sorted by KV length, ascending unless built `descending`.
     order: torch.Tensor
     # [bs, max_pages] and [bs]: the block tables and seq lens in `order`.
     block_tables: torch.Tensor
@@ -36,17 +36,22 @@ class DecodeGroupPlans:
         self._plans = {}
 
     def get(
-        self, *, block_tables: torch.Tensor, seq_lens: torch.Tensor
+        self,
+        *,
+        block_tables: torch.Tensor,
+        seq_lens: torch.Tensor,
+        descending: bool = False,
     ) -> DecodeGroupPlan:
         key = (
             block_tables.data_ptr(),
             tuple(block_tables.shape),
             seq_lens.data_ptr(),
             seq_lens.shape[0],
+            descending,
         )
         plan = self._plans.get(key)
         if plan is None:
-            order = torch.argsort(seq_lens)
+            order = torch.argsort(seq_lens, descending=descending)
             plan = DecodeGroupPlan(
                 order=order,
                 block_tables=block_tables.index_select(0, order),

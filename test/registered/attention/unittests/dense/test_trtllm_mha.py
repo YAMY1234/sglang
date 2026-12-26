@@ -439,8 +439,8 @@ class TestTRTLLMMHAPage128TrtllmGen(CustomTestCase):
 
 
 class TestTRTLLMMHADecodeGroupHoist(CustomTestCase):
-    """Per-call length groups vs groups built once per forward, with a fake FMHA whose
-    output depends on each request's inputs and on its group's size and slot."""
+    """Groups built once per forward vs the per-call groups they replaced, with a fake
+    FMHA whose output depends on each request's inputs and on its group's size and slot."""
 
     @staticmethod
     def _fake_decode(
@@ -463,14 +463,28 @@ class TestTRTLLMMHADecodeGroupHoist(CustomTestCase):
         out.copy_(value)
         return out
 
-    def _run(self, *, hoist, query, block_tables, seq_lens, q_len, out, mask):
+    def _per_call_groups(self, *, query, block_tables, seq_lens, q_len, mask):
+        by_request = query.view(seq_lens.shape[0], q_len, *query.shape[1:])
+        output = torch.empty_like(by_request)
+        for indices in torch.tensor_split(torch.argsort(seq_lens), 4):
+            group = self._fake_decode(
+                query=by_request.index_select(0, indices).reshape(-1, *query.shape[1:]),
+                block_tables=block_tables.index_select(0, indices),
+                seq_lens=seq_lens.index_select(0, indices),
+                out_dtype=query.dtype,
+                mask=None if mask is None else mask[: indices.shape[0]],
+            )
+            output.index_copy_(0, indices, group.view(-1, q_len, *query.shape[1:]))
+        return output.view_as(query)
+
+    def _run(self, *, query, block_tables, seq_lens, q_len, out, mask):
         backend = types.SimpleNamespace(
             q_data_type=torch.bfloat16,
             workspace_buffer=None,
             max_kv_len=4096,
             _multi_ctas_kv_counter_buffer=None,
             decode_seq_len_splits=4,
-            decode_split_hoist=hoist,
+            _auto_decode_schedule=False,
             _split_kv_enabled=False,
             _full_attn_kv_split_scope=lambda **kwargs: contextlib.nullcontext(),
             _decode_group_plans=DecodeGroupPlans(),
@@ -507,23 +521,26 @@ class TestTRTLLMMHADecodeGroupHoist(CustomTestCase):
                 for use_mask in (False, True):
                     query = torch.randn(7 * q_len, 2, 8).to(torch.bfloat16)
                     mask = torch.ones(7, q_len, dtype=torch.int32) if use_mask else None
-                    results = []
-                    for hoist in (False, True):
-                        out = torch.zeros_like(query) if use_out else None
-                        result = self._run(
-                            hoist=hoist,
-                            query=query,
-                            block_tables=block_tables,
-                            seq_lens=seq_lens,
-                            q_len=q_len,
-                            out=out,
-                            mask=mask,
-                        )
+                    out = torch.zeros_like(query) if use_out else None
+                    result = self._run(
+                        query=query,
+                        block_tables=block_tables,
+                        seq_lens=seq_lens,
+                        q_len=q_len,
+                        out=out,
+                        mask=mask,
+                    )
+                    expected = self._per_call_groups(
+                        query=query,
+                        block_tables=block_tables,
+                        seq_lens=seq_lens,
+                        q_len=q_len,
+                        mask=mask,
+                    )
+                    with self.subTest(q_len=q_len, out=use_out, mask=use_mask):
                         if use_out:
                             self.assertEqual(result.data_ptr(), out.data_ptr())
-                        results.append(result)
-                    with self.subTest(q_len=q_len, out=use_out, mask=use_mask):
-                        self.assertTrue(torch.equal(results[0], results[1]))
+                        self.assertTrue(torch.equal(result, expected))
 
 
 if __name__ == "__main__":
