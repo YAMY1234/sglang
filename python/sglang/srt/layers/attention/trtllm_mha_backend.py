@@ -2283,7 +2283,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 local_lse,
                 group_seq_lens,
                 self.forward_metadata.cu_seqlens_q,
-                1,
+                q_len_per_req,
             )
             return cp_lse_ag_out_rs_mha(
                 local_out,
