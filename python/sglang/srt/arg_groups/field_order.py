@@ -562,5 +562,7 @@ POSITIONAL_FIELD_ORDER = (
     "enable_fp4_indexer",
     "hicache_host_kv_dtype",
     "shortest_prefill_aging_factor",
+    "pp_transport_backend",
+    "pp_copy_engine_slot_mb",
 )
 # fmt: on
