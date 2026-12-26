@@ -7503,6 +7503,13 @@ class Scheduler(
                 success=False, message="Hierarchical cache is not enabled."
             )
 
+        if get_parallel().pp_size > 1 and self.model_config.prefix_kv_source_layer_ids:
+            # The launch check in glm_loop_hook, for a backend attached later.
+            return AttachHiCacheStorageReqOutput(
+                success=False,
+                message="A pipeline that cuts a repeated loop has no HiCache storage.",
+            )
+
         if not self.is_fully_idle():
             return AttachHiCacheStorageReqOutput(
                 success=False,

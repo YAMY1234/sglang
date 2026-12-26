@@ -3097,6 +3097,7 @@ class KVCacheConfigurator:
                 # Indexed by the full sub-pool's own layer order.
                 full_pool_kwargs["skip_topk_layers"] = [
                     dsa_layer_skips_topk(hf_config, layer_id)
+                    or layer_id in self.layer_info.borrowed_layer_readers
                     for layer_id in self.layer_info.full_attention_layer_ids
                 ]
             if get_memory().enable_hisparse and not self.is_draft_worker:
@@ -3136,7 +3137,7 @@ class KVCacheConfigurator:
             head_dim=0,
             swa_attention_layer_ids=self.layer_info.swa_attention_layer_ids,
             full_attention_layer_ids=self.layer_info.full_attention_layer_ids,
-            borrowed_full_layer_ids=self.layer_info.borrowed_layer_ids,
+            borrowed_layer_readers=self.layer_info.borrowed_layer_readers,
             device=self.device,
             full_kv_pool_class=full_pool_class,
             swa_kv_pool_class=mla_pool_class,

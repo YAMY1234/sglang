@@ -146,8 +146,9 @@ class ModelLayerInfo(msgspec.Struct, frozen=True, kw_only=True):
     # Global ids of the layers this runner owns; None when the model has no split.
     swa_attention_layer_ids: Optional[list[int]] = None
     full_attention_layer_ids: Optional[list[int]] = None
-    # Those of full_attention_layer_ids another stage runs; this one holds a copy.
-    borrowed_layer_ids: tuple[int, ...] = ()
+    # Those of full_attention_layer_ids another stage runs and this one holds a
+    # copy of, each with the first local layer that reads it.
+    borrowed_layer_readers: dict[int, int] = {}
     # Owns the single block at layer_id == draft_model_idx, not a [start, end) slice.
     draft_owns_its_depth: bool = False
 
@@ -183,14 +184,14 @@ def resolve_layer_indices(
         if draft_owns_its_depth
         else range(pp_range.start_layer, pp_range.end_layer)
     )
-    borrowed_layer_ids = _resolve_borrowed_layer_ids(
+    borrowed_layer_readers = _resolve_borrowed_layer_readers(
         model_config=model_config, owned_layers=owned_layers
     )
     swa_attention_layer_ids, full_attention_layer_ids = (
         _resolve_local_hybrid_swa_layer_ids(
             model_config=model_config,
             owned_layers=owned_layers,
-            borrowed_layer_ids=borrowed_layer_ids,
+            borrowed_layer_readers=borrowed_layer_readers,
         )
     )
 
@@ -200,7 +201,7 @@ def resolve_layer_indices(
         num_effective_layers=num_effective_layers,
         swa_attention_layer_ids=swa_attention_layer_ids,
         full_attention_layer_ids=full_attention_layer_ids,
-        borrowed_layer_ids=borrowed_layer_ids,
+        borrowed_layer_readers=borrowed_layer_readers,
         draft_owns_its_depth=draft_owns_its_depth,
     )
 
@@ -228,25 +229,25 @@ def check_layer_types_hybrid_swa_split(*, model: nn.Module, model_config: ModelC
         )
 
 
-def _resolve_borrowed_layer_ids(
+def _resolve_borrowed_layer_readers(
     *, model_config: ModelConfig, owned_layers: range
-) -> tuple[int, ...]:
-    """The layers an earlier pipeline stage runs whose KV this stage also reads."""
+) -> dict[int, int]:
+    """The layers an earlier pipeline stage runs whose KV this stage also reads,
+    each with the first local layer that reads it."""
     if model_config.swa_attention_layer_ids is None:
-        return ()
-    sources = {
-        source
-        for layer_id, source in model_config.prefix_kv_source_layer_ids.items()
-        if layer_id in owned_layers and source not in owned_layers
-    }
-    return tuple(sorted(sources))
+        return {}
+    readers: dict[int, int] = {}
+    for layer_id, source in sorted(model_config.prefix_kv_source_layer_ids.items()):
+        if layer_id in owned_layers and source not in owned_layers:
+            readers.setdefault(source, layer_id)
+    return dict(sorted(readers.items()))
 
 
 def _resolve_local_hybrid_swa_layer_ids(
     *,
     model_config: ModelConfig,
     owned_layers: range,
-    borrowed_layer_ids: tuple[int, ...],
+    borrowed_layer_readers: dict[int, int],
 ) -> tuple[Optional[list[int]], Optional[list[int]]]:
     if model_config.swa_attention_layer_ids is None:
         return None, None
@@ -255,7 +256,7 @@ def _resolve_local_hybrid_swa_layer_ids(
         [
             i
             for i in model_config.full_attention_layer_ids
-            if i in owned_layers or i in borrowed_layer_ids
+            if i in owned_layers or i in borrowed_layer_readers
         ],
     )
 

@@ -423,9 +423,15 @@ def _validate_loop_pipeline(cfg, reject) -> None:
             "the hand-off addresses the static pool's token slots",
         ),
         (
-            "--enable-hierarchical-cache",
-            cfg.enable_hierarchical_cache or cfg.enable_lmcache,
-            "host load-back counts only the layers a stage runs",
+            "--enable-lmcache",
+            cfg.enable_lmcache,
+            "its loads count only the layers a stage runs",
+        ),
+        (
+            "--hicache-storage-backend",
+            cfg.hicache_storage_backend,
+            "a stage that owns only window layers has no index pool to match "
+            "the storage counts of the others",
         ),
         (
             "--enable-unified-cache-external-linker",

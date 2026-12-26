@@ -187,6 +187,7 @@ class KVLayerRouter:
         views: Dict[str, Any],
         layers: Dict[int, KVLayer],
         roles: Optional[Dict[str, str]] = None,
+        load_with: Optional[Dict[int, int]] = None,
     ):
         self._pool = pool
         self._sub_pools = sub_pools
@@ -196,6 +197,8 @@ class KVLayerRouter:
         self._roles = dict(roles or {})
         self._views = views
         self._layers = layers
+        # Layers a layer-wise load brings in together with another layer.
+        self._load_with = load_with or {}
         self._part_layers: Dict[Tuple[int, str], KVLayer] = {}
         self._part_layer_ids: Dict[str, Tuple[int, ...]] = {}
         self._part_views: Dict[str, Any] = {}
@@ -210,6 +213,7 @@ class KVLayerRouter:
         owner: Optional[str] = None,
         roles: Optional[Dict[str, str]] = None,
         windows: Optional[Dict[str, Optional[int]]] = None,
+        load_with: Optional[Dict[int, int]] = None,
     ) -> KVLayerRouter:
         """A composite's router: per sub-pool, in plan order, its name, its
         view, and each routed model layer's index in that view, which is also
@@ -245,6 +249,7 @@ class KVLayerRouter:
             views={name: view for name, view, _ in layer_maps},
             layers=layers,
             roles=roles,
+            load_with=load_with,
         )
 
     def bind_part(
@@ -316,6 +321,7 @@ class KVLayerRouter:
     def _wait(self, layer_id: int, part: str) -> None:
         counter = self._pool.layer_transfer_counter
         if counter is not None and (part == KV_PART or self._parts_load_layer_wise):
+            layer_id = self._load_with.get(layer_id, layer_id)
             counter.wait_until(layer_id - self._pool.start_layer)
 
     def sub_pools(self) -> Tuple[PublicSubPool, ...]:

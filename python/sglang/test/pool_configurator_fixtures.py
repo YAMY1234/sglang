@@ -166,6 +166,7 @@ def make_model_runner(
         start_layer=0,
         end_layer=num_layers,
         num_effective_layers=num_layers,
+        borrowed_layer_readers={},
         swa_attention_layer_ids=list(mc.swa_attention_layer_ids),
         full_attention_layer_ids=list(mc.full_attention_layer_ids),
         draft_owns_its_depth=False,

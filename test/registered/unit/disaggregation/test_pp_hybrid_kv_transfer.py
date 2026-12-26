@@ -334,7 +334,7 @@ class _LoopStagePeer:
             dsa_pool_class=DSATokenToKVPool,
         )
         self.owned = range(start, end)
-        self.borrowed = layers.borrowed_layer_ids
+        self.borrowed = tuple(layers.borrowed_layer_readers)
         full, swa = self.pool.full_kv_pool, self.pool.swa_kv_pool
         layer_of = {
             buffer.data_ptr(): layer_id

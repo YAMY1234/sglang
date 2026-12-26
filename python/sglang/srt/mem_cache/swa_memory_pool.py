@@ -1,5 +1,5 @@
 import logging
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import torch
 
@@ -85,7 +85,7 @@ class SWAKVPool(BaseSWAKVPool):
         swa_kv_pool_kwargs: Optional[dict] = None,
         enable_memory_saver: bool = False,
         swa_dtype: Optional[torch.dtype] = None,
-        borrowed_full_layer_ids: Sequence[int] = (),
+        borrowed_layer_readers: Optional[Dict[int, int]] = None,
         **kwargs,
     ):
         self.size = size
@@ -100,13 +100,14 @@ class SWAKVPool(BaseSWAKVPool):
         self.swa_layer_nums = len(swa_attention_layer_ids)
         self.full_layer_nums = len(full_attention_layer_ids)
         self.layer_num = self.full_layer_nums + self.swa_layer_nums
-        # An earlier pipeline stage runs these, the first of full_attention_layer_ids.
-        self.num_borrowed_full_layers = len(borrowed_full_layer_ids)
+        # An earlier pipeline stage runs these, the first of full_attention_layer_ids;
+        # each maps to the first layer of this stage that reads it.
+        self.borrowed_layer_readers = borrowed_layer_readers or {}
         # Layer ids are global under pipeline parallelism; start at the first this stage runs.
         self.start_layer = min(
             [
                 *swa_attention_layer_ids,
-                *full_attention_layer_ids[self.num_borrowed_full_layers :],
+                *full_attention_layer_ids[len(self.borrowed_layer_readers) :],
             ],
             default=0,
         )
@@ -243,6 +244,8 @@ class SWAKVPool(BaseSWAKVPool):
 
     def _wait_for_layer(self, layer_id: int):
         if self.layer_transfer_counter is not None:
+            # A load brings a borrowed layer in with the layer that reads it.
+            layer_id = self.borrowed_layer_readers.get(layer_id, layer_id)
             self.layer_transfer_counter.wait_until(layer_id - self.start_layer)
 
     def _build_layer_router(self) -> KVLayerRouter:
@@ -257,6 +260,7 @@ class SWAKVPool(BaseSWAKVPool):
                 (IdSpaceKind.FULL, self.full_kv_pool, full),
                 (IdSpaceKind.SLIDING_WINDOW, self.swa_kv_pool, swa),
             ],
+            load_with=self.borrowed_layer_readers,
         )
 
     def get_kv_size_bytes(self):
@@ -279,7 +283,7 @@ class SWAKVPool(BaseSWAKVPool):
     def drop_borrowed_layers(self, buf_infos):
         """Per-layer transfer entries of the full sub-pool without the layers whose
         KV the stage running them sends."""
-        first = self.num_borrowed_full_layers
+        first = len(self.borrowed_layer_readers)
         return tuple(entries[first:] for entries in buf_infos)
 
     def get_kv_scale_buf_infos(self):

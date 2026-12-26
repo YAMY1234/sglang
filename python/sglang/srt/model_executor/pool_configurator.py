@@ -1102,6 +1102,7 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                     # As _build_hybrid_mla_swa_kv_pool allocates them.
                     index_layers = sum(
                         not dsa_layer_skips_topk(model_config.hf_config, layer_id)
+                        and layer_id not in kvc.layer_info.borrowed_layer_readers
                         for layer_id in full_layer_ids
                     )
                 else:

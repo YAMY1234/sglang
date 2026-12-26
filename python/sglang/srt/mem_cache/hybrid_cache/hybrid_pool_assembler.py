@@ -2672,8 +2672,10 @@ class _MambaStrategy(StackStrategy):
 
 
 def _swa_layer_mappings(kvcache) -> tuple[dict[int, int], dict[int, int]]:
+    # A borrowed layer moves with the first layer of the stage that reads it.
+    readers = kvcache.borrowed_layer_readers
     full = {
-        gid - kvcache.start_layer: lid
+        readers.get(gid, gid) - kvcache.start_layer: lid
         for gid, (lid, is_swa) in kvcache.layers_mapping.items()
         if not is_swa
     }

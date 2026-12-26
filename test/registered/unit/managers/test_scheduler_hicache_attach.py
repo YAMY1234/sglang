@@ -59,6 +59,16 @@ class TestSchedulerHiCacheAttach(CustomTestCase):
         )
         self.assertIsNone(self.server_args.hicache_storage_backend)
 
+    def test_loop_pipeline_refuses_a_backend_attached_later(self):
+        scheduler = self._scheduler(hicache_storage_backend=None, pp_size=2)
+        scheduler.model_config = SimpleNamespace(prefix_kv_source_layer_ids={3: 1})
+        out = scheduler.attach_hicache_storage_wrapped(
+            AttachHiCacheStorageReqInput(hicache_storage_backend="file")
+        )
+
+        self.assertFalse(out.success)
+        self.assertIsNone(get_memory().hicache_storage_backend)
+
     def test_detach_clears_the_backend_for_the_same_readers(self):
         scheduler = self._scheduler(hicache_storage_backend="file")
         scheduler.enable_hicache_storage = True

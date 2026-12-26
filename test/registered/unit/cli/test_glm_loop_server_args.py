@@ -90,6 +90,7 @@ def make_server_args(**overrides):
         speculative_draft_attention_backend=None,
         speculative_draft_kv_cache_dtype=None,
         enable_hierarchical_cache=False,
+        hicache_storage_backend=None,
         enable_lmcache=False,
         enable_unified_cache_external_linker=False,
         swa_full_tokens_ratio=None,
@@ -363,6 +364,10 @@ class TestGlmLoopServerArgs(CustomTestCase):
     def test_one_gpu_stages_may_cut_the_loop(self):
         resolve_and_validate(make_server_args(pp_size=8), make_hf_config())
         resolve_and_validate(
+            make_server_args(pp_size=8, enable_hierarchical_cache=True),
+            make_hf_config(),
+        )
+        resolve_and_validate(
             make_server_args(
                 pp_size=8,
                 disaggregation_mode="prefill",
@@ -444,7 +449,12 @@ class TestGlmLoopServerArgs(CustomTestCase):
                     disaggregation_transfer_backend="nixl",
                 ),
                 dict(pp_size=2, disable_hybrid_swa_memory=True),
-                dict(pp_size=2, enable_hierarchical_cache=True),
+                dict(pp_size=2, enable_lmcache=True),
+                dict(
+                    pp_size=2,
+                    enable_hierarchical_cache=True,
+                    hicache_storage_backend="file",
+                ),
                 dict(pp_size=2, enable_unified_cache_external_linker=True),
                 dict(
                     pp_size=2,

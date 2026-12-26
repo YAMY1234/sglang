@@ -18,6 +18,7 @@ def _mock_kvcache(cls):
     kvcache.start_layer, kvcache.layer_num = 0, 1
     kvcache.full_kv_pool, kvcache.swa_kv_pool = MagicMock(), MagicMock()
     kvcache.layers_mapping, kvcache.full_attention_layer_id_mapping = {}, {}
+    kvcache.borrowed_layer_readers = {}
     # Routed as the class routes its own pools: its sub-pools and views.
     kvcache.layer_router = cls._build_layer_router(kvcache)
     return kvcache

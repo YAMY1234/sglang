@@ -32,6 +32,7 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import (
     _check_device_pools_present,
     _KvStrategy,
     _require_single_row_dsv4_swa_pages,
+    _swa_layer_mappings,
     _SwaStrategy,
     build_host_pool_group,
     build_hybrid_swa_group,
@@ -45,12 +46,14 @@ from sglang.srt.mem_cache.layout.fused_draft import (
 )
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
+    MHATokenToKVPool,
 )
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
 from sglang.srt.mem_cache.pool_host import dsa as pool_host_dsa
 from sglang.srt.mem_cache.pool_host.qsa import QSAIndexerPoolHost
 from sglang.srt.mem_cache.pool_host.sdsa import SdsaIndexerPoolHost
 from sglang.srt.mem_cache.pool_host.unified import UnifiedPageEnvelopeHostPool
+from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.unified_allocator_fixtures import build_test_unified_pools
@@ -237,6 +240,7 @@ class TestHybridStageLayerMappings(CustomTestCase):
             start_layer=0,
             full_attention_layer_id_mapping={1: 0},
             layers_mapping={0: (0, True), 1: (0, False)},
+            borrowed_layer_readers={},
             full_kv_pool=object(),
             swa_kv_pool=object(),
             use_mla=False,
@@ -801,6 +805,42 @@ class TestHybridSwaDeclaredIndexer(CustomTestCase):
             storage_model_name("org/model", anchor, torch.bfloat16),
             "org/model-dtype_bfloat16",
         )
+
+
+class TestBorrowedLayerMapping(CustomTestCase):
+    def test_every_layer_loads_at_the_step_its_reader_waits_for(self):
+        """A pipeline stage cut inside a loop holds copies of layers before its own.
+
+        Counted from the stage's first layer they have a negative step: no load
+        brings them back, and their reader runs on stale rows.
+        """
+        pool = SWAKVPool(
+            size=8,
+            size_swa=8,
+            page_size=4,
+            dtype=torch.float16,
+            head_num=1,
+            head_dim=4,
+            swa_attention_layer_ids=[7, 8],
+            full_attention_layer_ids=[3, 4, 5, 6],
+            borrowed_layer_readers={3: 7, 4: 8},
+            device="cpu",
+            token_to_kv_pool_class=MHATokenToKVPool,
+        )
+        waited = []
+        pool.register_layer_transfer_counter(SimpleNamespace(wait_until=waited.append))
+        steps = {}
+        for layer in pool.layers_mapping:
+            waited.clear()
+            pool.get_key_buffer(layer)
+            pool.layer_router.read(layer)
+            self.assertEqual(len(set(waited)), 1, layer)
+            steps[layer] = waited[0]
+        full, window = _swa_layer_mappings(pool)
+        self.assertEqual(
+            full, {steps[layer]: i for i, layer in enumerate([3, 4, 5, 6])}
+        )
+        self.assertEqual(window, {steps[layer]: i for i, layer in enumerate([7, 8])})
 
 
 class TestDevicePoolPlanning(CustomTestCase):
