@@ -76,6 +76,37 @@ def _check_dcp_kv_head_layout(model_config: Any, tp_size: int, dcp_size: int) ->
         )
 
 
+def _check_trtllm_mha_dcp_verify_shape(cfg: Any, model_config: Any) -> None:
+    # Target verify runs FlashInfer's DCP speculative kernel (cake_dcp), which only
+    # ships these shapes; anything else would fail at CUDA graph capture.
+    tp, dcp = cfg.tp_size, cfg.dcp_size
+    q_heads = model_config.get_max_num_attention_heads() // tp * dcp
+    kv_heads = max(1, model_config.get_num_kv_heads(tp, dcp))
+    head_dim, q_len = model_config.head_dim, cfg.speculative_num_draft_tokens
+    fp8 = cfg.kv_cache_dtype in ("fp8_e4m3", "fp8")
+    if head_dim == 256:
+        ok = fp8 and dcp == 4 and (q_heads, kv_heads) == (16, 1) and q_len <= 8
+        page = 64
+    else:
+        ok = (
+            head_dim == 128
+            and dcp in (2, 4, 8)
+            and q_heads % kv_heads == 0
+            and 1 <= q_heads // kv_heads <= 8
+            and q_len in (1, 2, 3, 4, 5, 6, 8)
+        )
+        page = 64 if fp8 else 16
+    if not ok or cfg.page_size != page or cfg.speculative_eagle_topk not in (None, 1):
+        raise ValueError(
+            f"TRTLLM MHA DCP target verify has no kernel for head_dim={head_dim}, "
+            f"{q_heads} Q / {kv_heads} KV heads after the DCP gather, --dcp-size {dcp}, "
+            f"kv_cache_dtype={cfg.kv_cache_dtype}, page_size={cfg.page_size}, "
+            f"{q_len} draft tokens. Supported: head_dim 128 with a Q/KV ratio of 1-8 "
+            "(BF16 KV page 16, FP8 KV page 64), or head_dim 256 with 16 Q / 1 KV, "
+            "DCP 4, FP8 KV page 64. Use --speculative-attention-mode prefill."
+        )
+
+
 def _check_xpu_dcp(server_args: Any, model_config: Any) -> None:
     view = resolved_view(server_args)
     tp_size, dcp_size = view.tp_size, view.dcp_size
@@ -253,17 +284,18 @@ def handle_attention_backend_compatibility(server_args: Any):
             )
         if decode_backend == "trtllm_mha" and cfg.dcp_size > 1:
             # Only plain decode merges the per-rank LSE; trtllm-gen (SM100) returns it.
-            if (
-                prefill_backend == "trtllm_mha"
-                or cfg.speculative_algorithm is not None
-                or not get_platform().is_sm100
-            ):
+            if prefill_backend == "trtllm_mha" or not get_platform().is_sm100:
                 raise ValueError(
-                    "--dcp-size > 1 with the TRTLLM MHA decode backend needs SM100, "
-                    "a separate prefill backend (e.g. --prefill-attention-backend "
-                    "triton) and no speculative decoding."
+                    "--dcp-size > 1 with the TRTLLM MHA decode backend needs SM100 "
+                    "and a separate prefill backend (e.g. --prefill-attention-backend "
+                    "triton)."
                 )
             _check_dcp_kv_head_layout(model_config, cfg.tp_size, cfg.dcp_size)
+            if (
+                cfg.speculative_algorithm is not None
+                and cfg.speculative_attention_mode == "decode"
+            ):
+                _check_trtllm_mha_dcp_verify_shape(cfg, model_config)
 
     run_post_process_pass(server_args, _attention_backend_fa3_fp8_fallback)
 
