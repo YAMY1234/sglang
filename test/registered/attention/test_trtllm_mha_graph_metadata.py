@@ -25,6 +25,7 @@ from sglang.kernels.ops.attention.trtllm_mha_graph_metadata import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
+from sglang.srt.layers.attention.trtllm_mha_decode_groups import DecodeGroupPlans
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace, IdSpaceKind
 from sglang.srt.mem_cache.kv.router import KVLayerRouter, PlainPoolRouter
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -518,6 +519,7 @@ def _make_backend_for_hook_test(speculative_num_draft_tokens=None):
 
     backend = TRTLLMHAAttnBackend.__new__(TRTLLMHAAttnBackend)
     backend.device = torch.device("cpu")
+    backend._decode_group_plans = DecodeGroupPlans()
     backend.max_kv_len = 1024
     backend.page_size = PAGE_SIZE
     backend.max_num_pages = 8
