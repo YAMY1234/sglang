@@ -117,6 +117,7 @@ def _residual_weights(
     lse_part_ptr,
     req,
     row,
+    c,
     dc,
     offs,
     t,
@@ -126,7 +127,8 @@ def _residual_weights(
     width,
     NSPLIT: tl.constexpr,
 ):
-    # (max(p - q, 0), p) over ``offs`` of the stop row, normalised by the row logsumexps.
+    # (max(p - c/(c+1) q, 0), p) over ``offs`` of the stop row: with c forced draft tokens
+    # from q, this makes the c+1 committed tokens average to p.
     x = tl.load(
         logits_ptr + row.to(tl.int64) * logits_stride + offs,
         mask=offs < vocab,
@@ -139,7 +141,8 @@ def _residual_weights(
         other=float("-inf"),
     ).to(tl.float32)
     q = tl.exp(d / td - _combine_lse(lse_part_ptr, req, 1, NSPLIT))
-    r = tl.where(residual_row, tl.maximum(p - q, 0.0), p)
+    a = c.to(tl.float32) / (c + 1).to(tl.float32)
+    r = tl.where(residual_row, tl.maximum(p - a * q, 0.0), p)
     return r, p, x
 
 
@@ -186,6 +189,7 @@ def _residual_mass_kernel(
         lse_part_ptr,
         req,
         row,
+        c,
         dc,
         offs,
         t,
@@ -264,6 +268,7 @@ def _residual_pick_kernel(
             lse_part_ptr,
             req,
             row,
+            c,
             dc,
             offs,
             t,
