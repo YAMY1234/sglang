@@ -191,7 +191,9 @@ def test_xqa_verify_mask_forwarding(
             assert mask.data_ptr() == backend._xqa_spec_dec_mask.data_ptr()
         else:
             assert mask is None
-        return kwargs["query"] + 1
+        if kwargs.get("out") is None:
+            return kwargs["query"] + 1
+        return kwargs["out"].copy_(kwargs["query"] + 1)
 
     q, out = _run_decode_mode_extend(
         backend, monkeypatch, mode=mode, width=width, decode=decode
