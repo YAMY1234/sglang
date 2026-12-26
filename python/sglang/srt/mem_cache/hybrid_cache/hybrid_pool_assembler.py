@@ -14,6 +14,7 @@ from sglang.srt.mem_cache.device_pool_info import (
     MLABufferInfo,
     PageRowBufferInfo,
 )
+from sglang.srt.mem_cache.hicache_auto_size import _leaf_bytes
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
@@ -226,19 +227,12 @@ def build_kv_host_pool(
     return host_pool
 
 
-def _host_bytes(pool) -> int:
-    size_bytes = pool.host_capacity_bytes
-    if size_bytes is None:
-        size_bytes = pool.get_kv_size_bytes()
-    return sum(size_bytes) if isinstance(size_bytes, tuple) else size_bytes
-
-
 def _split_hicache_size(
     hicache_size: int, kv_pools: tuple[Any, ...]
 ) -> tuple[float, ...]:
     # A tuple entry is the target and MTP draft pools one host pool packs.
     device_pool_sizes = [
-        sum(map(_host_bytes, pool)) if isinstance(pool, tuple) else _host_bytes(pool)
+        sum(map(_leaf_bytes, pool)) if isinstance(pool, tuple) else _leaf_bytes(pool)
         for pool in kv_pools
     ]
     total_device_pool_size = sum(device_pool_sizes)

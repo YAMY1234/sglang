@@ -1727,12 +1727,7 @@ class MambaPool:
             buffer[0].numel() * buffer.element_size()
             for buffer in buffers.extra_checkpoint_buffers
         )
-        slots = (
-            self.size
-            if self.host_capacity_tokens is None
-            else self.host_capacity_tokens
-        )
-        return slot_bytes * slots
+        return slot_bytes * self.size
 
 
 class HybridReqToTokenPool(ReqToTokenPool):

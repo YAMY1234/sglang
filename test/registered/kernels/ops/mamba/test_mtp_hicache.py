@@ -183,6 +183,19 @@ def test_hicache_restores_all_mtp_kv_and_conv_state(
                 for entry in group.entries
             )
             assert host_bytes <= host_size_gb * 1e9 + page_padding
+            # Every host pool holds one multiple of the device rows the split
+            # weighs (token pools count their padding page), up to its rounding:
+            # one page or slot, two pages for the derived sidecar.
+            bounds = []
+            for entry in group.entries:
+                host, device = entry.host_pool, entry.device_pool
+                is_state = entry.name == PoolName.MAMBA
+                rows = device.size + (0 if is_state else device.page_size)
+                rounding = host.page_size * (
+                    2 if entry.name == PoolName.DRAFT_SWA else 1
+                )
+                bounds.append(((host.size - rounding) / rows, host.size / rows))
+            assert max(low for low, _ in bounds) <= min(high for _, high in bounds)
         if PoolName.DRAFT_SWA in group.entry_map:
             assert (
                 group.get_entry(PoolName.DRAFT_SWA).host_pool.size
