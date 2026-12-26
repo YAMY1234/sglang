@@ -19,6 +19,9 @@ import torch
 class DecodeGroupPlan(NamedTuple):
     # [bs] request indices sorted by KV length, ascending unless built `descending`.
     order: torch.Tensor
+    # [bs] position of each request in `order`; a gather by it restores the output,
+    # which is faster than an index_copy_ scatter by `order`.
+    inverse: torch.Tensor
     # [bs, max_pages] and [bs]: the block tables and seq lens in `order`.
     block_tables: torch.Tensor
     seq_lens: torch.Tensor
@@ -52,8 +55,11 @@ class DecodeGroupPlans:
         plan = self._plans.get(key)
         if plan is None:
             order = torch.argsort(seq_lens, descending=descending)
+            inverse = torch.empty_like(order)
+            inverse[order] = torch.arange(order.shape[0], device=order.device)
             plan = DecodeGroupPlan(
                 order=order,
+                inverse=inverse,
                 block_tables=block_tables.index_select(0, order),
                 seq_lens=seq_lens.index_select(0, order),
             )
@@ -104,5 +110,5 @@ def run_planned_groups(
         if out is not None
         else torch.empty_like(sorted_output)
     )
-    output_by_request.index_copy_(0, plan.order, sorted_output)
+    torch.index_select(sorted_output, 0, plan.inverse, out=output_by_request)
     return output_by_request.view(-1, num_heads, head_dim)
