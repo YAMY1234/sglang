@@ -668,7 +668,6 @@ class ReqToTokenPool:
 
 class MambaPool:
     host_capacity_tokens: Optional[int] = None
-    host_capacity_bytes: Optional[int] = None
 
     # Axis of each two-dimensional conv state that represents the sliding window.
     # Upstream states use (dim, K-1); subclasses may preserve another layout.
@@ -1715,6 +1714,25 @@ class MambaPool:
 
     def get_kv_size_bytes(self):
         return self.mamba_cache.mem_usage_bytes()
+
+    @property
+    def host_capacity_bytes(self) -> int:
+        # The host stores checkpoints only, not verify scratch or ReplaySSM rings.
+        (info,) = self.get_device_pool_infos()
+        buffers = info.buffer_info
+        slot_bytes = sum(
+            buffer[:, 0].numel() * buffer.element_size()
+            for buffer in (buffers.temporal, *buffers.conv)
+        ) + sum(
+            buffer[0].numel() * buffer.element_size()
+            for buffer in buffers.extra_checkpoint_buffers
+        )
+        slots = (
+            self.size
+            if self.host_capacity_tokens is None
+            else self.host_capacity_tokens
+        )
+        return slot_bytes * slots
 
 
 class HybridReqToTokenPool(ReqToTokenPool):

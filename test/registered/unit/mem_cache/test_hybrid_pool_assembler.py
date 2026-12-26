@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 import msgspec
 import torch
 
+from sglang.srt.mem_cache import hicache_auto_size
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle
 from sglang.srt.mem_cache.device_pool_info import IndexKeyLayout
 from sglang.srt.mem_cache.hicache_storage import (
@@ -1234,6 +1235,160 @@ class TestHostLoadEvictsTheTargetWindowOnly(CustomTestCase):
         # The cache measures the shortfall on the target's own room.
         self.assertEqual(len(evicted), 1)
         self.assertEqual(evicted[0].window_tokens, {"window_4096": 16})
+
+
+class TestHybridMambaHicacheSizeSplit(CustomTestCase):
+    """A fixed --hicache-size gives the KV and Mamba host pools the same
+    host-to-device ratio: each side weighs what its host pool stores, packed
+    MTP draft layers included, and not the verify scratch."""
+
+    def _build(self, *, with_drafts: bool):
+        from sglang.srt.configs.mamba_utils import (
+            Mamba2CacheParams,
+            Mamba2StateDType,
+            Mamba2StateShape,
+        )
+        from sglang.srt.mem_cache.memory_pool import MambaPool, MHATokenToKVPool
+        from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
+        from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
+
+        shape = Mamba2StateShape.create(
+            tp_world_size=1,
+            intermediate_size=64,
+            n_groups=2,
+            num_heads=4,
+            head_dim=16,
+            state_size=16,
+            conv_kernel=4,
+        )
+        dtype = Mamba2StateDType(conv=torch.bfloat16, temporal=torch.float32)
+
+        def mamba(layer_ids):
+            return MambaPool(
+                size=40,
+                spec_state_size=8,
+                cache_params=Mamba2CacheParams(
+                    shape=shape, dtype=dtype, layers=layer_ids
+                ),
+                mamba_layer_ids=layer_ids,
+                device="cpu",
+                speculative_num_draft_tokens=4,
+            )
+
+        def kv(start):
+            return MHATokenToKVPool(
+                size=1024,
+                page_size=4,
+                dtype=torch.bfloat16,
+                head_num=2,
+                head_dim=64,
+                layer_num=1,
+                device="cpu",
+                enable_memory_saver=False,
+                start_layer=start,
+                end_layer=start + 1,
+            )
+
+        kv_pool, mamba_pool = kv(3), mamba([0, 1, 2])
+        kv_drafts = (kv(4),) if with_drafts else ()
+        mamba_drafts = (mamba([4]),) if with_drafts else ()
+        allocated = []
+
+        def unpinned(cls):
+            original_init = cls.__init__
+
+            def init(host, *args, **kwargs):
+                kwargs["pin_memory"] = False
+                original_init(host, *args, **kwargs)
+                allocated.append(host)
+
+            return patch.object(cls, "__init__", init)
+
+        params = SimpleNamespace(
+            page_size=4,
+            mtp_draft_device_pools=kv_drafts,
+            mtp_draft_mamba_pools=mamba_drafts,
+            token_to_kv_pool_allocator=SimpleNamespace(
+                state_slots=SimpleNamespace(alloc=None, free=None)
+            ),
+        )
+        with (
+            unpinned(MHATokenToKVPoolHost),
+            unpinned(MambaPoolHost),
+            patch.object(
+                hybrid_pool_assembler,
+                "get_memory",
+                return_value=SimpleNamespace(
+                    hicache_ratio=1.0,
+                    hicache_size=0.004,
+                    hicache_io_backend="kernel",
+                    hicache_mem_layout="page_first",
+                ),
+            ),
+            patch.object(
+                hybrid_pool_assembler,
+                "get_parallel",
+                return_value=SimpleNamespace(dcp_enabled=False),
+            ),
+            patch.object(
+                hybrid_pool_assembler, "_get_allocator_type", return_value="default"
+            ),
+            patch.object(hybrid_pool_assembler, "_build_cache_controller"),
+        ):
+            group, _, _ = hybrid_pool_assembler.build_hybrid_mamba_stack(
+                params=params,
+                kv_pool=kv_pool,
+                mamba_pool=mamba_pool,
+                full_layer_mapping={3: 0},
+                start_layer=0,
+                load_cache_event=None,
+                storage_backend=None,
+            )
+        self.addCleanup(lambda: [host.destroy() for host in allocated])
+        return group, kv_pool, mamba_pool, params
+
+    def test_host_pools_share_one_ratio(self):
+        for with_drafts in (False, True):
+            with self.subTest(with_drafts=with_drafts):
+                group, kv_pool, mamba_pool, params = self._build(
+                    with_drafts=with_drafts
+                )
+                mamba_drafts = params.mtp_draft_mamba_pools
+                kv_host = group.get_pool(PoolName.KV)
+                mamba_host = group.get_pool(PoolName.MAMBA)
+                self.assertEqual(kv_host.layer_num, 1 + with_drafts)
+                self.assertEqual(mamba_host.num_mamba_layers, 3 + with_drafts)
+                # The weight is what one host slot stores, times the slots.
+                self.assertEqual(
+                    sum(p.host_capacity_bytes for p in (mamba_pool, *mamba_drafts)),
+                    mamba_host.size_per_token * mamba_pool.size,
+                )
+                self.assertLess(
+                    mamba_pool.host_capacity_bytes, mamba_pool.get_kv_size_bytes()
+                )
+                kv_ratio = kv_host.size / kv_pool.size
+                self.assertGreater(kv_ratio, 1)
+                self.assertAlmostEqual(
+                    mamba_host.size / mamba_pool.size, kv_ratio, delta=0.03 * kv_ratio
+                )
+                self.assertLessEqual(
+                    kv_host.size * kv_host.size_per_token
+                    + mamba_host.size * mamba_host.size_per_token,
+                    0.004e9
+                    + kv_host.page_size * kv_host.size_per_token
+                    + mamba_host.size_per_token,
+                )
+                # Auto-sizing counts the same bytes, plus the device KV padding page.
+                params.req_to_token_pool = SimpleNamespace(holds_state_slots=True)
+                params.token_to_kv_pool_allocator.get_kvcache = lambda: kv_pool
+                params.token_to_kv_pool_allocator.state = SimpleNamespace(
+                    pool=mamba_pool
+                )
+                self.assertEqual(
+                    hicache_auto_size._estimate_hicache_bytes(params, None),
+                    kv_host.size_per_token * (kv_pool.size + kv_pool.page_size)
+                    + mamba_host.size_per_token * mamba_pool.size,
+                )
 
 
 if __name__ == "__main__":

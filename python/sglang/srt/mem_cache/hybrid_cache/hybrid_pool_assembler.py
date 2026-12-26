@@ -226,17 +226,21 @@ def build_kv_host_pool(
     return host_pool
 
 
+def _host_bytes(pool) -> int:
+    size_bytes = pool.host_capacity_bytes
+    if size_bytes is None:
+        size_bytes = pool.get_kv_size_bytes()
+    return sum(size_bytes) if isinstance(size_bytes, tuple) else size_bytes
+
+
 def _split_hicache_size(
     hicache_size: int, kv_pools: tuple[Any, ...]
 ) -> tuple[float, ...]:
-    device_pool_sizes = []
-    for kv_pool in kv_pools:
-        size_bytes = kv_pool.host_capacity_bytes
-        if size_bytes is None:
-            size_bytes = kv_pool.get_kv_size_bytes()
-        device_pool_sizes.append(
-            sum(size_bytes) if isinstance(size_bytes, tuple) else size_bytes
-        )
+    # A tuple entry is the target and MTP draft pools one host pool packs.
+    device_pool_sizes = [
+        sum(map(_host_bytes, pool)) if isinstance(pool, tuple) else _host_bytes(pool)
+        for pool in kv_pools
+    ]
     total_device_pool_size = sum(device_pool_sizes)
     return tuple(
         hicache_size * size_bytes / total_device_pool_size
@@ -1549,7 +1553,11 @@ def build_hybrid_mamba_stack(
     kv_host_size, mamba_host_size = None, 0
     if get_memory().hicache_size > 0:
         kv_host_size, mamba_host_size = _split_hicache_size(
-            get_memory().hicache_size, (kv_pool, mamba_pool)
+            get_memory().hicache_size,
+            (
+                (kv_pool, *config.packed_draft_device_pools),
+                (mamba_pool, *params.mtp_draft_mamba_pools),
+            ),
         )
     index_bytes = _kv_budget_index_bytes(config)
     if index_bytes and kv_host_size is not None:
@@ -1619,10 +1627,19 @@ def build_hybrid_mamba_swa_stack(
         + 1
     )
     swa_attn_allocator = params.token_to_kv_pool_allocator.swa_attn_allocator
+    mtp_full = _mtp_full_device_pools(params)
+    mtp_swa = _mtp_swa_device_pools(params, full_indices=False)
+    mtp_swa_full = _mtp_swa_device_pools(params, full_indices=True)
     kv_host_size, swa_host_size, mamba_host_size = None, None, 0
     if get_memory().hicache_size > 0:
+        # Full-index SWA drafts take their bytes out of the full-KV share.
         kv_host_size, swa_host_size, mamba_host_size = _split_hicache_size(
-            get_memory().hicache_size, (full_kv_pool, swa_kv_pool, mamba_pool)
+            get_memory().hicache_size,
+            (
+                (full_kv_pool, *mtp_full, *mtp_swa_full),
+                (swa_kv_pool, *mtp_swa),
+                (mamba_pool, *params.mtp_draft_mamba_pools),
+            ),
         )
     host_pool_group = build_hybrid_swa_group(
         page_size=params.page_size,
@@ -1635,9 +1652,9 @@ def build_hybrid_mamba_swa_stack(
         host_swa_evict_fn=host_swa_evict_fn,
         device_swa_evict_fn=device_swa_evict_fn,
         swa_attn_allocator=swa_attn_allocator,
-        mtp_full_device_pools=_mtp_full_device_pools(params),
-        mtp_swa_device_pools=_mtp_swa_device_pools(params, full_indices=False),
-        mtp_swa_full_device_pools=_mtp_swa_device_pools(params, full_indices=True),
+        mtp_full_device_pools=mtp_full,
+        mtp_swa_device_pools=mtp_swa,
+        mtp_swa_full_device_pools=mtp_swa_full,
         transfer_layer_id_max=transfer_layer_id_max,
     )
     host_pool_group.add_entry(
