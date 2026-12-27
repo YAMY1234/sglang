@@ -972,6 +972,8 @@ def _handle_dspark(server_args: ServerArgs) -> None:
             "Max running requests is reset to 48 for speculative decoding. You can override this by explicitly setting --max-running-requests."
         )
 
+    _resolve_dspark_draft_kv_tail_ring(server_args)
+
     from sglang.srt.speculative.ragged_verify import (
         RaggedVerifyMode,
         read_ragged_verify_mode,
@@ -1017,13 +1019,19 @@ def _keep_mla_draft_off_trtllm_mha(
     return draft_backend
 
 
+def _dspark_draft_attention_backend(server_args: ServerArgs) -> Optional[str]:
+    """The backend the DSpark draft worker runs: the named draft backend, else
+    the target's prefill backend (as `resolve_draft_worker_attention_backend`)."""
+    draft_backend = resolving_view(server_args).speculative_draft_attention_backend
+    if draft_backend is None:
+        draft_backend, _ = attention_backends_of(resolved_view(server_args))
+    return draft_backend
+
+
 def _publish_dspark_mla_draft_backend(
     server_args: ServerArgs, draft_config: DSparkDraftConfig
 ) -> None:
-    cfg = resolving_view(server_args)
-    draft_backend = cfg.speculative_draft_attention_backend
-    if draft_backend is None:
-        draft_backend, _ = attention_backends_of(resolved_view(server_args))
+    draft_backend = _dspark_draft_attention_backend(server_args)
     mla_backend = _keep_mla_draft_off_trtllm_mha(
         draft_backend, is_mla=draft_config.is_mla
     )
@@ -1230,6 +1238,63 @@ def _resolve_dflash_draft_kv_ring(server_args: ServerArgs) -> None:
     declare_resolution(
         server_args,
         "_resolve_dflash_draft_kv_ring",
+        speculative_dflash_draft_kv_ring=True,
+    )
+
+
+def _resolve_dspark_draft_kv_tail_ring(server_args: ServerArgs) -> None:
+    """SGLANG_DSPARK_DRAFT_KV_TAIL_RING: the decode server's draft KV becomes a
+    per-request ring; the prefill server keeps its per-token draft pool."""
+    if envs.SGLANG_DSPARK_DRAFT_TAIL_EXTERNAL.get() and not (
+        envs.SGLANG_DSPARK_DRAFT_VALID_FROM.get()
+        and resolving_view(server_args).disaggregation_decode_allocation_policy
+        == "prefill_complete"
+    ):
+        raise ValueError(
+            "SGLANG_DSPARK_DRAFT_TAIL_EXTERNAL=1 needs SGLANG_DSPARK_DRAFT_VALID_FROM=1 "
+            "and --disaggregation-decode-allocation-policy prefill_complete."
+        )
+    if not envs.SGLANG_DSPARK_DRAFT_KV_TAIL_RING.get():
+        if envs.SGLANG_DSPARK_DRAFT_VALID_FROM.get():
+            raise ValueError(
+                "SGLANG_DSPARK_DRAFT_VALID_FROM=1 needs "
+                "SGLANG_DSPARK_DRAFT_KV_TAIL_RING=1."
+            )
+        return
+    from sglang.srt.speculative.dspark_components.dspark_config import (
+        read_draft_checkpoint_hf_config,
+    )
+    from sglang.srt.speculative.dspark_components.dspark_draft_tail_ring import (
+        draft_kv_tail_ring_unsupported_reason,
+    )
+
+    cfg = resolving_view(server_args)
+    reason = draft_kv_tail_ring_unsupported_reason(
+        # The draft config as the draft worker reads it, normalized.
+        lambda: read_draft_checkpoint_hf_config(server_args=server_args),
+        draft_backend=_dspark_draft_attention_backend(server_args),
+        disaggregation_mode=cfg.disaggregation_mode,
+        disaggregation_enable_kv_checksum=cfg.disaggregation_enable_kv_checksum,
+        disaggregation_transfer_backend=cfg.disaggregation_transfer_backend,
+        disaggregation_decode_host_receive_threshold=(
+            cfg.disaggregation_decode_host_receive_threshold
+        ),
+        enable_unified_memory=cfg.enable_unified_memory,
+        attn_cp_size=cfg.attn_cp_size,
+        dcp_size=cfg.dcp_size,
+        pp_size=cfg.pp_size,
+        draft_window_size=cfg.speculative_draft_window_size,
+        is_cuda=current_platform.is_cuda(),
+    )
+    if reason is not None:
+        raise ValueError(f"SGLANG_DSPARK_DRAFT_KV_TAIL_RING=1, but {reason}.")
+    if cfg.disaggregation_mode != "decode":
+        logger.info("DSpark draft KV tail ring: prefill sends the last draft window.")
+        return
+    logger.info("DSpark draft KV tail ring: on.")
+    declare_resolution(
+        server_args,
+        "_resolve_dspark_draft_kv_tail_ring",
         speculative_dflash_draft_kv_ring=True,
     )
 

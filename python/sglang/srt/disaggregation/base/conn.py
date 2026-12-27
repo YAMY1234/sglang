@@ -228,8 +228,9 @@ class BaseKVSender(ABC):
         """
         ...
 
-    def mark_prefill_complete(self) -> None:
-        """Publish retained final-prefill KV for an enabled allocation policy."""
+    def mark_prefill_complete(self, draft_tail_payload: Optional[bytes] = None) -> None:
+        """Publish retained final-prefill KV for an enabled allocation policy;
+        ``draft_tail_payload`` goes to decode with the readiness message."""
         raise NotImplementedError
 
     def pop_decode_prefix_len(self) -> int:

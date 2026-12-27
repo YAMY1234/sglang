@@ -522,6 +522,9 @@ class Req(ReqDllmMixin):
         self.host_loaded_length = 0
         # Buffer-mode host memory is transport staging, not an L2 cache tier.
         self.host_hit_is_storage = False
+        # First position whose draft KV this request computed (or a cache restored
+        # with it); an external load without draft KV moves it to the load's end.
+        self.draft_valid_from = 0
         self.storage_prefetch_retry_attempts = 0
         self.staged_prefetch_plan: Optional[StagedPrefetchPlan] = None
         # The tree lock this request holds; None while it runs on a session
@@ -544,6 +547,9 @@ class Req(ReqDllmMixin):
         # The launched steps carrying this request whose results are not
         # processed yet.
         self.inflight_steps = 0
+
+        # Failed external loads recompute after all launched steps retire.
+        self.external_load_recompute_pending = False
 
         # For retraction
         self.is_retracted = False
@@ -718,6 +724,9 @@ class Req(ReqDllmMixin):
         # Used in overlap sequence to signal that an optimistic request should
         # abort chunking. Set in create_sender, consumed in process_batch_result.
         self.pending_bootstrap = False
+        # Finalized before decode's destination arrived; its send is parked with the
+        # KV sender until the scheduler sees the destination on every rank.
+        self.disagg_awaits_destination = False
         # Number of optimistic prefill forward passes started. preserved across retracts.
         self.prefill_attempt_count = 0
 
@@ -1423,6 +1432,7 @@ class Req(ReqDllmMixin):
         self.temp_input_token_ids_logprobs_idx = None
         self.mamba_branching_seqlen = None
         self.already_computed = 0
+        self.draft_valid_from = 0
         self.kv.reset_for_retract()
         self.prefill_weight_versions = None
         self.extend_batch_idx = 0

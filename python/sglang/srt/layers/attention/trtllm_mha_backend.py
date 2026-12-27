@@ -30,6 +30,7 @@ from sglang.kernels.ops.attention.trtllm_mha_page_table import (
 )
 from sglang.kernels.ops.attention.utils import canonicalize_stride
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention import ergo_fmha49
 from sglang.srt.layers.attention.base_attn_backend import (
     SharedReadEnds,
     resolve_window_kv_pool,
@@ -1403,15 +1404,28 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         )
 
     def fused_kv_write_target(
-        self, layer: RadixAttention, forward_batch: ForwardBatch
+        self,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        *,
+        extend: bool = False,
     ) -> Optional[FusedKVWriteTarget]:
         """Where and how decode / target verify would store ``layer``'s K/V on the
         one-launch FP8 path (``_fused_fp8_qkv_kv_cache``), for a producer that fuses
         that store into its own kernel and then calls the layer with
         ``save_kv_cache=False`` and the Q it returns (FP8 when ``quantize_q``).
-        None when the forward would not take that path."""
+        None when the forward would not take that path. With ``extend``, a plain
+        EXTEND pass on the trtllm-gen context kernel instead
+        (SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV)."""
         mode = forward_batch.forward_mode
-        if not (mode.is_decode() or mode.is_target_verify()):
+        if extend:
+            if (
+                mode != ForwardMode.EXTEND
+                or self.use_fmha_v2
+                or self._forward_extend_uses_native_fp4(forward_batch)
+            ):
+                return None
+        elif not (mode.is_decode() or mode.is_target_verify()):
             return None
         if is_cp_active(forward_batch) or self.data_type != torch.float8_e4m3fn:
             return None
@@ -2228,6 +2242,22 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
 
         page_table = self._get_layer_page_table(layer, forward_batch)
         native_out = self._nvfp4_output_view(q) if uses_native_fp4 else None
+        # Ergo global (no-window) causal FP8 layers: CUTLASS 4.9 paged fmha (SGLANG_ERGO_FMHA49_SO).
+        fmha49_on = (
+            ergo_fmha49.ENABLED
+            and not cp_active
+            and not uses_native_fp4
+            and not self.use_fmha_v2
+            and attention_sink is None
+            and layer.attn_type == AttentionType.DECODER
+            and (layer.sliding_window_size is None or layer.sliding_window_size < 0)
+            and q.dtype == torch.float8_e4m3fn
+            and self.q_data_type == torch.bfloat16
+            and self.page_size == ergo_fmha49.PAGE
+            and k_cache_raw.dim() == 3
+            and not isinstance(bmm1_scale, torch.Tensor)
+            and not envs.SGLANG_SKIP_SOFTMAX_PREFILL_THRESHOLD_SCALE_FACTOR.get()
+        )
 
         o = None
         if (
@@ -2416,6 +2446,36 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     if zigzag_swa_pt is not None:
                         if self._is_window_layer(layer):
                             block_tables = zigzag_swa_pt
+                elif (
+                    fmha49_on
+                    and q_chunk.is_contiguous()
+                    and (out is None or out.is_contiguous())
+                ):
+                    print_info_once(f"ergo_fmha49 global-layer prefill: {ergo_fmha49.SO}")
+                    if out is None:
+                        out = torch.empty_like(q_chunk, dtype=torch.bfloat16)
+                    return ergo_fmha49.run(
+                        q_chunk,
+                        paged_kv_view(
+                            k_cache_raw,
+                            self.page_size,
+                            layer.tp_k_head_num,
+                            layer.head_dim,
+                        ),
+                        paged_kv_view(
+                            v_cache_raw,
+                            self.page_size,
+                            layer.tp_v_head_num,
+                            layer.head_dim,
+                        ),
+                        block_tables,
+                        cu_seqlens_q,
+                        cu_seqlens_kv,
+                        max_seqlen_q,
+                        bmm1_scale,
+                        bmm2_scale,
+                        out,
+                    )
                 return flashinfer.prefill.trtllm_batch_context_with_kv_cache(
                     query=q_chunk,
                     kv_cache=kv_cache,
