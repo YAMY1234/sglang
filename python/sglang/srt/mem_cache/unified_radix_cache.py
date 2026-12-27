@@ -1867,6 +1867,8 @@ class UnifiedRadixCache(BasePrefixCache):
                     req, is_finished=is_finished, insert_params=insert_params
                 )
             return
+        if result.prefix_len > insert_params.prev_prefix_len:
+            req.kv.rebinds += 1
         req.kv.record_insert(page_aligned_len)
 
         # Split the leaf at the prompt boundary so eviction can drop the output
