@@ -9,6 +9,7 @@ from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock, Mock, call, patch
 
 import numpy as np
+import zmq
 
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.common.bootstrap import DeferredBootstrap
@@ -19,7 +20,8 @@ from sglang.srt.disaggregation.common.conn import (
 )
 from sglang.srt.disaggregation.common.utils import TransferKVChunk
 from sglang.srt.disaggregation.decode import DecodePreallocQueue, DecodeRequest
-from sglang.srt.disaggregation.fake.conn import FakeKVSender
+from sglang.srt.disaggregation.fake import conn as fake_conn
+from sglang.srt.disaggregation.fake.conn import FakeKVReceiver, FakeKVSender
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.disaggregation.mooncake.conn import (
     MooncakeKVManager,
@@ -37,6 +39,13 @@ from sglang.srt.disaggregation.utils import (
 )
 from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
+from sglang.srt.managers.data_parallel_controller import DataParallelController
+from sglang.srt.managers.dp_decode_placement import (
+    DecodeLanding,
+    DecodeRebind,
+    LandingBinder,
+)
+from sglang.srt.managers.io_struct import DecodeBootstrapEndpointsReq
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.request_list import (
@@ -107,6 +116,7 @@ class TestAllocationIntegration(CustomTestCase):
         override.install()
         self.addCleanup(override.restore)
         self.wire = deque()
+        self.delivered = []
         self.prefill = self.manager("prefill", 1)
         self.decode = self.manager("decode", 2)
         self.endpoints = {("prefill", 1): self.prefill, ("decode", 2): self.decode}
@@ -118,6 +128,7 @@ class TestAllocationIntegration(CustomTestCase):
         mgr.local_ip, mgr.rank_port = ip, port
         mgr.kv_args = SimpleNamespace(aux_data_ptrs=[], aux_item_lens=[])
         mgr.request_status = {}
+        mgr._node_failure_count = 0
         mgr.failure_lock = threading.Lock()
         mgr.failure_records = {}
         mgr.waiting_timeout = 5
@@ -146,11 +157,20 @@ class TestAllocationIntegration(CustomTestCase):
     def flush(self):
         while self.wire:
             endpoint, msg = self.wire.popleft()
+            self.delivered.append((endpoint, msg))
             ip, port = endpoint.removeprefix("tcp://").split(":")
             mgr = self.endpoints[(ip, int(port))]
+            if isinstance(mgr, zmq.Socket):
+                # A DP controller's prefill input (bind at landing).
+                mgr.send_multipart(msg)
+                continue
             if mgr.deferred_bootstrap is not None:
                 mgr._handle_bootstrap_message(msg)
                 continue
+            if mgr.handle_abort_ack_message(msg):
+                continue
+            if msg[0] in (b"CHUNK_READY", MooncakeKVManager.AUX_DATA_HEADER):
+                continue  # order markers only (test_void_*)
             room, status, rank, reason = mgr.parse_kv_status_message(msg)
             mgr.apply_prefill_status(
                 bootstrap_room=room,
@@ -182,11 +202,20 @@ class TestAllocationIntegration(CustomTestCase):
         return MooncakeKVSender(self.prefill, "prefill:8998", room)
 
     def receiver(
-        self, room=1, policy="prefill_complete", stages=None, decode=None, fan_in=1
+        self,
+        room=1,
+        policy="prefill_complete",
+        stages=None,
+        decode=None,
+        fan_in=1,
+        landed=False,
+        bootstrapped_by=None,
     ):
         stages = stages or [self.prefill]
         decode = decode or self.decode
         receiver = MooncakeKVReceiver(decode, "prefill:8998", room)
+        receiver.landed = landed
+        receiver.bootstrapped_by = bootstrapped_by
         receiver.bootstrap_infos = [
             {"rank_ip": mgr.local_ip, "rank_port": mgr.rank_port} for mgr in stages
         ]
@@ -406,6 +435,450 @@ class TestAllocationIntegration(CustomTestCase):
         queue.req_to_metadata_buffer_idx_allocator.available_size.assert_called_once()
         queue.req_to_token_pool.available_size.assert_called_once()
         self.assertEqual(list(queue.queue.items()), [entry])
+
+    def test_landed_request_rebinds_to_a_lighter_rank_without_abort(self):
+        sender, receiver = self.sender(), self.receiver()
+        recv_req = MagicMock()
+        req = FakeReq(
+            rid="req",
+            bootstrap_room=1,
+            finished_reason=None,
+            return_logprob=False,
+            time_stats=MagicMock(),
+            origin_input_ids=[0] * 100,
+            disagg_rebound_from=None,
+            disagg_prefill_dp_rank=0,
+            rebind_source=recv_req,
+        )
+        entry = DecodeRequest(req=req, kv_receiver=receiver)
+        queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
+        queue.queue = decode_queue(ListKind.PD_PREALLOC, [entry])
+        queue.transfer_queue = SimpleNamespace(
+            queue=decode_queue(ListKind.PD_RECEIVING)
+        )
+        queue._num_published_destinations = 0
+        queue.pp_size, queue.tp_rank = 1, 0
+        queue.gloo_group = object()
+        queue._resolve_pending_reqs = Mock()
+        queue._uses_swa_tail_prealloc = Mock(return_value=False)
+        queue.token_to_kv_pool_allocator = SimpleNamespace(
+            pools_share_memory=False, window_pool_names=lambda: ()
+        )
+        queue._allocatable_token_budgets = Mock(return_value=100000)
+        queue._hicache_pending_restore_tokens = Mock(return_value=0)
+        rows = SimpleNamespace(num_reqs=[2, 3], context_tokens=[200, 300])
+        sent = []
+        queue.rebind = DecodeRebind(dp_rank=0, req_cost_tokens=100, send=sent.append)
+        queue.kv_manager = self.decode
+        queue.scheduler = SimpleNamespace(
+            running_batch=SimpleNamespace(reqs=[]),
+            enable_priority_scheduling=False,
+            enable_hisparse=False,
+            enable_lora=False,
+            metrics_reporter=SimpleNamespace(enable_metrics=False),
+            dp_attn_adapter=SimpleNamespace(load_rows=rows),
+            request_retirer=leaving_retirer(),
+        )
+        queue.req_to_metadata_buffer_idx_allocator = SimpleNamespace(
+            available_size=Mock(return_value=1)
+        )
+        queue.req_to_token_pool = SimpleNamespace(available_size=Mock(return_value=0))
+        sender.mark_prefill_complete()
+        self.flush()
+        with patch(
+            "sglang.srt.disaggregation.decode.poll_and_all_reduce",
+            side_effect=lambda receivers, group: [r.poll() for r in receivers],
+        ):
+            # This rank is the lighter one: the request lands here.
+            queue.move_preallocated(queue.transfer_queue.queue)
+            self.assertEqual(sent, [])
+            self.assertEqual(list(queue.queue.items()), [entry])
+            # Another rank now carries less even with the request: hand it over.
+            rows.num_reqs = [5, 1]
+            queue.move_preallocated(queue.transfer_queue.queue)
+        self.assertEqual(sent, [recv_req])
+        self.assertEqual(recv_req.disagg_rebound_from, 0)
+        self.assertEqual(recv_req.disagg_rebound_loads, [700, 400])
+        # The next rank's REBIND names this rank's registration.
+        self.assertEqual(recv_req.disagg_bootstrap_by, "decode:2")
+        self.assertIsNone(req.rebind_source)
+        self.assertIsNone(entry.kv_receiver)
+        queue.scheduler.request_retirer.release.assert_called_once_with(
+            req, checkpoint=False
+        )
+        self.assertEqual(list(queue.queue.items()), [])
+        # Dropped without an ABORT, so the prefill keeps the room.
+        self.assertEqual(list(self.wire), [])
+        self.assertNotIn(1, self.decode.request_status)
+        self.assertEqual(queue.req_to_token_pool.available_size.call_count, 1)
+
+    def test_rebound_rank_receives_the_landed_kv_without_bootstrap(self):
+        second = self.manager("decode", 3)
+        self.endpoints[("decode", 3)] = second
+        sender, first = self.sender(), self.receiver()
+        self.flush()
+        sender.mark_prefill_complete()
+        self.flush()
+        self.assertEqual(first.poll(), KVPoll.WaitingForInput)
+        first.abort_notified = True
+        first.clear()
+
+        rebound = self.receiver(
+            decode=second, landed=True, bootstrapped_by=("decode:2", 0.0)
+        )
+        # No BOOTSTRAP: a REBIND takes the room over from the first rank, and
+        # the prefill answers nothing (the rank already holds the readiness).
+        [(at, rebind)] = self.wire
+        self.assertEqual((at, rebind[0]), ("tcp://prefill:1", b"REBIND"))
+        self.flush()
+        self.assertEqual(list(self.wire), [])
+        self.assertEqual(self.prefill.deferred_bootstrap.rooms[1].endpoints, [("decode", 3)])
+        self.assertEqual(rebound.poll(), KVPoll.WaitingForInput)
+        self.prefill.conclude_transfer(
+            bootstrap_room=1, status=KVPoll.Success, targets=[("decode", 3)]
+        )
+        self.flush()
+        self.assertEqual(rebound.poll(), KVPoll.Success)
+        self.assertNotIn(1, self.decode.request_status)
+
+    def test_void_after_a_rebind_stays_behind_the_new_ranks_kv(self):
+        """Eager recompute after a re-bind A -> B: REQUEST and DRAINED reach B
+        behind the room's CHUNK_READY/AUX; A hears nothing after the hand-off."""
+        second = self.manager("decode", 3)
+        self.endpoints[("decode", 3)] = second
+        self.enable_eager(self.prefill, self.decode, second)
+        sender, first = self.sender(), self.receiver()
+        self.flush()
+        sender.mark_prefill_complete()
+        self.flush()
+        first.abort_notified = True
+        first.clear()
+        handed_off = len(self.delivered)
+
+        rebound = self.receiver(
+            decode=second, landed=True, bootstrapped_by=("decode:2", 0.0)
+        )
+        self.assertEqual(
+            self.landed_kv_then_void(second, rebound),
+            ["CHUNK_READY", "AUX", "REQUEST", "DRAINED"],
+        )
+        self.assertEqual(
+            [at for at, _ in self.delivered[handed_off:] if at == "tcp://decode:2"], []
+        )
+
+    def controller(self, stages=None):
+        """The DP controller under bind at landing: its prefill input is a real
+        ZMQ PULL socket, and its binder knows the prefill's endpoints from a
+        rank that bootstrapped a request (room 2) itself."""
+        ctx = zmq.Context()
+        self.addCleanup(ctx.destroy, linger=0)
+        pull = ctx.socket(zmq.PULL)
+        port = pull.bind_to_random_port("tcp://127.0.0.1")
+        push = ctx.socket(zmq.PUSH)
+        push.connect(f"tcp://127.0.0.1:{port}")
+        self.endpoints[("127.0.0.1", port)] = push
+        published = []
+        DecodeLanding(send=published.append).publish(
+            self.receiver(room=2, stages=stages), 0
+        )
+        self.flush()
+        binder = LandingBinder(("127.0.0.1", port), waiting_timeout_s=5)
+        binder.learn(*published)
+        return pull, binder
+
+    def bootstrap_at_controller(self, binder, stages=None):
+        """The controller holds room 1's request and sends its BOOTSTRAP to
+        every prefill stage."""
+        stages = stages or [self.prefill]
+        req = FakeReq(
+            rid="req",
+            bootstrap_room=1,
+            bootstrap_host="prefill",
+            bootstrap_port=8998,
+            disagg_prefill_dp_rank=None,
+        )
+        dpc = DataParallelController.__new__(DataParallelController)
+        dpc.landing = binder
+        dpc._prefill_sockets = {
+            endpoint: SimpleNamespace(
+                send_multipart=lambda msg, at=endpoint: self.wire.append((at, msg))
+            )
+            for endpoint in (f"tcp://{m.local_ip}:{m.rank_port}" for m in stages)
+        }
+        self.assertTrue(dpc._bootstrap_at_controller(req))
+        self.flush()
+        for mgr in stages:
+            self.assertEqual(
+                mgr.deferred_bootstrap.rooms[1].endpoints, [binder.endpoint]
+            )
+        return req
+
+    def recv(self, sock):
+        self.assertTrue(sock.poll(5000), "nothing reached the controller")
+        return sock.recv_multipart()
+
+    def test_controller_bootstrapped_request_lands_on_a_rank_without_bootstrap(self):
+        ctrl, binder = self.controller()
+        sender = self.sender()
+        req = self.bootstrap_at_controller(binder)
+        sender.mark_prefill_complete()
+        self.flush()
+        ready = self.recv(ctrl)
+        self.assertEqual(ready, [b"1", str(KVPoll.WaitingForInput).encode(), b"0"])
+        self.assertIs(binder.on_message(ready), req)
+        self.assertEqual(req.disagg_bootstrap_by, "127.0.0.1:%d" % binder.endpoint[1])
+        self.assertTrue(req.disagg_landed)
+
+        rank = self.manager("decode", 3)
+        self.endpoints[("decode", 3)] = rank
+        landed = self.receiver(
+            decode=rank,
+            landed=True,
+            bootstrapped_by=(req.disagg_bootstrap_by, req.disagg_bootstrap_age_s),
+        )
+        # Admitted at once: nothing waits for the prefill.
+        self.assertEqual(landed.poll(), KVPoll.WaitingForInput)
+        # _setup_bootstrap_infos, patched here, marks the real prefill ranks.
+        landed.bootstrap_infos[0]["is_dummy"] = False
+        landed.send_metadata(np.array([0], dtype=np.int32), aux_index=0)
+        [(at_rebind, rebind), (at_info, transfer_info)] = self.wire
+        self.wire.clear()
+        # REBIND rides the TransferInfo's socket, right ahead of it.
+        self.assertEqual((at_rebind, at_info), ("tcp://prefill:1",) * 2)
+        self.assertEqual(
+            rebind,
+            [b"REBIND", b"1", b"decode", b"3", b"127.0.0.1",
+             str(binder.endpoint[1]).encode(), b"1", b"1"],
+        )
+        # One receive pass takes both; the prefill answers neither.
+        self.receive_on_bootstrap_thread(self.prefill, rebind, transfer_info)
+        self.assertEqual(self.prefill.deferred_bootstrap.rooms[1].endpoints, [("decode", 3)])
+        self.assertEqual(list(self.wire), [])
+        self.prefill.conclude_transfer(bootstrap_room=1, status=KVPoll.Success)
+        self.flush()
+        self.assertEqual(landed.poll(), KVPoll.Success)
+        self.assertEqual(ctrl.poll(100), 0)
+
+    def test_controller_lands_a_pp_request_once_every_stage_reported(self):
+        """SGLANG_DP_DECODE_LAND_AFTER_ALL_STAGES: each PP stage reports the
+        room once; the last one places it, and at the landed rank's REBIND no
+        stage has readiness left to send."""
+        stages = self.pp_stages(4)
+        with patch.dict("os.environ", {"SGLANG_DP_DECODE_LAND_AFTER_ALL_STAGES": "1"}):
+            ctrl, binder = self.controller(stages)
+        senders = [MooncakeKVSender(mgr, "prefill:8998", 1) for mgr in stages]
+        req = self.bootstrap_at_controller(binder, stages)
+        for pp_rank in (0, 1, 2):
+            senders[pp_rank].mark_prefill_complete()
+            self.flush()
+            ready = self.recv(ctrl)
+            self.assertEqual(ready, [b"1", str(KVPoll.WaitingForInput).encode(), str(pp_rank).encode()])
+            self.assertIsNone(binder.on_message(ready))
+        senders[1].mark_prefill_complete()
+        self.flush()
+        self.assertEqual(ctrl.poll(100), 0)
+        senders[3].mark_prefill_complete()
+        self.flush()
+        self.assertIs(binder.on_message(self.recv(ctrl)), req)
+        self.assertTrue(req.disagg_landed)
+        self.assertEqual((binder.held, binder.reported), ({}, {}))
+
+        rank = self.manager("decode", 3)
+        self.endpoints[("decode", 3)] = rank
+        landed = self.receiver(
+            decode=rank,
+            stages=stages,
+            landed=True,
+            bootstrapped_by=(req.disagg_bootstrap_by, req.disagg_bootstrap_age_s),
+        )
+        for info in landed.bootstrap_infos:
+            info["is_dummy"] = False
+        landed.send_metadata(np.array([0], dtype=np.int32), aux_index=0)
+        self.assertEqual([msg[0] for _, msg in self.wire].count(b"REBIND"), len(stages))
+        handed_off = len(self.delivered)
+        self.flush()
+        for mgr in stages:
+            self.assertEqual(mgr.deferred_bootstrap.rooms[1].endpoints, [("decode", 3)])
+        self.assertEqual(
+            [at for at, _ in self.delivered[handed_off:] if at == "tcp://decode:3"], []
+        )
+        self.assertEqual(ctrl.poll(100), 0)
+
+    def test_prefill_failure_reaches_a_controller_bootstrapped_rank_at_its_rebind(self):
+        ctrl, binder = self.controller()
+        sender = self.sender()
+        req = self.bootstrap_at_controller(binder)
+        sender.abort()
+        self.flush()
+        failed = self.recv(ctrl)
+        self.assertIs(binder.on_message(failed), req)
+        self.assertFalse(req.disagg_landed)
+
+        receiver = self.receiver(
+            bootstrapped_by=(req.disagg_bootstrap_by, req.disagg_bootstrap_age_s)
+        )
+        self.assertEqual(receiver.poll(), KVPoll.Bootstrapping)
+        # The prefill answers the REBIND with the room's failure, to the rank.
+        self.flush()
+        self.assertEqual(receiver.poll(), KVPoll.Failed)
+        self.assertEqual(ctrl.poll(100), 0)
+
+    def enable_eager(self, *mgrs):
+        for mgr in mgrs:
+            mgr._eager_recompute_enabled = True
+            mgr._eager_recompute_sends, mgr._eager_recompute_receives = {}, {}
+            mgr._staging_handler = None
+            mgr._wake_eager_recompute_worker = lambda: None
+            mgr.submit_eager_recompute_work = lambda callback, *args: callback(*args)
+
+    def landed_kv_then_void(self, rank, receiver):
+        """The room's KV starts for ``receiver`` (on ``rank``), then the prefill
+        voids it (eager recompute into room 9) and the protocol runs to BOUND.
+        Returns every message delivered to the rank's endpoint, in order."""
+        receiver.bootstrap_infos[0]["is_dummy"] = False
+        receiver.send_metadata(np.array([0], dtype=np.int32), aux_index=0)
+        msgs = [msg for _, msg in self.wire]
+        self.wire.clear()
+        self.receive_on_bootstrap_thread(self.prefill, *msgs)
+        here = f"tcp://{rank.local_ip}:{rank.rank_port}"
+        # What the transfer worker sent before the void, on the rank's socket.
+        self.prefill._send_multipart_locked(here, [b"CHUNK_READY", b"1", b"0"])
+        self.prefill._send_multipart_locked(here, [MooncakeKVManager.AUX_DATA_HEADER, b"1"])
+        self.prefill.request_eager_recompute(1, 9)
+        record = self.prefill._eager_recompute_sends[1]
+        self.prefill._eager_advance_sender(1, record)
+        self.flush()
+        receiver.begin_eager_recompute()
+        [(_, revoke)] = self.wire
+        # REVOKE names the rank itself: DRAINED and BOUND go to its endpoint.
+        self.assertEqual(revoke[2:4] + revoke[5:6], [rank.local_ip.encode(), str(rank.rank_port).encode(), b"REVOKE"])
+        self.flush()
+        self.prefill.install_eager_recompute_sender(1, 9, self.sender(room=9))
+        self.prefill._eager_advance_sender(1, record)
+        self.flush()
+        rank._eager_advance_receiver(1, rank._eager_recompute_receives[1])
+        fresh = self.receiver(room=9, decode=rank)
+        self.flush()
+        rank._eager_confirm_bound(fresh, 1)
+        self.flush()
+        self.prefill._eager_advance_sender(1, record)
+        self.assertTrue(self.prefill.eager_recompute_bound(1, 9))
+        return [self.kind(msg) for at, msg in self.delivered if at == here]
+
+    @staticmethod
+    def kind(msg):
+        if msg[-1] == b"EAGER_RECOMPUTE":
+            return next(f for f in msg if f in (b"REQUEST", b"DRAINED")).decode()
+        return "AUX" if msg[0] == MooncakeKVManager.AUX_DATA_HEADER else msg[0].decode()
+
+    def test_void_after_landing_on_a_nonzero_rank_stays_behind_its_kv(self):
+        """Eager recompute after a controller landing: REQUEST and DRAINED reach
+        the bound rank on the socket of the room's CHUNK_READY/AUX, behind them;
+        the controller hears nothing after the readiness that placed the room."""
+        ctrl, binder = self.controller()
+        rank = self.manager("decode", 3)
+        self.endpoints[("decode", 3)] = rank
+        self.enable_eager(self.prefill, rank)
+        sender = self.sender()
+        req = self.bootstrap_at_controller(binder)
+        sender.mark_prefill_complete()
+        self.flush()
+        self.assertIs(binder.on_message(self.recv(ctrl)), req)
+        receiver = self.receiver(
+            decode=rank,
+            landed=True,
+            bootstrapped_by=(req.disagg_bootstrap_by, req.disagg_bootstrap_age_s),
+        )
+        self.assertEqual(
+            self.landed_kv_then_void(rank, receiver),
+            ["CHUNK_READY", "AUX", "REQUEST", "DRAINED"],
+        )
+        self.assertEqual(ctrl.poll(100), 0)
+
+    def test_void_before_the_rebind_reaches_the_rank_after_it(self):
+        """The prefill voids a landed room before its rank's REBIND: the REQUEST
+        sent to the controller is dropped there, and the prefill sends it to the
+        rank once the REBIND names it."""
+        ctrl, binder = self.controller()
+        rank = self.manager("decode", 3)
+        self.endpoints[("decode", 3)] = rank
+        self.enable_eager(self.prefill, rank)
+        sender = self.sender()
+        req = self.bootstrap_at_controller(binder)
+        sender.mark_prefill_complete()
+        self.flush()
+        self.assertIs(binder.on_message(self.recv(ctrl)), req)
+        self.prefill.request_eager_recompute(1, 9)
+        record = self.prefill._eager_recompute_sends[1]
+        self.prefill._eager_advance_sender(1, record)
+        self.flush()
+        self.assertIsNone(binder.on_message(self.recv(ctrl)))
+        self.assertEqual(binder.counts["dropped"], 1)
+
+        self.receiver(
+            decode=rank,
+            landed=True,
+            bootstrapped_by=(req.disagg_bootstrap_by, req.disagg_bootstrap_age_s),
+        )
+        self.flush()
+        self.prefill._eager_advance_sender(1, record)
+        [(at, request)] = self.wire
+        self.assertEqual((at, self.kind(request)), ("tcp://decode:3", "REQUEST"))
+        self.flush()
+        self.assertIn(1, rank._eager_recompute_receives)
+        self.assertEqual(ctrl.poll(100), 0)
+
+    def test_rank_publishes_each_prefill_ranks_endpoints_once(self):
+        published = []
+        landing = DecodeLanding(send=published.append)
+        other = self.manager("prefill", 3)
+        for receiver, prefill_dp_rank in (
+            # The controller already knows a landed or bootstrapped request's.
+            (self.receiver(room=1, landed=True), 0),
+            (self.receiver(room=2, bootstrapped_by=("ctrl:7", 0.0)), 0),
+            (self.receiver(room=3, fan_in=2), 0),
+            (self.receiver(room=4), 0),
+            (self.receiver(room=5, stages=[other]), 1),
+        ):
+            landing.publish(receiver, prefill_dp_rank)
+
+        def endpoints(prefill_dp_rank, endpoint, fan_in):
+            return DecodeBootstrapEndpointsReq(
+                bootstrap_addr="prefill:8998",
+                prefill_dp_rank=prefill_dp_rank,
+                endpoints=[endpoint],
+                fan_in=fan_in,
+                dp_size=1,
+                follow_bootstrap_room=True,
+            )
+
+        self.assertEqual(
+            published,
+            [endpoints(0, ("prefill", 1), 2), endpoints(1, ("prefill", 3), 1)],
+        )
+
+    def test_fake_receiver_lands_per_room_and_rebound_at_once(self):
+        def receiver(room, landed=False):
+            r = FakeKVReceiver(self.decode, "fake:0", room)
+            r.landed = landed
+            r.init(0)
+            return r
+
+        with patch.object(fake_conn, "_FAKE_READY_DELAY_S", 60.0):
+            pending = receiver(room=1)
+            again = receiver(room=1)
+            rebound = receiver(room=1, landed=True)
+        self.assertEqual(pending.poll(), KVPoll.Bootstrapping)
+        # The same room lands at the same offset on any rank.
+        self.assertAlmostEqual(again.ready_at - pending.ready_at, 0.0, delta=0.5)
+        self.assertEqual(rebound.poll(), KVPoll.WaitingForInput)
+        pending.ready_at = time.monotonic() - 1
+        self.assertEqual(pending.poll(), KVPoll.WaitingForInput)
+        with patch.object(fake_conn, "_FAKE_TRANSFER_DELAY_S", 60.0):
+            pending.send_metadata([])
+        self.assertEqual(pending.poll(), KVPoll.WaitingForInput)
+        pending.landed_at = time.monotonic() - 1
+        self.assertEqual(pending.poll(), KVPoll.Success)
 
     def test_exhausted_optimistic_attempt_follows_allocation_policy(self):
         override = get_context().override_server_args(
@@ -654,11 +1127,13 @@ class TestAllocationIntegration(CustomTestCase):
         scheduler.send_kv.assert_called_once_with(req)
         self.assertFalse(req.pending_bootstrap)
 
-    def receive_on_bootstrap_thread(self, mgr, msg):
-        """Run ``mgr``'s bootstrap thread over one message, then stop it."""
+    def receive_on_bootstrap_thread(self, mgr, *msgs):
+        """Run ``mgr``'s bootstrap thread over ``msgs`` in one pass, then stop it."""
+        pending = list(msgs)
 
         def recv_multipart():
-            mgr._stopped = True
+            msg = pending.pop(0)
+            mgr._stopped = not pending
             return msg
 
         mgr.server_socket = SimpleNamespace(recv_multipart=recv_multipart)

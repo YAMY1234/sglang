@@ -23,7 +23,10 @@ Bind at landing (``SGLANG_DP_DECODE_BIND_AT_LANDING=1`` on top, prefill_complete
 controller is each decode request's bootstrap endpoint. It sends the BOOTSTRAP for the room itself and holds the
 request until the prefill reports it complete, then places it once by ``step_pick`` on the ranks' landed loads and
 dispatches it marked landed: the rank sends no BOOTSTRAP and allocates and sends the TransferInfo at once, so the KV
-goes straight to that rank and no rank holds a request before its KV lands. Any other prefill message for a held room
+goes straight to that rank and no rank holds a request before its KV lands. Each prefill rank the BOOTSTRAP went to
+(every PP stage) reports its own completion; the first report releases the request, or with
+``SGLANG_DP_DECODE_LAND_AFTER_ALL_STAGES=1`` the last distinct one, so every stage sends its KV as soon as the rank's
+TransferInfo arrives and the pages wait for no stage. Any other prefill message for a held room
 (a failure, an eager-recompute control), its waiting timeout or a client abort dispatches it at once as bootstrapped
 (the rank acts as if it had sent the BOOTSTRAP) with the message relayed behind it; later messages for a dispatched
 room are relayed to its rank. Such a request adds no step work until its KV lands, so its rank's loads leave it out
@@ -48,6 +51,8 @@ MARGIN_ENV = "SGLANG_DP_DECODE_INFLIGHT_MARGIN_S"
 REBIND_ENV = "SGLANG_DP_DECODE_REBIND"
 # Bind at landing: the controller is the decode request's bootstrap endpoint and places it when its prefill completes.
 BIND_AT_LANDING_ENV = "SGLANG_DP_DECODE_BIND_AT_LANDING"
+# On top of bind at landing: place a request once every prefill stage reported it complete, not the first.
+LAND_AFTER_ALL_STAGES_ENV = "SGLANG_DP_DECODE_LAND_AFTER_ALL_STAGES"
 
 # Fixed per-request work in context-token equivalents: 0.206 ms per request per step over a KV read of
 # 0.176 ms per step per 140.5k tokens (Muse Spark DEP16 decode step model, an estimate).
@@ -69,6 +74,10 @@ def rebind_enabled() -> bool:
 
 def bind_at_landing_enabled() -> bool:
     return os.environ.get(BIND_AT_LANDING_ENV, "0") == "1"
+
+
+def land_after_all_stages_enabled() -> bool:
+    return os.environ.get(LAND_AFTER_ALL_STAGES_ENV, "0") == "1"
 
 
 def rank_input_enabled() -> bool:
@@ -167,6 +176,8 @@ class DecodeLanding:
 
 def decode_landing_from_env(send=None):
     """The decode rank's side of bind at landing, or None when off."""
+    if land_after_all_stages_enabled() and not bind_at_landing_enabled():
+        raise ValueError(f"{LAND_AFTER_ALL_STAGES_ENV}=1 needs {BIND_AT_LANDING_ENV}=1")
     return DecodeLanding(send) if bind_at_landing_enabled() else None
 
 
@@ -370,12 +381,13 @@ def landing_placement_from_env(allocation_policy, pp_size, attn_tp_size, transfe
     return True
 
 
-def _is_plain_ready(frames, status_tag) -> bool:
-    """A prefill status message (common/conn.py ``_encode_kv_status_message``) that only says WaitingForInput."""
+def _plain_ready_rank(frames, status_tag):
+    """The sender's prefill rank of a status message (common/conn.py ``_encode_kv_status_message``) that only says
+    WaitingForInput; None for any other message."""
     body = frames[1:] if status_tag is not None and frames[0] == status_tag else frames
     if len(body) < 3 or not body[0].isdigit() or not body[1].isdigit():
-        return False
-    return int(body[1]) == KVPoll.WaitingForInput and all(not f for f in body[3:])
+        return None
+    return body[2] if int(body[1]) == KVPoll.WaitingForInput and all(not f for f in body[3:]) else None
 
 
 def _room_of(frames) -> int:
@@ -397,14 +409,18 @@ class LandingBinder:
         self.clock = clock
         self.prefills = {}  # bootstrap_addr -> (dp_size, follow_bootstrap_room)
         self.targets = {}  # (bootstrap_addr, prefill_dp_rank) -> ([(ip, port), ...], fan_in)
-        self.held = {}  # room -> (request, time of its BOOTSTRAP)
+        self.held = {}  # room -> (request, time of its BOOTSTRAP, number of prefill ranks it went to)
         self.held_rid = {}  # rid -> room
         self.order = deque()  # (time, room) in BOOTSTRAP order, for the waiting timeout
+        self.after_all = land_after_all_stages_enabled()
+        self.reported = {}  # room -> (prefill ranks that reported it ready, time of the first report)
         from sglang.srt.environ import envs
 
         self.trace = envs.SGLANG_DISAGG_ROOM_TRACE.get()
-        # Totals logged once a minute: how each request was placed and what was dropped.
-        self.counts = dict.fromkeys(("land", "bootstrapped", "dropped", "expired", "arrival", "moved"), 0)
+        # Totals logged once a minute: how each request was placed and what was dropped; ready reports that wait for
+        # other stages and the ms from the first report to the release.
+        self.counts = dict.fromkeys(
+            ("land", "bootstrapped", "dropped", "expired", "arrival", "moved", "waiting", "wait_ms"), 0)
         self.next_report = clock() + 60.0
 
     def learn(self, msg) -> None:
@@ -434,35 +450,46 @@ class LandingBinder:
             return None
         req.disagg_prefill_dp_rank = prefill_dp_rank
         now = self.clock()
-        self.held[req.bootstrap_room] = (req, now)
+        self.held[req.bootstrap_room] = (req, now, len(target[0]))
         if req.rid is not None:
             self.held_rid[req.rid] = req.bootstrap_room
         self.order.append((now, req.bootstrap_room))
         return target
 
     def _release(self, room, landed):
-        req, t0 = self.held.pop(room)
+        req, t0, _ = self.held.pop(room)
         self.held_rid.pop(req.rid, None)
+        now = self.clock()
+        reported = self.reported.pop(room, None)
+        if reported is not None:
+            self.counts["wait_ms"] += round(1000 * (now - reported[1]))
         req.disagg_bootstrap_by = f"{self.endpoint[0]}:{self.endpoint[1]}"
-        req.disagg_bootstrap_age_s = max(0.0, self.clock() - t0)
+        req.disagg_bootstrap_age_s = max(0.0, now - t0)
         req.disagg_landed = landed
         return req
 
     def on_message(self, frames):
-        """A prefill message to the controller's endpoint: the held request it releases, or None to drop it (a
-        later PP stage's message for a dispatched room, sent before its rank's REBIND; the prefill sends the rank
-        what that room still needs at the REBIND)."""
+        """A prefill message to the controller's endpoint: the held request it releases, or None for a ready report
+        that waits for the room's other stages and to drop a later PP stage's message for a dispatched room, sent
+        before its rank's REBIND (the prefill sends the rank what that room still needs at the REBIND)."""
         try:
             room = _room_of(frames)
         except (IndexError, ValueError):
             logger.warning("bind at landing: dropping a malformed prefill message (%d frames)", len(frames))
             return None
-        ready = _is_plain_ready(frames, self.status_tag)
+        rank = _plain_ready_rank(frames, self.status_tag)
+        ready = rank is not None
         kind = "dropped" if room not in self.held else "land" if ready else "bootstrapped"
+        if kind == "land" and self.after_all:
+            # Each prefill rank the BOOTSTRAP went to (every PP stage, every TP rank) reports its own completion.
+            ranks = self.reported.setdefault(room, (set(), self.clock()))[0]
+            ranks.add(rank)
+            if len(ranks) < self.held[room][2]:
+                kind = "waiting"
         self.counts[kind] += 1
         if self.trace:
             logger.info("[room-trace] controller room=%s ready=%s -> %s", room, ready, kind)
-        return None if kind == "dropped" else self._release(room, ready)
+        return None if kind in ("dropped", "waiting") else self._release(room, ready)
 
     def take(self, abort):
         """Held requests an AbortReq names, released as bootstrapped so their rank aborts them natively."""
