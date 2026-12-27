@@ -209,8 +209,10 @@ def build_grammar_vocab_mask(
     sampling_info: SamplingBatchInfo,
     device,
     barrier: Optional[Callable[[], None]],
+    on_host: bool = False,
 ) -> Optional[GrammarMask]:
     """Call after the target verify launch: the host work overlaps that forward.
+    ``on_host`` keeps the pinned host mask (a vocab-shard consumer copies its columns).
 
     ``barrier`` advances the previous batch's FSM over its committed tokens, which the
     traversal reads, so it runs first.
@@ -224,6 +226,8 @@ def build_grammar_vocab_mask(
     )
     if vocab_mask is None:
         return None
+    if on_host:
+        return GrammarMask(grammar, vocab_mask)
 
     # non_blocking is safe: the bitmask is pinned and stream order precedes apply_vocab_mask.
     vocab_mask = vocab_mask.to(device, non_blocking=True)

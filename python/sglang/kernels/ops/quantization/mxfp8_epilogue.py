@@ -15,6 +15,7 @@ over a row count padded to a multiple of 128, with the UE8M0 conversion
 
 from __future__ import annotations
 
+import torch
 import triton
 import triton.language as tl
 
@@ -51,3 +52,15 @@ def mxfp8_epilogue(
     tile = (row // 128) * (((GROUPS + 3) // 4) * 512)
     off = tile + (g // 4) * 512 + ((row % 32) * 4 + ((row // 32) % 4)) * 4 + (g % 4)
     tl.store(S + off, sf.to(tl.uint8), gmask)
+
+
+def mxfp8_empty(rows: int, k: int, device) -> tuple[torch.Tensor, torch.Tensor]:
+    """Outputs for ``mxfp8_epilogue`` in the shapes ``mxfp8_quantize(...,
+    is_sf_swizzled_layout=True)`` returns; scale padding (rows to 128, groups to 4)
+    is zero, as it writes it."""
+    q = torch.empty((rows, k), dtype=torch.float8_e4m3fn, device=device)
+    padded_rows = triton.cdiv(rows, 128) * 128
+    padded_groups = triton.cdiv(k // 32, 4) * 4
+    padded = (padded_rows, padded_groups) != (rows, k // 32)
+    alloc = torch.zeros if padded else torch.empty
+    return q, alloc(padded_rows * padded_groups, dtype=torch.uint8, device=device)

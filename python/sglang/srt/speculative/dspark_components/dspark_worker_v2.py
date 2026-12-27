@@ -76,6 +76,10 @@ from sglang.srt.speculative.dspark_components.dspark_planner import (
 from sglang.srt.speculative.dspark_components.dspark_sampling_accept_graph import (
     DsparkSamplingAcceptGraph,
 )
+from sglang.srt.speculative.dspark_components.dspark_vocab_shard_verify import (
+    VocabShardVerify,
+    vocab_shard_verify_level,
+)
 from sglang.srt.speculative.dspark_components.dspark_verify import (
     CommitInjectCtx,
     DsparkVerifyEpilogue,
@@ -165,6 +169,7 @@ class DSparkWorkerV2(BaseSpecWorker):
     """Non-last PP stages run only the target; draft state belongs to the last stage."""
 
     _sampling_accept_graph = None
+    _vocab_shard_verify: Optional[VocabShardVerify] = None
     _rejection_noise = None
     _sim_draw_ahead = False
     num_sim_draws_ahead = 0
@@ -197,6 +202,10 @@ class DSparkWorkerV2(BaseSpecWorker):
             envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get()
         )
         self._hosts_draft = get_parallel().pp_group.is_last_rank
+        # SGLANG_DSPARK_DRAFT_KV_TAIL_RING: the decode server's ring, or the
+        # prefill server's sender of the last draft window (set with the pools).
+        self.draft_kv_ring = None
+        self.draft_kv_tail_sender = None
         if not self._hosts_draft:
             return
 
@@ -690,6 +699,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
             sampling_params_pool=sampling_params_pool,
         )
+        self._init_draft_kv_tail_ring()
         if self._static_epilogue_needs_draft_fold and not draft_folds_static_commit(
             draft_model=self.draft_model, kv_injector=self._kv_injector
         ):
@@ -698,11 +708,95 @@ class DSparkWorkerV2(BaseSpecWorker):
                 "but its FULL KV slots are not the target's unremapped slots"
             )
 
+    def _init_draft_kv_tail_ring(self) -> None:
+        if not envs.SGLANG_DSPARK_DRAFT_KV_TAIL_RING.get():
+            return
+        from sglang.srt.speculative.dflash_draft_ring import (
+            draft_kv_ring_rows_per_req_from_config,
+        )
+        from sglang.srt.speculative.dflash_utils import (
+            get_dflash_attention_sliding_window_size,
+        )
+        from sglang.srt.speculative.dspark_components.dspark_draft_tail_ring import (
+            DSparkDraftTailRing,
+            DSparkDraftTailSender,
+            DSparkDraftValidFromRing,
+        )
+
+        pool = self.draft_model_runner.token_to_kv_pool
+        draft_hf_config = self.draft_model_runner.model_config.hf_config
+        window_left = get_dflash_attention_sliding_window_size(draft_hf_config)
+        context_cap = envs.SGLANG_DSPARK_DRAFT_KV_TAIL_RING_CONTEXT.get()
+        valid_from = envs.SGLANG_DSPARK_DRAFT_VALID_FROM.get()
+        if valid_from and get_parallel().tp_rank == 0:
+            logger.info(
+                "DSpark draft valid-from: on (the decode draft reads a request's "
+                "draft rows only from its first own position)."
+            )
+        if not get_spec().speculative_dflash_draft_kv_ring:
+            # Prefill: the per-token draft pool stays; only the send changes.
+            self.draft_kv_tail_sender = DSparkDraftTailSender(
+                pool=pool,
+                window_left=window_left,
+                context_cap=context_cap,
+                skip_before_valid_from=envs.SGLANG_DSPARK_DRAFT_TAIL_EXTERNAL.get(),
+            )
+            return
+        if self._static_epilogue_needs_draft_fold:
+            # A draft that folds the static verify commit stores at the target's
+            # slots, which a ring does not have.
+            raise ValueError(
+                "SGLANG_DSPARK_DRAFT_KV_TAIL_RING=1, but "
+                f"{type(self.draft_model).__name__} folds the static verify commit"
+            )
+        req_to_token_rows = self.model_runner.req_to_token_pool.req_to_token.shape[0]
+        ring_cls = DSparkDraftValidFromRing if valid_from else DSparkDraftTailRing
+        self.draft_kv_ring = ring_cls(
+            context_cap=context_cap,
+            block_size=int(get_spec().speculative_num_draft_tokens),
+            rows_per_req=draft_kv_ring_rows_per_req_from_config(draft_hf_config),
+            dcp_size=1,
+            req_to_token_rows=req_to_token_rows,
+            device=self.device,
+            window_left=window_left,
+            dcp_rank=0,
+            pool=pool,
+            page_size=pool.page_size,
+        )
+        self._kv_injector.draft_kv_ring = self.draft_kv_ring
+        self._proposer.draft_kv_ring = self.draft_kv_ring
+        if get_parallel().tp_rank == 0:
+            logger.info(
+                "DSpark draft KV tail ring: %d rows per request (%d pages), "
+                "%d req_to_token rows, draft pool %d rows.",
+                self.draft_kv_ring.rows_per_req,
+                self.draft_kv_ring.pages_per_req,
+                req_to_token_rows,
+                pool.size,
+            )
+
+    def _build_hicache_draft_plan(self):
+        # A ring does not follow the target's KV pages: no cache tier keeps it.
+        if self.draft_kv_ring is not None:
+            from sglang.srt.speculative.base_spec_worker import HiCacheDraftPlan
+
+            return HiCacheDraftPlan()
+        return super()._build_hicache_draft_plan()
+
     def init_attention_backends(self):
         if not self._hosts_draft:
             return
         with draft_pp_context(), self._draft_context():
             self._draft_worker.init_attention_backends()
+        if self.draft_kv_ring is not None:
+            self.draft_model_runner.attn_backend.set_draft_kv_ring(self.draft_kv_ring)
+        if vocab_shard_verify_level() >= 2 and not is_hip():
+            self._vocab_shard_verify = VocabShardVerify(
+                target_model=self.target_worker.model_runner.model,
+                device=self.device,
+                static_verify=self._verify_planner.mode_value == "static"
+                and self._verify_epilogue is None,
+            )
         self._target_hidden_projection_enabled = _configure_target_hidden_projection(
             target_model=self.target_worker.model_runner.model,
             draft_model=self.draft_model,
@@ -1261,13 +1355,26 @@ class DSparkWorkerV2(BaseSpecWorker):
                     bs=bs,
                     run_compact=run_compact,
                 )
+        verify.grammar_mask_on_host = (
+            logits_output.next_token_logits_vocab_shard is not None
+        )
         verify.build_row_inputs(
             host_tree, logits_output=logits_output, barrier=grammar_barrier
         )
+        vocab_shard_accept = False
+        if logits_output.next_token_logits_vocab_shard is not None:
+            vocab_shard_accept = VocabShardVerify.serves(
+                batch=batch,
+                facts=verify.facts,
+                sampling_info=sampling_info,
+                draft_block=draft_block,
+            )
+            if not vocab_shard_accept:
+                self._vocab_shard_verify.gather(logits_output, verify)
         target_logits = logits_output.next_token_logits
         # Without a stage the adjust only returns the batch's info, which would
         # replace a simulated greedy accept's stand-in (taken only without a stage).
-        if verify.facts.edits_logits:
+        if verify.facts.edits_logits and not vocab_shard_accept:
             # run_compact scatters its rows back to (bs * chain_len), so the rows
             # line up with the verify ids on both verify paths.
             target_logits, sampling_info = verify.adjust(
@@ -1282,6 +1389,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         region_accept = None
         if (
             not folded_accept
+            and not vocab_shard_accept
             and can_run_cuda_graph
             and not run_compact
             and self._sampling_graph_eligible(
@@ -1302,6 +1410,21 @@ class DSparkWorkerV2(BaseSpecWorker):
         graph_accept = folded_accept or region_accept is not None
         if region_accept is not None:
             accept = region_accept
+        elif vocab_shard_accept:
+            accept = self._vocab_shard_verify.accept(
+                logits_output=logits_output,
+                grammar_mask=verify.grammar_mask,
+                sampling_info=sampling_info,
+                draft_block=draft_block,
+                verify_ids_2d=verify_ids_2d,
+                layout=layout,
+                prefix_lens=prefix_lens,
+                draft_tokens=draft_tokens,
+                gamma=self.gamma,
+                verify_num_draft_tokens=self.verify_num_draft_tokens,
+                tp_sync=self._tp_sync,
+                simulated_correct_len=self._simulated_correct_len,
+            )
         else:
             accept = self._verify_executor.accept_and_finalize(
                 folded_accept=folded_accept,

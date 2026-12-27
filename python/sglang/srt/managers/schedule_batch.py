@@ -440,6 +440,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
     # hicache pointer for synchronizing data loading from CPU to GPU
     hicache_consumer_index: int = -1
+    # Common full-row outcome owner, bound before external posting and copied
+    # with the matching native result. It is not the rank-local load index.
+    external_load_token: object = None
 
     # Metrics
     dp_cooperation_info: Optional[DPCooperationInfo] = None
@@ -1944,6 +1947,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         return ScheduleBatch(
             reqs=self.reqs[:],
             launched_reqs=self.launched_reqs,
+            external_load_token=self.external_load_token,
             chunked_req=self.chunked_req,
             extend_lens=self.extend_lens,
             prefix_lens=self.prefix_lens,

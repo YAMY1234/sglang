@@ -317,6 +317,8 @@ class VerifyStep(msgspec.Struct):
     watermark: Optional[VerifyWatermark]
     watermark_full_mask: bool
     grammar_mask: Optional[GrammarMask] = None
+    # Set by a vocab-shard verify consumer: the verify grammar mask stays pinned on the host.
+    grammar_mask_on_host: bool = False
     row_prefixes: Optional[List[List[int]]] = None
     first_row_only_indices: Optional[torch.Tensor] = None
 
@@ -384,6 +386,7 @@ class VerifyStep(msgspec.Struct):
                 sampling_info=batch.sampling_info,
                 device=logits_output.next_token_logits.device,
                 barrier=barrier,
+                on_host=self.grammar_mask_on_host,
             )
         if self.facts.custom_logit_processor:
             self.row_prefixes = tree.row_prefixes()

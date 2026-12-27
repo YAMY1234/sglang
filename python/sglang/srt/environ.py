@@ -644,11 +644,22 @@ class Envs:
     # after the verify graph, overlapping the eager sampling/accept chain; the commit
     # then only stores. Same kernels, same inputs: bit-identical results.
     SGLANG_DSPARK_OVERLAP_COMMIT_PROJ = EnvBool(False)
+    # 1: the attn-TP logits gather writes its permute into the logits buffer (one copy);
+    # 2: also the DSpark sampled verify on each rank's vocab shard (no logits gather).
+    SGLANG_DSPARK_VOCAB_SHARD_VERIFY = EnvInt(0)
     # Ergo attention (decode and target verify) and its DSpark draft's attention
     # with an FP8 KV cache on trtllm_mha: q/k RMSNorm, RoPE, the FP8 Q quant and the
     # K/V cache store in one launch (norm, RoPE and the fused FP8 store otherwise).
     # Bit-identical to the unfused path.
     SGLANG_ERGO_FUSE_QK_NORM_ROPE_KV = EnvBool(False)
+    # Ergo EXTEND passes with an FP8 KV cache on trtllm_mha: the q/k RMSNorm, RoPE
+    # (sliding-window layers), the FP8 Q quant and the K/V cache store in one
+    # token-major launch instead of the norm, RoPE and fused FP8 store launches. 5 (the
+    # only build): tiles of tokens with the replaced norm's sum tree written out,
+    # bit-identical; 0 off.
+    SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV = EnvInt(0)
+    # Tokens per program of that launch (1 is best on GB300 TP4).
+    SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV_ROWS = EnvInt(1)
     # DSpark/DFlash verify target probs under top-p (no top-k): softmax(logits / T) on
     # FlashInfer's cluster softmax and the top-p renorm on FlashInfer's one-launch cluster
     # kernel, falling back to deterministic AIR top-p where unsupported. Not bitwise:
@@ -865,6 +876,9 @@ class Envs:
     SGLANG_ENABLE_DISAGG_PREFILL_CONTINUOUS_INPUT_POLLING = EnvBool(False)
     # Opt-in: retire finished prefill KV transfers while a forward result is pending.
     SGLANG_DISAGG_PREFILL_POLL_TRANSFERS_WHILE_WAITING = EnvBool(False)
+    # Opt-in: under prefill_complete, a finished request's KV send is queued by the
+    # thread that receives decode's destination instead of the next scheduler pass.
+    SGLANG_DISAGG_PREFILL_SEND_AT_DESTINATION = EnvBool(False)
     # Opt-in: drain HiCache L3 events while a prefill forward result is pending.
     SGLANG_DISAGG_PREFILL_POLL_HICACHE_WHILE_WAITING = EnvBool(False)
     # Override NVML Confidential Computing autodetection. None = autodetect.
@@ -2014,6 +2028,22 @@ class Envs:
     # The DFLASH draft KV ring (speculative/dflash_draft_ring.py); resolved at
     # startup to off where it does not fit.
     SGLANG_ENABLE_DFLASH_DRAFT_KV_RING = EnvBool(False)
+    # PD + DSpark with an all-sliding-window MHA draft: the decode server keeps
+    # the draft KV in a per-request ring and the prefill server sends only each
+    # request's last draft window (speculative/dspark_components/
+    # dspark_draft_tail_ring.py). Set on both roles; a launch it does not fit fails.
+    SGLANG_DSPARK_DRAFT_KV_TAIL_RING = EnvBool(False)
+    # Measurement only: send at most this many draft rows per request (0 = the
+    # whole window). Lowers real acceptance; set the same on both roles.
+    SGLANG_DSPARK_DRAFT_KV_TAIL_RING_CONTEXT = EnvInt(0)
+    # With the tail ring: prefill sends each request's first position whose draft
+    # KV is its own (not left by another request in slots an external cache
+    # restored), and the decode draft reads only from there. Set on both roles.
+    SGLANG_DSPARK_DRAFT_VALID_FROM = EnvBool(False)
+    # With valid-from and prefill_complete: prefill sends an external cache's
+    # draft-window payload with its readiness message, and decode lets the
+    # cache's reader fill the ring before the request starts. Set on both roles.
+    SGLANG_DSPARK_DRAFT_TAIL_EXTERNAL = EnvBool(False)
     # Disable the compact-slot SWA window lookup for compact MLA drafts.
     SGLANG_DISABLE_DFLASH_COMPACT_SWA_WINDOW = EnvBool(False)
     # Gather DFLASH candidate top-k in one multicast all-gather.
@@ -2840,6 +2870,34 @@ class Envs:
     # rows = the largest extend pass) that wo and the down projections write
     # into; NCCL when the attention TP group has no multicast workspace.
     SGLANG_ERGO_SEQ_PARALLEL_MULTIMEM = EnvBool(False)
+    # Under SGLANG_ERGO_SEQ_PARALLEL_MULTIMEM: the reduce-scatter reads every rank's
+    # partial rows with plain loads and sums them in NCCL's ring order, owner last,
+    # rounding to BF16 after every hop: bit-identical to the BF16 NCCL ring
+    # reduce-scatter of the NCCL path, where multimem.ld_reduce (FP32 accumulation)
+    # is 1-2 BF16 ulps off on ~40 % of the outputs. Checked against the group's NCCL
+    # reduce-scatter at plane creation.
+    SGLANG_ERGO_SP_EXACT_PULL_RS = EnvBool(False)
+    # Ergo decode and target verify: each attention TP rank keeps the residual rows of
+    # its own token slice; wo and the down projections write their TP-partial output
+    # into a symmetric buffer and one kernel reduces this rank's rows, runs the norms
+    # and blend on them and multicast-gathers the next sublayer's input (instead of an
+    # all-reduce of every row and the norms over every row). 2: the shared expert's
+    # rows are reduced on a side stream while MegaMoE runs, the kernel after it
+    # only blends and gathers.
+    SGLANG_ERGO_DECODE_SLICES = EnvInt(0)
+    # Ergo sequence-parallel EXTEND passes of at least the MIN_TOKENS below: the
+    # all-gather before a column-parallel BF16 projection runs as copy-engine peer
+    # copies that gate per-shard GEMMs (bit-identical to gather then GEMM), and the
+    # attention output projection's reduce-scatter is fused into its GEMM (CUTLASS,
+    # multicast FP32-accumulated reduce of the BF16 partials). Smaller passes keep
+    # the paths above.
+    SGLANG_ERGO_SP_GEMM_COMM = EnvBool(False)
+    SGLANG_ERGO_SP_GEMM_COMM_MIN_TOKENS = EnvInt(8192)
+    # DSpark target: EXTEND passes that capture full hidden states run the draft's
+    # context projection (fc + norm, row-wise) inside the forward, on each rank's
+    # own sequence-parallel rows, and gather the hidden-wide result instead of the
+    # K x hidden aux captures.
+    SGLANG_OPT_ERGO_PREFILL_DRAFT_FC_ROWS = EnvBool(False)
     # With --enable-shared-experts-attn-tp and one of the sequence-parallel knobs
     # above: every rank also keeps the whole shared expert (2 x hidden x shared
     # intermediate BF16 per MoE layer, 256 MB on Ergo) and runs it on its own
