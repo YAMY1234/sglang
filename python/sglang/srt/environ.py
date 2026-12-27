@@ -779,6 +779,8 @@ class Envs:
     # Opt-in, PP prefill (PD): PP0's HiCache ready counts ride the request relay
     # instead of a blocking PP0 -> PP1 -> ... send/recv chain.
     SGLANG_PP_HICACHE_COUNTS_PIGGYBACK = EnvBool(False)
+    # Stage -> GPU order of a PP node: a JSON file with `order`, or a directory of <short host>.json; unset = identity.
+    SGLANG_PP_GPU_ORDER_FILE = EnvStr("")
     # Opt-in, L3 prefetch (cache mode): buffered timing events for the query,
     # hit agreement, drain and admission checks, written as JSONL by a thread.
     SGLANG_PREFETCH_TIMING = EnvBool(False)
@@ -2334,6 +2336,18 @@ class Envs:
     SGLANG_DSA_PREFILL_DENSE_ATTN_KV_LEN_THRESHOLD = EnvInt(2048)
     SGLANG_DSA_HIP_DISABLE_PRESHUFFLE = EnvBool(False)
     SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION = EnvFloat(0.2)
+    # > 0: fixed size of the one logits chunk, independent of mem_fraction_static. GLM-5.2 prefill uses 8192:
+    # with 2048 the scoring loop runs four times as many chunks and prefill gets about 7 % slower (GB300).
+    SGLANG_DSA_MQA_LOGITS_BUDGET_MB = EnvInt(0)
+    # PP prefill: size each stage's KV pool from that stage's own free memory minus a
+    # derived runtime reserve (mem_cache/kv_cache_configurator.py), not mem_fraction_static.
+    SGLANG_PREFILL_STAGE_KV_SIZING = EnvBool(False)
+    # > 0: most context tokens (cached + new) in one prefill batch; one request always fits.
+    SGLANG_PREFILL_MAX_BATCH_CONTEXT = EnvInt(0)
+    # Memory the torch allocator never takes, for lazy kernel loads and other driver allocations.
+    SGLANG_DRIVER_RESERVE_MB = EnvInt(0)
+    # Activations allocated after boot come from expandable segments (no fragmentation); the KV pool does not.
+    SGLANG_ACTIVATION_EXPANDABLE_SEGMENTS = EnvBool(False)
     SGLANG_ENABLE_PCG_DSV2_DUAL_STREAM = EnvBool(False)
     SGLANG_DSA_TOPK_BROADCAST = EnvBool(False)
     SGLANG_DISABLE_DSA_INDEXER_FUSION = EnvBool(False)

@@ -14,6 +14,7 @@
 
 import dataclasses
 import faulthandler
+import gc
 import logging
 import math
 import os
@@ -26,6 +27,7 @@ from collections import deque
 from contextlib import ExitStack, contextmanager, nullcontext
 from functools import partial
 from http import HTTPStatus
+from types import SimpleNamespace
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -131,6 +133,11 @@ from sglang.srt.hf_transformers import (
     get_tokenizer,
     get_tokenizer_from_processor,
     resolve_image_processor_backend,
+)
+from sglang.srt.layers.attention.mqa_logits_utils import (
+    mqa_logits_share_of_peak,
+    prewarm_mqa_logits_pool,
+    release_mqa_logits_pool,
 )
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
 from sglang.srt.layers.cp.utils import from_cp_sharded
@@ -341,7 +348,7 @@ from sglang.srt.managers.utils import (
     make_abort_req,
     validate_input_length,
 )
-from sglang.srt.mem_cache import kv_cache_builder
+from sglang.srt.mem_cache import kv_cache_builder, kv_cache_configurator
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams
 from sglang.srt.mem_cache.common import checkpoint_kv_cache, storage_prefetch_end
@@ -349,6 +356,7 @@ from sglang.srt.mem_cache.events import PMICRO, KvEventLoraNames
 from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionTracker
 from sglang.srt.mem_cache.static_kv_storage import StaticPoolShape, kv_storage_of
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+from sglang.srt.model_executor.runner.eager_runner import EagerRunner
 from sglang.srt.model_executor.runner_utils.pool import prewarm_graph_pool_borrow
 from sglang.srt.model_loader.utils import get_resolved_model_impl
 from sglang.srt.models.unlimited_ocr_v2_support.admission import UocrPrefillAdder
@@ -384,6 +392,7 @@ from sglang.srt.rust_server.server import (
     drain_notify_name,
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.session.session_controller import SessionController
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
@@ -453,6 +462,32 @@ def _start_alloc_stats_logger(gpu_id: int, interval_s: float) -> None:
             )
 
     threading.Thread(target=run, name="alloc-stats", daemon=True).start()
+
+
+def cap_allocator(reserve_bytes: int) -> None:
+    """Keep ``reserve_bytes`` of the device free for driver-side allocations (lazy kernel loads, communicators), which
+    have no free-the-cache-and-retry path: at the cap torch frees its own cache and retries, as at the physical limit.
+
+    Call once, after every init allocation.
+    """
+    device = torch.cuda.current_device()
+    torch.cuda.empty_cache()
+    free, _ = torch.cuda.mem_get_info(device)
+    total = torch.cuda.get_device_properties(device).total_memory
+    reserved = torch.cuda.memory_reserved(device)
+    if free <= reserve_bytes:
+        raise RuntimeError(
+            f"driver reserve {reserve_bytes >> 20} MiB does not fit: {free >> 20} MiB free after init"
+        )
+    cap = reserved + free - reserve_bytes
+    torch.cuda.set_per_process_memory_fraction(cap / total, device)
+    logger.info(
+        "Driver reserve: torch capped at %.2f GB (%.2f reserved + %.2f growth), %d MiB kept for the driver",
+        cap / 1e9,
+        reserved / 1e9,
+        (cap - reserved) / 1e9,
+        reserve_bytes >> 20,
+    )
 
 
 def _prewarm_hccl_group(device, group, device_module):
@@ -1250,6 +1285,114 @@ class Scheduler(
         if self.draft_worker is not None:
             self.draft_worker.init_cuda_graphs()
 
+    # no_grad for the reason given at init_all_cuda_graphs.
+    @torch.no_grad()
+    def measure_prefill_peak(self):
+        """Run the largest prefill batch once on a pool that just holds it and hand its peak to the sizing of the real
+        pool (prefill_stage_kv_bytes). Its kernels are loaded by then too, so the sizing sees their memory."""
+        page_size, new_tokens = get_schedule().page_size, get_schedule().max_prefill_tokens
+        context = envs.SGLANG_PREFILL_MAX_BATCH_CONTEXT.get()
+        # Plain torch memory: Mooncake's NVLink allocator does not give a freed pool back to the driver.
+        with (
+            get_schedule().override(max_total_tokens=context + page_size),
+            envs.SGLANG_MOONCAKE_CUSTOM_MEM_POOL.override(None),
+        ):
+            self.init_memory_pools()
+        self.init_all_attention_backends()
+        runner = self.tp_worker.model_runner
+        worker, runners = self.tp_worker, [runner]
+        if self.draft_worker is not None:
+            worker = self.draft_worker
+            runners += self.draft_worker._draft_model_runners()
+        for r in runners:
+            r.eager_runner = EagerRunner(r, run_warmup=False)
+            r.prefill_cuda_graph_runner = r.decode_cuda_graph_runner = None
+
+        seq_len = min(context, self.tp_worker.model_config.context_len - 1)
+        seq_len = seq_len // page_size * page_size
+        num_reqs = math.ceil(context / self.tp_worker.model_config.context_len)
+        prefix_len = seq_len - new_tokens // num_reqs // page_size * page_size
+        reqs = []
+        for i in range(num_reqs):
+            req = Req(
+                rid=f"measure-prefill-peak-{i}",
+                origin_input_text="",
+                origin_input_ids=array("q", bytes(8 * seq_len)),
+                sampling_params=SamplingParams(temperature=0, max_new_tokens=1),
+            )
+            req.sampling_params.normalize(None)
+            req.full_untruncated_fill_ids = req.origin_input_ids
+            req.prefix_len, req.extend_end = prefix_len, seq_len
+            reqs.append(req)
+        slots = torch.arange(page_size, context + page_size, device=runner.device)
+        # Every request matches its own pages, so none of the context is shared.
+        matched = dict(zip((r.rid for r in reqs), slots.split(prefix_len)))
+        tree_cache = SimpleNamespace(
+            page_size=page_size,
+            req_to_token_pool=runner.req_to_token_pool,
+            token_to_kv_pool_allocator=runner.token_to_kv_pool_allocator,
+            prefix_device_indices=lambda req: matched[req.rid],
+            supports_mamba=lambda: False,
+            supports_swa=lambda: False,
+            supports_prefix_sharing=lambda: False,
+            maybe_hand_to_session=lambda req: None,
+        )
+        batch = ScheduleBatch.init_new(
+            reqs,
+            runner.req_to_token_pool,
+            runner.token_to_kv_pool_allocator,
+            tree_cache,
+            self.tp_worker.model_config,
+            False,
+            self.spec_algorithm,
+        )
+        batch.prepare_for_extend()
+        batch.input_ids = batch.prefill_input_ids_cpu.to(runner.device)
+        batch.prefill_input_ids_cpu = None
+        proxy = None
+        if get_parallel().pp_rank > 0:
+            proxy = PPProxyTensors(
+                runner.eager_runner._alloc_dummy_decode_buffers(
+                    batch.extend_num_tokens, allocate_logits_buffer=False
+                ).pp_proxy_tensors
+            )
+        torch.cuda.memory._record_memory_history(context=None, clear_history=True)
+        torch.cuda.reset_peak_memory_stats()
+        with torch.cuda.stream(runner.forward_stream):
+            worker.forward_batch_generation(batch, pp_proxy_tensors=proxy)
+        torch.cuda.synchronize()
+        # prefill_stage_kv_bytes adds the logits pool's whole block, so its live chunks must not be in the peak as well.
+        live_chunks = mqa_logits_share_of_peak(torch.cuda.memory._snapshot())
+        torch.cuda.memory._record_memory_history(enabled=None)
+        pools = [r.token_to_kv_pool for r in runners]
+        peak = (
+            torch.cuda.max_memory_allocated()
+            - live_chunks
+            - sum(pool.get_kv_size_bytes() for pool in pools)
+        )
+
+        # Give the small pool back whoever still refers to it; everything built on it is built again.
+        for pool in pools:
+            for buf in (*pool.kv_buffer, *pool.index_k_with_scale_buffer):
+                buf.untyped_storage().resize_(0)
+        release_mqa_logits_pool()
+        for r in runners:
+            r.req_to_token_pool = r.token_to_kv_pool_allocator = None
+            r.memory_pool_config = r.attn_backend = r.eager_runner = None
+        del batch, proxy, reqs, slots, matched, tree_cache, buf, req
+        gc.collect()
+        # Against what is allocated now, which is what the real pool is sized from: the first pool build also frees
+        # draft weights that the target shares with it.
+        need = peak - torch.cuda.memory_allocated()
+        kv_cache_configurator.measured_prefill_need = need
+        logger.info(
+            "Prefill peak: %d requests, %d new and %d context tokens need %.2f GB next to the pool and the logits block",
+            num_reqs,
+            num_reqs * (seq_len - prefix_len),
+            num_reqs * seq_len,
+            need / 1e9,
+        )
+
     def init_model_worker(self):
         # Load model weights.
         self.init_tp_model_worker()
@@ -1259,6 +1402,8 @@ class Scheduler(
 
         # Prepare KV cache pools for all workers
         tic = time.perf_counter()
+        if envs.SGLANG_PREFILL_STAGE_KV_SIZING.get():
+            self.measure_prefill_peak()
         self.init_memory_pools()
         self.kv_cache_allocation_time = time.perf_counter() - tic
         if self.enable_unified_memory:
@@ -2145,6 +2290,13 @@ class Scheduler(
 
         The event loop blocks until shutdown.
         """
+        if envs.SGLANG_ACTIVATION_EXPANDABLE_SEGMENTS.get():
+            # From here on only: the KV pool keeps the one plain allocation its RDMA registration needs.
+            torch.cuda.empty_cache()
+            torch.cuda.memory._set_allocator_settings("expandable_segments:True")
+        if (reserve_mb := envs.SGLANG_DRIVER_RESERVE_MB.get()) > 0:
+            cap_allocator(reserve_mb << 20)
+        prewarm_mqa_logits_pool(self.forward_stream)
         # Engine init (graph capture, warmups) is done; from here on any
         # Triton kernel device-load is a lazy first-use at serving time.
         triton_load_watch.install()

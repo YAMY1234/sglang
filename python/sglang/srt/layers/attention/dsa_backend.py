@@ -36,10 +36,89 @@ from sglang.srt.runtime_context import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+@functools.cache
+def _pair_attn2_device(device) -> bool:
+    cap = torch.cuda.get_device_capability(device)
+    if cap != (10, 7):
+        # pack r6t: no silent fallback; the first prefill is Scheduler.measure_prefill_peak at boot
+        raise RuntimeError(f"PAIRATT2 BOOT STOP: SGLANG_DSA_PAIR_ATTN2=1 needs sm_107, device is sm_{cap[0]}{cap[1]}")
+    logger.info("SGLANG_DSA_PAIR_ATTN2: on (sm_107)")
+    return True
+
+
+@functools.cache
+def _pair_attn2_grid(device) -> int:
+    # pack r6t: one persistent grid for every batch, so the kernel compiles once (at boot), not per pair count
+    return torch.cuda.get_device_properties(device).multi_processor_count
+
+
+_PAIR_ATTN2_ENGAGED = False
+_PAIR_ATTN2_MISSED = set()
+
+
+def _pair_attn2_engage(out, q3, kv2, page_table_1, extend_lens, scale, layer_id, seq_lens):
+    """pack r6t, once a process: the first request's first pair alone (1 pair, same grid) == its rows of the
+    full batch, bitwise; then the ENGAGED line the boot gate counts."""
+    global _PAIR_ATTN2_ENGAGED
+    from pair_attn2.api import pair_attend
+
+    n = min(2, extend_lens[0])
+    grid = _pair_attn2_grid(q3.device)
+    small = pair_attend(q3[:n].contiguous(), kv2, _pair_attn2_build(page_table_1[:n], [n], kv2.shape[0], seq_lens[:n]), scale, grid=grid)
+    if not torch.equal(small, out.view(q3.shape[0], q3.shape[1], -1)[:n]):
+        raise RuntimeError(f"PAIRATT2 BOOT STOP: a 1-pair launch with grid {grid} differs from the full batch (layer {layer_id})")
+    _PAIR_ATTN2_ENGAGED = True
+    logger.info("PAIRATT2 ENGAGED sm_107 grid=%d layer=%d tokens=%d requests=%d one-pair-check=equal",
+                grid, layer_id, q3.shape[0], len(extend_lens))
+
+
+def _pair_attn2_miss(reason):
+    if reason not in _PAIR_ATTN2_MISSED:
+        _PAIR_ATTN2_MISSED.add(reason)
+        logger.warning("PAIRATT2 NOT TAKEN %s (first time in this process)", reason)
+
+
+def _pair_attn2_build(page_table_1, extend_lens, kv_rows, seq_lens, offsets=None):
+    """Pairs, union rows and token masks of a prefill batch (dsa/pair_attn2)."""
+    from pair_attn2.union_build import (
+        build_pairs_from_lens,
+    )
+
+    phys = page_table_1.to(torch.int32).contiguous()
+    plan = build_pairs_from_lens(
+        phys,
+        extend_lens,
+        kv_rows=kv_rows,
+        seq_lens=seq_lens,
+        offsets=offsets,
+    )
+    if _PAIR_ATTN2_CHECK and offsets is not None:
+        ref = build_pairs_from_lens(phys, extend_lens, kv_rows=kv_rows, seq_lens=seq_lens)
+        rows = torch.arange(ref["nt"], device=phys.device)[None] < ref["listed"][:, None]
+        same = all(torch.equal(plan[k], ref[k]) for k in ("mask", "meta", "listed")) and torch.equal(
+            plan["tok"][rows], ref["tok"][rows]
+        )
+        logger.warning("SGLANG_DSA_PAIR_ATTN2_CHECK: bitmap pair plan %s", "equal" if same else "differs from the sort")
+    return plan
+
+
 # NVFP4 prefill: build the distinct-slot compaction on the device (no nonzero() host sync per own-top-k layer).
 _NVFP4_DEVICE_COMPACTION = os.environ.get("SGLANG_NVFP4_DEVICE_COMPACTION", "0") == "1"
 # NVFP4 prefill: Q through the FP8 path's fused RoPE + FP8 quantize (forward_mla passes cos_sin_cache; K stays BF16).
 _NVFP4_FUSED_Q_ROPE = os.environ.get("SGLANG_NVFP4_FUSED_Q_ROPE", "0") == "1"
+# SGLANG_DSA_PAIR_ATTN=1 (default off): prefill sparse MLA with two adjacent query tokens of a request in one
+# 128-row tcgen05 MMA over the union of their selected rows (dsa/pair_attn.py, Gluon, SM100 family).
+_PAIR_ATTN = os.environ.get("SGLANG_DSA_PAIR_ATTN", "0") == "1"
+# SGLANG_DSA_PAIR_ATTN2=1 (default off): the same on Rubin (sm_107) with one persistent CTA a pair, 576 exclusive
+# TMEM columns and a JIT CUDA union build (dsa/pair_attn2); prefill, 64 heads, top-k 2,048 only.
+_PAIR_ATTN2 = os.environ.get("SGLANG_DSA_PAIR_ATTN2", "0") == "1"
+# SGLANG_DSA_PAIR_ATTN2_CHECK=1 (test only, syncs): check that a reused pair plan's page table is the same.
+_PAIR_ATTN2_CHECK = os.environ.get("SGLANG_DSA_PAIR_ATTN2_CHECK", "0") == "1"
+# SGLANG_DSA_PAIR_PLAN_FAST=1 (default off), with a logical plan: the PAIRATT2 union build uses per-request bitmaps
+# (no sort), and a layer that reuses the previous layer's pair plan does not transform its page table.
+_PAIR_PLAN_FAST = os.environ.get("SGLANG_DSA_PAIR_PLAN_FAST", "0") == "1"
 from sglang.kernels.ops.attention.dsa.dequant_k_cache import (
     concat_cast_kv_fp8_pad,
     dequantize_k_cache_paged_dsa,
@@ -920,6 +999,9 @@ class DeepseekSparseAttnBackend(
             if is_float4_e2m1fn_x2(model_runner.kv_cache_dtype)
             else None
         )
+        # (weakref to forward_batch, layer_id, page table shape, plan, check copy, page table stand-in)
+        # of the last SGLANG_DSA_PAIR_ATTN2 union build; a shared-top-k layer reuses it.
+        self._pair_attn2_plan: Optional[tuple] = None
 
         from sglang.kernels.ops.attention.flash_mla_sm120 import (
             _validate_flashinfer_sparse_mla_backend,
@@ -4438,6 +4520,86 @@ class DeepseekSparseAttnBackend(
             compaction[1].numel(),
         )
 
+    def _pair_attn2_reusable_plan(
+        self, forward_batch: ForwardBatch, layer_id: int, page_table_1: torch.Tensor
+    ):
+        """The previous layer's pair plan if this layer shares its top-k (then its
+        prefill page table is the same one, as for ``_nvfp4_reusable_compaction``)."""
+        cached = self._pair_attn2_plan
+        if (
+            cached is None
+            or cached[0]() is not forward_batch
+            or cached[1] != layer_id - 1
+            or self._nvfp4_layer_skips_topk is None
+            or not self._nvfp4_layer_skips_topk(layer_id)
+            or cached[2] != tuple(page_table_1.shape)
+        ):
+            return None
+        if _PAIR_ATTN2_CHECK and not torch.equal(cached[4], page_table_1):
+            logger.warning("SGLANG_DSA_PAIR_ATTN2_CHECK: layer %d page table differs", layer_id)
+            return None
+        return cached[3]
+
+    def _pair_attn2_shared_table(
+        self,
+        forward_batch: ForwardBatch,
+        layer_id: int,
+        num_tokens: int,
+        topk_indices: torch.Tensor,
+        logical_plan,
+    ) -> Optional[torch.Tensor]:
+        """SGLANG_DSA_PAIR_PLAN_FAST: a stand-in for this layer's prefill page table if it will reuse
+        the previous layer's pair plan (with a logical plan only the table's shape is read), else
+        None; then the previous plan is dropped here, before this layer makes its own."""
+        if not (_PAIR_PLAN_FAST and _PAIR_ATTN2 and logical_plan is not None):
+            return None
+        cached = self._pair_attn2_plan
+        if (
+            cached is not None
+            and cached[5] is not None
+            and cached[0]() is forward_batch
+            and cached[1] == layer_id - 1
+            and self._nvfp4_layer_skips_topk(layer_id)
+            and tuple(cached[5].shape) == (num_tokens, topk_indices.shape[-1])
+        ):
+            return None if _PAIR_ATTN2_CHECK else cached[5]
+        self._pair_attn2_plan = None
+        return None
+
+    def _pair_attn2_remember(
+        self, forward_batch: ForwardBatch, layer_id: int, page_table_1, plan, logical_plan
+    ) -> None:
+        """Keep this layer's pair plan for a next layer that shares its top-k. With
+        SGLANG_DSA_PAIR_PLAN_FAST and a logical plan, keep it (and a stand-in of the page table:
+        its shape, one element of memory) only if the next layer shares it; the batch's end drops it."""
+        fast = _PAIR_PLAN_FAST and logical_plan is not None
+        if fast and not self._nvfp4_layer_skips_topk(layer_id + 1):
+            self._pair_attn2_plan = None
+            return
+        self._pair_attn2_plan = (
+            weakref.ref(forward_batch, self._pair_attn2_drop if _PAIR_PLAN_FAST else None),
+            layer_id,
+            tuple(page_table_1.shape),
+            plan,
+            page_table_1.clone() if _PAIR_ATTN2_CHECK else None,
+            page_table_1.new_empty((1, 1)).expand(page_table_1.shape) if fast else None,
+        )
+
+    def _pair_attn2_drop(self, batch_ref) -> None:
+        if self._pair_attn2_plan is not None and self._pair_attn2_plan[0] is batch_ref:
+            self._pair_attn2_plan = None
+
+    def _pair_attn2_offsets(self, forward_batch: ForwardBatch, logical_plan) -> Optional[list]:
+        """SGLANG_DSA_PAIR_PLAN_FAST with a logical plan: request offsets of its scratch rows
+        (host list, B + 1; request b's rows are offsets[b] + position), else None."""
+        if not (_PAIR_PLAN_FAST and logical_plan is not None):
+            return None
+        offsets = [0] + forward_batch.seq_lens_cpu.cumsum(0).tolist()
+        if _PAIR_ATTN2_CHECK and logical_plan[0][:, 0].tolist() != offsets[:-1]:
+            logger.warning("SGLANG_DSA_PAIR_ATTN2_CHECK: logical plan request offsets differ")
+            return None
+        return offsets
+
     def _nvfp4_reusable_compaction(
         self, *, forward_batch: ForwardBatch, layer_id: int, page_table_1: torch.Tensor
     ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
@@ -4714,22 +4876,27 @@ class DeepseekSparseAttnBackend(
             # logical table, so these are already scratch rows.
             page_table_1 = self._get_fused_topk_page_table(topk_indices)
         elif is_prefill:
-            # With a logical plan the transform's page table is request offset +
-            # position, so its output is already the compact (scratch row) index.
-            page_table_1 = transform_index_page_table_prefill(
-                page_table=(
-                    metadata.page_table_1 if logical_plan is None else logical_plan[0]
-                ),
-                topk_indices=topk_indices,
-                extend_lens_cpu=metadata.dsa_extend_seq_lens_list,
-                page_size=1,
-                output_num_tokens=q.shape[0],
-                page_table_is_expanded=(
-                    forward_batch.forward_mode.is_target_verify()
-                    or forward_batch.forward_mode.is_draft_extend_v2()
-                ),
-                cu_seqlens_q=metadata.cu_seqlens_q,
+            shared = self._pair_attn2_shared_table(
+                forward_batch, layer.layer_id, q.shape[0], topk_indices, logical_plan
             )
+            page_table_1 = shared
+            if shared is None:
+                # With a logical plan the transform's page table is request offset +
+                # position, so its output is already the compact (scratch row) index.
+                page_table_1 = transform_index_page_table_prefill(
+                    page_table=(
+                        metadata.page_table_1 if logical_plan is None else logical_plan[0]
+                    ),
+                    topk_indices=topk_indices,
+                    extend_lens_cpu=metadata.dsa_extend_seq_lens_list,
+                    page_size=1,
+                    output_num_tokens=q.shape[0],
+                    page_table_is_expanded=(
+                        forward_batch.forward_mode.is_target_verify()
+                        or forward_batch.forward_mode.is_draft_extend_v2()
+                    ),
+                    cu_seqlens_q=metadata.cu_seqlens_q,
+                )
         else:
             page_table_1 = transform_index_page_table_decode(
                 page_table=metadata.page_table_1,
@@ -4858,12 +5025,84 @@ class DeepseekSparseAttnBackend(
                 )
             return _restore_live_rows(out, row_plan), lse
 
-        out = flashinfer.decode.trtllm_batch_decode_with_kv_cache_mla(
-            query=q,
-            block_tables=block_tables,
-            seq_lens=seq_lens,
-            **attention_kwargs,
-        )
+        if (
+            _PAIR_ATTN2
+            and is_prefill
+            and kernel_heads == 64
+            and page_table_1.shape[1] == 2048
+            and not (
+                forward_batch.forward_mode.is_target_verify()
+                or forward_batch.forward_mode.is_draft_extend_v2()
+            )
+            and sum(metadata.dsa_extend_seq_lens_list) == batch_size
+            and _pair_attn2_device(q.device)
+        ):
+            from pair_attn2.api import pair_attend
+
+            kv2 = kv.reshape(-1, head_dim)
+            plan = self._pair_attn2_reusable_plan(forward_batch, layer.layer_id, page_table_1)
+            if plan is None:
+                plan = _pair_attn2_build(
+                    page_table_1,
+                    metadata.dsa_extend_seq_lens_list,
+                    kv2.shape[0],
+                    seq_lens,
+                    self._pair_attn2_offsets(forward_batch, logical_plan),
+                )
+            self._pair_attn2_remember(forward_batch, layer.layer_id, page_table_1, plan, logical_plan)
+            out = pair_attend(
+                q.view(batch_size, kernel_heads, head_dim), kv2, plan, bmm1_scale,
+                grid=_pair_attn2_grid(q.device),
+            ).view(batch_size, 1, kernel_heads, -1)
+            if not _PAIR_ATTN2_ENGAGED:
+                _pair_attn2_engage(out, q.view(batch_size, kernel_heads, head_dim), kv2, page_table_1,
+                                   metadata.dsa_extend_seq_lens_list, bmm1_scale, layer.layer_id, seq_lens)
+        elif (
+            _PAIR_ATTN2
+            and is_prefill
+            and not (
+                forward_batch.forward_mode.is_target_verify()
+                or forward_batch.forward_mode.is_draft_extend_v2()
+            )
+            and _pair_attn2_miss(
+                f"heads={kernel_heads} topk_width={page_table_1.shape[1]} "
+                f"extend_sum_eq_rows={sum(metadata.dsa_extend_seq_lens_list) == batch_size}"
+            )
+        ):
+            pass
+        elif (
+            _PAIR_ATTN
+            and is_prefill
+            and kernel_heads == 64
+            and not (
+                forward_batch.forward_mode.is_target_verify()
+                or forward_batch.forward_mode.is_draft_extend_v2()
+            )
+        ):
+            from sglang.srt.layers.attention.dsa.pair_attn import (
+                build_pairs,
+                pair_attend,
+            )
+
+            ext = metadata.dsa_extend_seq_lens_list
+            rid = torch.repeat_interleave(
+                torch.arange(len(ext), device=q.device),
+                torch.tensor(ext, device=q.device),
+                output_size=batch_size,
+            )
+            out = pair_attend(
+                q.view(batch_size, kernel_heads, head_dim),
+                kv.reshape(-1, head_dim),
+                build_pairs(page_table_1, rid),
+                bmm1_scale,
+            ).view(batch_size, 1, kernel_heads, -1)
+        else:
+            out = flashinfer.decode.trtllm_batch_decode_with_kv_cache_mla(
+                query=q,
+                block_tables=block_tables,
+                seq_lens=seq_lens,
+                **attention_kwargs,
+            )
         if kernel_heads != layer.tp_q_head_num:
             out = out[..., : layer.tp_q_head_num, :].contiguous()
         return _restore_live_rows(out, row_plan)

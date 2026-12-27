@@ -222,6 +222,25 @@ def _hit_prefix_release_enabled(
     return eligible
 
 
+def _pp_own_send_enabled() -> bool:
+    if os.environ.get("SGLANG_DISAGG_PP_PREFILL_OWN_SEND", "0") != "1":
+        return False
+    parallel = get_parallel()
+    # The ranks of a stage must agree on whether it sent (get_rids takes the
+    # lowest of their polls), and an own send adds no reduce for that.
+    eligible = parallel.attn_tp_size == 1 and parallel.attn_cp_size == 1
+    if eligible:
+        logger.info(
+            "PP prefill stages send a parked request's last KV chunk on their own "
+            "metadata (SGLANG_DISAGG_PP_PREFILL_OWN_SEND)"
+        )
+    else:
+        logger.warning(
+            "SGLANG_DISAGG_PP_PREFILL_OWN_SEND is off: it needs attention TP 1 and CP 1"
+        )
+    return eligible
+
+
 def _transfer_start_layer(*, pool, hf_text_config) -> int:
     # A pool wrapping one token KV view (its other layers hold state) counts all
     # layers in start_layer, but peer KV lists contain only full-attention
@@ -355,6 +374,8 @@ class PrefillBootstrapQueue:
         self.release_hit_prefix = _hit_prefix_release_enabled(
             scheduler.tree_cache, state_types=self.kv_manager.kv_args.state_types
         )
+        if _pp_own_send_enabled():
+            self.scheduler._configure_own_send()
         self.kv_checksum_signature = 0
         if get_disagg().disaggregation_enable_kv_checksum:
             kv_args = self.kv_manager.kv_args
@@ -559,6 +580,11 @@ class PrefillBootstrapQueue:
         if not self.ensure_metadata_buffer(req):
             return False
 
+        self.init_sender(req)
+        req.pending_bootstrap = False
+        return True
+
+    def init_sender(self, req: Req) -> None:
         req.time_stats.set_bootstrap_done_time()
         decode_prefix_len = req.disagg_kv_sender.pop_decode_prefix_len()
         req.start_send_idx = decode_prefix_len
@@ -566,8 +592,6 @@ class PrefillBootstrapQueue:
         req.disagg_decode_prefix_len = decode_prefix_len
         num_pages = self._num_pages_to_send(req, decode_prefix_len)
         req.disagg_kv_sender.init(num_pages, req.metadata_buffer_index)
-        req.pending_bootstrap = False
-        return True
 
     def _num_pages_to_send(self, req: Req, decode_prefix_len: int) -> int:
         return kv_to_page_num(
@@ -751,6 +775,9 @@ class SchedulerDisaggregationPrefillMixin:
     disagg_void_retries = 0
     # Free a request's loaded hit prefix at prefill complete (_release_hit_prefix).
     disagg_release_hit_prefix = False
+    # PP own send (_resolve_parked_own_send), None when off: rid -> whether this
+    # stage sent, from the first consensus poll that left the request parked.
+    disagg_own_sends: Optional[Dict[str, bool]] = None
 
     def _configure_void_recompute(self: Scheduler, enabled: bool) -> None:
         """Select void handlers when the linker attaches, before serving requests.
@@ -787,6 +814,13 @@ class SchedulerDisaggregationPrefillMixin:
             mgr._rebind_gens = None
             mgr._rebind_early = None
             self.__dict__.pop("disagg_void_rids", None)
+        if self.disagg_own_sends is not None:
+            self._configure_own_send()
+
+    def _configure_own_send(self: Scheduler) -> None:
+        # One handler with and without void recompute, so also set after that choice.
+        self.disagg_own_sends = {}
+        self._resolve_parked_bootstrap = self._resolve_parked_own_send
 
     def maybe_prefetch_staging_for_batch(self: Scheduler, batch: ScheduleBatch) -> None:
         """Pre-send STAGING_REQ so decode allocates staging during GPU forward."""
@@ -2510,6 +2544,68 @@ class SchedulerDisaggregationPrefillMixin:
                     if req.rid in failed_rids
                 ]
             )
+
+    def _resolve_parked_own_send(
+        self: Scheduler, *, parked: List[Req], polls: List[int]
+    ) -> None:
+        """_resolve_parked_bootstrap[_void] when each stage sends a parked
+        request's last chunk on its own metadata: the consensus poll only ends
+        the parking, at the same iteration on every stage.
+
+        Before the first poll that leaves a request parked no stage has sent it,
+        so a failure or a void acts at once, as without own sends. After it some
+        stage may be writing to decode, so both go through the release ring,
+        which acts once every stage's send ended.
+        """
+        own_sends = self.disagg_own_sends
+        failed = []
+        for req, poll in zip(parked, polls, strict=True):
+            sender = req.disagg_kv_sender
+            sent = own_sends.get(req.rid)
+            if poll == KVPoll.Bootstrapping:
+                own_sends[req.rid] = bool(sent) or self._own_send(req)
+            elif sent is None and poll == KV_POLL_VOID:
+                self._requeue_voided(req, self.disagg_prefill_transfer_queue)
+            elif sent is None and poll == KVPoll.Failed:
+                self.handle_bootstrap_failure(req)
+                failed.append(req)
+            elif sent:
+                req.pending_bootstrap = False
+            elif poll == KVPoll.Failed:
+                if sender.poll() != KVPoll.Failed:
+                    # Another stage failed it; the ring waits for this one too.
+                    sender.abort()
+                req.pending_bootstrap = False
+            elif self.handle_pending_bootstrap(req, KVPoll.WaitingForInput):
+                if poll in (KV_POLL_VOID, KV_POLL_VETOED):
+                    self.disagg_void_rids.add(req.rid)
+                    sender.mark_load_void()
+                else:
+                    self.send_kv_chunk(req, last_chunk=True)
+            if not req.pending_bootstrap:
+                own_sends.pop(req.rid, None)
+        self.disagg_prefill_transfer_queue.leave(failed)
+
+    def _own_send(self: Scheduler, req: Req) -> bool:
+        """Send a parked request's last chunk if decode's metadata has reached
+        this stage. Returns whether it was sent."""
+        sender = req.disagg_kv_sender
+        if (
+            # Pages in the tree can be rebound or freed by a checkpoint; these are
+            # the request's own until its release.
+            not req.skip_radix_cache_insert
+            # The sender's poll, not the raw status: it hides an older round's.
+            or sender.poll() != KVPoll.WaitingForInput
+            # A send refused for these aborts the request, which only the
+            # consensus may do on every stage alike.
+            or req.customized_info is not None
+            or sender.kv_mgr.req_to_decode_prefix_len.get(req.bootstrap_room, 0)
+            < req.kv.released_prefix_len
+        ):
+            return False
+        self.disagg_prefill_bootstrap_queue.init_sender(req)
+        self.send_kv_chunk(req, last_chunk=True)
+        return True
 
     def process_prefill_chunk(
         self: Scheduler,
