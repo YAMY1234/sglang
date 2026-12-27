@@ -13,7 +13,9 @@ from __future__ import annotations
 import contextlib
 import functools
 import logging
+import mmap
 import os
+import socket
 import threading
 from typing import Iterable, List, Optional, Tuple, Union
 
@@ -142,7 +144,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 from sglang.srt.utils import is_cpu, is_hip, use_intel_amx_backend
-from sglang.srt.utils.device import get_device_capability, is_cuda
+from sglang.srt.utils.device import check_cuda_result, get_device_capability, is_cuda
 
 _is_cpu = is_cpu()
 
@@ -150,6 +152,62 @@ logger = logging.getLogger(__name__)
 
 # FusedMoE shard ids that expert weight loaders expect per checkpoint projection.
 _EXPERT_SHARD_IDS = {"gate_proj": "w1", "up_proj": "w3", "down_proj": "w2"}
+
+# MSPARK_D_EMBED_HOST=1: a P/D decode server keeps embed_tokens in one host table per
+# node and reads its rows over NVLink-C2C; lm_head stays in HBM.
+_D_EMBED_HOST = os.environ.get("MSPARK_D_EMBED_HOST", "0") == "1"
+
+
+class _HostTable:
+    """`__cuda_array_interface__` over registered host memory; keeps the mapping alive."""
+
+    def __init__(self, fd: int, mm: mmap.mmap, ptr: int, nbytes: int):
+        self.fd, self.mm = fd, mm
+        self.__cuda_array_interface__ = {
+            "shape": (nbytes,),
+            "typestr": "|u1",
+            "data": (ptr, False),
+            "version": 3,
+        }
+
+
+def _move_embedding_to_host(embed: VocabParallelEmbedding) -> None:
+    """Back the table with one memfd per node, which every rank there maps and
+    registers with CUDA; lookups then read it through its device pointer."""
+    import cuda.bindings.runtime as cuda_rt
+
+    if embed.tp_size != 1:
+        raise ValueError("MSPARK_D_EMBED_HOST needs a replicated embed_tokens")
+    weight = embed.weight.data
+    nbytes = weight.numel() * weight.element_size()
+    group = get_parallel().world_group
+    rank = group.rank_in_group
+    hosts = group.all_gather_object(socket.gethostname())
+    owner = hosts.index(hosts[rank])
+    fd = os.memfd_create("mspark_d_embed") if rank == owner else None
+    if fd is not None:
+        os.ftruncate(fd, nbytes)
+    pid, owner_fd = group.all_gather_object((os.getpid(), fd))[owner]
+    if fd is None:
+        fd = os.open(f"/proc/{pid}/fd/{owner_fd}", os.O_RDWR)
+    mm = mmap.mmap(fd, nbytes, flags=mmap.MAP_SHARED)
+    host = torch.frombuffer(mm, dtype=torch.uint8)
+    check_cuda_result(
+        cuda_rt.cudaHostRegister(
+            host.data_ptr(), nbytes, cuda_rt.cudaHostRegisterDefault
+        )
+    )
+    (ptr,) = check_cuda_result(cuda_rt.cudaHostGetDevicePointer(host.data_ptr(), 0))
+    if rank == owner:
+        host.view(weight.dtype).view(weight.shape).copy_(weight)
+    # Every owner has written its node's table before any rank reads one.
+    group.barrier()
+    embed.host_table = _HostTable(fd, mm, int(ptr), nbytes)
+    embed.weight.data = (
+        torch.as_tensor(embed.host_table, device=weight.device)
+        .view(weight.dtype)
+        .view(weight.shape)
+    )
 
 
 class MuseSpark1xLogitsProcessor(OSSLogitsProcessor):
@@ -2845,6 +2903,14 @@ class MuseSparkTextForCausalLM(nn.Module):
         maybe_prepare_dynamic_guests(
             [e for e in experts if isinstance(e, MuseSpark1xFp4Experts)]
         )
+        embed = self.model.language_model.embed_tokens
+        # A weight update reloads into the host table already in place.
+        if (
+            _D_EMBED_HOST
+            and get_disagg().disaggregation_mode == "decode"
+            and getattr(embed, "host_table", None) is None
+        ):
+            _move_embedding_to_host(embed)
 
 
 def bind_hopper_post_load_hook(model: nn.Module) -> None:
