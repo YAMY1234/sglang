@@ -67,6 +67,7 @@ class TestPrefillZeroSyncDraftAndDsa(CustomTestCase):
                 None,
             )
             s.disagg_metadata_buffers = Mock(spec=MetadataBuffers, on_device=on_dev)
+            s.enable_unified_cache_external_linker = False
             with get_context().override_server_args(
                 pp_size=2, disaggregation_mode="prefill"
             ):

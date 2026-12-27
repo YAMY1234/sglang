@@ -58,6 +58,7 @@ class _PPStage:
             last_shared_read_runner=SimpleNamespace(shared_read_done_event=None)
         )
         s.spec_algorithm = SpeculativeAlgorithm.NONE
+        s.enable_unified_cache_external_linker = False
         s.pp_group = SimpleNamespace(is_first_rank=False, is_last_rank=True)
         s.pause_state = PauseState()
         s._sched_idled = False

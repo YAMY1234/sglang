@@ -1137,24 +1137,7 @@ class SchedulerPPMixin:
         self.launch_event = None
         self.pp_proxy_recv_event = None
         self.pp_send_done_event = None
-        # With SGLANG_PP_COMM_OVERLAP, PP tensor sends/recvs run on a dedicated
-        # stream so async sends do not fence the next forward through the
-        # scheduler stream. Otherwise they stay on the current stream.
-        self.pp_comm_stream = None
-        self.pp_comm_stream_ctx = nullcontext()
-        if (
-            envs.SGLANG_PP_COMM_OVERLAP.get()
-            and torch.cuda.is_available()
-            and str(self.device).startswith("cuda")
-        ):
-            self.pp_comm_stream = allocate_distinct_stream(
-                self.device_module,
-                (self.schedule_stream, self.forward_stream, self.copy_stream),
-            )
-            self.pp_comm_stream_ctx = self.device_module.stream(self.pp_comm_stream)
-            logger.info(
-                "PP tensor communication overlap enabled on a dedicated CUDA stream"
-            )
+        self._pp_init_comm_stream()
 
         self._pp_tensor_dict_inbox: Dict[
             str, deque[Tuple[Dict[str, torch.Tensor], Optional[torch.Event]]]
@@ -1165,6 +1148,28 @@ class SchedulerPPMixin:
         # forwards stay un-waited for the PP loop's depth.
         self.pp_transfer_poll_send_window = PPSyncSendWindow(self.pp_loop_size)
         self._pp_init_stage_capacity()
+
+    def _pp_init_comm_stream(self: Scheduler) -> None:
+        # On the schedule stream a send waits for its forward and holds back the next
+        # batch's page ids, which a linker load needs. Without SGLANG_PP_COMM_OVERLAP
+        # the next forward still follows the dedicated stream.
+        self.pp_comm_stream = None
+        self.pp_comm_stream_ctx = nullcontext()
+        self._pp_comm_overlap = envs.SGLANG_PP_COMM_OVERLAP.get()
+        if (
+            (self._pp_comm_overlap or self.enable_unified_cache_external_linker)
+            and torch.cuda.is_available()
+            and str(self.device).startswith("cuda")
+        ):
+            self.pp_comm_stream = allocate_distinct_stream(
+                self.device_module,
+                (self.schedule_stream, self.forward_stream, self.copy_stream),
+            )
+            self.pp_comm_stream_ctx = self.device_module.stream(self.pp_comm_stream)
+            logger.info(
+                "PP tensor communication on a dedicated CUDA stream, "
+                f"overlap with the forward: {self._pp_comm_overlap}"
+            )
 
     def _pp_init_stage_capacity(self: Scheduler) -> None:
         """Under unified memory, share the stages' geometry (sized after capture) so
@@ -1308,6 +1313,8 @@ class SchedulerPPMixin:
 
     def _pp_wait_forward_dependencies(self: Scheduler) -> None:
         self.forward_stream.wait_stream(self.schedule_stream)
+        if self.pp_comm_stream is not None and not self._pp_comm_overlap:
+            self.forward_stream.wait_stream(self.pp_comm_stream)
         if self.pp_send_done_event is not None:
             self.forward_stream.wait_event(self.pp_send_done_event)
             self.pp_send_done_event = None

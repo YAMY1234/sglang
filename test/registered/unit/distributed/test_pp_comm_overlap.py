@@ -1,7 +1,7 @@
 import pickle
 import unittest
 from collections import defaultdict, deque
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -56,6 +56,64 @@ def _holds_tensor(value):
 
 
 class TestPPCommOverlap(CustomTestCase):
+    def test_with_a_linker_a_send_does_not_hold_the_schedule_stream(self):
+        """A send waits for its forward. On the schedule stream that wait also holds
+        the page ids of the next batch, whose load then starts a forward late."""
+        for overlap, linker in ((False, False), (False, True), (True, False)):
+            with self.subTest(overlap=overlap, linker=linker):
+                waits = []
+
+                def stream(name):
+                    return SimpleNamespace(
+                        wait_event=lambda event: waits.append((name, event)),
+                        wait_stream=lambda other: waits.append((name, other.name)),
+                        name=name,
+                    )
+
+                schedule, comm = stream("schedule"), stream("comm")
+                current = [schedule]
+
+                @contextmanager
+                def use(new):
+                    current.append(new)
+                    yield
+                    current.pop()
+
+                scheduler = _make_scheduler(
+                    device="cuda",
+                    device_module=SimpleNamespace(
+                        stream=use, current_stream=lambda: current[-1]
+                    ),
+                    schedule_stream=schedule,
+                    forward_stream=stream("forward"),
+                    copy_stream=stream("copy"),
+                    enable_unified_cache_external_linker=linker,
+                    pp_send_done_event=None,
+                    pp_proxy_recv_event=None,
+                    attn_tp_group=None,
+                    pp_group=SimpleNamespace(send_tensor_dict=lambda **_: []),
+                )
+                with (
+                    pp_mod.envs.SGLANG_PP_COMM_OVERLAP.override(overlap),
+                    patch.object(torch.cuda, "is_available", lambda: True),
+                    patch.object(
+                        pp_mod, "allocate_distinct_stream", lambda *args: comm
+                    ),
+                ):
+                    scheduler._pp_init_comm_stream()
+                scheduler._pp_send_dict_to_next_stage(
+                    {}, msg_type="proxy", ready_event="forward done"
+                )
+                own_stream = overlap or linker
+                self.assertEqual(
+                    waits, [("comm" if own_stream else "schedule", "forward done")]
+                )
+                waits.clear()
+                scheduler._pp_wait_forward_dependencies()
+                # Without overlap, no transfer may run beside the next forward.
+                after_comm = [("forward", "comm")] if linker and not overlap else []
+                self.assertEqual(waits, [("forward", "schedule")] + after_comm)
+
     def _send_last_stage_output(self, tensor_dict):
         """Send one queued output message from the last stage; returns the message as
         sent and the order of host waits and sends."""
