@@ -387,6 +387,25 @@ class PagedContextFmhaFmk:
     :param ablate_pv: diagnostic ``p_smem`` build, wrong values: no P.V MMA (its commits stay).
     :param ablate_qk: diagnostic ``p_smem`` build, wrong values: no QK MMA after a unit's prologue
         (its commits stay; every step's S is then the prologue's).
+    :param ctas_per_sm: CTAs resident per SM (KSPLIT): each allocates ``512 / ctas_per_sm`` TMEM
+        columns and launches with ``ctas_per_sm`` blocks per SM, so the register budget per thread
+        is ``65536 / (ctas_per_sm * threads)``. With 2 it gives up the TMEM allocation permit right
+        after allocating and launches without a cluster: on GB300 a CTA that still holds the permit
+        keeps a second CTA off its SM (the grid then runs in two waves).
+    :param ksplit: KSPLIT ceiling build, fast path only (wrong values where noted): two softmax
+        warpgroups per instance, group ``g`` owns key columns ``32 g .. 32 g + 31`` of every
+        row. Its stabiliser is the row maximum of the steps before (both halves, exchanged
+        through shared memory: each group publishes its running maximum and its partial sum
+        before its ``p_full`` arrival; the other reads them after the next ``s_full``), kept
+        while that maximum rises by at most ``lazy_tau``; a tile whose own maximum exceeds the
+        stabiliser by more than ``lazy_tau`` only counts a vote (the correct build takes a slow
+        path there). A unit's first step uses each half's own maximum. Group ``g`` stores its P
+        at columns ``32 g ..`` of S (P.V reads the two halves as its two K = 32 blocks), rescales
+        and stores O columns ``32 g ..``; the two partial sums are added after the drain.
+        ``s_empty`` / ``p_full`` take 256 arrivals.
+    :param ks_piece: ``ksplit`` S load width per TMEM load (32 or 16 columns).
+    :param no_idle: no idle warps and no ``setmaxnreg``: every warp keeps the launch budget
+        (``ksplit`` with two CTAs per SM: 18 warps, 56 registers each instead of 48).
     :param dynamic: units are fetched at run time from a global counter (one atomic per unit,
         by the load warp, published to the MMA and softmax warps through a shared-memory ring of
         ``SCHED_STAGES`` slots) instead of per-CTA ranges: a CTA that starts late (its SM held by
@@ -427,8 +446,23 @@ class PagedContextFmhaFmk:
         skip_zero: bool = False,
         ablate_pv: bool = False,
         ablate_qk: bool = False,
+        ctas_per_sm: int = 1,
+        ksplit: bool = False,
+        ks_piece: int = 32,
+        no_idle: bool = False,
     ):
         assert num_heads % num_kv_heads == 0
+        assert ctas_per_sm in (1, 2)
+        assert not ksplit or (
+            exp_f16x2 and tile_n == 64 and s_stages == 1 and not p_smem and window_left < 0
+            and not reverse and sum_quant == 0 and not skip_zero and not write_stats
+            and not ablate_mufu and lazy_tau > 0 and ks_piece in (16, 32)
+        ), "ksplit: the fp16-exponent causal build with a lazy stabiliser"
+        self.ctas_per_sm = ctas_per_sm
+        self.ksplit = ksplit
+        self.ks_piece = ks_piece
+        self.groups = 2 if ksplit else 1
+        self.no_idle = no_idle
         assert not ((ablate_pv or ablate_qk) and not p_smem), "bound probes of the p_smem build"
         self.ablate_pv = ablate_pv
         self.ablate_qk = ablate_qk
@@ -489,21 +523,24 @@ class PagedContextFmhaFmk:
         self.pv_mma_tiler = (M_TILE, D, tile_n)
         self.inst_cols = s_stages * tile_n + D
 
-        self.mma_warp_id = 4 * num_inst
-        self.load_warp_id = 4 * num_inst + 1
-        self.num_warps = 4 * num_inst + 4
+        sm_warps = 4 * num_inst * self.groups
+        self.mma_warp_id = sm_warps
+        self.load_warp_id = sm_warps + 1
+        self.num_warps = sm_warps + (2 if no_idle else 4)
         self.threads_per_cta = 32 * self.num_warps
-        launch_regs = min(256, (65536 // self.threads_per_cta) // 8 * 8)
+        self.tmem_cols = 512 // ctas_per_sm
+        assert num_inst * self.inst_cols <= self.tmem_cols, "TMEM columns per CTA"
+        launch_regs = min(256, (65536 // ctas_per_sm // self.threads_per_cta) // 8 * 8)
         self.num_regs_other = 32
         softmax_regs = (launch_regs * self.threads_per_cta - 128 * self.num_regs_other) // (
-            128 * num_inst
+            32 * sm_warps
         )
         self.num_regs_softmax = min(248, softmax_regs // 8 * 8)
         self.tmem_alloc_barrier = pipeline.NamedBarrier(
-            barrier_id=1, num_threads=32 * (4 * num_inst + 1)
+            barrier_id=1, num_threads=32 * (sm_warps + 1)
         )
         self.tmem_dealloc_barrier = pipeline.NamedBarrier(
-            barrier_id=2, num_threads=32 * (4 * num_inst + 1)
+            barrier_id=2, num_threads=32 * (sm_warps + 1)
         )
         self.buffer_align_bytes = 1024
 
@@ -644,6 +681,33 @@ class PagedContextFmhaFmk:
                 ]
 
             self.shared_storage = SharedStorageP
+        elif cutlass.const_expr(self.ksplit):
+
+            @cute.struct
+            class SharedStorageK:
+                q_full: cute.struct.MemRange[Int64, self.q_stage]
+                q_empty: cute.struct.MemRange[Int64, self.q_stage]
+                kv_full: cute.struct.MemRange[Int64, self.kv_stage]
+                kv_empty: cute.struct.MemRange[Int64, self.kv_stage]
+                s_full: cute.struct.MemRange[Int64, ni * self.s_stages]
+                s_empty: cute.struct.MemRange[Int64, ni * self.s_stages]
+                p_full: cute.struct.MemRange[Int64, ni]
+                p_empty: cute.struct.MemRange[Int64, ni]
+                sched_full: cute.struct.MemRange[Int64, SCHED_STAGES]
+                sched: cute.struct.MemRange[Int32, SCHED_STAGES]
+                tmem_holding_buf: Int32
+                # (running max, partial sum) per (step parity, instance, group, row).
+                xch: cute.struct.Align[cute.struct.MemRange[Float32, 2 * ni * 2 * M_TILE * 2], 16]
+                sQ: cute.struct.Align[
+                    cute.struct.MemRange[F8, cute.cosize(q_smem_layout_staged)],
+                    self.buffer_align_bytes,
+                ]
+                sK: cute.struct.Align[
+                    cute.struct.MemRange[F8, cute.cosize(k_smem_layout_staged)],
+                    self.buffer_align_bytes,
+                ]
+
+            self.shared_storage = SharedStorageK
         else:
 
             @cute.struct
@@ -702,9 +766,13 @@ class PagedContextFmhaFmk:
         ).launch(
             grid=(num_ctas, 1, 1),
             block=[self.threads_per_cta, 1, 1],
-            cluster=(1, 1, 1),
             stream=stream,
-            min_blocks_per_mp=1,
+            min_blocks_per_mp=self.ctas_per_sm,
+            **(
+                dict(cluster=(1, 1, 1))
+                if self.ctas_per_sm == 1
+                else dict(preferred_smem_carveout=100)
+            ),
         )
 
     # ------------------------------------------------------------------ device side
@@ -771,9 +839,9 @@ class PagedContextFmhaFmk:
                     cute.arch.mbarrier_init(kv_empty + i, 1)
                 for i in cutlass.range_constexpr(ni * self.s_stages):
                     cute.arch.mbarrier_init(s_full + i, 1)
-                    cute.arch.mbarrier_init(s_empty + i, 128)
+                    cute.arch.mbarrier_init(s_empty + i, 128 * self.groups)
                 for i in cutlass.range_constexpr(ni):
-                    cute.arch.mbarrier_init(p_full + i, 128)
+                    cute.arch.mbarrier_init(p_full + i, 128 * self.groups)
                     cute.arch.mbarrier_init(p_empty + i, 1)
                 if cutlass.const_expr(self.dynamic):
                     for i in cutlass.range_constexpr(SCHED_STAGES):
@@ -841,11 +909,13 @@ class PagedContextFmhaFmk:
 
         # //////////////////////////////////////////////////////////////// IDLE
         if warp_idx >= self.load_warp_id + 1:
-            cute.arch.setmaxregister_decrease(self.num_regs_other)
+            if cutlass.const_expr(not self.no_idle):
+                cute.arch.setmaxregister_decrease(self.num_regs_other)
 
         # //////////////////////////////////////////////////////////////// LOAD
         if warp_idx == self.load_warp_id:
-            cute.arch.setmaxregister_decrease(self.num_regs_other)
+            if cutlass.const_expr(not self.no_idle):
+                cute.arch.setmaxregister_decrease(self.num_regs_other)
             lane = cute.arch.lane_idx()
             oob_box = cute.size(mKV, mode=[2])
             tpb = self.tiles_per_batch
@@ -949,9 +1019,13 @@ class PagedContextFmhaFmk:
 
         # //////////////////////////////////////////////////////////////// MMA
         if warp_idx == self.mma_warp_id:
-            cute.arch.setmaxregister_decrease(self.num_regs_other)
-            tmem.allocate(512)
+            if cutlass.const_expr(not self.no_idle):
+                cute.arch.setmaxregister_decrease(self.num_regs_other)
+            tmem.allocate(self.tmem_cols)
             tmem.wait_for_alloc()
+            if cutlass.const_expr(self.ctas_per_sm > 1):
+                # The next CTA is not placed on this SM while this one holds the permit.
+                tmem.relinquish_alloc_permit()
             tmem_ptr = tmem.retrieve_ptr(Float32)
             tStS, tOtO, tOrP = self.make_tmem_tensors(
                 qk_thr_mma, pv_thr_mma, p_tmem_layout_staged, tmem_ptr
@@ -1093,27 +1167,44 @@ class PagedContextFmhaFmk:
                 else:
                     u = u + 1
             cute.arch.griddepcontrol_launch_dependents()
-            tmem.relinquish_alloc_permit()
+            if cutlass.const_expr(self.ctas_per_sm == 1):
+                tmem.relinquish_alloc_permit()
             self.tmem_dealloc_barrier.arrive_and_wait()
             tmem.free(tmem_ptr)
 
         # //////////////////////////////////////////////////////////////// SOFTMAX
         if warp_idx < self.mma_warp_id:
-            cute.arch.setmaxregister_increase(self.num_regs_softmax)
+            if cutlass.const_expr(not self.no_idle):
+                cute.arch.setmaxregister_increase(self.num_regs_softmax)
             tmem.wait_for_alloc()
             tmem_ptr = tmem.retrieve_ptr(Float32)
-            self.softmax(
-                warp_idx // 4,
-                tidx % 128,
-                tmem_ptr,
-                qk_thr_mma,
-                pv_thr_mma,
-                (s_full, s_empty, p_full, p_empty, sP),
-                (units, u_begin, u_stop, sched_ring, cu_q, kv_lens, mO, part_o_ptr, part_ml_ptr,
-                 stats_ptr),
-                (scale_qk, scale_o),
-                (trace, step_base, bidx),
-            )
+            if cutlass.const_expr(self.ksplit):
+                xch = cute.make_tensor(storage.xch.data_ptr(), cute.make_layout(2 * ni * 2 * M_TILE * 2))
+                self.softmax_split(
+                    (warp_idx // 4) % ni,
+                    warp_idx // (4 * ni),
+                    tidx % 128,
+                    tmem_ptr,
+                    qk_thr_mma,
+                    pv_thr_mma,
+                    (s_full, s_empty, p_full, p_empty, xch),
+                    (units, u_begin, u_stop, sched_ring, cu_q, kv_lens, mO, part_o_ptr, part_ml_ptr),
+                    (scale_qk, scale_o),
+                    (trace, step_base, bidx),
+                )
+            else:
+                self.softmax(
+                    warp_idx // 4,
+                    tidx % 128,
+                    tmem_ptr,
+                    qk_thr_mma,
+                    pv_thr_mma,
+                    (s_full, s_empty, p_full, p_empty, sP),
+                    (units, u_begin, u_stop, sched_ring, cu_q, kv_lens, mO, part_o_ptr, part_ml_ptr,
+                     stats_ptr),
+                    (scale_qk, scale_o),
+                    (trace, step_base, bidx),
+                )
             self.tmem_dealloc_barrier.arrive()
         return
 
@@ -1221,7 +1312,13 @@ class PagedContextFmhaFmk:
     @cute.jit
     def issue_pv(self, tiled_mma, tOtO_j, tOrP_j, tOrV, accumulate, n):
         """O_j (+)= P_j(n) V, P_j(n) in S buffer ``n % s_stages``."""
-        if cutlass.const_expr(self.s_stages == 2):
+        if cutlass.const_expr(self.ksplit):
+            tiled_mma = self.fresh_pv_mma()
+            tiled_mma.set(tcgen05.Field.ACCUMULATE, accumulate)
+            cute.gemm(tiled_mma, tOtO_j, tOrP_j[0][None, None, 0], tOrV[None, None, 0], tOtO_j)
+            tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
+            cute.gemm(tiled_mma, tOtO_j, tOrP_j[1][None, None, 0], tOrV[None, None, 1], tOtO_j)
+        elif cutlass.const_expr(self.s_stages == 2):
             if n % 2 == 0:
                 self.gemm_pv(tiled_mma, tOtO_j, tOrP_j[0], tOrV, accumulate)
             else:
@@ -1333,6 +1430,18 @@ class PagedContextFmhaFmk:
                 cute.make_tensor(tmem_ptr + base + self.s_stages * self.tile_n, tOtO_fake.layout)
             )
             if self.p_smem:
+                continue
+            if self.ksplit:
+                # P of keys 0-31 over S columns 0-7, of keys 32-63 over S columns 32-39.
+                tOrP.append(
+                    [
+                        cute.make_tensor(
+                            cute.recast_ptr(tmem_ptr + base + 32 * g, dtype=tOrP_fake.dtype),
+                            tOrP_fake.layout,
+                        )
+                        for g in range(2)
+                    ]
+                )
                 continue
             tOrP.append(
                 [
@@ -1789,9 +1898,275 @@ class PagedContextFmhaFmk:
                 trace[step_base + (4 + inst) * TRACE_STEPS + step] = cute.arch.clock64()
         return new_max, new_sum, pe_ph
 
+    # ------------------------------------------------------------------ softmax, ksplit
     @cute.jit
-    def rescale_o(self, thr_mma, tOtO, scale, row):
-        """O *= scale for this thread's row (16 columns at a time through registers)."""
+    def softmax_split(self, inst, grp, row, tmem_ptr, qk_thr_mma, pv_thr_mma, bars, work, scales, tr):
+        """``ksplit`` softmax warpgroup ``grp`` of instance ``inst``: thread ``row`` owns key
+        columns ``32 grp .. 32 grp + 31`` of TMEM lane / query row ``row`` (see ``ksplit``)."""
+        s_full, s_empty, p_full, p_empty, xch = bars
+        units, u_begin, u_stop, sched_ring, cu_q, kv_lens, mO, part_o_ptr, part_ml_ptr = work
+        s_full_j = s_full + inst
+        s_empty_j = s_empty + inst
+        p_full_j = p_full + inst
+        p_empty_j = p_empty + inst
+        n = self.tile_n
+        half = n // 2
+        col0 = inst * self.inst_cols + half * grp
+        tStS_fake = qk_thr_mma.make_fragment_C(
+            qk_thr_mma.partition_shape_C((self.qk_mma_tiler[0], self.qk_mma_tiler[1]))
+        )
+        half_layout = cute.composition(tStS_fake.layout, cute.make_layout((M_TILE, half)))
+        tStH = cute.make_tensor(tmem_ptr + col0, half_layout)
+        tOtO_fake = pv_thr_mma.make_fragment_C(
+            pv_thr_mma.partition_shape_C((self.pv_mma_tiler[0], self.pv_mma_tiler[1]))
+        )
+        tOtH = cute.make_tensor(
+            tmem_ptr + inst * self.inst_cols + n + half * grp, tOtO_fake.layout
+        )
+        tmem_load_atom = cute.make_copy_atom(
+            tcgen05.copy.LdRed32x32bOp(
+                tcgen05.copy.Repetition(self.ks_piece), redOp=tcgen05.TmemLoadRedOp.MAX
+            ),
+            Float32,
+        )
+        tiled_tmem_load = tcgen05.make_tmem_copy(tmem_load_atom, tStH)
+        thr_tmem_load = tiled_tmem_load.get_slice(row)
+        tTMEM_LOADtS = thr_tmem_load.partition_S(tStH)
+        cS = cute.make_identity_tensor((self.qk_mma_tiler[0], self.qk_mma_tiler[1]))
+        tScS = qk_thr_mma.partition_C(cS)
+        tScH = cute.make_tensor(
+            tScS.iterator, cute.composition(tScS.layout, cute.make_layout((M_TILE, half)))
+        )
+        tTMEM_LOADcS = thr_tmem_load.partition_D(tScH)
+        # (registers of one load, loads)
+        tTMEM_LOADtS = cute.group_modes(tTMEM_LOADtS, 1, len(tTMEM_LOADtS.shape))
+        tTMEM_LOADcS = cute.group_modes(tTMEM_LOADcS, 1, len(tTMEM_LOADcS.shape))
+        # P (E4M3, half / 4 columns) over the start of this half's S columns.
+        p_cols = half // 4
+        tStS_P = cute.make_tensor(
+            tStH.iterator, cute.composition(tStS_fake.layout, cute.make_layout((M_TILE, p_cols)))
+        )
+        tmem_store_atom = cute.make_copy_atom(
+            tcgen05.copy.St32x32bOp(tcgen05.copy.Repetition(p_cols)), Float32
+        )
+        tiled_tmem_store = tcgen05.make_tmem_copy(tmem_store_atom, tStS_P)
+        thr_tmem_store = tiled_tmem_store.get_slice(row)
+        tTMEM_STOREtP = thr_tmem_store.partition_D(tStS_P)
+        tScS_P = cute.make_tensor(
+            tScS.iterator, cute.composition(tScS.layout, cute.make_layout((M_TILE, p_cols)))
+        )
+        tTMEM_STOREcP = thr_tmem_store.partition_S(tScS_P)
+        n_chunks = cute.size(tTMEM_LOADtS, mode=[1])
+        # Exchange words (float index) of this thread and of its partner, without the parity.
+        par_words = self.ni * 2 * M_TILE * 2
+        x_mine = ((inst * 2 + grp) * M_TILE + row) * 2
+        x_other = ((inst * 2 + (1 - grp)) * M_TILE + row) * 2
+
+        scale = scales[0][0]
+        scale_out = scales[1][0]
+        trace, step_base, bidx = tr
+        n0 = Int32(0)
+        pe_ph = Int32(0)
+        slow = Int32(0)
+        fetch_i = Int32(0)
+        u = u_begin
+        if cutlass.const_expr(self.dynamic):
+            u = self.sched_read(sched_ring, fetch_i)
+        while u < u_stop:
+            rec = (bidx == 0) & (fetch_i == 0) & (row == 0)
+            tinst = inst + self.ni * grp
+            if cutlass.const_expr(self.trace):
+                if row == 0:
+                    trace[(u_begin + fetch_i) * TRACE_FIELDS + 8 + tinst] = cute.arch.globaltimer()
+            b = units[u * UNIT_FIELDS + 0]
+            m = units[u * UNIT_FIELDS + 1]
+            t0 = units[u * UNIT_FIELDS + 3]
+            t1 = units[u * UNIT_FIELDS + 4]
+            kv_len = kv_lens[b]
+            off = kv_len - (cu_q[b + 1] - cu_q[b])
+            r_req = m * M_TILE + row
+            # Row r keeps keys k <= min(off + r, kv_len - 1); this half's columns start at half * grp.
+            key_limit = cutlass.min(off + r_req, kv_len - 1) - half * grp
+            first_masked = (off + m * M_TILE + 1) // n
+            t_mid = cutlass.max(t0, cutlass.min(t1, first_masked))
+            m_s = -Float32.inf
+            m_own = -Float32.inf
+            row_sum = Float32(0.0)
+            atoms = (tiled_tmem_load, tTMEM_LOADtS, tTMEM_LOADcS, tiled_tmem_store, tTMEM_STOREtP,
+                     tTMEM_STOREcP, n_chunks, tOtH, pv_thr_mma, row)  # fmt: skip
+            bars_j = (s_full_j, s_empty_j, p_full_j, p_empty_j)
+            xc = (xch, par_words, x_mine, x_other)
+            for t in cutlass.range(t0, t_mid, 1, unroll=1):
+                m_s, m_own, row_sum, pe_ph, slow = self.softmax_step_split(
+                    False, t == t0, t, key_limit, m_s, m_own, row_sum, n0 + t - t0, pe_ph, slow,
+                    scale, bars_j, atoms, (trace, step_base, rec, t - t0, tinst), xc,
+                )  # fmt: skip
+            if cutlass.const_expr(self.trace):
+                if row == 0:
+                    trace[(u_begin + fetch_i) * TRACE_FIELDS + 12 + tinst] = cute.arch.globaltimer()
+            for t in cutlass.range(t_mid, t1, 1, unroll=1):
+                m_s, m_own, row_sum, pe_ph, slow = self.softmax_step_split(
+                    True, t == t0, t, key_limit, m_s, m_own, row_sum, n0 + t - t0, pe_ph, slow,
+                    scale, bars_j, atoms, (trace, step_base, rec, t - t0, tinst), xc,
+                )  # fmt: skip
+            if cutlass.const_expr(self.trace):
+                if row == 0:
+                    trace[(u_begin + fetch_i) * TRACE_FIELDS + 16 + tinst] = cute.arch.globaltimer()
+            # Drain: the unit's last P.V of this instance has completed, so both halves' last
+            # exchange words (written before their last p_full arrivals) are visible.
+            cute.arch.mbarrier_wait(p_empty_j, pe_ph)
+            pe_ph ^= 1
+            n_last = n0 + t1 - t0 - 1
+            n0 += t1 - t0
+            total = row_sum + xch[(n_last % 2) * par_words + x_other + 1]
+            inv = Float32(0.0)
+            if total > Float32(0.0):
+                inv = Float32(1.0) / total
+            # The unit's fields are re-read here, not kept live over the steps (56 registers);
+            # the ring slot is still this unit's (see SCHED_STAGES).
+            u_e = u_begin + fetch_i
+            if cutlass.const_expr(self.dynamic):
+                u_e = sched_ring[0][fetch_i % SCHED_STAGES]
+            b_e = units[u_e * UNIT_FIELDS + 0]
+            m_e = units[u_e * UNIT_FIELDS + 1]
+            head = units[u_e * UNIT_FIELDS + 2] * self.ni + inst
+            mode = units[u_e * UNIT_FIELDS + 5]
+            slot = units[u_e * UNIT_FIELDS + 6]
+            q0_e = cu_q[b_e]
+            row_ok = m_e * M_TILE + row < cu_q[b_e + 1] - q0_e
+            if mode == 0:
+                o_row = mO.iterator + ((q0_e + m_e * M_TILE + row) * self.num_heads + head) * D + half * grp
+                self.store_o(pv_thr_mma, tOtH, o_row, scale_out * inv, row_ok, row, half)
+            else:
+                prow = (slot * self.ni + inst) * M_TILE + row
+                self.store_partial(pv_thr_mma, tOtH, part_o_ptr + prow * D + half * grp,
+                                   scale_out * inv, row, half)  # fmt: skip
+                if grp == 0:
+                    ml = cute.make_tensor(part_ml_ptr + prow * 2, cute.make_layout(2))
+                    ml[0] = m_s * scale
+                    ml[1] = total
+            if cutlass.const_expr(self.trace):
+                if row == 0:
+                    trace[u_e * TRACE_FIELDS + 20 + tinst] = cute.arch.globaltimer()
+            fetch_i += 1
+            if cutlass.const_expr(self.dynamic):
+                u = self.sched_read(sched_ring, fetch_i)
+            else:
+                u = u_begin + fetch_i
+
+    @cute.jit
+    def softmax_step_split(
+        self,
+        masked: cutlass.Constexpr,
+        is_first,
+        t,
+        key_limit,
+        m_s,
+        m_own,
+        row_sum,
+        n_step,
+        pe_ph,
+        slow,
+        scale,
+        bars,
+        atoms,
+        tr,
+        xc,
+    ):
+        """One key tile of a ``ksplit`` half (fast path, see ``ksplit``). Returns the stabiliser,
+        this half's running maximum, its partial sum, the ``p_empty`` parity and the slow-path
+        vote count."""
+        s_full_j, s_empty_j, p_full_j, p_empty_j = bars
+        trace, step_base, rec, step, tinst = tr
+        (tiled_tmem_load, tTMEM_LOADtS, tTMEM_LOADcS, tiled_tmem_store, tTMEM_STOREtP,
+         tTMEM_STOREcP, n_chunks, tOtH, pv_thr_mma, row) = atoms  # fmt: skip
+        xch, par_words, x_mine, x_other = xc
+        n = self.tile_n
+        cute.arch.mbarrier_wait(s_full_j, n_step & 1)
+        if cutlass.const_expr(self.trace):
+            if rec & (step < TRACE_STEPS):
+                trace[step_base + tinst * TRACE_STEPS + step] = cute.arch.clock64()
+        # The partner's running maximum through the step before (written before its p_full
+        # arrival of that step, which the MMA warp waited before this step's QK).
+        other_max = xch[((n_step + 1) % 2) * par_words + x_other]
+        rS = cute.make_rmem_tensor(tTMEM_LOADcS.shape, Float32)
+        rMax = cute.make_rmem_tensor(cute.make_layout((1, n_chunks)), Float32)
+        for c in cutlass.range_constexpr(n_chunks):
+            cute.copy_atom_call(tiled_tmem_load, tTMEM_LOADtS[None, c], (rS[None, c], rMax[None, c]))
+        cute.arch.fence_view_async_tmem_load()
+        if cutlass.const_expr(self.trace):
+            if rec & (step < TRACE_STEPS):
+                trace[step_base + (36 + tinst) * TRACE_STEPS + step] = cute.arch.clock64()
+        cute.arch.mbarrier_arrive(s_empty_j)
+        tile_max = -Float32.inf
+        if cutlass.const_expr(masked and not self.ablate_mask):
+            # Register i of a 32x32b TMEM load holds column i of this half.
+            lim = key_limit - t * n
+            for i in cutlass.range_constexpr(cute.size(rS)):
+                rS[i] = cutlass.select_(lim < i, -Float32.inf, rS[i])
+            tile_max = rS.load().reduce(cute.ReductionOp.MAX, -Float32.inf, 0)
+        else:
+            tile_max = rMax.load().reduce(cute.ReductionOp.MAX, -Float32.inf, 0)
+        old_max = m_s
+        new_max = m_s
+        if is_first:
+            # Fast-path ablation: each half's own maximum (the correct build agrees on one here).
+            new_max = tile_max
+            if new_max == -Float32.inf:
+                new_max = Float32(0.0)
+        else:
+            prev = cute.arch.fmax(m_own, other_max)
+            new_max = cute.arch.fmax(prev, old_max)
+            if (new_max - old_max) * scale <= Float32(self.lazy_tau):
+                new_max = old_max
+        # Slow-path vote: a tile max above the stabiliser by more than tau (counted only).
+        if cute.arch.vote_ballot_sync((tile_max - new_max) * scale > Float32(self.lazy_tau)) != 0:
+            slow += 1
+        m_own = cute.arch.fmax(m_own, tile_max)
+        acc_log2 = scale * (old_max - new_max)
+        neg = (Float32(0.0) - new_max) * scale + Float32(self.p_prescale)
+        rP = cute.make_rmem_tensor(tTMEM_STOREcP.shape, Float32)
+        rP_i32 = cute.recast_tensor(rP, Int32)
+        words = []
+        for i in cutlass.range_constexpr(0, cute.size(rS), 4):
+            a0, a1 = cute.arch.fma_packed_f32x2((rS[i], rS[i + 1]), (scale, scale), (neg, neg))
+            a2, a3 = cute.arch.fma_packed_f32x2((rS[i + 2], rS[i + 3]), (scale, scale), (neg, neg))
+            e01 = _ex2_f16x2(a0, a1)
+            e23 = _ex2_f16x2(a2, a3)
+            rP_i32[i // 4] = _cvt_f16x2x2_to_e4m3x4(e01, e23)
+            words.append(e01)
+            words.append(e23)
+        new_sum = row_sum * cute.math.exp2(acc_log2, fastmath=True) + _f16x2_sum_f32(
+            _hadd2_tree(words)
+        )
+        # Publish (running max, partial sum) of this step; the vote count rides on the max as
+        # an exact zero so it is not dead code.
+        x = (n_step % 2) * par_words + x_mine
+        xch[x] = m_own + Float32(slow) * Float32(0.0)
+        xch[x + 1] = new_sum
+        if cutlass.const_expr(self.trace):
+            if rec & (step < TRACE_STEPS):
+                trace[step_base + (20 + tinst) * TRACE_STEPS + step] = cute.arch.clock64()
+        if not is_first:
+            cute.arch.mbarrier_wait(p_empty_j, pe_ph)
+            pe_ph ^= 1
+            if cutlass.const_expr(self.trace):
+                if rec & (step < TRACE_STEPS):
+                    trace[step_base + (16 + tinst) * TRACE_STEPS + step] = cute.arch.clock64()
+            if cute.arch.vote_ballot_sync(old_max != new_max) != 0:
+                self.rescale_o(pv_thr_mma, tOtH, cute.math.exp2(acc_log2, fastmath=True), row, n // 2)
+        cute.copy(tiled_tmem_store, rP, tTMEM_STOREtP)
+        cute.arch.fence_view_async_tmem_store()
+        cute.arch.mbarrier_arrive(p_full_j)
+        if cutlass.const_expr(self.trace):
+            if rec & (step < TRACE_STEPS):
+                trace[step_base + (4 + tinst) * TRACE_STEPS + step] = cute.arch.clock64()
+        return new_max, m_own, new_sum, pe_ph, slow
+
+    @cute.jit
+    def rescale_o(self, thr_mma, tOtO, scale, row, ncols: cutlass.Constexpr = D):
+        """O *= scale for this thread's row (``ncols`` columns from ``tOtO``, 16 at a time through
+        registers)."""
         corr = 16
         ld_atom = cute.make_copy_atom(
             tcgen05.copy.Ld32x32bOp(tcgen05.copy.Repetition(corr)), Float32
@@ -1814,7 +2189,7 @@ class PagedContextFmhaFmk:
         tLDtO = thr_ld.partition_S(tOtO_i)
         tLDcO = thr_ld.partition_D(tOcO_i)
         tSTtO = thr_st.partition_D(tOtO_i)
-        for i in cutlass.range_constexpr(0, D // corr):
+        for i in cutlass.range_constexpr(0, ncols // corr):
             r = cute.make_rmem_tensor(tLDcO.shape, Float32)
             cute.copy(tiled_ld, cute.make_tensor(tLDtO.iterator + i * corr, tLDtO.layout), r)
             for k in cutlass.range_constexpr(0, cute.size(r), 2):
@@ -1822,7 +2197,7 @@ class PagedContextFmhaFmk:
             cute.copy(tiled_st, r, cute.make_tensor(tSTtO.iterator + i * corr, tSTtO.layout))
 
     @cute.jit
-    def store_o(self, thr_mma, tOtO, dst_ptr, scale, row_ok, row):
+    def store_o(self, thr_mma, tOtO, dst_ptr, scale, row_ok, row, ncols: cutlass.Constexpr = D):
         """O * scale to BF16 into this thread's 64-element output row at ``dst_ptr`` (16 columns
         per TMEM load, 32-byte row pieces)."""
         corr = 16
@@ -1841,7 +2216,7 @@ class PagedContextFmhaFmk:
         thr_ld = tiled_ld.get_slice(row)
         tLDtO = thr_ld.partition_S(tOtO_i)
         tLDcO = thr_ld.partition_D(tOcO_i)
-        for i in cutlass.range_constexpr(0, D // corr):
+        for i in cutlass.range_constexpr(0, ncols // corr):
             r = cute.make_rmem_tensor(tLDcO.shape, Float32)
             cute.copy(tiled_ld, cute.make_tensor(tLDtO.iterator + i * corr, tLDtO.layout), r)
             for k in cutlass.range_constexpr(0, cute.size(r), 2):
@@ -1856,7 +2231,7 @@ class PagedContextFmhaFmk:
         cute.arch.fence_view_async_tmem_load()
 
     @cute.jit
-    def store_partial(self, thr_mma, tOtO, dst_ptr, scale, row):
+    def store_partial(self, thr_mma, tOtO, dst_ptr, scale, row, ncols: cutlass.Constexpr = D):
         """O * scale in fp32 to this thread's 64-float workspace row at ``dst_ptr``."""
         corr = 16
         ld_atom = cute.make_copy_atom(
@@ -1874,7 +2249,7 @@ class PagedContextFmhaFmk:
         thr_ld = tiled_ld.get_slice(row)
         tLDtO = thr_ld.partition_S(tOtO_i)
         tLDcO = thr_ld.partition_D(tOcO_i)
-        for i in cutlass.range_constexpr(0, D // corr):
+        for i in cutlass.range_constexpr(0, ncols // corr):
             r = cute.make_rmem_tensor(tLDcO.shape, Float32)
             cute.copy(tiled_ld, cute.make_tensor(tLDtO.iterator + i * corr, tLDtO.layout), r)
             for k in cutlass.range_constexpr(0, cute.size(r), 2):
