@@ -92,6 +92,15 @@ def l2_prefetch(addr, nbytes):
                     "cp.async.bulk.prefetch.L2.global [$0], $1;", "l,r", has_side_effects=True)
 
 
+def tree_sum_packed(pairs):
+    # pairwise sum of (x, y) register pairs with packed fp32x2 adds, then x + y (depth log2(len) + 1)
+    pairs = list(pairs)
+    while len(pairs) > 1:
+        hlf = len(pairs) // 2
+        pairs = [cute.arch.add_packed_f32x2(pairs[i], pairs[i + hlf]) for i in range(hlf)]
+    return pairs[0][0] + pairs[0][1]
+
+
 def fmax3(a, b, c):
     return Float32(nvvm.fmax(Float32(a).ir_value(), Float32(b).ir_value(), c=Float32(c).ir_value()))
 
@@ -139,7 +148,13 @@ class MuseSkDecode2:
                  page: int = 128, kv_stages: int = 0, max_batch: int = 512, regs=None,
                  p_log2_scale: int = 8, opt: int = 0, emu: int = 0, abl: int = 0,
                  s_stages: int = 2, p_stages: int = 2, pv_delay: int = 1, nw: int = 2, hsib: int = 0,
-                 pf: int = 0, pfd: int = 6, l2p: int = 0, hp: int = 0, pair: int = 0, **_ignored):
+                 pf: int = 0, pfd: int = 6, l2p: int = 0, hp: int = 0, pair: int = 0, sumtree: int = 0,
+                 **_ignored):
+        # sumtree=1 (opt & 2): the tile's row sum of P is a pairwise packed-fp32x2 tree issued after the P hand-off,
+        # not a 64-long dependent FADD chain ahead of the P store (fp32 sum reassociated: not bit-identical).
+        # With 16 KV heads (8 sibling CTAs per page) use it with kv_stages=3 or 4: at the default 6 stages the
+        # faster softmax lets the K/V loads run ahead and the call gets slower.
+        self.sumtree = sumtree
         assert head_dim == 64 and page == 128 and group * q_len == 64
         self.G = num_ctas
         self.HKV = num_kv_heads
@@ -738,7 +753,8 @@ class MuseSkDecode2:
                         softmax_probs(rS, rPf, n_s, scale_log2, -cbias, self.emu, self.abl)
                         probs = rPf.load()
                         rPv.store(probs.to(fp8))
-                        l_run = l_run + probs.reduce(cute.ReductionOp.ADD, Float32(0), 0)
+                        if cutlass.const_expr(not self.sumtree):
+                            l_run = l_run + probs.reduce(cute.ReductionOp.ADD, Float32(0), 0)
                     else:
                         probs = exp2(rS.load() * scale_log2 - cbias)
                         rPv.store(probs.to(fp8))
@@ -754,6 +770,8 @@ class MuseSkDecode2:
                             cute.copy(st_o, rO, frg_tO_st[None, None, w_me])
                     cute.arch.fence_view_async_tmem_store()
                     ph.commit()
+                    if cutlass.const_expr(self.sumtree and (self.opt & 2) and not (self.abl & 2)):
+                        l_run = l_run + tree_sum_packed([(rPf[2 * i], rPf[2 * i + 1]) for i in range(n_s // 2)])
                     for _k in cutlass.range_constexpr(NW - 1):
                         s_cons.advance()
                         p_prod.advance()
