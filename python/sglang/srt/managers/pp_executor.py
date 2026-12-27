@@ -54,6 +54,13 @@ MSPARK_PP_CE_HANDOFF (pp_ce_handoff.py) replaces _ProxyEdges: step 3 takes the
 proxy as views of a receive slot that stage k-1 fills by copy engine, and
 step 4 copies this stage's proxy into stage k+1's slot on its own stream.
 
+MSPARK_PP_RESULT_ON_ARRIVAL=1 (stages k>0): a result waits only for its own
+micro-batch's forward, not for the batches launched after it. The last sends
+it makes take the pages and state rows copied to host before its launch
+(copy_last_sends_at_launch); _send_kv re-reads them when the range moved or an
+insert rebound the row since. Stage 0 keeps the full wait: it paces how far
+ahead of its GPU it schedules.
+
 Flag off: maybe_run_pp_executor_loop returns False and the stock loop runs.
 Unsupported configs (not shortest-prefill-first, load scaling, prefill
 delayer, dllm, attention DP, pp_size 1, no SGLANG_PP_SHM_HANDOFF) log a
@@ -98,6 +105,7 @@ class _PhaseStats:
         self.nb = 0
         self.last = time.monotonic()
         self.t = time.perf_counter()
+        self.sends = None  # last sends: [copied, re-read collision, re-read other]
 
     def start(self):
         self.t = time.perf_counter()
@@ -114,6 +122,9 @@ class _PhaseStats:
         if self.period > 0 and now - self.last >= self.period:
             n = max(1, self.n)
             parts = " ".join(f"{k}={1e3 * v / n:.2f}" for k, v in self.acc.items())
+            if self.sends is not None:
+                copied, collision, other = self.sends
+                parts += f" last_send copied={copied} rebound={collision} other={other}"
             logger.info(
                 "[pp-ex] pp_rank=%d iters=%d batches=%d host_ms/iter %s",
                 self.pp_rank,
@@ -274,13 +285,14 @@ class _ProxyEdges:
 
 
 class _InFlight:
-    __slots__ = ("seq", "slot", "host", "copy_done")
+    __slots__ = ("seq", "slot", "host", "copy_done", "kv_copies")
 
-    def __init__(self, seq: int, slot: int, host, copy_done):
+    def __init__(self, seq: int, slot: int, host, copy_done, kv_copies=()):
         self.seq = seq
         self.slot = slot
         self.host = host  # last stage: its own output dict on host (None: no dict)
         self.copy_done = copy_done
+        self.kv_copies = kv_copies  # (req, launch copy of its last send)
 
 
 def _ex_has_output(batch) -> bool:
@@ -307,7 +319,9 @@ def _ex_output_to_host(self: "Scheduler", stream, ready_event, tensors: dict):
     return host, copy_done
 
 
-def _ex_process_one(self: "Scheduler", e: _InFlight, fo, is_last: bool) -> None:
+def _ex_process_one(
+    self: "Scheduler", e: _InFlight, fo, is_last: bool, on_arrival: bool = False
+) -> None:
     """Prepare and process the result of the oldest in-flight micro-batch."""
     from sglang.srt.managers.utils import pp_output_rows_to_lists
     from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
@@ -324,9 +338,19 @@ def _ex_process_one(self: "Scheduler", e: _InFlight, fo, is_last: bool) -> None:
         host = fo.recv(e.seq)
     if host is None:
         _, batch_result, d2h_event = self._pp_make_skip_output_result(target, md)
+        if on_arrival:
+            # Reading the device placeholder would drain the schedule stream.
+            batch_result.next_token_ids = torch.zeros(
+                len(target.reqs), dtype=torch.int64
+            )
     else:
         with self.copy_stream_ctx:
-            self.copy_stream.wait_stream(self.schedule_stream)
+            if on_arrival:
+                # This micro-batch's forward waited for its launch-time work on
+                # the schedule stream; later launches' work is not needed here.
+                self.copy_stream.wait_event(md.forward_done)
+            else:
+                self.copy_stream.wait_stream(self.schedule_stream)
             outputs = PPProxyTensors(
                 {
                     k: v.to(self.device, non_blocking=True) if torch.is_tensor(v) else v
@@ -344,8 +368,15 @@ def _ex_process_one(self: "Scheduler", e: _InFlight, fo, is_last: bool) -> None:
                     return_logprob=target.return_logprob,
                     return_hidden_states=False,
                 )
+        if on_arrival:
+            batch_result.next_token_ids = host["next_token_ids"]
     d2h_event.synchronize()
+    # Only this result may use the copies made at its launch, sent or not.
+    for req, copy in e.kv_copies:
+        req.kv_launch_copy = copy
     self._pp_process_batch_result(target, batch_result)
+    for req, _ in e.kv_copies:
+        req.kv_launch_copy = None
     self.last_mbs[s] = target
     self.mbs[s] = None
 
@@ -424,6 +455,12 @@ def _event_loop_pp_disagg_prefill_ex(self: "Scheduler") -> None:
     launch_first = _env_on("MSPARK_PP_LAUNCH_FIRST")
     if launch_first:
         logger.info("MSPARK_PP_LAUNCH_FIRST: slot = launches mod %d", L)
+    on_arrival = _env_on("MSPARK_PP_RESULT_ON_ARRIVAL") and not is_first
+    if on_arrival:
+        from sglang.srt.disaggregation.prefill import launch_copy_counts
+
+        st.sends = launch_copy_counts
+        logger.info("MSPARK_PP_RESULT_ON_ARRIVAL: results wait for their own forward")
     _install_pre_subs(self, tr)
 
     while True:
@@ -456,7 +493,7 @@ def _event_loop_pp_disagg_prefill_ex(self: "Scheduler") -> None:
                 rp.done = n_done
             else:
                 while n_done < upto:
-                    _ex_process_one(self, inflight.popleft(), fo, is_last)
+                    _ex_process_one(self, inflight.popleft(), fo, is_last, on_arrival)
                     n_done += 1
                 if may_launch and self.mbs[mb_id] is not None:
                     raise RuntimeError(
@@ -514,6 +551,9 @@ def _event_loop_pp_disagg_prefill_ex(self: "Scheduler") -> None:
             if cur_batch:
                 if self.enable_staging:
                     self.maybe_prefetch_staging_for_batch(cur_batch)
+                kv_copies = (
+                    self.copy_last_sends_at_launch(cur_batch) if on_arrival else ()
+                )
                 result, self.launch_event = self._pp_launch_batch(
                     mb_id,
                     cur_batch,
@@ -537,7 +577,9 @@ def _event_loop_pp_disagg_prefill_ex(self: "Scheduler") -> None:
                     ce.send(self, result)
                 else:
                     pe.send(self, result, n_launched)
-                inflight.append(_InFlight(n_launched, mb_id, host, copy_done))
+                inflight.append(
+                    _InFlight(n_launched, mb_id, host, copy_done, kv_copies)
+                )
             if tr is not None:
                 tr.mark("lau")
             st.lap("launch")

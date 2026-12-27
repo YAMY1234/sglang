@@ -11,7 +11,9 @@ from collections import deque
 from types import SimpleNamespace
 from unittest import mock
 
-from sglang.srt.managers import scheduler_pp_mixin
+import torch
+
+from sglang.srt.managers import pp_executor, scheduler_pp_mixin
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_pp_mixin import PPBatchMetadata, SchedulerPPMixin
 from sglang.srt.managers.utils import GenerationBatchResult
@@ -42,6 +44,9 @@ class _Event:
         self.stream = stream
         # What the stream had waited when the event was recorded.
         self.after = list(stream.waited)
+
+    def synchronize(self):
+        pass
 
 
 class _Device:
@@ -167,6 +172,70 @@ class TestReceivedOutputRetirement(CustomTestCase):
         self.assertIs(completion.stream, copy_stream)
         self.assertEqual(completion.after, [forward_done])
         self.assertEqual(stage.device_module.current.waited, [])
+
+
+class TestResultOnArrival(CustomTestCase):
+    """MSPARK_PP_RESULT_ON_ARRIVAL: a stage k>0 result waits for its own forward
+    only, reads its token ids from the host output, and lends its launch copies
+    to its own processing alone."""
+
+    def _process(self, on_arrival, host, device="cpu"):
+        stage = _Stage()
+        stage.device = device
+        copy_stream = _Stream("copy")
+        copy_stream.wait_stream = copy_stream.waited.append
+        stage.copy_stream = copy_stream
+        stage.copy_stream_ctx = stage.device_module.stream(copy_stream)
+        stage.schedule_stream = _Stream("schedule")
+        stage._pp_prep_batch_result = lambda batch, meta, outputs: SimpleNamespace(
+            logits_output=None, next_token_ids="device"
+        )
+        req, copy, seen = SimpleNamespace(kv_launch_copy=None), object(), []
+        stage._pp_process_batch_result = lambda batch, result: seen.append(
+            (result.next_token_ids, req.kv_launch_copy)
+        )
+        forward_done = object()
+        meta = PPBatchMetadata(can_run_cuda_graph=False, forward_done=forward_done)
+        stage.mbs, stage.mb_metadata, stage.last_mbs = (
+            [SimpleNamespace(reqs=[req])],
+            [meta],
+            [None],
+        )
+        kv_copies = [(req, copy)] if on_arrival else ()
+        entry = pp_executor._InFlight(1, 0, None, None, kv_copies)
+        fo = SimpleNamespace(recv=lambda seq: host)
+        pp_executor._ex_process_one(stage, entry, fo, False, on_arrival)
+        self.assertIsNone(req.kv_launch_copy)
+        self.assertIsNone(stage.mbs[0])
+        return stage, copy_stream, forward_done, seen, copy
+
+    def test_flag_off_waits_for_the_schedule_stream(self):
+        host = {"next_token_ids": torch.tensor([7])}
+        stage, copy_stream, forward_done, seen, _ = self._process(False, host)
+        self.assertEqual(copy_stream.waited, [stage.schedule_stream, forward_done])
+        self.assertEqual(seen, [("device", None)])
+
+    def test_flag_on_waits_for_its_own_forward_only(self):
+        host = {"next_token_ids": torch.tensor([7])}
+        stage, copy_stream, forward_done, seen, copy = self._process(True, host)
+        self.assertEqual(copy_stream.waited, [forward_done, forward_done])
+        self.assertEqual(stage.schedule_stream.waited, [])
+        ((token_ids, lent),) = seen
+        self.assertIs(token_ids, host["next_token_ids"])
+        self.assertIs(lent, copy)
+
+    def test_skipped_output_takes_host_token_ids(self):
+        # A meta device stands in for the GPU: the placeholder it makes is
+        # never on the host.
+        for on_arrival, device_type in ((False, "meta"), (True, "cpu")):
+            with self.subTest(on_arrival=on_arrival):
+                _, copy_stream, _, seen, _ = self._process(
+                    on_arrival, None, device="meta"
+                )
+                self.assertEqual(copy_stream.waited, [])
+                ((token_ids, _),) = seen
+                self.assertEqual(token_ids.device.type, device_type)
+                self.assertEqual(token_ids.shape, (1,))
 
 
 class TestPrebuiltInnerForward(CustomTestCase):
