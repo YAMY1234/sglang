@@ -1202,7 +1202,7 @@ class TestDecodeBindAtLanding(CustomTestCase):
 
     def _pp4(self, now, after_all=True):
         """A binder that knows prefill p0's DP rank 1 as 4 PP stages (prefill ranks 0-3)."""
-        env = {"SGLANG_DP_DECODE_LAND_AFTER_ALL_STAGES": "1" if after_all else "0"}
+        env = {"MSPARK_DP_LAND_AFTER_ALL_STAGES": "1" if after_all else "0"}
         with patch.dict("os.environ", env):
             binder = self._binder(now)
         binder.learn(
@@ -1298,7 +1298,7 @@ class TestDecodeBindAtLanding(CustomTestCase):
 
     def test_after_all_stages_needs_bind_at_landing(self):
         env = {
-            "SGLANG_DP_DECODE_LAND_AFTER_ALL_STAGES": "1",
+            "MSPARK_DP_LAND_AFTER_ALL_STAGES": "1",
             "SGLANG_DP_DECODE_BIND_AT_LANDING": "0",
         }
         with patch.dict("os.environ", env), self.assertRaises(ValueError):

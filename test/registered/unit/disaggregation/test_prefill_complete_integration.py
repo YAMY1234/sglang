@@ -660,11 +660,11 @@ class TestAllocationIntegration(CustomTestCase):
         self.assertEqual(ctrl.poll(100), 0)
 
     def test_controller_lands_a_pp_request_once_every_stage_reported(self):
-        """SGLANG_DP_DECODE_LAND_AFTER_ALL_STAGES: each PP stage reports the
+        """MSPARK_DP_LAND_AFTER_ALL_STAGES: each PP stage reports the
         room once; the last one places it, and at the landed rank's REBIND no
         stage has readiness left to send."""
         stages = self.pp_stages(4)
-        with patch.dict("os.environ", {"SGLANG_DP_DECODE_LAND_AFTER_ALL_STAGES": "1"}):
+        with patch.dict("os.environ", {"MSPARK_DP_LAND_AFTER_ALL_STAGES": "1"}):
             ctrl, binder = self.controller(stages)
         senders = [MooncakeKVSender(mgr, "prefill:8998", 1) for mgr in stages]
         req = self.bootstrap_at_controller(binder, stages)

@@ -25,7 +25,7 @@ request until the prefill reports it complete, then places it once by ``step_pic
 dispatches it marked landed: the rank sends no BOOTSTRAP and allocates and sends the TransferInfo at once, so the KV
 goes straight to that rank and no rank holds a request before its KV lands. Each prefill rank the BOOTSTRAP went to
 (every PP stage) reports its own completion; the first report releases the request, or with
-``SGLANG_DP_DECODE_LAND_AFTER_ALL_STAGES=1`` the last distinct one, so every stage sends its KV as soon as the rank's
+``MSPARK_DP_LAND_AFTER_ALL_STAGES=1`` the last distinct one, so every stage sends its KV as soon as the rank's
 TransferInfo arrives and the pages wait for no stage. Any other prefill message for a held room
 (a failure, an eager-recompute control), its waiting timeout or a client abort dispatches it at once as bootstrapped
 (the rank acts as if it had sent the BOOTSTRAP) with the message relayed behind it; later messages for a dispatched
@@ -52,7 +52,8 @@ REBIND_ENV = "SGLANG_DP_DECODE_REBIND"
 # Bind at landing: the controller is the decode request's bootstrap endpoint and places it when its prefill completes.
 BIND_AT_LANDING_ENV = "SGLANG_DP_DECODE_BIND_AT_LANDING"
 # On top of bind at landing: place a request once every prefill stage reported it complete, not the first.
-LAND_AFTER_ALL_STAGES_ENV = "SGLANG_DP_DECODE_LAND_AFTER_ALL_STAGES"
+# (No SGLANG_ prefix: the launcher hashes those into the compile-cache key.)
+LAND_AFTER_ALL_STAGES_ENV = "MSPARK_DP_LAND_AFTER_ALL_STAGES"
 
 # Fixed per-request work in context-token equivalents: 0.206 ms per request per step over a KV read of
 # 0.176 ms per step per 140.5k tokens (Muse Spark DEP16 decode step model, an estimate).
