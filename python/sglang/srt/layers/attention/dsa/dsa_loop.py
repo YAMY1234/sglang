@@ -1246,13 +1246,27 @@ def request_rows(forward_batch: ForwardBatch) -> torch.Tensor:
             return request_indices
         tokens_per_req = forward_batch.spec_info.draft_token_num
         return request_indices.repeat_interleave(tokens_per_req)
+    return _per_query_token(forward_batch, request_indices)
+
+
+def _per_query_token(
+    forward_batch: ForwardBatch, per_request: torch.Tensor
+) -> torch.Tensor:
     # extend_seq_lens_cpu counts only real query tokens, so the output size is
     # known without a device sync on repeat_interleave.
     lengths_cpu = forward_batch.extend_seq_lens_cpu
     return torch.repeat_interleave(
-        request_indices,
+        per_request,
         forward_batch.extend_seq_lens,
         output_size=int(sum(lengths_cpu)) if lengths_cpu is not None else None,
+    )
+
+
+def batch_rows(forward_batch: ForwardBatch) -> torch.Tensor:
+    """The row of a batch-local table that owns each packed prefill query row."""
+    indices = forward_batch.req_pool_indices
+    return _per_query_token(
+        forward_batch, torch.arange(indices.shape[0], device=indices.device)
     )
 
 
@@ -1363,6 +1377,13 @@ def kv_write_loc(backend, *, layer: RadixAttention, loc: KVWriteLoc):
         return replace(loc, window_locs={**(loc.window_locs or {}), **window_locs})
     pool = backend.token_to_kv_pool
     metadata = getattr(backend, "forward_metadata", None)
+    if metadata is not None and metadata.window_token_table is not None:
+        # The snapshot holds the batch's own tokens: ``replace`` narrows it to
+        # ``loc``, and a graph replay's padded tail writes slot 0.
+        ids = metadata.window_locs[pool.WINDOW_SUB_POOL]
+        padding = max(0, loc.loc.shape[0] - ids.shape[0])
+        ids = torch.nn.functional.pad(ids, (0, padding)) if padding else ids
+        return replace(loc, window_locs={pool.WINDOW_SUB_POOL: ids})
     if (
         metadata is not None
         and torch.cuda.is_current_stream_capturing()
@@ -1550,17 +1571,26 @@ def _current_bank_window(
     positions = _padded_positions(
         local_query_rows(forward_batch, forward_batch.positions), num_rows
     )
+    snapshot = backend.forward_metadata.window_token_table
+    if snapshot is None:
+        table, rows = (
+            backend.req_to_token_pool.req_to_token,
+            request_rows(forward_batch),
+        )
+    else:
+        table, rows = snapshot, batch_rows(forward_batch)
     slots = build_window_slots(
-        req_to_token=backend.req_to_token_pool.req_to_token,
-        rows=_padded_rows(
-            local_query_rows(forward_batch, request_rows(forward_batch)), num_rows
-        ),
+        req_to_token=table,
+        rows=_padded_rows(local_query_rows(forward_batch, rows), num_rows),
         positions=positions,
         valid_rows=valid_rows,
         offsets=backend.loop_window_offsets(window, leading_in_range=leading_in_range),
     )
-    # The table keeps -1 (out of range) as -1 and padding slot 0 as 0.
-    slots = _window_slot_ids(backend, slots, in_window=_in_window_pool(backend, layer))
+    if snapshot is None:
+        # The table keeps -1 (out of range) as -1 and padding slot 0 as 0.
+        slots = _window_slot_ids(
+            backend, slots, in_window=_in_window_pool(backend, layer)
+        )
     slots = slots.to(dtype)
     lengths = torch.where(valid_rows, (positions + 1).clamp(max=window), 1).to(
         torch.int32

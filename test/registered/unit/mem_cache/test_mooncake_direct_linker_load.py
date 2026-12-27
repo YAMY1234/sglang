@@ -26,6 +26,7 @@ from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
 )
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import MooncakeStore
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+from sglang.srt.mem_cache.unified_cache import unified_cache_linker
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
     LayerWiseLoadCounter,
@@ -361,6 +362,38 @@ class TestLoadFence(CustomTestCase):
         self.assertEqual(order[:3], ["indices", "prepare", "prepare"])
         forward = order.index("forward")
         self.assertEqual(order[forward + 1 :], ["start"] + ["get"] * 4)
+
+    def test_a_load_waits_only_for_forwards_whose_pages_were_freed(self):
+        """Waiting for every launched forward starts a load's reads after the
+        compute they should hide under; waiting for none lets a read land in a
+        freed page that its forward still uses."""
+        streams = []
+
+        class Event:
+            def record(self, stream=None):
+                self.stream = stream
+
+            def synchronize(self):
+                streams.append(self.stream)
+
+        def waits(linker):
+            streams.clear()
+            linker.record_load_ready().synchronize()
+            return list(streams)
+
+        linker = make_linker(
+            FakeStore(), num_layers=1, layer_group=1, threads=1, pools={}
+        )
+        self.addCleanup(linker.load_io_executor.shutdown)
+        linker.forward_stream = "forward"
+        with patch.object(
+            unified_cache_linker, "device_module", SimpleNamespace(Event=Event)
+        ):
+            self.assertEqual(waits(linker), [None, "forward"])
+            linker.reports_inflight_frees = True
+            self.assertEqual(waits(linker), [None])
+            linker.hold_loads()
+            self.assertEqual(waits(linker), [None, "forward"])
 
     def test_range_building_finishes_before_the_forward_fence(self):
         """Reads are built before the fence; a build failure reads nothing."""

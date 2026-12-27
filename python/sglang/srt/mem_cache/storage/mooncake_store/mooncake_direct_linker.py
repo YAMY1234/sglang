@@ -697,7 +697,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             if not broadcaster.is_src:
                 for layer in range(self.num_layers):
                     self.layer_done_counter.complete(counter_index, layer)
-        ready = self.record_transfer_ready()
+        ready = self.record_load_ready()
         if broadcaster is not None:
             self.broadcast_loads[counter_index] = (0, prepared, ready)
         if broadcaster is None or broadcaster.is_src:

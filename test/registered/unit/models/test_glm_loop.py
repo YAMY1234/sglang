@@ -1,6 +1,7 @@
 """Unit tests for srt/models/glm_loop: the LoopLM slot sharing and schedule."""
 
 import copy
+import dataclasses
 import itertools
 import sys
 from contextlib import contextmanager
@@ -18,6 +19,7 @@ from sglang.srt.configs.glm_loop import (
     resolve_glm_loop_stage,
 )
 from sglang.srt.configs.model_config import dsa_layer_skips_topk
+from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
 from sglang.srt.layers.attention.dsa import dsa_loop
 from sglang.srt.layers.attention.dsa.dsa_loop import (
     SPARSE_TOPK_GRANULARITY,
@@ -26,6 +28,10 @@ from sglang.srt.layers.attention.dsa.dsa_loop import (
     build_window_slots,
     kv_write_loc,
     window_offsets,
+)
+from sglang.srt.layers.attention.dsa_backend import (
+    DeepseekSparseAttnBackend,
+    DSAMetadata,
 )
 from sglang.srt.layers.cp.interleave import (
     InterleaveContextParallelMetadata,
@@ -1586,7 +1592,9 @@ class TestLoopWindowSlots(CustomTestCase):
         planned = {"window_128": torch.tensor([11, 12, 13])}
         backend = SimpleNamespace(
             runner_ids=SimpleNamespace(window_sub_pools=("window_128",)),
-            forward_metadata=SimpleNamespace(window_locs=planned),
+            forward_metadata=SimpleNamespace(
+                window_locs=planned, window_token_table=None
+            ),
             kv_layers=SimpleNamespace(plays=lambda layer_id, kind: layer_id == 3),
             token_to_kv_pool=SimpleNamespace(),
         )
@@ -1599,7 +1607,9 @@ class TestLoopWindowSlots(CustomTestCase):
         _, window_locs, _ = unwrap_write_loc(write_loc)
         self.assertIs(window_locs["window_128"], planned["window_128"])
 
-        backend.forward_metadata = SimpleNamespace(window_locs=None)
+        backend.forward_metadata = SimpleNamespace(
+            window_locs=None, window_token_table=None
+        )
         with self.assertRaisesRegex(AssertionError, "no window write ids"):
             kv_write_loc(backend, layer=SimpleNamespace(layer_id=3), loc=loc)
 
@@ -1726,6 +1736,7 @@ class TestLoopWindowSlots(CustomTestCase):
                 window, torch.device("cpu"), leading_in_range=leading_in_range
             ),
             kv_layers=SimpleNamespace(plays=lambda layer_id, role: False),
+            forward_metadata=SimpleNamespace(window_token_table=None),
         )
         layer = SimpleNamespace(layer_id=1, loop_window=128, loop_current_bank=None)
 
@@ -2011,6 +2022,103 @@ class TestLoopHiSparsePrefixSlots(CustomTestCase):
         self.assertEqual(swapped_in_layers, [4, 5])
 
 
+class TestPrefillSharedReadSnapshot(CustomTestCase):
+    def _backend(self, req_to_token, full_to_window, batch, **overrides):
+        """A static-pool prefill's backend; every layer is a window slot."""
+        required = {
+            field.name: None
+            for field in dataclasses.fields(DSAMetadata)
+            if field.default is dataclasses.MISSING
+        }
+        required["page_table_1"] = req_to_token[
+            batch.req_pool_indices, : int(batch.positions.max()) + 1
+        ]
+        fields = dict(
+            is_glm_loop=True,
+            use_mha=False,
+            attn_dcp_size=1,
+            dsa_index_kpool=1,
+            hisparse_coordinator=None,
+            _kv_shard_pool=None,
+            runner_ids=None,
+            _has_static_swa_window_pool=lambda: True,
+            kv_layers=SimpleNamespace(plays=lambda layer_id, kind: True),
+            loop_window_offsets=lambda window, leading_in_range: window_offsets(
+                window, torch.device("cpu"), leading_in_range=leading_in_range
+            ),
+            req_to_token_pool=SimpleNamespace(req_to_token=req_to_token),
+            token_to_kv_pool=SimpleNamespace(
+                WINDOW_SUB_POOL=SWAKVPool.WINDOW_SUB_POOL,
+                full_to_swa_index_mapping=full_to_window,
+                translate_loc_from_full_to_swa=lambda loc: full_to_window[loc.long()],
+            ),
+            forward_metadata=DSAMetadata(**required),
+        )
+        return SimpleNamespace(**{**fields, **overrides})
+
+    def _reads(self, backend, batch):
+        """The slots a window layer reads and the ids it writes."""
+        layer = SimpleNamespace(layer_id=3, loop_window=4, loop_current_bank=None)
+        slots, valid, lengths = _current_bank_window(
+            backend,
+            layer=layer,
+            forward_batch=batch,
+            num_rows=batch.positions.shape[0] + 1,
+            dtype=torch.int32,
+            leading_in_range=True,
+        )
+        # A graph replay pads the write ids to its bucket with slot 0.
+        loc = KVWriteLoc(torch.nn.functional.pad(batch.out_cache_loc, (0, 3)))
+        with patch("torch.cuda.is_current_stream_capturing", return_value=False):
+            loc = kv_write_loc(backend, layer=layer, loc=loc)
+        written = loc.window_locs[SWAKVPool.WINDOW_SUB_POOL]
+        return [tensor.tolist() for tensor in (slots, valid, lengths, written)]
+
+    def test_a_snapshotted_forward_reads_no_shared_table(self):
+        """PRE_REPLAY lets the scheduler rewrite both tables while the forward
+        runs. A layer still reading one attends another request's window."""
+        req_to_token = torch.arange(1, 41, dtype=torch.int32).reshape(4, 10)
+        # The sentinel at the end keeps an out-of-range -1 at -1.
+        full_to_window = torch.tensor([0] + [100 - i for i in range(1, 41)] + [-1])
+        lengths, prefixes, owners = [3, 2], [5, 0], [2, 0]
+        positions = torch.tensor(
+            [p for start, n in zip(prefixes, lengths) for p in range(start, start + n)]
+        )
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            positions=positions,
+            req_pool_indices=torch.tensor(owners),
+            extend_seq_lens=torch.tensor(lengths),
+            extend_seq_lens_cpu=lengths,
+            out_cache_loc=req_to_token[
+                torch.tensor([2, 2, 2, 0, 0]), positions
+            ].clone(),
+            input_ids=torch.zeros(5, dtype=torch.int64),
+            attn_cp_metadata=None,
+        )
+        snapshot = DeepseekSparseAttnBackend._snapshot_prefill_shared_reads
+        backend = self._backend(req_to_token, full_to_window, batch)
+        expected = self._reads(backend, batch)
+        self.assertIs(snapshot(backend, batch), SharedReadEnds.PRE_REPLAY)
+        req_to_token.fill_(7)
+        full_to_window.fill_(7)
+        self.assertEqual(self._reads(backend, batch), expected)
+
+        # A layout whose kernels read a shared table keeps the coarse barrier.
+        for override in (
+            {"is_glm_loop": False},
+            {"use_mha": True},
+            {"attn_dcp_size": 2},
+            {"dsa_index_kpool": 2},
+            {"hisparse_coordinator": object()},
+            {"_kv_shard_pool": object()},
+        ):
+            with self.subTest(override=override):
+                backend = self._backend(req_to_token, full_to_window, batch, **override)
+                self.assertIs(snapshot(backend, batch), SharedReadEnds.UNKNOWN)
+                self.assertIsNone(backend.forward_metadata.window_token_table)
+
+
 class TestInGraphStaticSwaWindowLocs(CustomTestCase):
     def test_in_graph_static_swa_translation_only_active_during_capture(self):
         from sglang.srt.layers.attention.dsa import dsa_loop
@@ -2036,7 +2144,7 @@ class TestInGraphStaticSwaWindowLocs(CustomTestCase):
                 self.runner_ids = None
                 self.token_to_kv_pool = pool
                 self.forward_metadata = SimpleNamespace(
-                    window_locs=None, window_locs_src=None
+                    window_locs=None, window_locs_src=None, window_token_table=None
                 )
 
         backend = _WindowBackend()

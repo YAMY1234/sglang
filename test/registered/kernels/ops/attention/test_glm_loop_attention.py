@@ -123,6 +123,7 @@ class TestGlmLoopAttention(CustomTestCase):
         self.table = torch.arange(1, 4601, device=self.device).reshape(2, 2300)
         self.backend.req_to_token_pool = SimpleNamespace(req_to_token=self.table)
         self.workspace = torch.zeros(256 << 20, dtype=torch.uint8, device=self.device)
+        self.backend.forward_metadata = SimpleNamespace(window_token_table=None)
 
     def _inputs(self, mode, num_heads=8):
         if mode.is_decode():
@@ -164,7 +165,8 @@ class TestGlmLoopAttention(CustomTestCase):
         self.layer.tp_q_head_num = num_heads or query.shape[1]
         # Each row's valid prefix slots lead it; the fused prefill reads their count.
         self.backend.forward_metadata = SimpleNamespace(
-            dsa_cache_seqlens_int32=(prefix >= 0).sum(-1, dtype=torch.int32)
+            dsa_cache_seqlens_int32=(prefix >= 0).sum(-1, dtype=torch.int32),
+            window_token_table=None,
         )
         return forward_dual_bank(
             self.backend,
@@ -226,7 +228,9 @@ class TestGlmLoopAttention(CustomTestCase):
             )
         )
         self.backend.forward_metadata = SimpleNamespace(
-            cache_seqlens_int32=lengths, max_seq_len_k=self.table.shape[1]
+            cache_seqlens_int32=lengths,
+            max_seq_len_k=self.table.shape[1],
+            window_token_table=None,
         )
         self.layer.tp_q_head_num = heads
         self.layer.v_head_dim = 512
@@ -696,6 +700,7 @@ class TestGlmLoopAttention(CustomTestCase):
                     topk_indices_offset=torch.tensor(
                         [lengths[0] * owner for owner in owners], device=self.device
                     ),
+                    window_token_table=None,
                 )
                 actual = forward_dual_bank(
                     self.backend,

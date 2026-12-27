@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -71,7 +71,10 @@ from sglang.srt.configs.model_config import (
     get_dsa_index_kpool,
 )
 from sglang.srt.environ import envs
-from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+from sglang.srt.layers.attention.base_attn_backend import (
+    AttentionBackend,
+    SharedReadEnds,
+)
 from sglang.srt.layers.attention.dsa import dsa_loop
 from sglang.srt.layers.attention.dsa.dsa_backend_kpool import (
     DeepseekSparseAttnBackendKPoolMixin,
@@ -643,6 +646,9 @@ class DSAMetadata:
     # Source out_cache_loc tensor for in-graph static-SWA window translation
     # (valid only inside the active CUDA graph capture that produced it).
     window_locs_src: Optional[torch.Tensor] = None
+    # ``page_table_1`` in the window sub-pool's ids, taken before the forward so
+    # that no loop layer reads ``req_to_token`` or the full->SWA table later.
+    window_token_table: Optional[torch.Tensor] = None
 
 
 @torch.compile
@@ -1316,7 +1322,8 @@ class DeepseekSparseAttnBackend(
         self.loop_packed_fp8_decode_workspace = SparseDecodeWorkspace()
         self.loop_fused_fp8_decode = envs.SGLANG_ENABLE_GLM_LOOP_FUSED_FP8_DECODE.get()
         self.loop_fused_h64_decode = envs.SGLANG_ENABLE_GLM_LOOP_FUSED_H64_DECODE.get()
-        if is_glm_loop_config(hf_config):
+        self.is_glm_loop = is_glm_loop_config(hf_config)
+        if self.is_glm_loop:
             if self._prims_ts is not None:
                 self._prims_ts.pad_single_bank = True
             self.loop_split_decode_workspace.reserve(
@@ -2548,6 +2555,39 @@ class DeepseekSparseAttnBackend(
         )
         self.forward_metadata = metadata
         self.init_kernel_metadata(forward_batch)
+
+    def _snapshot_prefill_shared_reads(
+        self, forward_batch: ForwardBatch
+    ) -> SharedReadEnds:
+        """Only a loop's paged prefill on static pools is snapshotted: one-shot MHA,
+        CP, DCP, KV shards, HiSparse and an index k-pool read the shared tables in
+        the forward."""
+        metadata = self.forward_metadata
+        if (
+            not self.is_glm_loop
+            or self.use_mha
+            or not self._has_static_swa_window_pool()
+            or is_cp_active(forward_batch)
+            or self.attn_dcp_size > 1
+            or self.dsa_index_kpool > 1
+            or self.hisparse_coordinator is not None
+            or self._kv_shard_pool is not None
+            or metadata.topk_indices_offset is not None
+        ):
+            return SharedReadEnds.UNKNOWN
+        pool = self.token_to_kv_pool
+        self.forward_metadata = replace(
+            metadata,
+            window_token_table=pool.translate_loc_from_full_to_swa(
+                metadata.page_table_1
+            ),
+            window_locs={
+                pool.WINDOW_SUB_POOL: pool.translate_loc_from_full_to_swa(
+                    forward_batch.out_cache_loc
+                )
+            },
+        )
+        return SharedReadEnds.PRE_REPLAY
 
     def init_dcp_prefill_crossover(
         self, *, route: DcpOwnedRoute, partial_dtype: torch.dtype

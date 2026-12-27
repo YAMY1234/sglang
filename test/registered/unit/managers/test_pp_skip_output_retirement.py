@@ -934,6 +934,27 @@ class TestLocalResultBootstrap(CustomTestCase):
         self.assertEqual(manager.request_status, {})
 
 
+class TestLinkerLoads(CustomTestCase):
+    def test_loads_are_held_before_a_chunk_step_frees_pages(self):
+        """Caching or aborting a chunk frees pages the launched forward may still
+        use. A linker load that is not told so writes into them."""
+        stage, _, _ = _run_loop(is_last_rank=True, kv_writes=[])
+        calls = [name for name, _, _ in stage.method_calls]
+        self.assertEqual(
+            calls[calls.index("process_pending_chunked_abort") - 1], "_pp_hold_loads"
+        )
+        for chunked, aborting, held in ((None, None, 0), (1, None, 1), (None, 1, 1)):
+            with self.subTest(chunked=chunked, aborting=aborting):
+                stage, linker = SchedulerPPMixin(), mock.Mock()
+                stage.enable_unified_cache_external_linker = True
+                stage.tree_cache = SimpleNamespace(
+                    linker=SimpleNamespace(cache_linker=linker)
+                )
+                stage.chunked_req, stage._pending_chunked_abort_req = chunked, aborting
+                stage._pp_hold_loads()
+                self.assertEqual(linker.hold_loads.call_count, held)
+
+
 class TestPrebuiltInnerForward(CustomTestCase):
     def test_processed_only_after_the_inner_forward_completes(self):
         """A prebuilt step whose inner idle batch ran a forward carries that

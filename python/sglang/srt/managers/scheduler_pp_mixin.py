@@ -633,6 +633,10 @@ class SchedulerPPMixin:
                 "PP PD prefill: each stage sends a request's last KV chunk when its "
                 "own forward ends (SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND)."
             )
+        if self._pp_has_linker():
+            # ``_pp_hold_loads`` reports them; every other free in this loop
+            # follows this stage's forward of the pages.
+            self.tree_cache.linker.cache_linker.reports_inflight_frees = True
 
         while True:
             server_is_idle = True
@@ -661,6 +665,7 @@ class SchedulerPPMixin:
 
                 self.process_bootstrapped_queue()
 
+                self._pp_hold_loads()
                 self.process_pending_chunked_abort()
                 self.process_prefill_chunk(
                     last_batch=self.last_batch,
@@ -1008,6 +1013,20 @@ class SchedulerPPMixin:
                 None,
             )
         return received
+
+    def _pp_has_linker(self: Scheduler) -> bool:
+        return (
+            self.enable_unified_cache_external_linker
+            and self.tree_cache.linker is not None
+        )
+
+    def _pp_hold_loads(self: Scheduler) -> None:
+        """Before the chunk step: caching or aborting a chunk frees pages that its
+        forward may still use, and a linker load must not write into them yet."""
+        if self._pp_has_linker() and (
+            self.chunked_req is not None or self._pending_chunked_abort_req is not None
+        ):
+            self.tree_cache.linker.cache_linker.hold_loads()
 
     def _pp_flush_idle(self: Scheduler) -> bool:
         return self.is_fully_idle(ignore_waiting=self.pause_state.paused)

@@ -236,6 +236,10 @@ class UnifiedCacheLinker(ABC):
     supernode_domain: Optional[str] = None
     # None when the current stream is the only one using the pages.
     forward_stream: Optional[torch.cuda.Stream] = None
+    # Set by a loop that calls ``hold_loads`` whenever it frees pages that a
+    # launched forward may still use.
+    reports_inflight_frees = False
+    inflight_free_done: Optional[torch.cuda.Event] = None
 
     def record_transfer_ready(self) -> TransferReady:
         """Record what a transfer waits on before it touches device pages.
@@ -250,6 +254,24 @@ class UnifiedCacheLinker(ABC):
         forward_done = device_module.Event()
         forward_done.record(self.forward_stream)
         return TransferReady(indices_ready, forward_done)
+
+    def record_load_ready(self) -> TransferReady:
+        """As ``record_transfer_ready``, for a load into pages allocated for it.
+
+        No forward uses a free page unless the page was freed before that forward
+        ended. A loop that reports those frees (``hold_loads``) makes a load wait
+        for them only, not for every forward launched before it.
+        """
+        if not self.reports_inflight_frees:
+            return self.record_transfer_ready()
+        indices_ready = device_module.Event()
+        indices_ready.record()
+        return TransferReady(indices_ready, self.inflight_free_done)
+
+    def hold_loads(self) -> None:
+        """Pages of the newest forward were freed: later loads wait for its end."""
+        self.inflight_free_done = device_module.Event()
+        self.inflight_free_done.record(self.forward_stream)
 
     def draft_layer_counter(self) -> OffsetLayerCounter:
         """Layer wait hook for the sidecar draft pool.
