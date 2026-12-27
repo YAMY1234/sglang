@@ -140,9 +140,19 @@ struct MuseSparkAllGather {
         .num_rows = num_tokens,
     };
     const auto num_vecs = num_tokens * N / muse_all_gather::kVec;
-    const auto num_blocks = std::min(host::div_ceil(num_vecs, muse_all_gather::kBlock), push.default_blocks);
     const auto fn =
         b.has_value() ? (c.has_value() ? kernel<1, 1> : kernel<1, 0>) : (c.has_value() ? kernel<0, 1> : kernel<0, 0>);
+    // One 128-thread block per SM leaves the poll loop latency bound at M > 256: widen the grid
+    // up to 4 blocks per SM, never past what is co-resident (every block polls other blocks' pushes).
+    static const uint32_t resident = [] {
+      int dev = 0, sms = 0, occ = 0;
+      RuntimeDeviceCheck(cudaGetDevice(&dev));
+      RuntimeDeviceCheck(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+      RuntimeDeviceCheck(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, kernel<1, 1>, muse_all_gather::kBlock, 0));
+      return static_cast<uint32_t>(std::min(occ, 4) * sms);
+    }();
+    const auto num_blocks =
+        std::min(host::div_ceil(num_vecs, muse_all_gather::kBlock), std::max(push.default_blocks, resident));
     host::LaunchKernel(num_blocks, muse_all_gather::kBlock, device.unwrap()).enable_pdl(kUsePDL)(fn, params);
   }
 };

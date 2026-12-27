@@ -17,6 +17,7 @@ from sglang.srt.layers.dp_attention import (
     world_dp_gather_enabled,
 )
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+from sglang.srt.managers.dp_decode_placement import rebind_enabled
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler_components.metrics_reporter import (
     _decode_total_seq_lens,
@@ -597,6 +598,19 @@ class DPDrainColumn:
         self.rows: Optional[list[int]] = None
 
 
+class DPLoadRows:
+    """Every attention-DP rank's running requests and their committed context
+    tokens, from the last MLP-sync gather where every rank ran decode or idle
+    (the ``num_tokens`` and ``attention_pairs`` columns): read by the decode
+    DP re-bind (dp_decode_placement) without a collective of its own."""
+
+    __slots__ = ("num_reqs", "context_tokens")
+
+    def __init__(self) -> None:
+        self.num_reqs: Optional[list[int]] = None
+        self.context_tokens: Optional[list[int]] = None
+
+
 class DPShutdownVoteSent:
     """Whether a gather has carried this rank's own shutdown vote (the adapter is frozen)."""
 
@@ -631,6 +645,7 @@ def prepare_mlp_sync_batch_raw(
     sync_wait_carry: Optional[DPSyncWaitCarry] = None,
     shutdown_vote: Optional[DPShutdownVote] = None,
     drain_column: Optional[DPDrainColumn] = None,
+    load_rows: Optional[DPLoadRows] = None,
 ):
     parallel = get_parallel()
     num_dp_ranks = parallel.num_dp_ranks
@@ -771,6 +786,11 @@ def prepare_mlp_sync_batch_raw(
         shutdown_vote.any = mlp_sync_info.any_shutting_down
     if drain_column is not None and metadata_ready:
         drain_column.rows = mlp_sync_info.tp0_info_cpu[:, 12].tolist()
+    if load_rows is not None and metadata_ready:
+        modes = mlp_sync_info.tp0_info_cpu[:, 5].tolist()
+        if all(m in (ForwardMode.DECODE.value, ForwardMode.IDLE.value) for m in modes):
+            load_rows.num_reqs = mlp_sync_info.global_num_tokens
+            load_rows.context_tokens = mlp_sync_info.global_attention_pairs
     if metadata_ready:
         mlp_sync_info.tbo_split_seq_index, mlp_sync_info.global_forward_mode = (
             tbo_preparer.compute_output(
@@ -859,6 +879,11 @@ class SchedulerDPAttnAdapter:
     shutdown_vote_sent: DPShutdownVoteSent = field(
         default_factory=DPShutdownVoteSent, init=False
     )
+    # Only with the decode re-bind on: off, the gather pays one None check.
+    load_rows: Optional[DPLoadRows] = field(
+        default_factory=lambda: DPLoadRows() if rebind_enabled() else None,
+        init=False,
+    )
 
     def shutdown_vote_pending(self) -> bool:
         """This rank honored a ShutdownReq that no MLP-sync gather has carried yet.
@@ -903,6 +928,7 @@ class SchedulerDPAttnAdapter:
             sync_wait_carry=self.sync_wait_carry,
             shutdown_vote=shutdown_vote,
             drain_column=drain_column,
+            load_rows=self.load_rows,
         )
         if drain_column.rows is not None and self.on_drain_rows is not None:
             self.on_drain_rows(drain_column.rows)

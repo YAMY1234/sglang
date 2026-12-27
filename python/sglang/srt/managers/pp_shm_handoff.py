@@ -183,8 +183,10 @@ class ShmRing:
 
     # ------------------------------------------------------------------ send
     def send(self, obj: Any, sender_iter: int, it_fn) -> None:
+        self.send_bytes(pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL), sender_iter, it_fn)
+
+    def send_bytes(self, payload: bytes, sender_iter: int, it_fn) -> None:
         t0 = time.perf_counter()
-        payload = pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
         flags = _F_DATA
         if len(payload) > self.cap // 4:
             side = f"{self.path}.side{self.side_n}"
@@ -231,6 +233,9 @@ class ShmRing:
         self.t_op += (t1 - t0) + (time.perf_counter() - t2)
 
     # ------------------------------------------------------------------ recv
+    def ready(self) -> bool:
+        return self._load(self._head) > self.pos
+
     def recv(self, it_fn) -> Any:
         t0 = time.perf_counter()
         pos = self.pos
@@ -496,3 +501,114 @@ def _install_hooks(sched, h: PPShmHandoff) -> None:
 
     pp.send_object = types.MethodType(send_object, pp)
     pp.recv_object = types.MethodType(recv_object, pp)
+
+
+class PPOutputFanout:
+    """Output return of the PP executor (w11 PPX): the last stage writes the host
+    copy of every launched batch's output dict, as soon as that copy is done, to
+    one ring per other stage. No relay, no NCCL and no comm stream, so an output
+    never queues behind a proxy. Records carry the launch seq; readers take them
+    in launch order."""
+
+    def __init__(self, h: PPShmHandoff):
+        self.h = h
+        self.last = h.pp_size - 1
+        self.is_last = h.pp_rank == self.last
+        self.tx: List[ShmRing] = []
+        self.rx: Optional[ShmRing] = None
+        self.err: Optional[BaseException] = None
+        self._q = None
+
+    def _path(self, dst: int) -> str:
+        return os.path.join(self.h.dir, f"sglpp-{self.h.token}-out-{self.last}to{dst}")
+
+    # ------------------------------------------------------- last stage
+    def start(self) -> None:
+        import queue
+
+        self._q = queue.SimpleQueue()
+        threading.Thread(target=self._run, name="pp-out-fanout", daemon=True).start()
+
+    def push(self, seq: int, copy_done, host: Dict[str, Any]) -> None:
+        self._q.put((seq, copy_done, host))
+
+    def _run(self) -> None:
+        from sglang.srt.managers.utils import pp_output_rows_to_lists
+
+        try:
+            while True:
+                seq, copy_done, host = self._q.get()
+                copy_done.synchronize()  # releases the GIL
+                if host is not None:  # None: a batch whose output is not sent
+                    pp_output_rows_to_lists(host, copy_done)
+                payload = pickle.dumps({"seq": seq, "d": host}, protocol=pickle.HIGHEST_PROTOCOL)
+                it = self.h.it_fn()
+                for r in self.tx:
+                    r.send_bytes(payload, it, self.h.it_fn)
+        except BaseException as e:  # noqa: BLE001 - re-raised by the loop (check)
+            self.err = e
+            logger.exception("pp-shm output fan-out sender failed")
+            # Readers may be blocked on the next record: make them fail with the cause.
+            poison = pickle.dumps({"seq": -1, "err": repr(e)})
+            for r in self.tx:
+                try:
+                    r.send_bytes(poison, self.h.it_fn(), self.h.it_fn)
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def check(self) -> None:
+        if self.err is not None:
+            raise RuntimeError("pp-shm output fan-out sender failed") from self.err
+
+    # ------------------------------------------------------- other stages
+    def ready(self) -> bool:
+        return self.rx.ready()
+
+    def recv(self, seq: int) -> Dict[str, Any]:
+        msg = self.rx.recv(self.h.it_fn)
+        if msg["seq"] != seq:
+            raise PPShmDesync(
+                f"pp-shm output fan-out: PP{self.h.pp_rank} expected the output of launch {seq}, "
+                f"got {msg['seq']} (local iter={self.h.it_fn()}; sender error: {msg.get('err')})"
+            )
+        return msg["d"]
+
+
+def open_output_fanout(sched, h: PPShmHandoff) -> PPOutputFanout:
+    """Collective on the PP CPU group: every PP rank calls it at the same point."""
+    import torch.distributed as dist
+
+    group = sched.pp_group.cpu_group
+    fo = PPOutputFanout(h)
+    cap = _env_int("SGLANG_PP_SHM_RING_MB", 64) << 20
+    errs: List[Any] = [None] * h.pp_size
+    err = None
+    try:
+        if fo.is_last:
+            for k in range(fo.last):
+                fo.tx.append(ShmRing(fo._path(k), cap, True, f"out {fo.last}->{k}"))
+    except Exception as e:  # noqa: BLE001
+        err = repr(e)
+    dist.all_gather_object(errs, err, group=group)
+    if not any(errs):
+        try:
+            if not fo.is_last:
+                fo.rx = ShmRing(fo._path(h.pp_rank), cap, False, f"out {fo.last}->{h.pp_rank}")
+                fo.rx._rpid.value = os.getpid()
+        except Exception as e:  # noqa: BLE001
+            err = repr(e)
+        dist.all_gather_object(errs, err, group=group)
+    for r in fo.tx:
+        try:
+            os.unlink(r.path)
+        except FileNotFoundError:
+            pass
+    if any(errs):
+        raise RuntimeError(f"PP output fan-out setup failed on some PP rank: {errs}")
+    for k, r in enumerate(fo.tx):
+        h.tx[("o", k)] = r
+    if fo.rx is not None:
+        h.rx[("o", fo.last)] = fo.rx
+    if fo.is_last:
+        fo.start()
+    return fo

@@ -55,7 +55,11 @@ from sglang.srt.disaggregation.checksum import (
     page_indices_for_request,
     state_indices_for_request,
 )
-from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVReceiver
+from sglang.srt.disaggregation.common.conn import (
+    ROOM_TRACE,
+    CommonKVManager,
+    CommonKVReceiver,
+)
 from sglang.srt.disaggregation.decode_hicache_mixin import (
     DecodeHiCachePreallocMixin,
     DecodeHiCacheTransferMixin,
@@ -99,6 +103,7 @@ from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
 from sglang.srt.layers.dcp.layout import dsa_index_k_page_tokens
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import NextBatchPlan, ScheduleBatch
+from sglang.srt.managers.scheduler_components.exit_ledger import record_send
 from sglang.srt.managers.scheduler_components.pool_stats_observer import (
     kv_private_tokens,
     kv_private_window_tokens,
@@ -203,6 +208,17 @@ class _HostStagedAdmissionStats:
     max_window_req_tokens: Optional[Dict[str, int]] = None
     num_device_transfer_reqs: Optional[int] = None
     retracted_tokens: Optional[Tuple[int, Dict[str, int]]] = None
+
+
+def is_decode_local_prefill(req: Req) -> bool:
+    """A prefill-only request sent to a decode server with no prefill peer:
+    the decode server prefills it itself (SGLANG_DISAGG_DECODE_LOCAL_PREFILL)."""
+    return (
+        req.bootstrap_room is None
+        and req.bootstrap_host is None
+        and req.sampling_params.max_new_tokens == 1
+        and envs.SGLANG_DISAGG_DECODE_LOCAL_PREFILL.get()
+    )
 
 
 def _bootstrap_addr(req: Req) -> str:
@@ -530,6 +546,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     """
 
     _defer_publish: bool = False
+    # dp_decode_placement.DecodeRebind when the landing re-bind is on.
+    rebind = None
+    # dp_decode_placement.DecodeLanding when the controller binds at landing.
+    landing = None
 
     def __init__(
         self,
@@ -602,6 +622,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         )
         self.retracted_queue = IndexedReqList(
             ListKind.PD_RETRACTED, abort=self._abort_retracted
+        )
+        # Prefill-only requests prefilled here (`is_decode_local_prefill`).
+        self.local_prefill_queue = IndexedReqList(
+            ListKind.PD_LOCAL_PREFILL, abort=self._abort_local_prefill
         )
         # In-flight authoritative room -> DP-rank lookups, consumed below.
         self._prefill_dp_rank_queries: Dict[
@@ -1322,6 +1346,26 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             bootstrap_addr=_bootstrap_addr(req),
             bootstrap_room=req.bootstrap_room,
         )
+        if self.rebind is not None and req.disagg_rebound_from is not None:
+            # Its prefill completed while another rank held it, whose endpoint
+            # the prefill registered for the room.
+            kv_receiver.landed = True
+            if req.disagg_bootstrap is not None:
+                kv_receiver.bootstrapped_by = (req.disagg_bootstrap[0], 0.0)
+                req.disagg_bootstrap = None
+        elif self.landing is not None and req.disagg_bootstrap is not None:
+            if not is_rebootstrap:
+                # The DP controller bootstrapped the room (bind at landing).
+                endpoint, age_s, landed = req.disagg_bootstrap
+                kv_receiver.bootstrapped_by = (endpoint, age_s)
+                kv_receiver.landed = landed
+            req.disagg_bootstrap = None
+        if ROOM_TRACE:
+            logger.info(
+                "[room-trace] decode rid=%s room=%s rank=%s:%s bootstrapped_by=%s landed=%s",
+                req.rid, req.bootstrap_room, self.kv_manager.local_ip,
+                self.kv_manager.rank_port, kv_receiver.bootstrapped_by, kv_receiver.landed,
+            )
 
         decode_req = DecodeRequest(
             req=req, kv_receiver=kv_receiver, is_rebootstrap=is_rebootstrap
@@ -1412,6 +1456,24 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         for req in [r for r in self.retracted_queue if recv_req.matches(r.rid)]:
             self.scheduler.request_retirer.abort(req)
 
+    def _abort_local_prefill(self, recv_req: AbortReq) -> None:
+        # Not started: no KV yet (a started one is the scheduler's chunked_req).
+        for req in [r for r in self.local_prefill_queue if recv_req.matches(r.rid)]:
+            self.scheduler.request_retirer.abort(
+                req, finished_reason=recv_req.finished_reason
+            )
+
+    def _local_prefill_fits(self, full_tokens: int, window_tokens: int) -> bool:
+        """Whether the pools have ``full_tokens`` full-attention and
+        ``window_tokens`` window tokens free for a local prefill. Asked only
+        when the prefill pass admitted nothing; a cache plugin may free held
+        pages here."""
+        allocator = self.token_to_kv_pool_allocator
+        return allocator.owner_available_size() >= full_tokens and all(
+            allocator.window_available_size(name) >= window_tokens
+            for name in allocator.window_pool_names()
+        )
+
     def _abort_held(self, recv_req: AbortReq) -> None:
         # Held requests hold no KV.
         for req in [r for r in self.held_rebootstrap_reqs if recv_req.matches(r.rid)]:
@@ -1424,6 +1486,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             ListKind.PD_PREALLOC: self.queue,
             ListKind.PD_RETRACTED: self.retracted_queue,
             ListKind.PD_HELD: self.held_rebootstrap_reqs,
+            ListKind.PD_LOCAL_PREFILL: self.local_prefill_queue,
         }
 
     def release_memory_occupation(self):
@@ -1528,6 +1591,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     def _init_receiver(self, decode_req: DecodeRequest, prefill_dp_rank: int) -> None:
         decode_req.awaiting_prefill_dp_rank = False
         decode_req.kv_receiver.init(prefill_dp_rank)
+        if self.landing is not None:
+            self.landing.publish(decode_req.kv_receiver, prefill_dp_rank)
         if (
             get_disagg().disaggregation_decode_allocation_policy == "prefill_complete"
             and decode_req.kv_receiver.conclude_state != KVPoll.Failed
@@ -1828,6 +1893,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 decode_req.kv_receiver = None
                 failed_reqs.append(decode_req)
                 indices_to_remove.add(i)
+
+        if self.rebind is not None:
+            self._rebind_landing(queue, indices_to_remove)
 
         # HiSparse physical constraint: max requests by device buffer capacity.
         # Each admitted req needs a padded buffer plus its speculative scratch.
@@ -2146,6 +2214,47 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self.note_destinations_queued(len(preallocated_reqs))
 
         return preallocated_reqs, failed_reqs
+
+    def _rebind_landing(self, queue, indices_to_remove) -> None:
+        """Hand each request whose prefill completed to the DP controller while
+        the least loaded rank of the last MLP-sync gather, with the request,
+        carries no more than this rank (dp_decode_placement)."""
+        rebind = self.rebind
+        own = None
+        rebound = []
+        for i, decode_req in enumerate(queue):
+            req = decode_req.req
+            if (
+                i in indices_to_remove
+                or not decode_req.waiting_for_input
+                or req.disagg_rebound_from is not None
+            ):
+                continue
+            if own is None:
+                bounds = rebind.bounds(self.scheduler.dp_attn_adapter.load_rows)
+                if bounds is None:
+                    return
+                floor, own = bounds
+            cost = rebind.cost(req)
+            if floor + cost <= own:
+                rebound.append(decode_req)
+                indices_to_remove.add(i)
+            else:
+                own += cost
+        for decode_req in rebound:
+            req = decode_req.req
+            # No ABORT: the prefill keeps the room for the new rank's TransferInfo.
+            decode_req.kv_receiver.abort_notified = True
+            decode_req.kv_receiver.clear()
+            decode_req.kv_receiver = None
+            record_send(req, "rebind")
+            self.scheduler.request_retirer.release(req, checkpoint=False)
+            rebind.hand_off(
+                req.rebind_source,
+                req.disagg_prefill_dp_rank,
+                f"{self.kv_manager.local_ip}:{self.kv_manager.rank_port}",
+            )
+            req.rebind_source = None
 
     def publish_pending_destinations(self) -> None:
         """Send the destinations allocated by an earlier `move_preallocated`,
@@ -4719,7 +4828,7 @@ class SchedulerDisaggregationDecodeMixin:
         # Process pending prebuilt batch: output processing + filter + merge
         new_prebuilt_batch = self.get_new_prebuilt_batch(running_batch)
         if new_prebuilt_batch:
-            assert self.chunked_req is None
+            # A local prefill's chunked_req is not in any decode batch.
             self.batch_result_processor.process_batch_result_prebuilt(
                 new_prebuilt_batch
             )
@@ -4732,8 +4841,13 @@ class SchedulerDisaggregationDecodeMixin:
                 else:
                     running_batch.merge_batch(new_prebuilt_batch)
 
+        local_plan = self.get_new_local_prefill_batch(running_batch)
+        if local_plan is not None:
+            running_batch = local_plan.running_batch
+        if local_plan is not None and local_plan.batch_to_run is not None:
+            ret = local_plan.batch_to_run
         # Schedule decode batch
-        if running_batch.is_empty():
+        elif running_batch.is_empty():
             ret = None
         else:
             running_batch = self.update_running_batch(running_batch)
@@ -4743,6 +4857,51 @@ class SchedulerDisaggregationDecodeMixin:
         if ret:
             set_schedule_time_batch(ret)
         return NextBatchPlan(batch_to_run=ret, running_batch=running_batch)
+
+    def get_new_local_prefill_batch(
+        self: Scheduler, running_batch: ScheduleBatch
+    ) -> Optional[NextBatchPlan]:
+        """The next chunk of the prefill-only requests this server prefills
+        itself, through the aggregated prefill path; None when there are none.
+        It takes turns with a non-empty decode batch."""
+        local_queue = self.disagg_decode_prealloc_queue.local_prefill_queue
+        if not local_queue and self.chunked_req is None:
+            return None
+        if (
+            not running_batch.is_empty()
+            and self.last_batch is not None
+            and self.last_batch.forward_mode.is_extend()
+        ):
+            return NextBatchPlan(batch_to_run=None, running_batch=running_batch)
+        self.process_pending_chunked_abort()
+        if self.chunked_req is not None:
+            # As get_next_batch_to_run: its KV so far joins its prefix.
+            if self.chunked_req.extend_end > self.chunked_req.prefix_len:
+                self.stash_chunked_request(self.chunked_req)
+        # The aggregated pass reads self.waiting_queue, which on a decode
+        # server holds landed requests: point it at the local queue for it,
+        # and bound its chunk by the local chunk size.
+        chunk = (
+            envs.SGLANG_DISAGG_DECODE_LOCAL_PREFILL_CHUNK.get()
+            or self.chunked_prefill_size
+        )
+        saved = self.waiting_queue, self.chunked_prefill_size, self.max_prefill_tokens
+        self.waiting_queue = local_queue
+        self.chunked_prefill_size = chunk
+        self.max_prefill_tokens = min(self.max_prefill_tokens, chunk)
+        try:
+            plan = self.get_new_batch_prefill(running_batch)
+        finally:
+            self.waiting_queue, self.chunked_prefill_size, self.max_prefill_tokens = (
+                saved
+            )
+        if plan.batch_to_run is None and self.chunked_req is None and local_queue:
+            req = local_queue[0]
+            full = len(req.origin_input_ids) + req.sampling_params.max_new_tokens
+            window = min(full, chunk)
+            # A plugin holding pages may free them here; the next pass admits.
+            self.disagg_decode_prealloc_queue._local_prefill_fits(full, window)
+        return plan
 
     def get_new_prebuilt_batch(
         self, running_batch: ScheduleBatch

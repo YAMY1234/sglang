@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import dataclasses
+import itertools
 import logging
 import threading
 import time
@@ -91,6 +92,32 @@ logger = logging.getLogger(__name__)
 
 ABORT_TAG = b"ABORT"
 ABORT_ACK_TAG = b"ABORT_ACK"
+
+ROOM_TRACE = envs.SGLANG_DISAGG_ROOM_TRACE.get()
+_room_trace_seq = itertools.count()
+_EAGER_OPS = (b"REQUEST", b"DRAINED", b"REVOKE", b"BOUND")
+
+
+def room_trace(event: str, src: str, dst: str, msg: List[bytes]) -> None:
+    """One line per control message (SGLANG_DISAGG_ROOM_TRACE); off in measured runs."""
+    head = bytes(msg[0]) if msg else b""
+    if head.isdigit():
+        room = head
+        kind = b"status:" + bytes(msg[1]) if len(msg) > 1 and msg[1].isdigit() else b"transfer-info"
+    else:
+        room = bytes(msg[1]) if len(msg) > 1 and msg[1].isdigit() else b"-"
+        kind = head[:24]
+        if msg[-1] == b"EAGER_RECOMPUTE":
+            kind += b"/" + next((f for f in msg if f in _EAGER_OPS), b"?")
+    logger.info(
+        "[room-trace] %s seq=%d room=%s msg=%s %s -> %s",
+        event,
+        next(_room_trace_seq),
+        room.decode(errors="replace"),
+        kind.decode(errors="replace"),
+        src,
+        dst,
+    )
 
 
 # Reuse a keep-alive session per bootstrap_addr for decode-side bootstrap queries
@@ -1082,14 +1109,24 @@ class CommonKVManager(BaseKVManager):
     def _handle_bootstrap_message(self, msg: List[bytes]) -> bool:
         if self.deferred_bootstrap is None or not msg:
             return False
-        if msg[0] not in (b"BOOTSTRAP", b"ABORT"):
+        if msg[0] not in (b"BOOTSTRAP", b"ABORT", b"REBIND"):
             return False
         try:
             room = int(msg[1])
             endpoint = (msg[2].decode("ascii"), int(msg[3]))
             fan_in = int(msg[4]) if msg[0] == b"BOOTSTRAP" and len(msg) > 4 else 1
+            if msg[0] == b"REBIND":
+                old, fan_in = (msg[4].decode("ascii"), int(msg[5])), int(msg[7])
         except (IndexError, ValueError, UnicodeDecodeError):
             logger.warning("Dropping malformed bootstrap control message")
+            return True
+        if msg[0] == b"REBIND":
+            self._notify_bootstrap(
+                room,
+                self.deferred_bootstrap.rebind(
+                    room, old, endpoint, landed=msg[6] == b"1", fan_in=fan_in
+                ),
+            )
             return True
         if msg[0] == b"BOOTSTRAP":
             self._notify_bootstrap(
@@ -1568,9 +1605,13 @@ class CommonKVManager(BaseKVManager):
 
             def recv_bootstrap():
                 msg = socket.recv_multipart()
+                if ROOM_TRACE:
+                    room_trace("recv", "-", f"{self.local_ip}:{self.rank_port}", msg)
                 return None if self._handle_bootstrap_message(msg) else msg
 
             return recv_bootstrap
+        if ROOM_TRACE:
+            return self._traced_recv(socket, timeout_ms)
         if not self.server_args.enable_pd_role_switch:
             return socket.recv_multipart
 
@@ -1579,6 +1620,23 @@ class CommonKVManager(BaseKVManager):
 
         def recv():
             return socket.recv_multipart() if poller.poll(timeout_ms) else None
+
+        return recv
+
+    def _traced_recv(self, socket, timeout_ms: int):
+        """The worker recv with every message logged (SGLANG_DISAGG_ROOM_TRACE)."""
+        here = f"{self.local_ip}:{self.rank_port}"
+        poller = None
+        if self.server_args.enable_pd_role_switch:
+            poller = zmq.Poller()
+            poller.register(socket, zmq.POLLIN)
+
+        def recv():
+            if poller is not None and not poller.poll(timeout_ms):
+                return None
+            msg = socket.recv_multipart()
+            room_trace("recv", "-", here, msg)
+            return msg
 
         return recv
 
@@ -2244,6 +2302,8 @@ class CommonKVManager(BaseKVManager):
         # not thread-safe; serialize sends per endpoint.
         sock = self._connect(endpoint, is_ipv6=is_ipv6)
         with self._socket_send_locks[endpoint]:
+            if ROOM_TRACE:
+                room_trace("send", f"{self.local_ip}:{self.rank_port}", endpoint, parts)
             sock.send_multipart(parts)
 
     def get_mha_kv_ptrs_with_pp(
@@ -3155,6 +3215,11 @@ class CommonKVReceiver(BaseKVReceiver):
     _prefill_wait_start: Optional[float] = None
     _owns_bootstrap_room: bool = True
     _lifecycle_lock = nullcontext()
+    # Set before init on a decode DP re-bind (dp_decode_placement).
+    landed: bool = False
+    # (host:port, seconds ago) of the endpoint the prefill registered for this
+    # room: the DP controller (bind at landing) or the re-bind's first rank.
+    bootstrapped_by: Optional[Tuple[str, float]] = None
 
     _ctx = zmq.Context()
     _ctx.set(zmq.MAX_SOCKETS, envs.SGLANG_DISAGGREGATION_ZMQ_MAX_SOCKETS.get())
@@ -3257,25 +3322,64 @@ class CommonKVReceiver(BaseKVReceiver):
         self._setup_bootstrap_infos()
         if self.conclude_state == KVPoll.Failed:
             return
-        if policy == "early":
+        if self.bootstrapped_by is not None:
+            # Take the room's endpoint over at each prefill rank, ahead of the
+            # TransferInfo on the same socket; no reply once landed, and every
+            # later prefill message for the room comes here.
+            self._send_rebind()
+        if policy == "early" or self.landed:
+            # A re-bound request's prefill already completed (its first decode
+            # rank heard WaitingForInput): no BOOTSTRAP, send the TransferInfo.
             self.kv_mgr.update_status(self.bootstrap_room, KVPoll.WaitingForInput)
             return
+        if self.bootstrapped_by is not None:
+            # The DP controller sent the BOOTSTRAP; the prefill wait runs from then.
+            self._prefill_wait_start = time.time() - self.bootstrapped_by[1]
+            return
         self._prefill_wait_start = time.time()
+        msg = [
+            b"BOOTSTRAP",
+            str(self.bootstrap_room).encode("ascii"),
+            self.kv_mgr.local_ip.encode("ascii"),
+            str(self.kv_mgr.rank_port).encode("ascii"),
+            str(self.required_dst_info_num).encode("ascii"),
+        ]
+        self._send_to_prefill_ranks(msg)
+
+    def _send_to_prefill_ranks(self, msg: List[bytes]) -> None:
+        """A control message to every prefill rank of the room, on the socket
+        its TransferInfo uses."""
         try:
             for info in self.bootstrap_infos:
                 sock, lock = self._connect_to_bootstrap_server(info)
                 with lock:
-                    sock.send_multipart(
-                        [
-                            b"BOOTSTRAP",
-                            str(self.bootstrap_room).encode("ascii"),
-                            self.kv_mgr.local_ip.encode("ascii"),
-                            str(self.kv_mgr.rank_port).encode("ascii"),
-                            str(self.required_dst_info_num).encode("ascii"),
-                        ]
-                    )
+                    if ROOM_TRACE:
+                        self._trace_send(info, msg)
+                    sock.send_multipart(msg)
         except zmq.ZMQError:
             self.abort()
+
+    def _trace_send(self, info: dict, msg: List[bytes]) -> None:
+        room_trace(
+            "send",
+            f"{self.kv_mgr.local_ip}:{self.kv_mgr.rank_port}",
+            f"{info.get('rank_ip')}:{info.get('rank_port')}",
+            msg,
+        )
+
+    def _send_rebind(self) -> None:
+        host, port = self.bootstrapped_by[0].rsplit(":", 1)
+        msg = [
+            b"REBIND",
+            str(self.bootstrap_room).encode("ascii"),
+            self.kv_mgr.local_ip.encode("ascii"),
+            str(self.kv_mgr.rank_port).encode("ascii"),
+            host.encode("ascii"),
+            port.encode("ascii"),
+            b"1" if self.landed else b"0",
+            str(self.required_dst_info_num).encode("ascii"),
+        ]
+        self._send_to_prefill_ranks(msg)
 
     def poll(self) -> KVPoll:
         with self._lifecycle_lock:
@@ -3580,6 +3684,8 @@ class CommonKVReceiver(BaseKVReceiver):
         try:
             sock, lock = self._connect_to_bootstrap_server(bootstrap_info)
             with lock:
+                if ROOM_TRACE:
+                    self._trace_send(bootstrap_info, message)
                 sock.send_multipart(message)
         except zmq.ZMQError:
             self.kv_mgr.record_failure(

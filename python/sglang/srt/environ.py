@@ -895,6 +895,8 @@ class Envs:
     SGLANG_ENABLE_DISAGG_SAMPLING_MASK = EnvBool(False)
     SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT = EnvInt(300)
     SGLANG_DISAGGREGATION_ZMQ_SEND_TIMEOUT = EnvInt(1)
+    # Debug: log every bootstrap/transfer control message (room, type, src -> dst, seq).
+    SGLANG_DISAGG_ROOM_TRACE = EnvBool(False)
     SGLANG_DISAGGREGATION_HEARTBEAT_INTERVAL = EnvFloat(5.0)
     SGLANG_DISAGGREGATION_HEARTBEAT_MAX_FAILURE = EnvInt(2)
     SGLANG_DISAGGREGATION_WAITING_TIMEOUT = EnvInt(300)
@@ -1031,6 +1033,12 @@ class Envs:
     # draft window), DFLASH draft ring, request rows and Mamba state, a prefill
     # HiCache with an L3 storage backend or write-through, and staging buffers.
     SGLANG_DISAGG_PREFILL_COMPLETE_HYBRID = EnvBool(False)
+    # Decode: a prefill-only request (max_new_tokens 1) sent without bootstrap
+    # info is prefilled on this server instead of waiting for a prefill peer.
+    SGLANG_DISAGG_DECODE_LOCAL_PREFILL = EnvBool(False)
+    # Tokens per chunk of that local prefill (0: --chunked-prefill-size); a
+    # decode server's activation room is sized for its decode steps.
+    SGLANG_DISAGG_DECODE_LOCAL_PREFILL_CHUNK = EnvInt(0)
     # Shortest-prefill-first on prefill: a request requeued after a failed KV load
     # goes first in the waiting queue, in requeue order, instead of by its work.
     SGLANG_DISAGG_PREFILL_RETRY_KEEPS_PLACE = EnvBool(False)
@@ -2638,6 +2646,13 @@ class Envs:
     SGLANG_MUSE_SPARK_HOPPER_KERNELS = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # GB300 (SM103): dense BF16 GEMMs on the pinned shapes run the pinned cuBLASLt
+    # algorithms of unquant.py (bit-identical to cuBLAS); off: cuBLAS picks the algorithm.
+    SGLANG_MUSE_DENSE_PINNED_ALGO = EnvBool(False)
+    # Prefill or non-disaggregated server with TP 1 and one expert rank: run the
+    # NVFP4 routed experts with DeepGEMM MegaMoE instead of the TRT-LLM MoE.
+    # Selected at load; disaggregation decode servers ignore it.
+    SGLANG_ENABLE_MUSE_SPARK_PREFILL_MEGAMOE = EnvBool(False)
     # Muse Spark on MI355X (gfx950): AgentX fast paths, all on by default. Each
     # variable is the off-switch of one optimization; the paths are shape-gated, so
     # they only engage on the Muse Spark shapes they were measured on.
