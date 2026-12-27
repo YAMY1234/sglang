@@ -190,7 +190,9 @@ P_PRESCALE_LOG2 = 8.0
 #: counts of the first unit of CTA 0 (see ``PagedContextFmhaFmk``).
 TRACE_FIELDS = 24
 TRACE_STEPS = 64
-TRACE_STEP_WORDS = 16 * TRACE_STEPS
+#: Per-step clock64 groups of 4 (one per instance; see ``trace`` in ``PagedContextFmhaFmk``).
+TRACE_GROUPS = 40
+TRACE_STEP_WORDS = TRACE_GROUPS * TRACE_STEPS
 #: Shared-memory slots of the fetched-unit ring (``dynamic``). The load warp runs at most four
 #: units ahead of the MMA and softmax warps (three Q stages), so a slot is never overwritten
 #: before both have read it.
@@ -378,7 +380,13 @@ class PagedContextFmhaFmk:
         steps done, masked steps done, epilogue done). The first unit of CTA 0 also gets
         ``%clock64`` per step ``s < TRACE_STEPS`` at ``num_units * TRACE_FIELDS + (4 g + j) *
         TRACE_STEPS + s``: g 0 softmax ``j`` S ready, g 1 softmax ``j`` P arrived, g 2 MMA saw
-        P_j, g 3 MMA committed S_j.
+        P_j, g 3 MMA committed S_j (``p_smem``: issued QK_j(t + 1)), g 4 softmax ``j`` waited
+        ``p_empty`` (P.V_j(t - 1) complete), g 5 softmax ``j`` exponent done (before that wait),
+        g 6 MMA issued P.V_j, g 7 MMA starts waiting ``s_empty_j`` (``p_smem``), g 8 (j = 0) MMA
+        step start, (j = 1) MMA K / V waits done, g 9 softmax ``j`` S load done (after its fence).
+    :param ablate_pv: diagnostic ``p_smem`` build, wrong values: no P.V MMA (its commits stay).
+    :param ablate_qk: diagnostic ``p_smem`` build, wrong values: no QK MMA after a unit's prologue
+        (its commits stay; every step's S is then the prologue's).
     :param dynamic: units are fetched at run time from a global counter (one atomic per unit,
         by the load warp, published to the MMA and softmax warps through a shared-memory ring of
         ``SCHED_STAGES`` slots) instead of per-CTA ranges: a CTA that starts late (its SM held by
@@ -417,8 +425,13 @@ class PagedContextFmhaFmk:
         sum_quant: int = 0,
         reverse: bool = False,
         skip_zero: bool = False,
+        ablate_pv: bool = False,
+        ablate_qk: bool = False,
     ):
         assert num_heads % num_kv_heads == 0
+        assert not ((ablate_pv or ablate_qk) and not p_smem), "bound probes of the p_smem build"
+        self.ablate_pv = ablate_pv
+        self.ablate_qk = ablate_qk
         # PSWA2: row sum from the P the MMA reads (1: E4M3 decoded back to fp16; 2: fp16 exps rounded
         # to E4M3's 3 mantissa bits in integer ops), so O / row_sum uses one set of weights.
         # 3: as 1, but the decode and the sum run after P is handed to the MMA (bitwise-equal to 1).
@@ -1044,6 +1057,11 @@ class PagedContextFmhaFmk:
                             self.issue_pv(pv_tiled_mma, tOtO[j], tOrP[j],
                                           tOrV[None, None, None, v_slot], t > t0, n)  # fmt: skip
                             self.commit(p_empty + j)
+                            if cutlass.const_expr(self.trace):
+                                if rec & (lane == 0) & (t - t0 < TRACE_STEPS):
+                                    trace[step_base + (24 + j) * TRACE_STEPS + t - t0] = (
+                                        cute.arch.clock64()
+                                    )
                             if cutlass.const_expr(self.s_stages == 1):
                                 if has_next:
                                     self.issue_qk(qk_tiled_mma, tStS[j],
@@ -1188,14 +1206,16 @@ class PagedContextFmhaFmk:
         return self.ring_advance(kv_idx, kv_ph, self.kv_stage)
 
     @cute.jit
-    def issue_qk(self, tiled_mma, tStS_j, tSrQ, tSrK, s_full, s_empty, j: cutlass.Constexpr, n):
+    def issue_qk(self, tiled_mma, tStS_j, tSrQ, tSrK, s_full, s_empty, j: cutlass.Constexpr, n,
+                 do_mma: cutlass.Constexpr = True):  # fmt: skip
         """S tile ``n`` of instance ``j`` into its S buffer ``n % s_stages``, once softmax ``j``
         has read that buffer's previous tile; commits ``s_full``."""
         sb = n % self.s_stages
         idx = j * self.s_stages + sb
         cute.arch.mbarrier_wait(s_empty + idx, ((n // self.s_stages) & 1) ^ 1)
         tS = cute.make_tensor(tStS_j.iterator + sb * self.tile_n, tStS_j.layout)
-        self.gemm_qk(tiled_mma, tS, tSrQ, tSrK)
+        if cutlass.const_expr(do_mma):
+            self.gemm_qk(tiled_mma, tS, tSrQ, tSrK)
         self.commit(s_full + idx)
 
     @cute.jit
@@ -1219,11 +1239,17 @@ class PagedContextFmhaFmk:
         kv_full, kv_empty, s_full, s_empty, p_full, p_empty = bars
         t, t0, n, has_next, last_tile, kv_len, q_base, kv_idx, kv_ph, p_ph = step
         trace, step_base, rec = tr
+        if cutlass.const_expr(self.trace):
+            if rec & (lane == 0) & (t - t0 < TRACE_STEPS):
+                trace[step_base + 32 * TRACE_STEPS + t - t0] = cute.arch.clock64()
         v_slot = kv_idx
         cute.arch.mbarrier_wait(kv_full + v_slot, kv_ph)
         k_slot, k_ph = self.ring_advance(kv_idx, kv_ph, self.kv_stage)
         if has_next:
             cute.arch.mbarrier_wait(kv_full + k_slot, k_ph)
+        if cutlass.const_expr(self.trace):
+            if rec & (lane == 0) & (t - t0 < TRACE_STEPS):
+                trace[step_base + 33 * TRACE_STEPS + t - t0] = cute.arch.clock64()
         if t == last_tile:
             # Zero the V rows past the request's last key (any bytes, see the record).
             rows_valid = kv_len - t * self.tile_n
@@ -1236,8 +1262,12 @@ class PagedContextFmhaFmk:
                 cute.arch.sync_warp()
         if has_next:
             for j in cutlass.range_constexpr(self.ni):
+                if cutlass.const_expr(self.trace):
+                    if rec & (lane == 0) & (t - t0 < TRACE_STEPS):
+                        trace[step_base + (28 + j) * TRACE_STEPS + t - t0] = cute.arch.clock64()
                 self.issue_qk(qk_tiled_mma, tStS[j], tSrQ[None, None, None, q_base + j],
-                              tSrK[None, None, None, k_slot], s_full, s_empty, j, n + 1)  # fmt: skip
+                              tSrK[None, None, None, k_slot], s_full, s_empty, j, n + 1,
+                              not self.ablate_qk)  # fmt: skip
                 if cutlass.const_expr(self.trace):
                     if rec & (lane == 0) & (t - t0 < TRACE_STEPS):
                         trace[step_base + (12 + j) * TRACE_STEPS + t - t0] = cute.arch.clock64()
@@ -1246,9 +1276,13 @@ class PagedContextFmhaFmk:
             if cutlass.const_expr(self.trace):
                 if rec & (lane == 0) & (t - t0 < TRACE_STEPS):
                     trace[step_base + (8 + j) * TRACE_STEPS + t - t0] = cute.arch.clock64()
-            self.gemm_pv(pv_tiled_mma, tOtO[j], tOrPs[None, None, None, j],
-                         tOrV[None, None, None, v_slot], t > t0)  # fmt: skip
+            if cutlass.const_expr(not self.ablate_pv):
+                self.gemm_pv(pv_tiled_mma, tOtO[j], tOrPs[None, None, None, j],
+                             tOrV[None, None, None, v_slot], t > t0)  # fmt: skip
             self.commit(p_empty + j)
+            if cutlass.const_expr(self.trace):
+                if rec & (lane == 0) & (t - t0 < TRACE_STEPS):
+                    trace[step_base + (24 + j) * TRACE_STEPS + t - t0] = cute.arch.clock64()
         self.commit(kv_empty + v_slot)
         if has_next:
             self.commit(kv_empty + k_slot)
@@ -1574,6 +1608,9 @@ class PagedContextFmhaFmk:
                 tiled_tmem_load, tS[None, c, 0, 0], (rS[None, c, 0, 0], rMax[None, c])
             )
         cute.arch.fence_view_async_tmem_load()
+        if cutlass.const_expr(self.trace):
+            if rec & (step < TRACE_STEPS):
+                trace[step_base + (36 + inst) * TRACE_STEPS + step] = cute.arch.clock64()
         cute.arch.mbarrier_arrive(s_empty_j + sb)
         tile_max = -Float32.inf
         zero_tile = Int32(0)
@@ -1717,10 +1754,16 @@ class PagedContextFmhaFmk:
                 sum2 = cute.arch.add_packed_f32x2(sum2, (e2, e3))
                 rP_i32[i // 4] = _cvt_f32x4_to_e4m3x4(e0, e1, e2, e3)
             new_sum = sum2[0] + sum2[1]
+        if cutlass.const_expr(self.trace):
+            if rec & (step < TRACE_STEPS):
+                trace[step_base + (20 + inst) * TRACE_STEPS + step] = cute.arch.clock64()
         if not is_first:
             # P.V of the previous step has completed: O is stable until this step's P arrives.
             cute.arch.mbarrier_wait(p_empty_j, pe_ph)
             pe_ph ^= 1
+            if cutlass.const_expr(self.trace):
+                if rec & (step < TRACE_STEPS):
+                    trace[step_base + (16 + inst) * TRACE_STEPS + step] = cute.arch.clock64()
             if cutlass.const_expr(not self.ablate_rescale):
                 if cute.arch.vote_ballot_sync(old_max != new_max) != 0:
                     self.rescale_o(pv_thr_mma, tOtO, cute.math.exp2(acc_log2, fastmath=True), row)
