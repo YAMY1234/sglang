@@ -130,9 +130,18 @@ SLOTS = 3  # the CTA's state page ring (q <= 4)
 SLOTS_WIDE = 2
 
 
+# wkda KFSOL v0.1 (12-19 PT): SGLANG_K31_KDA_KFLOW_SOLX bit 1 = the three-slot ring above q4 too, sized to sm_107's whole
+# per-CTA opt-in (OVERSIZED_MAX, 327 KiB); the groups then alternate on each slot as at q4. Same math and order: bit-identical.
+SOLX = int(os.environ.get("SGLANG_K31_KDA_KFLOW_SOLX", "") or 0)
+OVERSIZED_MAX = 327 * 1024
+# Bit 2 = the q5 / q6 fused scan's two row halves in one key-chunk pass (scan_merged): the chunk's vectors, fold weights and
+# decays are read from shared memory once, not once per half. Same chains, same row trees, same lanes: bit-identical.
+_SOLX_BUILT = set()
+
+
 def ring_slots(tokens):
     """Page slots of the ring at verify length ``tokens``."""
-    return SLOTS if tokens <= 4 else SLOTS_WIDE
+    return SLOTS if tokens <= 4 or (SOLX & 1) else SLOTS_WIDE
 MAX_ITEMS = 16  # items per CTA (tables, raw gates) of the default build
 # Item-capacity builds (a KdaFlow specialization parameter): 16 serves up to 141
 # requests per DP group at 24 heads on Rubin's 212 SMs (24 n / 212 <= 16); 20 serves
@@ -886,7 +895,7 @@ def smem_budget(device):
     props = torch.cuda.get_device_properties(device)
     limit = props.shared_memory_per_block_optin
     if (props.major, props.minor) == (10, 7):
-        limit = max(limit, OVERSIZED_BUDGET)
+        limit = max(limit, OVERSIZED_MAX if SOLX & 1 else OVERSIZED_BUDGET)
     return limit
 
 
@@ -1337,6 +1346,12 @@ class KdaFlow(KdaWS):
                 print(f"K31_KFLOW_SCAN_PF {SCAN_PF} eff={self.spf} heads={heads} tokens={tokens} split={self.split} "
                       f"roll={self.roll} v=0.1", flush=True)
         self.scan_tc = SCAN_TC and tokens == 8  # wkda KFTC v0.1: q 8 only (16 vectors = one m16 tile)
+        # KFSOL bit 2: the q5 / q6 fused scan in one key-chunk pass over all 8 rows (scan_merged).
+        self.merge = bool(SOLX & 2) and tokens in (5, 6) and self.scan_rd and not self.spf and not self.split
+        if SOLX and (SOLX, heads, tokens, self.split) not in _SOLX_BUILT:
+            _SOLX_BUILT.add((SOLX, heads, tokens, self.split))
+            print(f"K31_KFLOW_SOLX {SOLX} heads={heads} tokens={tokens} split={self.split} slots={self.slots} "
+                  f"merge={int(self.merge)} v=0.2", flush=True)
         self.tc_v = SCAN_TC_V  # wkda KFTC v0.2: 2 = rn.satfinite hi + raw-bits lo; 1 = v0.1's cvt.rna split
         if SCAN_TC:
             tkey = (heads, tokens, self.split, tuple(self.skip))
@@ -3067,6 +3082,9 @@ class KdaFlow(KdaWS):
                     elif cutlass.const_expr(self.scan_tc):  # wkda KFTC v0.1: 3xTF32 dot, outputs in the served lane order
                         values = self.scan_tc_item(g, s, pages, pending, lane, warp, xv, fw_s, fu_s, fd_s,
                                                    destination, stored, ud=ud_scan)  # fmt: skip
+                    elif cutlass.const_expr(self.merge):  # KFSOL bit 2
+                        values = self.scan_merged(g, s, pages, pending, lane_in, base, xv,
+                                                  fw_s, fu_s, fd_s, destination, stored)  # fmt: skip
                     else:
                         values = self.scan_halves(g, s, pages, pending, lane_in, base, xv,
                                                   fw_s, fu_s, fd_s, destination, stored)  # fmt: skip
@@ -3468,6 +3486,160 @@ class KdaFlow(KdaWS):
                     keep = reduced[1][m] if upper else reduced[0][m]
                     values.append(keep + cute.arch.shuffle_sync_bfly(send, 1))
         return values
+
+    @cute.jit
+    def scan_merged(self, b, s, pages, pending, lane_in, base, xv, fw_s, fu_s, fd_s,
+                    destination, stored):
+        """KFSOL bit 2: ``scan_halves`` with both halves' rows in one pass over the key chunks
+        (``merged_chunk``), then each half's transposed ^4, ^2 and the ^1 across the halves
+        exactly as there. Per element and per row the same chains in the same order."""
+        T: cutlass.Constexpr = self.tokens
+        NV: cutlass.Constexpr = 2 * T
+        HALF: cutlass.Constexpr = ROWS // 2
+        start = Float32(0)
+        if pending == 0:
+            start = Float32(-0.0)  # S + (-0) == S for every S, -0 included
+        us = cute.make_rmem_tensor((ROWS, T), Float32)
+        for hf in cutlass.range_constexpr(2):
+            for t in cutlass.range_constexpr(T):
+                u4 = load_shared_f32x4(at(fu_s, b, t, base + HALF * hf))
+                for e in cutlass.range_constexpr(4):
+                    us[HALF * hf + e, t] = u4[e]
+        acc = cute.make_rmem_tensor((ROWS, NV), Float32)
+        for rr in cutlass.range_constexpr(ROWS):
+            for m in cutlass.range_constexpr(NV):
+                acc[rr, m] = Float32(0)
+        if cutlass.const_expr(self.roll & 1):
+            for ch in cutlass.range(CHUNKS, unroll=1):
+                self.merged_chunk(acc, ch, b, s, pages, start, pending, us, lane_in, base, xv,
+                                  fw_s, fd_s, destination, stored)  # fmt: skip
+                cute.arch.sync_warp()  # bounds ptxas's load hoisting (spills)
+        else:
+            for ch in cutlass.range_constexpr(CHUNKS):
+                self.merged_chunk(acc, ch, b, s, pages, start, pending, us, lane_in, base, xv,
+                                  fw_s, fd_s, destination, stored)  # fmt: skip
+                if cutlass.const_expr(ch % self.fold_fence == self.fold_fence - 1):
+                    cute.arch.sync_warp()  # bounds ptxas's load hoisting (spills)
+        reduced = []
+        for hf in cutlass.range_constexpr(2):
+            # scan_half's transposed ^4, ^2 over this half's 4 rows.
+            rows = [[acc[HALF * hf + rr, m] for m in range(NV)] for rr in range(HALF)]
+            for stage in cutlass.range_constexpr(2):
+                offset: cutlass.Constexpr = 4 >> stage
+                half: cutlass.Constexpr = len(rows) // 2
+                upper = (lane_in & offset) != 0
+                merged = []
+                for i in cutlass.range_constexpr(half):
+                    row_v = []
+                    if cutlass.const_expr(self.px2 & 512):
+                        for m2 in cutlass.range_constexpr(NV // 2):
+                            sk = []
+                            sg = []
+                            for m in cutlass.range_constexpr(2 * m2, 2 * m2 + 2):
+                                send = rows[i][m] if upper else rows[i + half][m]
+                                keep = rows[i + half][m] if upper else rows[i][m]
+                                sk.append(keep)
+                                sg.append(cute.arch.shuffle_sync_bfly(send, offset))
+                            sa, sb = add2((sk[0], sk[1]), (sg[0], sg[1]))
+                            row_v.append(sa)
+                            row_v.append(sb)
+                    else:
+                        for m in cutlass.range_constexpr(NV):
+                            send = rows[i][m] if upper else rows[i + half][m]
+                            keep = rows[i + half][m] if upper else rows[i][m]
+                            row_v.append(keep + cute.arch.shuffle_sync_bfly(send, offset))
+                    merged.append(row_v)
+                rows = merged
+            reduced.append(rows[0])
+        # scan_halves' transposed ^1 across the halves.
+        upper = (lane_in & 1) != 0
+        values = []
+        if cutlass.const_expr(self.px2 & 512):
+            for m2 in cutlass.range_constexpr(NV // 2):
+                hk = []
+                hg = []
+                for m in cutlass.range_constexpr(2 * m2, 2 * m2 + 2):
+                    send = reduced[0][m] if upper else reduced[1][m]
+                    keep = reduced[1][m] if upper else reduced[0][m]
+                    hk.append(keep)
+                    hg.append(cute.arch.shuffle_sync_bfly(send, 1))
+                ha, hb = add2((hk[0], hk[1]), (hg[0], hg[1]))
+                values.append(ha)
+                values.append(hb)
+        else:
+            for m in cutlass.range_constexpr(NV):
+                send = reduced[0][m] if upper else reduced[1][m]
+                keep = reduced[1][m] if upper else reduced[0][m]
+                values.append(keep + cute.arch.shuffle_sync_bfly(send, 1))
+        return values
+
+    @cute.jit
+    def merged_chunk(self, acc, ch, b, s, pages, start, pend, us, lane_in, base, xv, fw_s,
+                     fd_s, destination, stored):
+        """KFSOL bit 2: ``halves_chunk_rd`` over all 8 rows (base + [0, 8)) at once: the fold
+        chains one token at a time (tokens groups guarded as there), the rows' stores, then
+        the accumulators one key at a time. Same loads per row, each shared operand once."""
+        T: cutlass.Constexpr = self.tokens
+        NV: cutlass.Constexpr = 2 * T
+        NVP: cutlass.Constexpr = vectors(T)
+        key = 4 * (lane_in + LANES * ch)
+        d4 = load_shared_f32x4(at(fd_s, b, key))
+        fcs = [[(start, start) for _p in range(2)] for _r in range(ROWS)]
+        if cutlass.const_expr(self.ffg):
+            GS: cutlass.Constexpr = 2 if self.ffg == 1 else 4
+            fg_next: cutlass.Constexpr = 1 if "ffgp" in self.skip else 0  # KFFG rig-only plant 'ffgp'
+            fct = cute.make_rmem_tensor((ROWS, 4), Float32)
+            for r in cutlass.range_constexpr(ROWS):
+                for e4 in cutlass.range_constexpr(4):
+                    fct[r, e4] = start
+            for gi in cutlass.range_constexpr(-(-T // GS)):
+                g_hi: cutlass.Constexpr = T - 1 - gi * GS
+                g_lo: cutlass.Constexpr = max(g_hi - GS + 1, 0)
+                if g_lo + fg_next < pend:
+                    for k in cutlass.range_constexpr(g_hi - g_lo + 1):
+                        t = g_hi - k
+                        w = load_shared_f32x4(at(fw_s, b, t, key))
+                        for r in cutlass.range_constexpr(ROWS):
+                            for p in cutlass.range_constexpr(2):
+                                fct[r, 2 * p], fct[r, 2 * p + 1] = self.pfma(
+                                    (us[r, t], us[r, t]), (w[2 * p], w[2 * p + 1]),
+                                    (fct[r, 2 * p], fct[r, 2 * p + 1]))  # fmt: skip
+            fcs = [[(fct[r, 2 * p], fct[r, 2 * p + 1]) for p in range(2)] for r in range(ROWS)]
+        else:
+            for i in cutlass.range_constexpr(T):
+                t = T - 1 - i
+                w = load_shared_f32x4(at(fw_s, b, t, key))
+                for r in cutlass.range_constexpr(ROWS):
+                    for p in cutlass.range_constexpr(2):
+                        fcs[r][p] = self.pfma((us[r, t], us[r, t]),
+                                              (w[2 * p], w[2 * p + 1]), fcs[r][p])  # fmt: skip
+        news = []
+        for r in cutlass.range_constexpr(ROWS):
+            row = base + r
+            sv = load_shared_f32x4(at(pages, s, row * K + key))
+            new = [Float32(0) for _ in range(4)]
+            for p in cutlass.range_constexpr(2):
+                pair = self.pfma((sv[2 * p], sv[2 * p + 1]),
+                                 (d4[2 * p], d4[2 * p + 1]), fcs[r][p])  # fmt: skip
+                new[2 * p], new[2 * p + 1] = pair
+            if cutlass.const_expr("store" not in self.skip):  # noqa: SIM102
+                if stored:
+                    store_global_f32x4(at(destination, row, key), new)
+            news.append(new)
+        for e in cutlass.range_constexpr(4):
+            ek = self.rd_key(e)
+            xe = [Float32(0) for _ in range(NVP)]
+            for h in cutlass.range_constexpr(NVP // 4):
+                pos = (((ch * 4 + ek) * (NVP // 4) + h) * LANES + lane_in) * 4
+                x4 = load_shared_f32x4(at(xv, b, pos))
+                for q in cutlass.range_constexpr(4):
+                    xe[4 * h + q] = x4[q]
+            for r in cutlass.range_constexpr(ROWS):
+                for p in cutlass.range_constexpr(NV // 2):
+                    pair = (acc[r, 2 * p], acc[r, 2 * p + 1])
+                    pair = self.pfma((news[r][e], news[r][e]),
+                                     (xe[2 * p], xe[2 * p + 1]), pair)  # fmt: skip
+                    acc[r, 2 * p], acc[r, 2 * p + 1] = pair
 
     @cute.jit
     def scan_half(self, red, hf, b, s, pages, start, pend, lane_in, base, xv, fw_s, fu_s, fd_s,

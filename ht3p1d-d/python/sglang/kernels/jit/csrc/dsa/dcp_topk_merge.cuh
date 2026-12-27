@@ -40,6 +40,7 @@
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/container/tensor.h>
 
+#include <algorithm>
 #include <cstdint>
 
 namespace sglang {
@@ -1197,6 +1198,8 @@ struct PushedParams {
   int32_t max_rows;
   int64_t* trace = nullptr;  // bench only (merge_pushed_wide_traced_kernel): [rows, 8] per CTA
   uint64_t* mc = nullptr;     // owner mode (merge_pushed_owner_kernel): the buffer's multicast address, for t*
+  int32_t* queue = nullptr;   // owner queue (merge_pushed_owner_q_kernel): the call's next row ticket, 0 between calls
+  int32_t rows = 0;           // owner queue: rows of the call (the persistent grid can be smaller)
 };
 
 // This rank failed the certificate: its keys >= t_lo, tagged into its full slot
@@ -1559,9 +1562,11 @@ SGL_DEVICE uint64_t poll_tstar(const uint64_t* slot, uint64_t tag, int rank, int
 /// candidates' positions in slot_s before the select, and after the t* publish all of the block's threads turn them into
 /// slots (one round of kTopK / block-size page-table loads a thread). The non-owner blocks gather as v2. kMut with kV4
 /// (the owner gather only): 1 = slots skip the page table, 2 = positions stored transposed.
+/// kQueue (owner queue, merge_pushed_owner_q_kernel): ticket `qt`, drawn by the caller after its PDL wait, stands for the
+/// block index, and the call has p.rows rows; the caller loops over tickets.
 template <int kNumRanks, int kTopK, int kWarpsPerRank, bool kUsePDL, bool kTrace, bool kOwner = false, bool kSkipNonOwner = false,
-          bool kV2 = false, int kMut = 0, bool kV4 = false>
-SGL_DEVICE void merge_pushed_wide_body(const PushedParams& p) {
+          bool kV2 = false, int kMut = 0, bool kV4 = false, bool kQueue = false>
+SGL_DEVICE void merge_pushed_wide_body(const PushedParams& p, const int qt = 0) {
   constexpr int kRankThreads = 32 * kWarpsPerRank;
   constexpr int kPer = kTopK / kRankThreads;
   constexpr int kWords = kTopK / 32;
@@ -1574,12 +1579,11 @@ SGL_DEVICE void merge_pushed_wide_body(const PushedParams& p) {
   __shared__ int32_t slot_s[kV2 ? kTopK : 1];  // kV2: entry i * kRankThreads + t is thread t's i-th own candidate's slot
 
   const int tid = threadIdx.x;
-  const int n_own = kOwner && static_cast<int>(gridDim.x) > p.rank
-                        ? (static_cast<int>(gridDim.x) - p.rank + kNumRanks - 1) / kNumRanks
-                        : 0;
-  const bool owner = !kOwner || static_cast<int>(blockIdx.x) < n_own;
+  const int n_rows = kQueue ? p.rows : static_cast<int>(gridDim.x);
+  const int b = kQueue ? qt : static_cast<int>(blockIdx.x);
+  const int n_own = kOwner && n_rows > p.rank ? (n_rows - p.rank + kNumRanks - 1) / kNumRanks : 0;
+  const bool owner = !kOwner || b < n_own;
   const int row = [&] {
-    const int b = blockIdx.x;
     if constexpr (!kOwner) return b;
     if (b < n_own) return p.rank + b * kNumRanks;
     const int j = b - n_own, g = j / (kNumRanks - 1), k = j % (kNumRanks - 1);  // the j-th row another rank owns
@@ -1599,7 +1603,7 @@ SGL_DEVICE void merge_pushed_wide_body(const PushedParams& p) {
   };
   stamp(0);
   if (tid == 0) n_cand_smem = 0;
-  device::PDLWaitPrimary<kUsePDL>();
+  if constexpr (!kQueue) device::PDLWaitPrimary<kUsePDL>();
   stamp(1);
   const int64_t c = p.counters[row];
   const uint64_t tag = static_cast<uint64_t>(c % 255) + 1;
@@ -1645,7 +1649,7 @@ SGL_DEVICE void merge_pushed_wide_body(const PushedParams& p) {
   // candidate's position, -1 if none (plain shared stores; the __syncthreads before the select orders them before every
   // read below). gather_block (every thread, after the t* publish): entries j * kBlock + tid become slots in place, all
   // kEach loads in one round; the __syncthreads after the ballot orders these stores before the own threads read their
-  // entries at the output. One row a block: slot_s is never reused within the grid (no WAR / re-arm across rows).
+  // entries at the output. kQueue reuses slot_s for the block's next row only after the body's last __syncthreads.
   const auto put_positions = [&]() {
 #pragma unroll
     for (int i = 0; i < kPer; ++i) {
@@ -1746,7 +1750,7 @@ SGL_DEVICE void merge_pushed_wide_body(const PushedParams& p) {
   }
   if (tid == 0) {
     p.fallback[row] = 0;
-    if (row == 0) atomicAdd(&p.stats[kStatRows], static_cast<unsigned long long>(gridDim.x));
+    if (row == 0) atomicAdd(&p.stats[kStatRows], static_cast<unsigned long long>(n_rows));
   }
 
   // ---- this rank's keys >= t*, in candidate order: word w of the bitmap is warp w % kWarpsPerRank's ballot at i = w / kWarpsPerRank ----
@@ -1876,6 +1880,29 @@ template <int kNumRanks, int kTopK, int kWarpsPerRank, bool kUsePDL, bool kSkipN
 __global__ void __launch_bounds__(32 * kNumRanks * kWarpsPerRank, (32 * kNumRanks * kWarpsPerRank >= 1024 ? 1 : 2))
     merge_pushed_owner4_traced_kernel(const __grid_constant__ PushedParams p) {
   merge_pushed_wide_body<kNumRanks, kTopK, kWarpsPerRank, kUsePDL, true, true, kSkipNonOwner, true, 0, true>(p);
+}
+
+/// Owner queue (word SGLANG_K31_DCP_OWNER_QUEUE): the owner merge (kV2 / kV4 as the words) on a persistent grid whose
+/// blocks draw row tickets from p.queue after the PDL wait, every rank's own rows first (merge_pushed_wide_body's map).
+/// A non-owner row is drawn only after this rank's owner rows are all held by running blocks, and an owner never waits
+/// on a non-owner, so every t* is published and no wait can last, at any row count and any residency (no slot bound).
+/// The block that draws the grid's last ticket (one past the rows per block) re-arms p.queue for the next call.
+template <int kNumRanks, int kTopK, int kWarpsPerRank, bool kUsePDL, bool kV2, bool kV4>
+__global__ void __launch_bounds__(32 * kNumRanks * kWarpsPerRank, (32 * kNumRanks * kWarpsPerRank >= 1024 ? 1 : 2))
+    merge_pushed_owner_q_kernel(const __grid_constant__ PushedParams p) {
+  __shared__ int ticket_s;
+  device::PDLWaitPrimary<kUsePDL>();
+  for (;;) {
+    if (threadIdx.x == 0) {
+      const int t = atomicAdd(p.queue, 1);
+      if (t == p.rows + static_cast<int>(gridDim.x) - 1) atomicExch(p.queue, 0);
+      ticket_s = t;
+    }
+    __syncthreads();
+    const int t = ticket_s;  // rewritten only after the body's last __syncthreads
+    if (t >= p.rows) return;
+    merge_pushed_wide_body<kNumRanks, kTopK, kWarpsPerRank, kUsePDL, false, true, false, kV2, 0, kV4, true>(p, t);
+  }
 }
 
 }  // namespace dcp_topk_merge
@@ -2253,9 +2280,46 @@ struct DcpTopKMergePushedWideKernel {
     run_impl<-1>(logits, local_lens, buffer, peer_ptrs, counters, global_lens, page_table, out_slots, out_local, out_lengths, out_fallback, stats, rank, span, 0, &trace);
   }
 
+  /// Owner queue (word SGLANG_K31_DCP_OWNER_QUEUE): run_owner / run_owner2 / run_owner4 (variant 1 / 2 / 4) on a persistent
+  /// grid of at most `grid` blocks (0: every resident block) that draw rows from `queue` (int32 [1], zero before the first
+  /// call; each call leaves it zero). Same outputs.
+  static void
+  run_owner_q(tvm::ffi::TensorView logits,
+      tvm::ffi::TensorView local_lens,
+      tvm::ffi::TensorView buffer,
+      tvm::ffi::TensorView peer_ptrs,
+      tvm::ffi::TensorView counters,
+      tvm::ffi::TensorView global_lens,
+      tvm::ffi::TensorView page_table,
+      tvm::ffi::TensorView out_slots,
+      tvm::ffi::TensorView out_local,
+      tvm::ffi::TensorView out_lengths,
+      tvm::ffi::TensorView out_fallback,
+      tvm::ffi::TensorView stats,
+      int64_t rank,
+      int64_t span,
+      int64_t mc,
+      tvm::ffi::TensorView queue,
+      int64_t variant,
+      int64_t grid) {
+    using namespace host;
+    TensorMatcher({1}).with_dtype<int32_t>().with_device<kDLCUDA>().verify(queue);
+    RuntimeCheck(variant == 1 || variant == 2 || variant == 4, "dcp_topk_merge_pushed_owner_q: variant ", variant);
+    const auto qd = QueueLaunch{static_cast<int32_t*>(queue.data_ptr()), static_cast<int32_t>(grid)};
+    if (variant == 4) return run_impl<22>(logits, local_lens, buffer, peer_ptrs, counters, global_lens, page_table, out_slots, out_local, out_lengths, out_fallback, stats, rank, span, mc, nullptr, &qd);
+    if (variant == 2) return run_impl<21>(logits, local_lens, buffer, peer_ptrs, counters, global_lens, page_table, out_slots, out_local, out_lengths, out_fallback, stats, rank, span, mc, nullptr, &qd);
+    run_impl<20>(logits, local_lens, buffer, peer_ptrs, counters, global_lens, page_table, out_slots, out_local, out_lengths, out_fallback, stats, rank, span, mc, nullptr, &qd);
+  }
+
+  struct QueueLaunch {
+    int32_t* queue;
+    int32_t grid;
+  };
+
   /// kMode: 0 wide, -1 wide traced, 1 owner, 2 owner traced, 3 owner traced without the non-owner blocks,
   /// 4 owner v2, 5 owner v2 traced, 6 owner v2 traced without the non-owner blocks, 7 / 8 owner v2 mutant 1 / 2,
-  /// 9 owner v4, 10 owner v4 traced, 11 owner v4 traced without the non-owner blocks, 12 / 13 owner v4 mutant 1 / 2.
+  /// 9 owner v4, 10 owner v4 traced, 11 owner v4 traced without the non-owner blocks, 12 / 13 owner v4 mutant 1 / 2,
+  /// 20 / 21 / 22 owner queue (owner, v2, v4).
   template <int kMode>
   static void
   run_impl(tvm::ffi::TensorView logits,
@@ -2273,7 +2337,8 @@ struct DcpTopKMergePushedWideKernel {
       int64_t rank,
       int64_t span,
       int64_t mc,
-      const tvm::ffi::TensorView* trace) {
+      const tvm::ffi::TensorView* trace,
+      const QueueLaunch* qd = nullptr) {
     constexpr bool kTrace = kMode == -1 || kMode == 2 || kMode == 3 || kMode == 5 || kMode == 6 || kMode == 10 || kMode == 11;
     using namespace host;
 
@@ -2332,7 +2397,22 @@ struct DcpTopKMergePushedWideKernel {
       RuntimeCheck(mc != 0, "dcp_topk_merge_pushed_owner: no multicast address");
       q.mc = reinterpret_cast<uint64_t*>(mc);
     }
-    if constexpr (kMode >= 4) {  // owner merge v2: its larger static shared memory must keep the 2 blocks an SM owner mode needs
+    int blocks = rows;
+    if constexpr (kMode >= 20) {  // owner queue: a persistent grid of at most the resident blocks, rows by ticket
+      static const int resident = [] {
+        int n = 0, dev = 0, sms = 0;
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &n, dcp_topk_merge::merge_pushed_owner_q_kernel<kNumRanks, kTopK, kWarpsPerRank, kUsePDL, kMode >= 21, kMode == 22>,
+            static_cast<int>(32 * kNumRanks * kWarpsPerRank), 0);
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        return n * sms;
+      }();
+      RuntimeCheck(resident >= 1, "dcp_topk_merge_pushed_owner_q: no resident block");
+      q.queue = qd->queue;
+      q.rows = rows;
+      blocks = std::min({rows, resident, qd->grid > 0 ? qd->grid : rows});
+    } else if constexpr (kMode >= 4) {  // owner merge v2: its larger static shared memory must keep the 2 blocks an SM owner mode needs
       static const int occ = [] {
         int n = 0;
         if constexpr (kMode >= 9) {
@@ -2349,7 +2429,7 @@ struct DcpTopKMergePushedWideKernel {
       RuntimeCheck(occ >= (32 * kNumRanks * kWarpsPerRank >= 1024 ? 1 : 2), "dcp_topk_merge_pushed_owner2: ", occ,
                    " blocks an SM, owner mode needs 2 (1 at 1024 threads: wattn osp1 bench probe)");
     }
-    LaunchKernel launch(rows, static_cast<int>(32 * kNumRanks * kWarpsPerRank), device_.unwrap());
+    LaunchKernel launch(blocks, static_cast<int>(32 * kNumRanks * kWarpsPerRank), device_.unwrap());
     if constexpr (kMode == 0) {
       launch.enable_pdl(kUsePDL)(kernel, q);
     } else if constexpr (kMode == -1) {
@@ -2371,6 +2451,9 @@ struct DcpTopKMergePushedWideKernel {
     } else if constexpr (kMode == 10 || kMode == 11) {
       launch.enable_pdl(kUsePDL)(
           dcp_topk_merge::merge_pushed_owner4_traced_kernel<kNumRanks, kTopK, kWarpsPerRank, kUsePDL, kMode == 11>, q);
+    } else if constexpr (kMode >= 20) {
+      launch.enable_pdl(kUsePDL)(
+          dcp_topk_merge::merge_pushed_owner_q_kernel<kNumRanks, kTopK, kWarpsPerRank, kUsePDL, kMode >= 21, kMode == 22>, q);
     } else {
       static_assert(kMode == 12 || kMode == 13, "unknown merge mode");
       launch.enable_pdl(kUsePDL)(dcp_topk_merge::merge_pushed_owner4_kernel<kNumRanks, kTopK, kWarpsPerRank, kUsePDL, kMode - 11>, q);

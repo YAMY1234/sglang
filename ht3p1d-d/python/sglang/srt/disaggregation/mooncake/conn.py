@@ -3788,7 +3788,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     self._handle_staging_req(msg)
                     continue
 
-                if self.handle_room_closed(msg):
+                if self.handle_room_closed(msg) or self.handle_promise(msg):
                     continue
                 if self.handle_abort_ack_message(msg):
                     continue

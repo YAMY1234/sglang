@@ -2940,6 +2940,11 @@ class Scheduler(
             output_streamer=self.output_streamer,
             beam_coordinator=self.beam_coordinator,
             abort_request=self.abort_request,
+            release_rate=(
+                self.disagg_decode_prealloc_queue.release_rate
+                if self.disagg_decode_prealloc_queue is not None
+                else None
+            ),
         )
 
     def init_internal_state(self) -> None:
@@ -5003,6 +5008,10 @@ class Scheduler(
             retracted_reqs, new_token_ratio, reqs_to_abort = batch.retract_decode()
             new_available_tokens = self.token_to_kv_pool_allocator.available_size()
             new_token_gained = new_available_tokens - old_available_tokens
+            queue = self.disagg_decode_prealloc_queue
+            if queue is not None and queue.release_rate is not None:
+                # (no capacity: the retracted requests take the pages again to resume)
+                queue.release_rate.free(-new_token_gained)
             mamba_num_gained = (
                 mamba_allocator.available_size() - old_mamba_available
                 if mamba_allocator is not None

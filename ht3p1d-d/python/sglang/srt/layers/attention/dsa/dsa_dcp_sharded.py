@@ -222,6 +222,8 @@ class DcpTopKMerge:
     merge_warps = 0
     owner_merge = False
     owner_all_rows = False  # ow1 word (default off)
+    owner_queue: Optional[torch.Tensor] = None  # SGLANG_K31_DCP_OWNER_QUEUE (default off): the merge's row ticket
+    owner_queue_grid = 0
     _owner_fallback_logged = False
     _cw = None  # K31 COLDW: the dry launch's private state (built once, outside graph capture)
     _cw_kw = None  # K31 COLDW: rows -> the real push's instantiation flags (recorded by merge_pushed)
@@ -297,6 +299,13 @@ class DcpTopKMerge:
         self.owner_v4 = self.owner_v2 and os.environ.get("SGLANG_DCP4_PUSH_OWNER_MERGE_V4", "0") == "1"
         if self.owner_v4:
             print_info_once("DSA DCP4 push merge: owner merge v4 on (SGLANG_DCP4_PUSH_OWNER_MERGE_V4=1)")
+        # owner queue (default off): the owner merge on a persistent grid whose blocks take rows by ticket, own rows first,
+        # so no wait for t* can block (merge_pushed_owner_q_kernel) and owner mode drops the resident-slot bound (owner_call).
+        # Same outputs. SGLANG_K31_DCP_OWNER_QUEUE_GRID (tests only): at most that many blocks.
+        if self.owner_merge and os.environ.get("SGLANG_K31_DCP_OWNER_QUEUE", "0") == "1":
+            self.owner_queue = torch.zeros(1, dtype=torch.int32, device=group.device)
+            self.owner_queue_grid = int(os.environ.get("SGLANG_K31_DCP_OWNER_QUEUE_GRID", "0"))
+            print_info_once(f"DSA DCP4 push merge: owner queue at every row count (SGLANG_K31_DCP_OWNER_QUEUE=1, grid cap {self.owner_queue_grid})")
         # owner mode at every row count (default off): below the cluster-launch limit too, with the plain-launch push; same
         # outputs (the same kernels as above the limit). Read here, applied after the group agrees on the limits.
         self.owner_all_rows = os.environ.get("SGLANG_DCP4_PUSH_OWNER_ALL_ROWS", "0") == "1"
@@ -518,8 +527,12 @@ class DcpTopKMerge:
 
     def owner_call(self, rows: int) -> bool:
         """Owner mode for a call of ``rows`` rows: the plain launch on every rank, and per rank fewer rows waiting for t*
-        than resident merge blocks. Group-agreed limits, so all ranks decide alike."""
-        return self.owner_merge and self.owner_cluster_rows < rows and rows - rows // self.world < self.owner_slots
+        than resident merge blocks unless the owner queue takes rows in order. Group-agreed limits, so all ranks decide alike."""
+        return (
+            self.owner_merge
+            and self.owner_cluster_rows < rows
+            and (self.owner_queue is not None or rows - rows // self.world < self.owner_slots)
+        )
 
     def merge_pushed(
         self,
@@ -651,6 +664,8 @@ class DcpTopKMerge:
             owner_v2=self.owner_v2,
             owner_v4=self.owner_v4,
             sel_squeeze=((11 if self.sel_squeeze & 16 else 3) if self.sel_squeeze & 4 else 1) if self.sel_squeeze & 1 else 0,
+            owner_queue=self.owner_queue if owner else None,
+            owner_queue_grid=self.owner_queue_grid,
         )
         return local, lengths
 

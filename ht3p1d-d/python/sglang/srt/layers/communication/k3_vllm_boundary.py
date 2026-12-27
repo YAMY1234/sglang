@@ -658,15 +658,19 @@ PREPUSH_V17 = _os.environ.get("SGLANG_K31_OPROJ_PREPUSH_V17", "0").strip()
 if PREPUSH_V17 not in ("0", "1", "2"):
     raise ValueError(f"SGLANG_K31_OPROJ_PREPUSH_V17={PREPUSH_V17!r}: want 0, 1 or 2")
 _V17_ON = PREPUSH_V17 != "0"
+_V17_TOP = 864  # V17 r864: top row of the V17 band and of its CHECK range (was 768)
 if _V17_ON:
     _V17_T1, _V17_T2 = ((128, 256), (1, 1), False, 128), ((256, 256), (2, 1), False, 256)
     PREPUSH_TACTICS += ((577, 640, _V17_T1), (641, 768, _V17_T1 if PREPUSH_V17 == "1" else _V17_T2))
-# SGLANG_K31_OPROJ_PREPUSH_V17_CHECK=1 (rig only): each eager (warm-up) push at R 577-768 also runs A's pair (stock o_proj +
+    # V17 r864 (12-20, D cap 129-144): R 769-864 take T1, the only compiled push tile that still fits one tile a CTA there
+    # (7 x 28 = 196 <= 212 SMs; T2 needs 4 x 28 = 112 > 106 clusters, the swap tiles 196 > 106). Default rows word 64-864.
+    PREPUSH_TACTICS += ((769, _V17_TOP, _V17_T1),)
+# SGLANG_K31_OPROJ_PREPUSH_V17_CHECK=1 (rig only): each eager (warm-up) push at R 577-864 also runs A's pair (stock o_proj +
 # push reduce) from the same state and compares out / prefix / blocks bit for bit; a group mismatch refuses that R for good.
 _V17_CHECK = _V17_ON and _os.environ.get("SGLANG_K31_OPROJ_PREPUSH_V17_CHECK", "0").strip() == "1"
 _V17_STAT: dict = {}  # rows -> [checks, group-mismatched checks, maxabs, closed (captured), refused]
 _V17_PEND: dict = {}  # data_ptr of a pushed placeholder -> (stock o_proj partial, rows, N, K, random-pair operands)
-_PREPUSH_ROWS_SPEC = _os.environ.get("SGLANG_K31_OPROJ_PREPUSH_ROWS", "64-768" if _V17_ON else "64-576")
+_PREPUSH_ROWS_SPEC = _os.environ.get("SGLANG_K31_OPROJ_PREPUSH_ROWS", f"64-{_V17_TOP}" if _V17_ON else "64-576")
 PREPUSH_CALLS = {"push": 0, "reduce_nopush": 0}
 _ARMED = None  # (parity, rows) of the port gather whose reduce has not run yet
 _PUSHED: dict = {}  # data_ptr of a pushed placeholder partial -> (placeholder, parity)
@@ -708,7 +712,7 @@ def prepush_tactic(rows: int):
     """The push tactic for ``rows`` global rows, or None (not in the rows word or the table)."""
     if not any(lo <= rows <= hi for lo, hi in _PREPUSH_ROWS):
         return None
-    if _V17_CHECK and 576 < rows <= 768 and not _v17_gate(rows):  # PREPUSH v1.7: a refused R runs the stock pair
+    if _V17_CHECK and 576 < rows <= _V17_TOP and not _v17_gate(rows):  # PREPUSH v1.7: a refused R runs the stock pair
         return None
     for lo, hi, tac in PREPUSH_TACTICS:
         if lo <= rows <= hi:
@@ -741,7 +745,7 @@ def _v17_ref(o_proj, x):
         return None
     rows = _ARMED[1]
     st = _V17_STAT.get(rows)
-    if not 576 < rows <= 768 or (st is not None and (st[3] or st[4])) or prepush_tactic(rows) is None:
+    if not 576 < rows <= _V17_TOP or (st is not None and (st[3] or st[4])) or prepush_tactic(rows) is None:
         return None
     ref = o_proj.quant_method.apply(o_proj, x, bias=None)
     if ref.dtype != torch.bfloat16 or ref.dim() != 2 or ref.shape[0] != rows or not ref.is_contiguous():

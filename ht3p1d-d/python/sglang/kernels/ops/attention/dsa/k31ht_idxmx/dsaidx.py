@@ -15,7 +15,7 @@ loc % dcp == rank, else -1; -1 = not written), made at the lowest DSA layer id o
 Numerics vs the served writers (both vLLM's served form, rule 7 default; our kernel-correctness gate applies): the scale rule above vs
 amax.clamp_min(1e-4) / 6 with an exponent ceil (equal except blocks with amax < 6e-4 and log2f rounding at exact powers of two), head
 weights exact vs bf16(gate x 32^-0.5) x 128^-0.5, key LayerNorm in the kernel's FP32 order.
-Proof: 'K31_DSAIDX ENGAGED rank=<r> pid=<p>: rows=.. pitch=.. pages=.. dcp=../.. compile_s=..' once per compiled shape;
+Proof: 'K31_DSAIDX ENGAGED rank=<r> pid=<p>: rows=.. pitch=.. key_col=.. weight_col=.. compile_s=..' once per compiled shape;
 'K31_DSAIDX DECLINE rank=<r> pid=<p>: reason=..' once per reason (the caller then runs the served path); STATS['calls'] per call.
 Unit-only plants (argument `plant`, never read from the environment): 1 slots unfiltered (no DCP owner filter), 2 row = loc (no
 // dcp), 3 weight column + 1, 4 key column + 8, 5 query scale bytes + 1, 6 query nibbles swapped, 7 weights by the served double
@@ -36,6 +36,7 @@ ENABLED = os.environ.get("SGLANG_K31_DSAIDX", "0") == "1"
 HEADS, DIM, PAGE, ROW_B = 32, 128, 64, 68
 FP4_ROW = HEADS * DIM // 2  # E2M1 query bytes a row
 CAP = 1024  # rows a call (the indexer's DUAL_STREAM_TOKEN_THRESHOLD)
+PAGES_MAX = 2**31 - 1  # index-K pages the compiled instance is declared for (an upper bound of any pool)
 STATS = {"calls": 0, "declines": 0, "slot_maps": 0}
 _SAID: set = set()
 _COMPILED: dict = {}
@@ -108,8 +109,8 @@ def _kernel_class():
     return DsaIndexW32, cutlass
 
 
-def _compiled(rows: int, pitch: int, pages: int, device: torch.device, key_col: int, weight_col: int):
-    ck = (rows, pitch, pages, device.index, key_col, weight_col)
+def _compiled(rows: int, pitch: int, device: torch.device, key_col: int, weight_col: int):
+    ck = (rows, pitch, device.index, key_col, weight_col)
     hit = _COMPILED.get(ck)
     if hit is not None:
         return hit
@@ -127,7 +128,9 @@ def _compiled(rows: int, pitch: int, pages: int, device: torch.device, key_col: 
         host.fake((rows, HEADS * DIM), (HEADS * DIM, 1)),
         host.fake((DIM,), (1,), torch.float32, 4),
         host.fake((DIM,), (1,), torch.float32, 4),
-        host.fake((pages, PAGE, ROW_B), None, torch.uint8),
+        # The kernel reads only the page layout (same code for any page count), so one instance covers every pool size up
+        # to the int32 bound; the pool's own size (set by free memory at boot) would make a new instance every boot.
+        host.fake((PAGES_MAX, PAGE, ROW_B), None, torch.uint8),
         host.fake((rows,), (1,), torch.int64, 8),
         host.fake((rows, HEADS, DIM), None, torch.uint8),
         host.fake((rows, HEADS), None, torch.bfloat16, 4),
@@ -136,7 +139,7 @@ def _compiled(rows: int, pitch: int, pages: int, device: torch.device, key_col: 
     )
     fn = cute.compile(k, *args, make_fake_stream())
     _COMPILED[ck] = fn
-    _say("ENGAGED", f"rows={rows} pitch={pitch} pages={pages} key_col={key_col} weight_col={weight_col} "
+    _say("ENGAGED", f"rows={rows} pitch={pitch} key_col={key_col} weight_col={weight_col} "
                     f"compile_s={time.time() - t0:.1f}")
     return fn
 
@@ -182,7 +185,7 @@ def run(kw, q, norm_w, norm_b, eps: float, cache2d, loc, dcp_size: int, dcp_rank
     dev = kw.device
     pages = cache2d.shape[0]
     key_col, weight_col = (8 if plant == 4 else 0), DIM + (1 if plant == 3 else 0)
-    fn = _compiled(t, kw.stride(0), pages, dev, key_col, weight_col)
+    fn = _compiled(t, kw.stride(0), dev, key_col, weight_col)
     loc64 = loc if loc.dtype == torch.int64 else loc.to(torch.int64)
     rows = slot_rows(loc64, dcp_size, dcp_rank, layer_id, plant if plant in (1, 2) else 0)
     qbuf = torch.empty((t, HEADS, DIM), dtype=torch.uint8, device=dev)

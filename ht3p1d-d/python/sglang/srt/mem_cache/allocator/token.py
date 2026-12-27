@@ -67,6 +67,8 @@ class TokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             return
 
         if self.free_group is None:
+            if self.on_free is not None:
+                self.on_free(free_index.numel())
             if self.need_sort:
                 self.release_pages = torch.cat((self.release_pages, free_index))
             else:

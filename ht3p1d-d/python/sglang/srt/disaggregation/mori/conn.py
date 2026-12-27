@@ -1019,7 +1019,7 @@ class MoriKVManager(CommonKVManager):
                     if msg and msg[0] == MoriKVManager.AUX_DATA_HEADER:
                         self._handle_aux_data(msg)
                         continue
-                    if self.handle_room_closed(msg):
+                    if self.handle_room_closed(msg) or self.handle_promise(msg):
                         continue
                     if self.handle_abort_ack_message(msg):
                         continue

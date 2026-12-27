@@ -997,10 +997,23 @@ class Envs:
     # request, not when the last stage finishes it, so decode's destinations reach each
     # stage before that stage's forward ends; each stage sends at its forward end.
     SGLANG_PP_PD_READY_AT_ADMIT = EnvBool(False)
+    # With SGLANG_PP_PD_READY_AT_ADMIT: the last stage tells decode when it launches the
+    # request's last chunk, not PP0 at admission; earlier stages keep their KV stashed.
+    SGLANG_PP_PD_READY_AT_LAST_LAUNCH = EnvBool(False)
+    # Decode (set on both roles): read PP0's admission promise ("L tokens, do not allocate yet")
+    # and keep it on the prealloc queue entry (DecodeRequest.promised_tokens) for Atrium; it
+    # registers with the mark, so a prefill without it sends nothing. Allocation is unchanged.
+    SGLANG_PD_PROMISE_AT_ADMIT = EnvBool(False)
     # With SGLANG_PP_PD_READY_AT_ADMIT: each decode DP publishes the tokens it can still allocate
     # to each prefill's first stage after its allocation pass; prefill admits only what fits.
     # Set on both roles.
     SGLANG_PD_DECODE_HEADROOM = EnvBool(False)
+    # Decode: send each message to a prefill's bootstrap socket as one zmq frame (wire version 1:
+    # every frame is a GIL handoff on both sides). The prefill tree must read it (ownfwd-1225 part A on).
+    SGLANG_PD_BOOTSTRAP_ONE_FRAME = EnvBool(False)
+    # With it: decode's credit adds Atrium's secondary and demoting pages, leaves readied requests to
+    # prefill's count, and carries its release rate; PP0 adds rate x its admission-to-readiness time.
+    SGLANG_PD_DECODE_CREDIT_SOL = EnvBool(False)
 
     # ===================================================================
     # Distributed and model-parallel runtime
@@ -3255,3 +3268,8 @@ _handle_deprecated_envs()
 # module free of non-stdlib side effects.
 if envs.SGLANG_CUDA_COREDUMP.get():
     import sglang.srt.debug_utils.cuda_coredump  # noqa: F401, E402  # isort: skip
+
+# SGLANG_K31_CUTE_AOT=1 (K3.1 D, default off): CuTe DSL instances stored under SGLANG_CACHE_DIR are loaded instead of traced
+# and JIT-built again (sglang/kernels/cute_aot.py).
+if os.environ.get("SGLANG_K31_CUTE_AOT", "0") == "1":
+    import sglang.kernels.cute_aot  # noqa: F401, E402  # isort: skip
