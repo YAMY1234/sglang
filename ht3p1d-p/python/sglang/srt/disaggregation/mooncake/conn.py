@@ -7,6 +7,7 @@ import os
 import struct
 import threading
 import time
+import traceback
 from collections import defaultdict
 from typing import Dict, List, Optional, Set, Tuple, Union
 
@@ -113,6 +114,9 @@ _K31_PFUSE = os.environ.get("SGLANG_K31_PFUSE", "0").strip() == "1"
 _K31_PFUSE_CHECK_FIRST = int(os.environ.get("SGLANG_K31_PFUSE_CHECK_FIRST", "8"))
 _K31_PFUSE_CHECK_EVERY = int(os.environ.get("SGLANG_K31_PFUSE_CHECK_EVERY", "61"))
 _K31_PFUSE_ON_FAIL = os.environ.get("SGLANG_K31_PFUSE_ON_FAIL", "served").strip()
+# sendpath-1226 (default off): SGLANG_K31_PFUSE_PAGED=1 packs the DSA index-K in decode's page layout, as the served path does, so a
+# run of decode pages is one descriptor per buffer instead of two per page; the XT stats then count PFUSE's descriptors too.
+_K31_PFUSE_PAGED = os.environ.get("SGLANG_K31_PFUSE_PAGED", "0").strip() == "1"
 if _K31_PFUSE_CHECK_FIRST < 0 or _K31_PFUSE_CHECK_EVERY < 0 or _K31_PFUSE_ON_FAIL not in ("served", "raise"):
     raise ValueError(
         "K31_PFUSE v1.0: SGLANG_K31_PFUSE_CHECK_FIRST and _CHECK_EVERY must be >= 0, SGLANG_K31_PFUSE_ON_FAIL served or raise"
@@ -430,6 +434,7 @@ def _k31_pfuse_send(
     when the served path must run: a layout PFUSE does not cover (draft entries, no pack cache, SEND_CALLS <= 0, no custom pool,
     odd index-K layout), an input the served path rejects (it raises there), a pack that does not fit (the served path then falls
     back per rank), or a failed in-situ check."""
+    t0 = time.perf_counter()
     page_size = mgr.kv_args.page_size
     dcp = dst_dcp_size
     served_calls = envs.SGLANG_DISAGG_DCP_SEND_CALLS.get()
@@ -467,6 +472,9 @@ def _k31_pfuse_send(
         )
         if min(units_per_page for _, _, units_per_page in pieces) <= page_size:
             return None
+    paged = _K31_PFUSE_PAGED and bool(pieces)
+    if paged and page_bytes != page_size * (value_bytes + scale_bytes):
+        return None
     widths = [dcp_token_item_lens[e] for e in range(num_target)]
     key = (
         "k31_pfuse",
@@ -478,8 +486,13 @@ def _k31_pfuse_send(
         None if dsa_index_k is None else (tuple(dsa_index_k[0]), dsa_index_k[2]),
     )
     chunk = pack_cache.get(key)
+    if chunk is not None and paged and chunk["dst"] is not dst_kv_indices and not np.array_equal(chunk["dst"], dst_kv_indices):
+        chunk = None  # a paged pack is laid out for the decode page table it was made for
     if chunk is None:
-        from sglang.srt.disaggregation.common.dcp_pack import pack_dcp_row_segments
+        from sglang.srt.disaggregation.common.dcp_pack import (
+            PagedSegment,
+            pack_dcp_row_segments,
+        )
 
         # Rank r owns the chunk offsets t = first_r + k * dcp (build_dcp_token_transfer_plan); its local destination row is
         # (src_page_offset * page_size + t) // dcp = (src_page_offset * page_size + first_r) // dcp + k.
@@ -502,18 +515,26 @@ def _k31_pfuse_send(
         rows = src_page * page_size
         rows += rem
         segments = [([src_kv_ptrs[e] for e in range(num_target)], rows, list(widths))]
-        for width, unit_offset, units_per_page in pieces:
+        paged_seg = paged_rows = None
+        if paged:
+            lq, lr = np.divmod(local, page_size)
+            dst_rows = np.asarray(dst_kv_indices, dtype=np.int64)[lq] * page_size + lr
+            out_rows, first_pages, num_pages = paged_pack_rows(dst_rows, dict(enumerate(spans)), page_size)
+            paged_pieces = [(0, value_bytes), (page_size * value_bytes, scale_bytes)]
+            paged_seg = PagedSegment(dsa_index_k[0], rows, out_rows, num_pages * page_bytes, page_size, page_bytes, paged_pieces)
+            paged_rows = (dst_rows, first_pages, paged_pieces)
+        for width, unit_offset, units_per_page in () if paged else pieces:
             units = src_page * units_per_page  # = rows // page_size * units_per_page + unit_offset + rows % page_size
             if unit_offset:
                 units += unit_offset
             units += rem
             segments.append((dsa_index_k[0], units, [width] * len(dsa_index_k[0])))
         pack_cache.clear()
-        bases = pack_dcp_row_segments(pack_buffer, segments)
+        bases = pack_dcp_row_segments(pack_buffer, segments, paged_seg)
         if bases is None:
             return None
-        chunk = {"spans": spans, "local": local, "bases": bases, "widths": widths, "pieces": pieces, "dst": None, "desc": None,
-                 "segs": segments}
+        chunk = {"spans": spans, "local": local, "bases": bases, "widths": widths, "pieces": () if paged else pieces, "dst": None,
+                 "desc": None, "segs": segments, "paged": paged_rows}
         pack_cache[key] = chunk
     if chunk["dst"] is None or (
         chunk["dst"] is not dst_kv_indices and not np.array_equal(chunk["dst"], dst_kv_indices)
@@ -536,6 +557,17 @@ def _k31_pfuse_send(
     dst = np.concatenate(parts_d)
     src = desc["src"][pos : pos + count]
     lens = desc["len"][pos : pos + count]
+    num_ix = 0
+    if chunk["paged"] is not None:
+        dst_rows, first_pages, paged_pieces = chunk["paged"]
+        start, end = chunk["spans"][dst_dcp_rank]
+        jobs = paged_transfer_blocks(dst_rows[start:end], first_pages[dst_dcp_rank], list(zip(chunk["bases"][1], ix_dst)),
+                                     page_rows=page_size, page_nbytes=page_bytes, pieces=paged_pieces)
+        ix = np.asarray([b for blocks in jobs for b in blocks], dtype=np.int64).reshape(-1, 3)
+        num_ix = ix.shape[0]
+        src, dst, lens = np.concatenate((src, ix[:, 0])), np.concatenate((dst, ix[:, 1])), np.concatenate((lens, ix[:, 2]))
+        count += num_ix
+    t1 = time.perf_counter()
     step = -(-count // served_calls)
     calls = [
         (src[i : i + step].tolist(), dst[i : i + step].tolist(), lens[i : i + step].tolist())
@@ -572,6 +604,8 @@ def _k31_pfuse_send(
             _k31_pfuse_fail(what, dst_dcp_rank, num_kv_tokens, seq)
             return None
     _k31_pf_count("sends")
+    split = getattr(mgr._xt_split, "v", None) if _K31_PFUSE_PAGED and mgr._xt_interval > 0 else None
+    t2 = time.perf_counter()
     futures = [
         executor.submit(mgr.engine.batch_transfer_sync, mooncake_session_id, s, d, n)
         for s, d, n in calls
@@ -581,6 +615,13 @@ def _k31_pfuse_send(
     finally:
         # No write may outlive this call: the next rank reuses the pack.
         concurrent.futures.wait(futures)
+        if split is not None:
+            split[0] += t1 - t0
+            split[1] += t2 - t1
+            split[2] += time.perf_counter() - t2
+            split[3] += count
+            split[4] += int(lens.sum())
+            split[5] += num_ix
 
 
 FAILED_SESSION_RECOVERIES = Counter(
@@ -596,6 +637,47 @@ class FailedSessionProbe:
     last_requested: float
     next_probe_at: float
     interval: float
+
+
+class _RoomSends:
+    """Prefill: one room's transfer jobs on this rank, as counts that only grow, each
+    written by one thread: posted by the scheduler (add_transfer_request), state_posted
+    under _state_last_lock (_handle_state_dst), done and state_done by the room's transfer
+    worker when a job is sent or dropped. No lock is taken to read them."""
+
+    __slots__ = ("posted", "done", "state_posted", "state_done")
+
+    def __init__(self):
+        self.posted = self.done = self.state_posted = self.state_done = 0
+
+
+class _SendWait:
+    """One room's send on this rank, for a free held behind it (forward_safe_free.SendHold). Only the host
+    waits for it: the transfer worker that ends the send itself waits for GPU work (index copies, the DCP
+    pack), so a GPU stream must never wait for the worker."""
+
+    __slots__ = ("kv_mgr", "room")
+
+    def __init__(self, kv_mgr, room: int):
+        self.kv_mgr, self.room = kv_mgr, room
+
+    def ended(self) -> bool:
+        return self.kv_mgr.room_sends_ended(self.room)
+
+    def wait_host(self) -> None:
+        cv = self.kv_mgr._send_cv
+        with cv:
+            cv.wait_for(self.ended)
+
+
+class _StateWait(_SendWait):
+    """SGLANG_PP_PD_RELEASE_STATE_AT_SEND: a _SendWait that also waits for a parked state still to be released by
+    STATE_DST (room_state_ended)."""
+
+    __slots__ = ()
+
+    def ended(self) -> bool:
+        return self.kv_mgr.room_state_ended(self.room)
 
 
 _UINT64_MASK = (1 << 64) - 1
@@ -792,6 +874,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     supports_role_switch = True
     # Bootstrap thread defers the ABORT ack until the transfer worker drains.
     supports_deferred_decode_kv_release = True
+    # Prefill: notified when a room's job ends, for send_wait (SGLANG_PP_PD_RELEASE_OWN_SEND); None until the first.
+    _send_cv: Optional[threading.Condition] = None
     # SGLANG_PD_DECODE_HEADROOM (set by the prefill loop): admitted room -> {decode rank
     # b"ip:port": sequence of its last headroom report received before its destinations}.
     # Decode reports after every destination on the same socket, so a report with a
@@ -822,10 +906,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         # Set by teardown() to make worker threads exit (P<->D role switch).
         self._stopped = False
         self._worker_threads: List[threading.Thread] = []
+        # The first P-side worker thread (transfer worker, bootstrap thread) that ended by an exception, with its
+        # traceback: the scheduler raises it at its next pass (process_disagg_prefill_inflight_queue).
+        self.worker_failure: Optional[str] = None
         self._dcp_send_stats_lock = threading.Lock()
         self._dcp_send_stats = self._new_dcp_send_stats()
         self._xt_interval = envs.SGLANG_DISAGG_TRANSFER_TIME_STATS_INTERVAL.get()
         self._xt_lock = threading.Lock()
+        self._wire_lat: List[float] = []
+        self._wire_since = time.time()
         self._xt_first: Dict[int, float] = {}
         # When decode's destinations of a room landed (bootstrap thread).
         self._xt_dst: Dict[int, float] = {}
@@ -863,6 +952,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
             self.session_failures = defaultdict(int)
             self.failed_sessions = set()
+            # room -> its transfer jobs here (room_sends_ended).
+            self._room_sends: Dict[int, _RoomSends] = {}
             # Only the probe loop fills this; empty when the probe is off.
             self.failed_session_probes: Dict[str, FailedSessionProbe] = {}
             # Separate from failed_sessions, which _run_one_probe_pass clears
@@ -919,8 +1010,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 # a thread without a current device would run them on device 0
                 # and open a second context on another rank's GPU.
                 t = threading.Thread(
-                    target=run_on_device,
+                    target=self._fatal_to_instance,
                     args=(
+                        f"mooncake transfer worker {i}",
+                        run_on_device,
                         self.kv_args.gpu_id,
                         self.transfer_worker,
                         queue,
@@ -3851,6 +3944,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             thread_finish_flag=True,
                         )
                     self._staging_outstanding.pop(kv_chunk.room, None)
+                    self._room_send_done(kv_chunk)
                     if self.enable_deferred_decode_kv_release:
                         # Skipped => nothing written for this aborted room; ack.
                         self._maybe_ack_drained_abort(kv_chunk.room)
@@ -4178,6 +4272,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 if kv_chunk.enqueued_at:
                     self._record_transfer_time(kv_chunk, deq_t, worker_index, event_t)
 
+                self._room_send_done(kv_chunk)
                 self._staging_outstanding[kv_chunk.room] -= 1
                 if self.enable_deferred_decode_kv_release:
                     # In-flight write finished; if aborted and nothing outstanding,
@@ -4384,11 +4479,52 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         if self._xt_interval > 0:
                             with self._xt_lock:
                                 self._xt_dst[room] = time.perf_counter()
+                            self._wire_note()
                         self.update_status(room, KVPoll.WaitingForInput)
 
-        t = threading.Thread(target=bootstrap_thread, daemon=True)
+        t = threading.Thread(
+            target=self._fatal_to_instance,
+            args=("mooncake prefill bootstrap thread", bootstrap_thread),
+            daemon=True,
+        )
         t.start()
         self._worker_threads.append(t)
+
+    def _wire_note(self) -> None:
+        """Bootstrap thread, at a room's last destinations: decode's send of them (one-frame
+        messages carry it) to now; logged with the message counts every stats interval."""
+        now = time.time()
+        if self.wire_sent is not None:
+            self._wire_lat.append(now - self.wire_sent)
+        if now - self._wire_since < self._xt_interval:
+            return
+        lat = sorted(self._wire_lat)
+        q = lambda p: 1e3 * lat[min(len(lat) - 1, int(p * len(lat)))] if lat else float("nan")
+        logger.info(
+            "PD bootstrap wire over %.0f s: %d multi-frame and %d one-frame decode messages "
+            "(SGLANG_PD_BOOTSTRAP_ONE_FRAME on decode); %d rooms, decode send of the last "
+            "destinations -> landed here ms p50 %.1f p90 %.1f max %.1f (one-frame only, wall clocks)",
+            now - self._wire_since,
+            *self.wire_msgs,
+            len(lat),
+            q(0.5),
+            q(0.9),
+            1e3 * lat[-1] if lat else float("nan"),
+        )
+        self.wire_msgs = [0, 0]
+        self._wire_lat, self._wire_since = [], now
+
+    def _fatal_to_instance(self, name: str, fn, *args) -> None:
+        """A P-side worker that ends by an exception stops the prefill instance: its
+        rooms' jobs would never be counted done (the requests that may have sent wait for
+        a naming that never comes). Recorded here, raised by the scheduler at its next
+        pass. No timer: a slow but live worker is never stopped."""
+        try:
+            fn(*args)
+        except BaseException:
+            if self.worker_failure is None:
+                self.worker_failure = f"{name} ended by an exception:\n{traceback.format_exc()}"
+            raise
 
     def start_decode_thread(self):
         recv = self._make_worker_recv(self.server_socket)
@@ -4439,6 +4575,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         self._state_last_lock = threading.Lock()
         # (room, session) -> (source MAMBA indices, the room's transfer queue).
         self._parked_states: Dict[Tuple[int, str], Tuple[List, FastQueue]] = {}
+        # room -> its entries in _parked_states (room_state_ended: O(1) on the scheduler thread)
+        self._parked_rooms: Dict[int, int] = {}
         state_types = self.kv_args.state_types
         self._mamba_state_pos = (
             state_types.index(StateType.MAMBA)
@@ -4456,10 +4594,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             if not info.state_deferred:
                 return kv_chunk.state_indices, False
             src = kv_chunk.state_indices
-            self._parked_states[(kv_chunk.room, info.mooncake_session_id)] = (
-                src[pos],
-                queue,
-            )
+            # A room failed (aborted: abort() fails it before drop_state_last_room takes
+            # this lock) parks nothing, so no state job can follow its drop.
+            if self.request_status.get(kv_chunk.room, KVPoll.Failed) == KVPoll.Failed:
+                return [None if i == pos else s for i, s in enumerate(src)], False
+            key = (kv_chunk.room, info.mooncake_session_id)
+            if key not in self._parked_states:
+                self._parked_rooms[kv_chunk.room] = self._parked_rooms.get(kv_chunk.room, 0) + 1
+            self._parked_states[key] = (src[pos], queue)
         return [None if i == pos else s for i, s in enumerate(src)], True
 
     def _kv_landed(self, room: int, parked: int, targets: List) -> None:
@@ -4499,6 +4641,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             info.dst_state_indices[self._mamba_state_pos] = dst
             info.state_deferred = False
             parked = self._parked_states.pop((room, session), None)
+            sends = self._room_sends.get(room) if parked is not None else None
+            if sends is not None:
+                # Under the lock: a drop after this sees the job counted.
+                sends.state_posted += 1
+            if parked is not None:
+                # (after the job is counted: room_state_ended never reads a gap)
+                self._unpark_room(room, 1)
         if parked is not None:
             src, queue = parked
             state_indices = [None] * len(self.kv_args.state_types)
@@ -4518,9 +4667,79 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
     def drop_state_last_room(self, room: int) -> None:
         with self._state_last_lock:
-            for key in [k for k in self._parked_states if k[0] == room]:
+            keys = [k for k in self._parked_states if k[0] == room]
+            for key in keys:
                 del self._parked_states[key]
+            self._unpark_room(room, len(keys))
         self.state_waits.pop(room, None)
+        if keys:
+            self._notify_send_waiters()
+
+    def _unpark_room(self, room: int, n: int) -> None:
+        left = self._parked_rooms.get(room, 0) - n
+        if left > 0:
+            self._parked_rooms[room] = left
+        else:
+            self._parked_rooms.pop(room, None)
+
+    def room_state_ended(self, room: int) -> bool:
+        """Prefill, scheduler thread (SGLANG_PP_PD_RELEASE_STATE_AT_SEND): room_sends_ended, and no state of the
+        room is still parked for a STATE_DST, so nothing on this rank reads the room's state slot any more."""
+        # A state is parked before its chunk counts as done and unparked after its job counts as posted, both on
+        # other threads: the counts are read on both sides of the parked table.
+        return (
+            self.room_sends_ended(room)
+            and not self._parked_rooms.get(room)
+            and self.room_sends_ended(room)
+        )
+
+    def state_wait(self, room: int) -> Optional[_StateWait]:
+        """Prefill, scheduler thread: what the host waits on until room_state_ended, or None if it is."""
+        if self._send_cv is None:
+            self._send_cv = threading.Condition()
+        if self.room_state_ended(room):
+            return None
+        return _StateWait(self, room)
+
+    def _room_send_done(self, kv_chunk: TransferKVChunk) -> None:
+        """Transfer worker: one of the room's jobs was sent or dropped."""
+        sends = self._room_sends.get(kv_chunk.room)
+        if sends is None:
+            return
+        if kv_chunk.state_session is None:
+            sends.done += 1
+        else:
+            sends.state_done += 1
+        self._notify_send_waiters()
+
+    def _notify_send_waiters(self) -> None:
+        cv = self._send_cv
+        if cv is not None:
+            with cv:
+                cv.notify_all()
+
+    def room_sends_ended(self, room: int) -> bool:
+        """Prefill, scheduler thread: every job this rank enqueued for the room, KV
+        chunks and a parked state's job, was sent or dropped by its transfer worker,
+        whatever the room's status. No job can start after it unless the scheduler
+        posts one, or STATE_DST releases a parked state (until abort() drops it)."""
+        sends = self._room_sends.get(room)
+        return sends is None or (
+            sends.done >= sends.posted and sends.state_done >= sends.state_posted
+        )
+
+    def forget_room_sends(self, room: int) -> None:
+        self._room_sends.pop(room, None)
+        self._notify_send_waiters()
+
+    def send_wait(self, room: int) -> Optional[_SendWait]:
+        """Prefill, scheduler thread: what the host waits on until this rank's jobs of the room ended, or None
+        if they have."""
+        if self._send_cv is None:
+            self._send_cv = threading.Condition()
+        if self.room_sends_ended(room):
+            return None
+        return _SendWait(self, room)
 
     def add_transfer_request(
         self,
@@ -4597,6 +4816,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             ready_at_enqueue = all(e is None or e.query() for e in (wait_event, indices_event))
             with self._xt_lock:
                 self._xt_first.setdefault(bootstrap_room, enqueued_at)
+        sends = self._room_sends.get(bootstrap_room)
+        if sends is None:
+            sends = self._room_sends[bootstrap_room] = _RoomSends()
+        sends.posted += 1
         self.transfer_queues[shard_idx].put(
             TransferKVChunk(
                 room=bootstrap_room,
@@ -4800,6 +5023,11 @@ class MooncakeKVSender(CommonKVSender):
         super().clear()
         if self.kv_mgr.mamba_state_last:
             self.kv_mgr.drop_state_last_room(self.bootstrap_room)
+        self.forget_sends()
+
+    def forget_sends(self) -> None:
+        """The request left prefill: its room's job counts go (room_sends_ended)."""
+        self.kv_mgr.forget_room_sends(self.bootstrap_room)
 
     def abort(self):
         super().abort()

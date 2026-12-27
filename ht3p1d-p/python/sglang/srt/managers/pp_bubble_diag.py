@@ -4,7 +4,8 @@ On every PP rank, partitions the scheduler thread's wall time into host work per
 loop phase and blocking waits per primitive (exclusive: nested waits pause their
 parent), times each forward and the stream gap before it with CUDA events (no
 synchronization), and counts admission passes: queue length, prefetch-readiness
-skips by reason, and passes that left budget unused while requests waited.
+skips by reason, passes that left budget unused while requests waited, and per
+reason the requests the admission loop skipped and how each pass ended.
 One ``PP bubble diag: {json}`` line is logged per rank per interval; with
 SGLANG_PP_BUBBLE_DIAG_FWD_DIR set, each forward is also appended to a per-rank CSV.
 """
@@ -21,7 +22,7 @@ import threading
 import time
 from collections import defaultdict, deque
 from contextlib import nullcontext
-from typing import Optional
+from typing import Dict, List, Optional
 
 import torch
 
@@ -373,6 +374,13 @@ class PPBubbleDiag:
         self.skip_passes = 0
         self.under_budget_queued = 0
         self.lost_tokens_skip_passes = 0
+        # Admission loop outcomes (scheduler._get_new_batch_prefill_raw): queued requests it
+        # reached, requests it skipped per reason, how each pass ended, and passes that then
+        # returned no batch.
+        self.admit_scanned = 0
+        self.admit_skip: dict[str, int] = defaultdict(int)
+        self.admit_stop: dict[str, int] = defaultdict(int)
+        self.admit_nobatch: dict[str, int] = defaultdict(int)
         self.admitted_tokens = 0
         self.fwd_n = 0
         self.fwd_ms = 0.0
@@ -583,6 +591,11 @@ class PPBubbleDiag:
         self.skips[reason] += 1
         self._pass_skips += 1
 
+    def note_admit_stop(self, reason: str, scanned: int) -> None:
+        """How one admission pass ended, and how many queued requests its loop reached."""
+        self.admit_stop[reason] += 1
+        self.admit_scanned += scanned
+
     def end_pass(self, admitted_tokens: int) -> None:
         q = self._pass_queue
         self.passes += 1
@@ -722,6 +735,10 @@ class PPBubbleDiag:
             "skip_passes": self.skip_passes,
             "under_budget_queued": self.under_budget_queued,
             "lost_tokens_skip_passes": self.lost_tokens_skip_passes,
+            "admit_scanned": self.admit_scanned,
+            "admit_skip": dict(self.admit_skip),
+            "admit_stop": dict(self.admit_stop),
+            "admit_nobatch": dict(self.admit_nobatch),
             "admitted_tokens": self.admitted_tokens,
             "queue_bins": list(QUEUE_BINS),
             "bin_passes": self.bin_passes,
@@ -937,3 +954,196 @@ def relay_wait():
     if frame.f_code.co_name == "agree_on_all_ranks":
         frame = frame.f_back
     return _diag.span("relay." + frame.f_code.co_name)
+
+
+# SGLANG_LOG_PREFILL_SKIPS (default off; created on PP rank 0, attention TP rank 0): why
+# prefill admission passes over waiting requests. Each pass (Scheduler.get_new_batch_prefill)
+# gives every waiting request it does not admit exactly one reason, the first one it met:
+# - a `continue` site of the scan names the request it passed over;
+# - the site that ended the scan names the request it stopped at. A pass-wide limit
+#   (PREFILL_SKIP_WIDE) also names every request behind it; after any other stop the
+#   requests the scan never reached count as order_stop (behind[<stop>] splits them);
+# - requests the scan admitted that the pass then undid count as p_kv_shortfall or
+#   p_mamba_short.
+# So per pass sum(skip) = waiting - admitted. fit[<reason>] counts the requests of that
+# reason whose uncached tokens fit the room the pass left (budget - pass new tokens).
+# One "Prefill skips: {json}" line per SGLANG_LOG_PREFILL_SKIPS_INTERVAL_S, summed over its
+# passes. Logging only.
+
+# Stops that refuse every remaining request alike, whatever its size.
+PREFILL_SKIP_WIDE = frozenset(
+    {
+        "micro_batch",  # pp_max_micro_batch_size requests in the micro-batch
+        "req_rows",  # no free req_to_token row (max-running-requests, rows held in flight)
+        "batch_full",  # batch_is_full set before the count
+        "delay",  # min_free_slots_delayer
+        "test_retract",
+        "chunk_parked",  # a parked chunk found no budget
+        "budget_spent",  # token budget (chunk / input) used up by the admitted requests
+        "p_kv_full",  # P KV budget used up by the admitted requests
+        "p_mamba_full",  # P Mamba / state slots used up by the admitted requests
+        "prefill_max_reqs",  # --prefill-max-requests per pass
+        "prefill_delayer",
+    }
+)
+# Scheduler._admit_full_reason's names.
+PREFILL_SKIP_FULL_REASON = {"full_seq": "micro_batch", "full_rows": "req_rows", "full_flag": "batch_full"}
+
+
+class PrefillSkipLog:
+    def __init__(
+        self, pp_rank: int, budget: int, interval_s: float, work, clock=time.monotonic
+    ):
+        """work(req): the request's uncached prefill tokens (SchedulePolicy._shortest_prefill_work)."""
+        self.pp_rank = pp_rank
+        self.budget = budget
+        self.interval_s = interval_s
+        self._work = work
+        self._clock = clock
+        self._logged_at = clock()
+        self._reset()
+        self.begin_pass([], None, rows_free=0)
+
+    def _reset(self) -> None:
+        self.passes = self.batches = self.idle = self.full = 0
+        self.new_tokens = self.reqs = self.admitted = self.waiting = 0
+        self.rows_free = self.inflight = self.bootstrap = self.meta_full = 0
+        self.skip: Dict[str, int] = defaultdict(int)
+        self.fit: Dict[str, int] = defaultdict(int)
+        self.stops: Dict[str, int] = defaultdict(int)
+        self.behind: Dict[str, int] = defaultdict(int)
+
+    def begin_pass(
+        self,
+        waiting_queue: List,
+        chunked_req,
+        *,
+        rows_free: int,
+        inflight: int = 0,
+        bootstrap: int = 0,
+        meta_free: Optional[int] = None,
+    ) -> None:
+        self._n = len(waiting_queue)
+        self._prior = chunked_req
+        self._noted: List[tuple] = []  # (reason, uncached tokens) per request passed over
+        self._closed = set()  # decode DPs whose credit closed in this pass
+        self._ctx = (rows_free, inflight, bootstrap, meta_free == 0)
+
+    def skip_req(self, req, reason: str) -> None:
+        """A `continue` site passed req over."""
+        self._noted.append((reason, self._work(req)))
+
+    def decode_skip(self, req, credits: Dict) -> None:
+        """_pp_pd_decode_room refused req: its decode DP is not known yet, its own credit
+        does not fit (the first refusal on that DP this pass), or an earlier one closed it."""
+        dst = req.disagg_dst_dp
+        if dst is None or dst not in credits:
+            reason = "decode_dst_unknown"
+        elif dst in self._closed:
+            reason = "decode_dp_closed"
+        else:
+            self._closed.add(dst)
+            reason = "decode_credit"
+        self.skip_req(req, reason)
+
+    def stop(self, waiting_queue: List, reason: str, start: int) -> None:
+        """The scan ended at waiting_queue[start]; it and the requests behind it are not admitted."""
+        rest = waiting_queue[start:]
+        if not rest:
+            return
+        self.stops[reason] += 1
+        if reason in PREFILL_SKIP_WIDE:
+            for req in rest:
+                self.skip_req(req, reason)
+            return
+        self.skip_req(rest[0], reason)
+        if len(rest) > 1:
+            for req in rest[1:]:
+                self.skip_req(req, "order_stop")
+            self.behind[reason] += len(rest) - 1
+
+    def refused(self, waiting_queue: List, req, added: bool, no_token: bool, adder) -> None:
+        """add_one_req's verdict (no_token: NO_TOKEN, else OTHER) ended the scan at req. added:
+        req went in, and the verdict is the budget left after it; else adder.refused names the
+        site that turned req away."""
+        start = waiting_queue.index(req)
+        if added:
+            if not no_token:
+                reason = "budget_spent"
+            elif adder.memory_budget.has_capacity():
+                reason = "p_mamba_full"
+            else:
+                reason = "p_kv_full"
+            self.stop(waiting_queue, reason, start + 1)
+        else:
+            reason = adder.refused or ("p_kv" if no_token else "other")
+            self.stop(waiting_queue, reason, start)
+
+    def defer(self, reqs: List, reason: str) -> None:
+        """The scan admitted reqs, then the pass undid them."""
+        for req in reqs:
+            if req is not self._prior:
+                self.skip_req(req, reason)
+
+    def end_pass(self, batch) -> Optional[dict]:
+        reqs = batch.reqs if batch is not None else []
+        if self._n == 0 and not reqs:
+            self.idle += 1
+            return self._maybe_log()
+        new = batch.extend_num_tokens if batch is not None else 0
+        admitted = sum(r is not self._prior for r in reqs)
+        room = self.budget - new
+        for reason, work in self._noted:
+            self.skip[reason] += 1
+            self.fit[reason] += work <= room
+        # A request no site named (a gap in the sites above); 0 when they are complete.
+        unnamed = self._n - admitted - len(self._noted)
+        if unnamed:
+            self.skip["unnamed"] += unnamed
+        rows_free, inflight, bootstrap, meta_full = self._ctx
+        self.passes += 1
+        self.batches += batch is not None
+        self.full += new >= self.budget
+        self.new_tokens += new
+        self.reqs += len(reqs)
+        self.admitted += admitted
+        self.waiting += self._n
+        self.rows_free += rows_free
+        self.inflight += inflight
+        self.bootstrap += bootstrap
+        self.meta_full += meta_full
+        return self._maybe_log()
+
+    def snapshot(self, interval_s: float) -> dict:
+        n = max(self.passes, 1)
+        return {
+            "pp_rank": self.pp_rank,
+            "interval_s": round(interval_s, 2),
+            "budget": self.budget,
+            "passes": self.passes,
+            "batches": self.batches,
+            "idle": self.idle,
+            "full": self.full,
+            "new_tokens": self.new_tokens,
+            "reqs": self.reqs,
+            "admitted": self.admitted,
+            "waiting": self.waiting,
+            "rows_free_mean": round(self.rows_free / n, 1),
+            "inflight_mean": round(self.inflight / n, 1),
+            "bootstrap_mean": round(self.bootstrap / n, 1),
+            "meta_full": self.meta_full,
+            "skip": dict(sorted(self.skip.items())),
+            "fit": {k: v for k, v in sorted(self.fit.items()) if v},
+            "stop": dict(sorted(self.stops.items())),
+            "behind": dict(sorted(self.behind.items())),
+        }
+
+    def _maybe_log(self) -> Optional[dict]:
+        now = self._clock()
+        if now - self._logged_at < self.interval_s:
+            return None
+        stats = self.snapshot(now - self._logged_at)
+        logger.info("Prefill skips: %s", json.dumps(stats, separators=(",", ":")))
+        self._logged_at = now
+        self._reset()
+        return stats

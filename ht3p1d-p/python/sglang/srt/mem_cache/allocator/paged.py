@@ -387,6 +387,8 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         assert len(torch.unique(pages)) == len(pages)
 
     def _release_page_ids(self, *page_ids: torch.Tensor):
+        if self.on_free is not None:
+            self.on_free(sum(ids.numel() for ids in page_ids) * self.page_size)
         if self.hold is not None and self.hold.put(page_ids):
             return
         self._release_now(*page_ids)

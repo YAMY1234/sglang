@@ -18,6 +18,13 @@ from sglang.srt.utils import get_bool_env_var, is_gfx95_supported, is_hip
 
 _ROUTING_KEY_POLICY_DEBUG_LOG = get_bool_env_var("SGLANG_ROUTING_KEY_POLICY_DEBUG_LOG")
 logger = logging.getLogger(__name__)
+# A served boot proves each switch by its line, printed once per process.
+_SPF_TOPUP_LINE = (
+    "[k31-spf-topup] on: a chunk the SPF limit cut is topped up after admission"
+)
+_CUT_KEPT_LINE = "[k31-branch-cut-kept] on: no branch-head cut for a request P's tree does not keep"
+_spf_topup_said = False
+_cut_kept_said = False
 
 # Copyright 2023-2024 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -75,7 +82,8 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     zero_match_result,
 )
 from sglang.srt.mem_cache.common import match_kv_cache, touch_waiting_prefix
-from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
+from sglang.srt.mem_cache.allocation import reclaim_mamba_slots
+from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool, state_slots_needed
 from sglang.srt.mem_cache.prefill_budget import park_chunked_prefill_enabled
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey, TreeNode
 from sglang.srt.mem_cache.unified_cache.components import (
@@ -281,6 +289,8 @@ class SchedulePolicy:
         self._spf_processed_tokens = 0
         self._spf_aged_promotions = 0
         self._spf_last_promotion_call = -(1 << 30)
+        # PP0 of a replayed PP prefill loop: the rids calc_priority matched (else None).
+        self.match_log: Optional[List[str]] = None
 
         # It is used to find the matching prefix for in-batch prefix caching.
         self.waiting_queue_radix_tree = RadixCache.create_simulated()
@@ -304,6 +314,8 @@ class SchedulePolicy:
         ):
             for r in waiting_queue:
                 match_kv_cache(r, self.tree_cache)
+                if self.match_log is not None:
+                    self.match_log.append(r.rid)
 
         if self.policy == CacheAgnosticPolicy.FCFS:
             if self.enable_priority_scheduling:
@@ -372,6 +384,11 @@ class SchedulePolicy:
                 raise ValueError(f"Unknown CacheAgnostic Policy: {policy=}")
 
         self._touch_waiting_prefixes(policy, waiting_queue, bootstrap_queue)
+
+    def replay_prefix_matches(self, reqs: List[Req]) -> None:
+        """PP stages 1..n-1: the matches PP0's calc_priority made in this pass, in its order."""
+        for r in reqs:
+            match_kv_cache(r, self.tree_cache)
 
     def _touch_waiting_prefixes(
         self,
@@ -583,6 +600,8 @@ class SchedulePolicy:
             # A skipped request keeps the prefix fields of its last match.
             if rematch is None or r.rid in rematch:
                 match_result = match_kv_cache(r, self.tree_cache, prefix_ids)
+                if self.match_log is not None:
+                    self.match_log.append(r.rid)
 
             # NOTE(sang): This logic is for in-batch prefix caching;
             # If there are more than 1 request that have small matching prefix from
@@ -1188,6 +1207,42 @@ class _PrefillAdmission:
     branch_split: bool = False
 
 
+def _say_spf_topup_once() -> None:
+    global _spf_topup_said
+    if not _spf_topup_said:
+        _spf_topup_said = True
+        logger.info(_SPF_TOPUP_LINE)
+
+
+def _say_cut_kept_once() -> None:
+    global _cut_kept_said
+    if not _cut_kept_said:
+        _cut_kept_said = True
+        logger.info(_CUT_KEPT_LINE)
+
+
+# Either switch on: batches below the chunk budget with waiters left, by what closed
+# them, and the top-up's batches and tokens; one "Prefill fill" line a minute.
+_fill = Counter()
+_fill_logged_at = [time.monotonic()]
+
+
+def note_prefill_fill(adder: "PrefillAdder", stop: str, budget: int, waiters_left: int) -> None:
+    if not adder.can_run_list:
+        return
+    _fill["batches"] += 1
+    if adder.topup_tokens:
+        _fill["topup_batches"] += 1
+        _fill["topup_tokens"] += adder.topup_tokens
+    if waiters_left > 0 and sum(r.extend_len for r in adder.can_run_list) < budget:
+        _fill["notfull." + ("branch_cut" if adder.branch_cut_left is not None else stop)] += 1
+    now = time.monotonic()
+    if now - _fill_logged_at[0] >= 60:
+        logger.info("Prefill fill: %s", dict(sorted(_fill.items())))
+        _fill.clear()
+        _fill_logged_at[0] = now
+
+
 def mamba_prefill_chunk_grid() -> int:
     """Grid a truncated prefill cut must land on, or 1 to leave the cut alone.
 
@@ -1243,6 +1298,17 @@ class PrefillAdder:
         self.rem_input_tokens = rem_input_tokens - num_mixed_decode_tokens
         self.rem_chunk_tokens = rem_chunk_tokens
         self.chunked_req_limit: Optional[int] = None
+        self.spf_topup = envs.SGLANG_K31_PF_SPF_TOPUP.get()
+        if self.spf_topup:
+            _say_spf_topup_once()
+        if envs.SGLANG_K31_PF_BRANCH_CUT_KEPT.get():
+            _say_cut_kept_once()
+        # Tokens chunked_req_limit cut from this pass's continuing chunk (top_up_chunked_req).
+        self._spf_cap_cut = 0
+        # For note_prefill_fill: tokens the top-up gave back; the chunk budget a
+        # branch-head cut left unused (None: no cut in this pass).
+        self.topup_tokens = 0
+        self.branch_cut_left: Optional[int] = None
         # Shortest-prefill-first admits requests beside a truncated chunk, and
         # their KV stays locked until it is sent. Hold the chunk's uncomputed
         # tail in the budget, or its later chunks find no KV left.
@@ -1274,6 +1340,10 @@ class PrefillAdder:
         self.can_run_list = []
         self.preempt_list = []
         self.new_chunked_req = None
+        # Requests whose init_load_back ran in this pass (PP0 relays it).
+        self.loads_tried: Set[str] = set()
+        # Requests whose fork state this pass skips for lack of a slot (PP0 relays it).
+        self.fork_skipped: List[str] = []
         self.log_hit_tokens = 0
         self.reprocessed_log_hit_tokens = 0
         self.log_device_hit_tokens = 0
@@ -1326,19 +1396,16 @@ class PrefillAdder:
             if self.is_hybrid_ssm_cache:
                 self.rem_mamba_slots += self.tree_cache.mamba_evictable_size()
         # A static Mamba pool (--max-mamba-cache-size) is counted in slots: what
-        # alloc_req_slots and a fork state (req.kv_fork_at) take, against what is
-        # free now; slots held past a release (kv_detached, kv_fork) are not free.
+        # alloc_req_slots, a load (init_load_back) and a fork state (req.kv_fork_at)
+        # take, against what is free now; slots held past a release
+        # (disagg_held_mamba, kv_detached, kv_fork) are not free.
         self.rem_state_slots = None
         state_pool = getattr(tree_cache, "req_to_token_pool", None)
         if not self._mamba_slot_cost and isinstance(state_pool, HybridReqToTokenPool):
-            self.rem_state_slots = state_pool.mamba_allocator.available_size()
+            self.rem_state_slots = state_pool.mamba_allocator.takeable_size()
             if self.is_hybrid_ssm_cache and not getattr(tree_cache, "request_mamba_only", False):
                 self.rem_state_slots += self.tree_cache.mamba_evictable_size()
-            self._state_track_slots = (
-                state_pool.mamba_initial_tracking_slots
-                if state_pool.enable_mamba_extra_buffer
-                else 0
-            )
+            self._state_track_slots = state_pool.mamba_track_slots
 
         self.priority_scheduling_preemption_threshold = (
             priority_scheduling_preemption_threshold
@@ -1368,6 +1435,8 @@ class PrefillAdder:
         # Snapshot of scheduler waiting_queue length at the start of this
         # prefill pass. Used by PrefillDelayer's queue-based trigger.
         self.waiting_queue_len = waiting_queue_len
+        # Why add_one_req last refused a request (SGLANG_LOG_PREFILL_SKIPS reads it).
+        self.refused: Optional[str] = None
 
     def _admitted_extend_lens(self) -> List[int]:
         return [int(getattr(req, "extend_input_len", 0)) for req in self.can_run_list]
@@ -1397,6 +1466,7 @@ class PrefillAdder:
         if candidate_metric <= PREFILL_TILE_BUDGET:
             return None
 
+        self.refused = "tile_budget"
         return AddReqResult.OTHER
 
     def _init_dllm_meta(self, dllm_config: DllmConfig):
@@ -1474,16 +1544,37 @@ class PrefillAdder:
             slots += req.mamba_host_hit_length
         return slots * self._mamba_slot_cost
 
-    def _static_state_slots(self, req: Req, extend_end: int) -> int:
+    def _static_state_slots(
+        self,
+        req: Req,
+        extend_end: int,
+        holds_mamba: Optional[bool] = None,
+        has_track: Optional[bool] = None,
+    ) -> int:
         """Static-pool state slots an extend up to ``extend_end`` takes:
-        HybridReqToTokenPool.alloc's, and the fork slot when it reaches kv_fork_at."""
-        n = int(not req.kv.holds_mamba)
-        if req.kv.mamba_ping_pong_track_buffer is None:
-            n += self._state_track_slots
-        fork_at = req.kv_fork_at
-        if fork_at is not None and req.kv_fork is None and req.prefix_len < fork_at <= extend_end:
-            n += 1
-        return n
+        HybridReqToTokenPool.alloc's count (state_slots_needed). ``holds_mamba`` /
+        ``has_track``: whether req held its state slot / ping-pong slots before this
+        admission's load took them."""
+        return state_slots_needed(
+            req, self._state_track_slots, extend_end, holds_mamba, has_track
+        )
+
+    def _take_load_slots(self, req: Req) -> bool:
+        """A planned load makes ``req`` run in this batch whatever comes after it, so
+        the slots its forward needs are taken now, before the load is posted: its
+        ping-pong slots (all or nothing) with one more left for the load's state. A
+        later take or pin of this pass cannot leave its commit short; only its fork
+        slot is still taken at the commit, and that one may be skipped. False: none
+        are taken and the load is not posted."""
+        pool = self.tree_cache.req_to_token_pool
+        if self.rem_state_slots is None or not isinstance(pool, HybridReqToTokenPool):
+            return True
+        track = (
+            0 if req.kv.mamba_ping_pong_track_buffer is not None else pool.mamba_track_slots
+        )
+        return reclaim_mamba_slots(pool, self.tree_cache, track + 1) and (
+            not track or pool._alloc_ping_pong_buffer(req)
+        )
 
     def _request_slot_reserve_for_req(
         self, req: Req, *, extend_input_len: Optional[int] = None
@@ -1563,6 +1654,8 @@ class PrefillAdder:
         split, grid = k - prefix_len, mamba_checkpoint_grid(self.page_size)
         if not grid <= split < extend_len or split % grid or k % self.page_size:
             return None
+        if envs.SGLANG_K31_PF_BRANCH_CUT_KEPT.get() and req.skip_radix_cache_insert:
+            return None  # P's tree takes no state of req: the cut would keep nothing
         if head:
             note_mamba_branch_head_event("splits", k)
         return split
@@ -1600,6 +1693,7 @@ class PrefillAdder:
         request_slot_reserve: int = 0,
         is_chunked_continuation: bool = False,
         replay_len: int = 0,
+        charge_req_overhead: bool = True,
     ):
         """Charge one admitted request against the prefill budgets.
 
@@ -1624,7 +1718,7 @@ class PrefillAdder:
             extra_tokens=(
                 mamba_gap_reserve
                 + request_slot_reserve
-                + self.per_req_token_overhead
+                + (self.per_req_token_overhead if charge_req_overhead else 0)
                 - self.page_size
             ),
             chunk_limit=self.rem_chunk_tokens,
@@ -1878,11 +1972,14 @@ class PrefillAdder:
                 waiting_queue_len=self.waiting_queue_len,
             )
 
+        cand_extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
+        spf_uncapped = 0
         if self.chunked_req_limit is not None:
             assert self.chunked_req_limit > 0
+            if self.chunked_req_limit < min(_rem_tokens, cand_extend_input_len):
+                spf_uncapped = min(_rem_tokens, cand_extend_input_len)
             _rem_tokens = min(_rem_tokens, self.chunked_req_limit)
 
-        cand_extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
         _rem_tokens = self.memory_budget.fit_chunk(
             extend_input_len=cand_extend_input_len,
             max_new_tokens=self._swa_new_tokens(req),
@@ -1924,7 +2021,7 @@ class PrefillAdder:
             raise RuntimeError("chunked request exceeds the sharded assembly scratch")
         req.extend_end = req.prefix_len + new_len
         self.can_run_list.append(req)
-        if self.rem_state_slots is not None:  # (its fork slot: taken if free, else skipped)
+        if self.rem_state_slots is not None:  # (its fork slot only: skipped if short)
             self.rem_state_slots -= self._static_state_slots(req, req.extend_end)
         self._update_prefill_budget(
             0,
@@ -1941,11 +2038,92 @@ class PrefillAdder:
         )
         if truncated:
             self._reserve_chunked_tail(req, req.extend_end)
+            if self.spf_topup and spf_uncapped and not branch_split:
+                # From the chunk as run: the grid floor may have cut it below the limit.
+                self._spf_cap_cut = spf_uncapped - new_len
         if branch_split:
+            self.branch_cut_left = self.rem_chunk_tokens
             self.rem_chunk_tokens = 0  # the request stays chunked: admit no more
 
         # Return if chunked prefill not finished
         return req if truncated else None
+
+    def top_up_chunked_req(self, req: Req) -> Optional[Req]:
+        """SGLANG_K31_PF_SPF_TOPUP, after the admission loop and before anything reads
+        req.extend_end: extend a chunk chunked_req_limit cut by the chunk budget the pass
+        left unused. Returns None when the extension finishes req."""
+        cut, self._spf_cap_cut = self._spf_cap_cut, 0
+        if not cut or self.kv_shard_granule or self.kv_shard_scratch_spec is not None:
+            return req
+        limit = min(cut, self.rem_chunk_tokens or 0, self.rem_input_tokens)
+        if limit <= 0:
+            return req
+        old_end = req.extend_end
+        old_len = old_end - req.prefix_len
+        cand = len(req.full_untruncated_fill_ids) - req.prefix_len
+        # The tail reservation already holds the extension's KV; release it to size the extension.
+        if self.reserve_chunked_tail:
+            self.memory_budget.total_offset -= self._chunked_tail_tokens(req, old_end)
+        new_len = self._topped_up_chunk_len(req, old_len=old_len, cand=cand, limit=limit)
+        slot_delta = 0
+        if new_len > old_len:
+            slot_delta = max(
+                0,
+                self._request_slot_reserve_for_req(req, extend_input_len=new_len)
+                - self._request_slot_reserve_for_req(req, extend_input_len=old_len),
+            )
+        if new_len <= old_len or (
+            slot_delta
+            and not self.memory_budget.can_allocate_prefill(
+                paged_input=self.ceil_paged_tokens(new_len - old_len) + slot_delta,
+                extend_input_len=new_len - old_len,
+                max_new_tokens=self._swa_new_tokens(req),
+                chunk_limit=self.rem_chunk_tokens,
+            )
+        ):
+            self._reserve_chunked_tail(req, old_end)
+            return req
+        truncated = new_len < cand
+        req.extend_end = req.prefix_len + new_len
+        if self.rem_state_slots is not None:  # (a fork slot it now crosses: skipped if short)
+            self.rem_state_slots -= self._static_state_slots(
+                req, req.extend_end
+            ) - self._static_state_slots(req, old_end)
+        # add_chunked_req already charged this chunk's per-request overhead.
+        self._update_prefill_budget(
+            0,
+            new_len - old_len,
+            0 if truncated else min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS),
+            req.retracted_stain,
+            request_slot_reserve=slot_delta,
+            is_chunked_continuation=True,
+            charge_req_overhead=False,
+        )
+        self.topup_tokens += new_len - old_len
+        if truncated:
+            self._reserve_chunked_tail(req, req.extend_end)
+            return req
+        return None
+
+    def _topped_up_chunk_len(self, req: Req, *, old_len: int, cand: int, limit: int) -> int:
+        # add_chunked_req's bounds on the extension: KV, the budget's fit, then the mamba
+        # grid on the whole chunk and the branch-head cut; no progress fallback on a full pool.
+        if not self.memory_budget.has_capacity():
+            return old_len
+        ext = self.memory_budget.available_chunk_tokens(limit)
+        if ext is not None:
+            ext = self.memory_budget.fit_chunk(
+                extend_input_len=cand - old_len,
+                max_new_tokens=self._swa_new_tokens(req),
+                chunk_limit=ext,
+            )
+        if ext is None:
+            return old_len
+        new_len = min(cand, old_len + ext)
+        if new_len < cand:
+            return self.floor_chunked_tokens(new_len // self.page_size * self.page_size, cand)
+        split = self._branch_split_len(req, req.prefix_len, new_len, False)
+        return new_len if split is None else split
 
     @contextmanager
     def _lock_node(self, last_node: TreeNode, *, lock_host: bool = False):
@@ -2147,6 +2325,7 @@ class PrefillAdder:
         self, req: Req, has_chunked_req: bool, truncation_align_size: Optional[int]
     ):
         if (x := self.prefill_max_requests) is not None and len(self.can_run_list) >= x:
+            self.refused = "prefill_max_reqs"
             return AddReqResult.OTHER
 
         if req.sampling_params.ignore_eos and getattr(self.tree_cache, "disable", True):
@@ -2173,10 +2352,17 @@ class PrefillAdder:
                     and self.tree_cache.buffer_pipeline is not None
                 ):
                     self.tree_cache.buffer_pipeline.defer_staged_admission(req, "mamba")
+                self.refused = "p_mamba_slots"
                 return AddReqResult.NO_TOKEN
+        # Read before init_load_back takes the state slot (a load's Mamba PREPARE) and
+        # _take_load_slots the ping-pong ones, so the commit debits them too, as it
+        # reuses mamba_gap_reserve.
+        holds_mamba = req.kv.holds_mamba
+        has_track = req.kv.mamba_ping_pong_track_buffer is not None
         if self.rem_state_slots is not None and self.rem_state_slots < self._static_state_slots(
             req, len(req.full_untruncated_fill_ids)
         ):
+            self.refused = "p_state_slots"
             return AddReqResult.NO_TOKEN
         request_slot_reserve = self._request_slot_reserve_for_req(req)
         total_tokens += request_slot_reserve
@@ -2207,6 +2393,7 @@ class PrefillAdder:
                     waiting_queue_len=self.waiting_queue_len,
                 )
             ):
+                self.refused = "prefill_delayer"
                 return AddReqResult.OTHER
 
             # Reserve sharded scratch before any load-back is queued: a load
@@ -2220,6 +2407,7 @@ class PrefillAdder:
                 if not self._kv_shard_reserve_scratch(
                     prefix_len=admission.prefix_len, extend_len=admission.extend_len
                 ):
+                    self.refused = "kv_shard_scratch"
                     return AddReqResult.OTHER
 
             if req.needs_host_load_back():
@@ -2267,8 +2455,13 @@ class PrefillAdder:
                         self._defer_staged_for_capacity_if_idle(
                             req, pool="load_back_budget"
                         )
+                        self.refused = "p_kv_load"
+                        return AddReqResult.NO_TOKEN
+                    if not self._take_load_slots(req):
+                        self.refused = "p_load_slots"
                         return AddReqResult.NO_TOKEN
                     promised_host_hit = req.host_hit_length
+                    self.loads_tried.add(req.rid)
                     loaded = self.tree_cache.init_load_back(
                         InitLoadBackParams(
                             best_match_node=req.best_match_node,
@@ -2277,6 +2470,7 @@ class PrefillAdder:
                         )
                     )
                 if loaded is None:
+                    self.refused = "load_failed"
                     return AddReqResult.OTHER
                 req.host_loaded_length, req.last_node = loaded
                 if 0 < req.host_loaded_length < promised_host_hit:
@@ -2339,9 +2533,12 @@ class PrefillAdder:
                 if not self._kv_shard_reserve_scratch(
                     prefix_len=admission.prefix_len, extend_len=admission.extend_len
                 ):
+                    self.refused = "kv_shard_scratch"
                     return AddReqResult.OTHER
 
-            self._commit_prefill_admission(req, admission, mamba_gap_reserve)
+            self._commit_prefill_admission(
+                req, admission, mamba_gap_reserve, holds_mamba, has_track
+            )
 
         # This verdict controls the next candidate, not the committed request.
         return self.budget_state()
@@ -2370,6 +2567,7 @@ class PrefillAdder:
             # The replay rows share the chunk with the extend.
             chunk_limit -= replay_len
             if chunk_limit <= 0:
+                self.refused = "budget_small"
                 return AddReqResult.OTHER
         can_admit, chunk_tokens_limit = self._check_prefill_budget(
             req,
@@ -2379,6 +2577,7 @@ class PrefillAdder:
             chunk_limit=chunk_limit,
         )
         if not can_admit:
+            self.refused = "p_kv"
             return AddReqResult.NO_TOKEN
 
         # Without chunking, allow the first request even above the input cap.
@@ -2387,6 +2586,7 @@ class PrefillAdder:
             and self.can_run_list
             and input_tokens >= self.rem_input_tokens
         ):
+            self.refused = "input_cap"
             return AddReqResult.OTHER
 
         is_chunked = False
@@ -2398,6 +2598,7 @@ class PrefillAdder:
             )
             extend_len = self._get_dllm_extend_len(req, prefix_len)
             if extend_len <= 0:
+                self.refused = "budget_small"
                 return AddReqResult.OTHER
             max_new_tokens = 0
         elif chunk_tokens_limit is not None and chunk_fit_tokens > chunk_tokens_limit:
@@ -2406,9 +2607,11 @@ class PrefillAdder:
                 and get_schedule().schedule_policy == "shortest-prefill-first"
             ):
                 # Only one unfinished chunked request can be tracked.
+                self.refused = "chunk_one"
                 return AddReqResult.OTHER
             if self.new_chunked_req is not None:
                 # A second one would replace it, and the first would run as finished.
+                self.refused = "chunk_second"
                 return AddReqResult.OTHER
             if self.exact_chunk_fill:
                 # Take the remainder verbatim so the batch hits exactly
@@ -2430,6 +2633,7 @@ class PrefillAdder:
                 end = (prefix_len + extend_len) // self.page_size * self.page_size
                 extend_len = end - prefix_len
             if extend_len <= 0:
+                self.refused = "budget_small"
                 return AddReqResult.OTHER
             is_chunked = True
             max_new_tokens = 0
@@ -2449,7 +2653,12 @@ class PrefillAdder:
         )
 
     def _commit_prefill_admission(
-        self, req: Req, admission: _PrefillAdmission, mamba_gap_reserve: int
+        self,
+        req: Req,
+        admission: _PrefillAdmission,
+        mamba_gap_reserve: int,
+        holds_mamba: Optional[bool] = None,
+        has_track: Optional[bool] = None,
     ) -> None:
         assert req.prefix_len == admission.prefix_len
         req.extend_end = admission.prefix_len + admission.extend_len
@@ -2461,7 +2670,9 @@ class PrefillAdder:
         if admission.is_chunked:
             self.new_chunked_req = req
         if self.rem_state_slots is not None:
-            self.rem_state_slots -= self._static_state_slots(req, req.extend_end)
+            self.rem_state_slots -= self._static_state_slots(
+                req, req.extend_end, holds_mamba, has_track
+            )
         self._update_prefill_budget(
             admission.prefix_len,
             admission.extend_len,
@@ -2476,9 +2687,97 @@ class PrefillAdder:
         if admission.is_chunked:
             self._reserve_chunked_tail(req, req.extend_end)
         if admission.branch_split:
+            self.branch_cut_left = self.rem_chunk_tokens
             self.rem_chunk_tokens = 0  # one chunked request per batch: admit no more
             count_branch_split_cut()
         self._account_prefill_cache_admission(req, admission.prefix_len)
+
+    def replay_load(self, req: Req) -> None:
+        """PP stages 1..n-1: the init_load_back PP0's add_one_req ran for req, under the
+        same locks (every stage's linker answers it from PP0's relayed word)."""
+        if not self._take_load_slots(req):
+            raise RuntimeError(f"PP stage replay: {req.rid}'s load slots are short here")
+        with self._lock_node(req.last_node), (
+            self._lock_node(req.best_match_node, lock_host=True)
+            if isinstance(self.tree_cache, UnifiedRadixCache)
+            else nullcontext()
+        ):
+            loaded = self.tree_cache.init_load_back(
+                InitLoadBackParams(
+                    best_match_node=req.best_match_node,
+                    host_hit_length=req.host_hit_length,
+                    req=req,
+                )
+            )
+        if loaded is None:
+            raise RuntimeError(f"PP stage replay: the load of {req.rid} was refused here")
+        req.host_loaded_length, req.last_node = loaded
+        req.prefix_len += req.host_loaded_length
+        if self.tree_cache.load_back_is_cache_owned():
+            req.kv.cache_protected_len = req.prefix_len
+
+    def replay_one_req(
+        self, req: Req, extend_end: int, prefix_len: int, loaded: bool
+    ) -> None:
+        """PP stages 1..n-1: commit PP0's admission of req (its extend end and its load)
+        with no budget check of this stage's own: PP0 decided it for every stage."""
+        holds_mamba = req.kv.holds_mamba
+        has_track = req.kv.mamba_ping_pong_track_buffer is not None
+        mamba_gap_reserve = self._mamba_gap_budget_for_req(req, include_host_hit=True)
+        if loaded:
+            self.replay_load(req)
+        if req.prefix_len != prefix_len or not prefix_len < extend_end <= len(
+            req.full_untruncated_fill_ids
+        ):
+            raise RuntimeError(
+                f"PP stage replay: {req.rid} has prefix {req.prefix_len} of "
+                f"{len(req.full_untruncated_fill_ids)} here; PP0 ran [{prefix_len}, {extend_end})"
+            )
+        if self.kv_shard_scratch_spec is not None:
+            self._kv_shard_reserve_scratch(
+                prefix_len=prefix_len, extend_len=extend_end - prefix_len
+            )
+        is_chunked = extend_end < len(req.full_untruncated_fill_ids)
+        self._commit_prefill_admission(
+            req,
+            _PrefillAdmission(
+                prefix_len,
+                extend_end - prefix_len,
+                0
+                if is_chunked
+                else min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS),
+                is_chunked,
+                self._replay_len(req, prefix_len),
+            ),
+            mamba_gap_reserve,
+            holds_mamba,
+            has_track,
+        )
+
+    def replay_chunked_req(self, req: Req, extend_end: int) -> Optional[Req]:
+        """PP stages 1..n-1: add_chunked_req's commit of PP0's next chunk of req."""
+        new_len = extend_end - req.prefix_len
+        if self.kv_shard_scratch_spec is not None:
+            self._kv_shard_reserve_scratch(prefix_len=req.prefix_len, extend_len=new_len)
+        truncated = extend_end < len(req.full_untruncated_fill_ids)
+        req.extend_end = extend_end
+        self.can_run_list.append(req)
+        if self.rem_state_slots is not None:
+            self.rem_state_slots -= self._static_state_slots(req, req.extend_end)
+        self._update_prefill_budget(
+            0,
+            req.extend_len,
+            0 if truncated else min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS),
+            req.retracted_stain,
+            mamba_gap_reserve=self._mamba_gap_budget_for_req(req),
+            request_slot_reserve=self._request_slot_reserve_for_req(
+                req, extend_input_len=new_len
+            ),
+            is_chunked_continuation=True,
+        )
+        if truncated:
+            self._reserve_chunked_tail(req, req.extend_end)
+        return req if truncated else None
 
     def preempt_to_schedule(self, req: Req) -> bool:
         """

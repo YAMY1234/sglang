@@ -387,6 +387,10 @@ class Envs:
     SGLANG_LOG_REQUEST_HEADERS = EnvTuple(tuple())
     SGLANG_LOG_SCHEDULER_STATUS_TARGET = EnvStr("")
     SGLANG_LOG_SCHEDULER_STATUS_INTERVAL = EnvFloat(60.0)
+    # Prefill admission: per interval, why each waiting request was passed over
+    # (PrefillSkipLog in managers/pp_bubble_diag.py). Logging only; PP rank 0, attention TP rank 0.
+    SGLANG_LOG_PREFILL_SKIPS = EnvBool(False)
+    SGLANG_LOG_PREFILL_SKIPS_INTERVAL_S = EnvFloat(1.0)
     # Read by JIT kernel headers (sgl_kernel/logging.h): DEBUG | INFO | WARNING | ERROR.
     SGLANG_JIT_LOG_LEVEL = EnvStr("WARNING")
     SGLANG_ENABLE_RANK_CONSENSUS_CHECKER = EnvBool(False)
@@ -894,6 +898,12 @@ class Envs:
     SGLANG_K31_TM_GC_FREEZE_AFTER = EnvInt(0)
     SGLANG_K31_PARK_CHUNKED_PREFILL = EnvBool(True)
     SGLANG_K31_PF_SPF_RESERVE_CHUNKED_TAIL = EnvBool(True)
+    # Shortest-prefill-first: after admission, give a chunk the SPF limit cut the
+    # tokens it reserved for waiting requests the pass did not admit.
+    SGLANG_K31_PF_SPF_TOPUP = EnvBool(False)
+    # SGLANG_MAMBA_BRANCH_HEAD_TRACK cuts a forward at the branch head only for a request
+    # whose state P's tree takes (not skip_radix_cache_insert); otherwise the cut keeps nothing.
+    SGLANG_K31_PF_BRANCH_CUT_KEPT = EnvBool(False)
     # Shortest-prefill-first: re-match each waiting request at least every N
     # scheduling passes (new requests at once) instead of every pass; 0 = every pass.
     SGLANG_SPF_MATCH_REFRESH_PASSES = EnvInt(0)
@@ -1025,10 +1035,23 @@ class Envs:
     # request, not when the last stage finishes it, so decode's destinations reach each
     # stage before that stage's forward ends; each stage sends at its forward end.
     SGLANG_PP_PD_READY_AT_ADMIT = EnvBool(False)
+    # With SGLANG_PP_PD_READY_AT_ADMIT: the last stage tells decode when it launches the
+    # request's last chunk, not PP0 at admission; earlier stages keep their KV stashed.
+    SGLANG_PP_PD_READY_AT_LAST_LAUNCH = EnvBool(False)
+    # With it and SGLANG_PD_DECODE_CREDIT_SOL: PP0 still tells decode at admission a request its
+    # decode DP's published room covers without the release forecast; only the others wait.
+    SGLANG_PP_PD_READY_ON_ROOM = EnvBool(False)
+    # With SGLANG_PP_PD_READY_AT_LAST_LAUNCH: each stage sends a launched last chunk when
+    # decode's destinations reach it (its own poll), not at PP0's relayed binding, so
+    # decode's pages wait only for the transfer, not for the relay down the pipeline.
+    SGLANG_PP_PD_SEND_LAUNCHED_ON_ARRIVAL = EnvBool(False)
     # With SGLANG_PP_PD_READY_AT_ADMIT: each decode DP publishes the tokens it can still allocate
     # to each prefill's first stage after its allocation pass; prefill admits only what fits.
     # Set on both roles.
     SGLANG_PD_DECODE_HEADROOM = EnvBool(False)
+    # With it: decode's credit adds Atrium's secondary and demoting pages, leaves readied requests to
+    # prefill's count, and carries its release rate; PP0 adds rate x its admission-to-readiness time.
+    SGLANG_PD_DECODE_CREDIT_SOL = EnvBool(False)
     # Under SGLANG_PP_PD_PREFILL_EARLY_SEND: also with an external cache linker, for the requests
     # PPEarlySendLinkerLevel names. A load's verdict is one stage's own; the set of loads is not.
     SGLANG_PP_PD_EARLY_SEND_EXTERNAL_LINKER = EnvInt(PPEarlySendLinkerLevel.OFF)
@@ -1041,6 +1064,27 @@ class Envs:
     # round), once its own send of it has ended; streaming, the sender and the metadata buffer still wait for
     # PP0's consensus. Needs SGLANG_DISAGGREGATION_TRANSFER_TIMEOUT > 0, which bounds that wait (0 = off).
     SGLANG_PP_PD_PREFILL_LOCAL_RELEASE_ROUNDS = EnvInt(0)
+    # With SGLANG_PP_PD_PREFILL_LOCAL_RELEASE_ROUNDS > 0 and forward-safe frees: PP0 names a bound request once its
+    # own send of it ended, not every stage's; a stage still sending its own holds what it frees behind that send.
+    SGLANG_PP_PD_RELEASE_OWN_SEND = EnvBool(False)
+    # With SGLANG_PP_PD_RELEASE_OWN_SEND and the external-load void recompute: PP0 names a loaded request's KV pages once
+    # its own load verdict is good and its own send ended; every stage frees only those pages then. The row, the state
+    # slots and the tree lock stay until the PP-wide verdict's release.
+    SGLANG_PP_PD_RELEASE_KV_OWN_VERDICT = EnvBool(False)
+    # With SGLANG_PP_PD_RELEASE_KV_OWN_VERDICT: PP0 names a request's KV pages before its result, once its own forward
+    # of the last chunk ended, its own load verdict is good and its own send ended (relayed by rid).
+    SGLANG_PP_PD_RELEASE_KV_AT_FORWARD = EnvBool(False)
+    # With SGLANG_PP_PD_RELEASE_KV_AT_FORWARD: every stage also frees the request's row and its stale track slot at the
+    # later of that KV naming and its result, held like the KV; the working slot, the end-state track slot (the state
+    # store's), the fork slots and the tree lock stay for the release after the PP-wide verdict.
+    SGLANG_PP_PD_RELEASE_ROW_AT_FORWARD = EnvBool(False)
+    # With SGLANG_PD_MAMBA_STATE_LAST and SGLANG_PP_PD_RELEASE_OWN_SEND: after the release, PP0 names a request's
+    # working state slot (held for its parked final state) once its own state send ended; every stage frees it at
+    # that pass, held behind its own state send, instead of at the release consensus.
+    SGLANG_PP_PD_RELEASE_STATE_AT_SEND = EnvBool(False)
+    # PD prefill, static Mamba pool: stop admission before a match that the state-slot budget
+    # cannot pay for, and charge the slot a hit's copy-on-write takes at the match.
+    SGLANG_PD_PREFILL_STATE_SLOT_GATE = EnvBool(False)
 
     # ===================================================================
     # Distributed and model-parallel runtime

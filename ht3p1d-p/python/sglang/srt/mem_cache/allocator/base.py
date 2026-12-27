@@ -39,6 +39,10 @@ class MambaFullCacheDonor(Protocol):
 
 
 class BaseTokenToKVPoolAllocator(abc.ABC):
+    # PD decode, SGLANG_PD_DECODE_CREDIT_SOL: called with the KV tokens of every page put
+    # back in the free list (host sizes only); None: not counted.
+    on_free = None
+
     @abc.abstractmethod
     def __init__(
         self,

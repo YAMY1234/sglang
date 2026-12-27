@@ -4,6 +4,7 @@ import asyncio
 import concurrent.futures
 import dataclasses
 import logging
+import struct
 import threading
 import time
 from collections import defaultdict
@@ -77,6 +78,38 @@ ABORT_TAG = b"ABORT"
 ABORT_ACK_TAG = b"ABORT_ACK"
 # Decode -> prefill, SGLANG_PD_MAMBA_STATE_LAST: [tag, room, session, state indices].
 STATE_DST_TAG = b"STATE_DST"
+# SGLANG_PD_BOOTSTRAP_ONE_FRAME (decode): a message to the prefill's bootstrap socket as one zmq frame,
+# since each frame costs the receiving thread a GIL handoff (~5 ms behind a busy scheduler thread).
+BOOTSTRAP_WIRE_MAGIC = b"\xffPD"
+BOOTSTRAP_WIRE_VERSION = 1
+_BOOTSTRAP_WIRE_HEAD = struct.Struct("<3sBdI")  # magic, version, decode send time, frame count
+
+
+def pack_bootstrap_frames(parts: List[bytes]) -> List[bytes]:
+    head = _BOOTSTRAP_WIRE_HEAD.pack(
+        BOOTSTRAP_WIRE_MAGIC, BOOTSTRAP_WIRE_VERSION, time.time(), len(parts)
+    )
+    return [head + struct.pack(f"<{len(parts)}I", *map(len, parts)) + b"".join(parts)]
+
+
+def unpack_bootstrap_frames(msg: List[bytes]) -> Tuple[List[bytes], Optional[float]]:
+    """A one-frame message back to its frames, with the decode's send time; any other
+    message (the multi-frame format) as it is, with None."""
+    if len(msg) != 1 or not msg[0].startswith(BOOTSTRAP_WIRE_MAGIC):
+        return msg, None
+    buf = msg[0]
+    _, version, sent, n = _BOOTSTRAP_WIRE_HEAD.unpack_from(buf)
+    if version != BOOTSTRAP_WIRE_VERSION:
+        raise ValueError(
+            f"Decode bootstrap message wire version {version}, this side reads version "
+            f"{BOOTSTRAP_WIRE_VERSION} only (SGLANG_PD_BOOTSTRAP_ONE_FRAME): use matching trees"
+        )
+    off = _BOOTSTRAP_WIRE_HEAD.size + 4 * n
+    frames = []
+    for size in struct.unpack_from(f"<{n}I", buf, _BOOTSTRAP_WIRE_HEAD.size):
+        frames.append(buf[off : off + size])
+        off += size
+    return frames, sent
 
 
 # Reuse a keep-alive session per bootstrap_addr for decode-side bootstrap queries
@@ -329,11 +362,21 @@ class CommonKVManager(BaseKVManager):
     deferred_bootstrap: Optional[DeferredBootstrap] = None
     # PP0 sends readiness at admission (SGLANG_PP_PD_READY_AT_ADMIT; the prefill loop confirms).
     ready_at_admit: bool = False
-    # Prefill: decode DP -> (sequence, KV tokens, request slots it can still allocate)
+    # With ready_at_admit: the last stage sends it when it launches the request's last
+    # chunk instead (SGLANG_PP_PD_READY_AT_LAST_LAUNCH), so decode reserves just in time.
+    ready_at_last_launch: bool = False
+    # Prefill: decode DP -> (sequence, KV tokens, request slots it can still allocate,
+    # then bootstrap room, tokens of each grant bound to a request)
     # (SGLANG_PD_DECODE_HEADROOM).
-    decode_headroom: Optional[Dict[bytes, Tuple[int, int, int]]] = None
+    decode_headroom: Optional[Dict[bytes, Tuple[int, ...]]] = None
+    # ... and when each DP's last report arrived (time.monotonic; logging only).
+    decode_headroom_at: Optional[Dict[bytes, float]] = None
+    # ... and this prefill's share of each DP's release rate, (tokens/s, requests/ks); (0, 0)
+    # from a version-1 report (SGLANG_PD_DECODE_CREDIT_SOL sends version 2).
+    decode_release_rate: Optional[Dict[bytes, Tuple[int, int]]] = None
     _headroom_seq: int = 0
     HEADROOM_HEADER = b"HEADROOM"
+    HEADROOM2_HEADER = b"HEADROOM2"
     _staging_ctx = None
     # Prefill -> decode, prefill_complete: this rank closed the room.
     ROOM_CLOSED_HEADER = b"ROOM_CLOSED"
@@ -500,6 +543,8 @@ class CommonKVManager(BaseKVManager):
             if disaggregation_mode == DisaggregationMode.PREFILL:
                 self.deferred_bootstrap = DeferredBootstrap(room_timeout)
                 self.decode_headroom = {}
+                self.decode_headroom_at = {}
+                self.decode_release_rate = {}
             else:
                 self.closing_rooms = ClosingRooms(room_timeout)
 
@@ -772,32 +817,56 @@ class CommonKVManager(BaseKVManager):
                 failure_reason="Prefill bootstrap failed" if failed else None,
             )
 
-    def publish_decode_headroom(self, tokens: int, slots: int) -> bool:
-        """Decode, each DP's first rank: the KV tokens and request slots this DP can still
-        allocate, split over the prefill instances it knows (slots rounded up), to each
-        one's first stage. Never waits; returns False when a full socket dropped a report,
-        so the caller resends."""
+    def decode_headroom_peers(self) -> Dict[Tuple[str, int], dict]:
+        """Decode, each DP's first rank: the first stage of every prefill instance it
+        knows, by (rank_ip, rank_port); empty on the other ranks."""
         if self.attn_tp_rank != 0 or self.attn_cp_rank != 0:
-            return True
+            return {}
         with self.connection_lock:
-            infos = {
+            return {
                 (info["rank_ip"], info["rank_port"]): info
                 for infos in self.connection_pool.values()
                 for info in infos
                 if info.get("pp_rank") == 0 and not info.get("is_dummy")
             }
+
+    @staticmethod
+    def headroom_peer(receiver) -> Optional[Tuple[str, int]]:
+        """The decode_headroom_peers key of the prefill a receiver reads from, once its
+        bootstrap infos are known."""
+        for info in getattr(receiver, "bootstrap_infos", None) or ():
+            if info.get("pp_rank") == 0 and not info.get("is_dummy"):
+                return info["rank_ip"], info["rank_port"]
+        return None
+
+    def publish_decode_headroom(
+        self,
+        infos: Dict[Tuple[str, int], dict],
+        credits: Dict,
+        rate: Optional[Tuple[int, int]] = None,
+    ) -> bool:
+        """Decode, each DP's first rank: to each prefill's first stage (``infos``) its
+        credit (split_decode_headroom): KV tokens and request slots any of its requests
+        may spend, then (bootstrap room, tokens) grants only that request may spend.
+        With ``rate`` (each prefill's share of the DP's release rate, tokens/s and
+        requests/ks) the frame is version 2 and carries it before the grants.
+        Never waits; returns False when a full socket dropped a report, so the caller
+        resends."""
+        if self.attn_tp_rank != 0 or self.attn_cp_rank != 0:
+            return True
         if not infos:
             return False
         self._headroom_seq += 1
-        msg = [
-            self.HEADROOM_HEADER,
-            f"{self.local_ip}:{self.rank_port}".encode("ascii"),
-            str(tokens // len(infos)).encode("ascii"),
-            str(self._headroom_seq).encode("ascii"),
-            str(-(-slots // len(infos))).encode("ascii"),
-        ]
+        local = f"{self.local_ip}:{self.rank_port}".encode("ascii")
+        seq = str(self._headroom_seq).encode("ascii")
         sent = True
-        for info in infos.values():
+        for key, info in infos.items():
+            tokens, slots, bound = credits[key]
+            header = self.HEADROOM_HEADER if rate is None else self.HEADROOM2_HEADER
+            msg = [header, local, str(tokens).encode("ascii"), seq]
+            msg += [str(slots).encode("ascii")]
+            msg += [str(x).encode("ascii") for x in rate or ()]
+            msg += [str(x).encode("ascii") for pair in bound for x in pair]
             sock, lock = CommonKVReceiver._connect_to_bootstrap_server(info)
             try:
                 with lock:
@@ -809,9 +878,20 @@ class CommonKVManager(BaseKVManager):
     def _handle_bootstrap_message(self, msg: List[bytes]) -> bool:
         if self.deferred_bootstrap is None or not msg:
             return False
-        if msg[0] == self.HEADROOM_HEADER:
+        if msg[0] in (self.HEADROOM_HEADER, self.HEADROOM2_HEADER):
             try:
-                self.decode_headroom[msg[1]] = (int(msg[3]), int(msg[2]), int(msg[4]))
+                # (seq, tokens, slots, then bootstrap room, tokens of each grant only
+                # that request may spend: split_decode_headroom; version 2 has the
+                # release rate between slots and the grants)
+                v2 = msg[0] == self.HEADROOM2_HEADER
+                rate = (int(msg[5]), int(msg[6])) if v2 else (0, 0)
+                rest = msg[4:5] + msg[7:] if v2 else msg[4:]
+                self.decode_headroom[msg[1]] = (int(msg[3]), int(msg[2])) + tuple(
+                    int(x) for x in rest
+                )
+                if self.decode_release_rate is not None:
+                    self.decode_release_rate[msg[1]] = rate
+                self.decode_headroom_at[msg[1]] = time.monotonic()
             except (IndexError, ValueError):
                 logger.warning("Dropping malformed decode headroom message")
             return True
@@ -1328,21 +1408,30 @@ class CommonKVManager(BaseKVManager):
         Deferred allocation consumes endpoint registration here, before backend
         metadata handling; ABORT still reaches the backend's drain/ACK handler.
         """
+        # The worker thread's last message: decode send time if one-frame; [multi, one]-frame counts.
+        self.wire_sent: Optional[float] = None
+        self.wire_msgs = [0, 0]
+
+        def recv_frames():
+            msg, self.wire_sent = unpack_bootstrap_frames(socket.recv_multipart())
+            self.wire_msgs[self.wire_sent is not None] += 1
+            return msg
+
         if self.deferred_bootstrap is not None:
 
             def recv_bootstrap():
-                msg = socket.recv_multipart()
+                msg = recv_frames()
                 return None if self._handle_bootstrap_message(msg) else msg
 
             return recv_bootstrap
         if not self.server_args.enable_pd_role_switch:
-            return socket.recv_multipart
+            return recv_frames
 
         poller = zmq.Poller()
         poller.register(socket, zmq.POLLIN)
 
         def recv():
-            return socket.recv_multipart() if poller.poll(timeout_ms) else None
+            return recv_frames() if poller.poll(timeout_ms) else None
 
         return recv
 
@@ -2322,6 +2411,8 @@ class CommonKVSender(BaseKVSender):
     _last_chunk_time: Optional[float] = None
     # First release-relay poll on PP0 (SGLANG_DISAGGREGATION_TRANSFER_TIMEOUT_ANY_STATE).
     _inflight_since: Optional[float] = None
+    # Readiness sent by PP0 at admission under ready_at_last_launch (SGLANG_PP_PD_READY_ON_ROOM).
+    _ready_now: bool = False
 
     def __init__(
         self,
@@ -2422,9 +2513,23 @@ class CommonKVSender(BaseKVSender):
             f"CommonKVSender init with num_kv_indices: {num_kv_indices} and aux_index: {aux_index}"
         )
 
-    def mark_admitted(self) -> None:
-        """SGLANG_PP_PD_READY_AT_ADMIT: readiness when prefill admits the request."""
-        if self.kv_mgr.ready_at_admit:
+    def reset_round(self) -> None:
+        """A void prefill round computes again (prefill.py _wd_requeue): the next round's
+        send and transfer timeout start fresh. curr_idx stays, as req.start_send_idx does."""
+        self._last_chunk_time = self._inflight_since = None
+        self._transfer_start_time = self._early_send_wait_event = None
+
+    def hold_last_chunk(self) -> None:
+        """A round's last chunk whose send is held (prefill.py _wd_*): the transfer
+        timeout counts from here, as from a sent last chunk."""
+        if self._last_chunk_time is None:
+            self._last_chunk_time = time.perf_counter()
+
+    def mark_admitted(self, now: bool = False) -> None:
+        """SGLANG_PP_PD_READY_AT_ADMIT: readiness when prefill admits the request; under
+        ready_at_last_launch only if PP0 decided ``now`` (SGLANG_PP_PD_READY_ON_ROOM)."""
+        if self.kv_mgr.ready_at_admit and (now or not self.kv_mgr.ready_at_last_launch):
+            self._ready_now = now
             self.mark_prefill_complete()
 
     def mark_prefill_complete(self) -> None:
@@ -2437,7 +2542,12 @@ class CommonKVSender(BaseKVSender):
             # per decode rank once every stage's KV exists (PP0 at admission under
             # ready_at_admit); each stage sends its KV when decode's destinations
             # reach it.
-            notify_rank = 0 if self.kv_mgr.ready_at_admit else self.kv_mgr.pp_size - 1
+            notify_rank = (
+                0
+                if self.kv_mgr.ready_at_admit
+                and (self._ready_now or not self.kv_mgr.ready_at_last_launch)
+                else self.kv_mgr.pp_size - 1
+            )
             if self.kv_mgr.pp_rank != notify_rank:
                 return
             self.kv_mgr._notify_bootstrap(

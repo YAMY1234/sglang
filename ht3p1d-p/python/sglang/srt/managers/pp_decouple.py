@@ -204,6 +204,10 @@ def collect_pp_state(
     ]
     total = tree_cache.total_size()
     sizes.extend(total if isinstance(total, tuple) else (total,))
+    # A static Mamba state pool: its free slots and the ones held out of the tree.
+    mamba = getattr(req_to_token_pool, "mamba_allocator", None)
+    if mamba is not None:
+        sizes += [mamba.available_size(), tree_cache.detached_mamba_slots]
     tensors = [
         token_to_kv_pool_allocator.free_pages,
         token_to_kv_pool_allocator.release_pages,

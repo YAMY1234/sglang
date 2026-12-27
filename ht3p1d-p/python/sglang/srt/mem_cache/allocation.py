@@ -23,7 +23,11 @@ from sglang.srt.mem_cache.common import (
     available_and_evictable_str,
     evict_from_tree_cache,
 )
-from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool, ReqToTokenPool
+from sglang.srt.mem_cache.memory_pool import (
+    HybridReqToTokenPool,
+    ReqToTokenPool,
+    forks_at_extend,
+)
 from sglang.srt.runtime_context import attention_backends, get_parallel
 from sglang.srt.utils import (
     is_cpu,
@@ -304,38 +308,39 @@ def _kv_shard_rotation_bases(
     return bases
 
 
+def reclaim_mamba_slots(
+    req_to_token_pool: HybridReqToTokenPool,
+    tree_cache: BasePrefixCache | None,
+    needed: int,
+) -> bool:
+    """Whether ``needed`` Mamba slots can be taken now. A tree that holds Mamba states
+    (an installed P-HBM tier among them) gives back the shortfall first; nothing is
+    evicted when nothing is short."""
+    allocator = req_to_token_pool.mamba_allocator
+    short = needed - allocator.takeable_size()
+    if (
+        short > 0
+        and tree_cache is not None
+        and tree_cache.supports_mamba()
+        and not getattr(tree_cache, "request_mamba_only", False)
+    ):
+        tree_cache.evict_for_alloc(EvictParams(num_tokens=0, mamba_num=short))
+        short = needed - allocator.takeable_size()
+    return short <= 0
+
+
 def ensure_mamba_capacity(
     req_to_token_pool: ReqToTokenPool,
     reqs: list[Req],
     tree_cache: BasePrefixCache | None,
 ) -> bool:
-    """Reclaim the Mamba slots needed before binding any request rows."""
+    """Reclaim the Mamba slots HybridReqToTokenPool.alloc takes for ``reqs`` (its own
+    count, the fork slots included) before binding any request rows."""
     if not isinstance(req_to_token_pool, HybridReqToTokenPool):
         return True
-
-    # Count the slots HybridReqToTokenPool.alloc will allocate for each request.
-    needed = 0
-    for req in reqs:
-        if not req.kv.holds_mamba:
-            needed += 1
-
-        if req.kv.mamba_ping_pong_track_buffer is None:
-            needed += req_to_token_pool.mamba_initial_tracking_slots
-
-    # Byte-coordinated for the shared allocator; plain free slots otherwise.
-    allocator = req_to_token_pool.mamba_allocator
-    # Only a tree that holds Mamba states can give slots back.
-    tree_holds_mamba = (
-        tree_cache is not None
-        and tree_cache.supports_mamba()
-        and not getattr(tree_cache, "request_mamba_only", False)
+    return reclaim_mamba_slots(
+        req_to_token_pool, tree_cache, req_to_token_pool.mamba_slots_needed(reqs)
     )
-    available = allocator.schedulable_available_size()
-    if available < needed and tree_holds_mamba:
-        tree_cache.evict_for_alloc(
-            EvictParams(num_tokens=0, mamba_num=needed - available)
-        )
-    return allocator.schedulable_available_size() >= needed
 
 
 def alloc_req_slots(
@@ -350,9 +355,19 @@ def alloc_req_slots(
     and should surface rather than be masked.
     """
     num_reqs = len(reqs)
-    # Keep combined serving's existing behavior: try cache eviction, then let
-    # the pool allocate. A failed precheck need not mean allocation will fail.
-    ensure_mamba_capacity(req_to_token_pool, reqs, tree_cache)
+    if not ensure_mamba_capacity(req_to_token_pool, reqs, tree_cache):
+        kinds = defaultdict(int)
+        for req in reqs:
+            kinds[
+                "chunk" if req.kv.holds_kv else "load" if req.host_loaded_length else "new"
+            ] += 1
+        raise RuntimeError(
+            "alloc_req_slots: the Mamba state pool cannot place the batch: "
+            f"mamba_slots_needed={req_to_token_pool.mamba_slots_needed(reqs)}, "
+            f"takeable_size()={req_to_token_pool.mamba_allocator.takeable_size()}, "
+            f"forks={sum(forks_at_extend(r) for r in reqs)}, kinds={dict(kinds)}, "
+            f"{num_reqs=}"
+        )
     req_pool_indices = req_to_token_pool.alloc(reqs)
     if req_pool_indices is None:
         raise RuntimeError(

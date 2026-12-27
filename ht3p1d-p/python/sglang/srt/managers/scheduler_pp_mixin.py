@@ -13,6 +13,7 @@ import torch
 import torch.distributed
 
 from sglang.srt.disaggregation.base.conn import KVPoll
+from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.utils import (
     poll_and_all_reduce_attn_cp_tp_group,
     poll_pp_consensus_and_all_reduce,
@@ -25,6 +26,7 @@ from sglang.srt.distributed.parallel_state import P2PWork
 from sglang.srt.environ import PPEarlySendLinkerLevel, envs
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.managers.io_struct import PPAdmitPlanReq
 from sglang.srt.managers.overlap_utils import RelayPayload
 from sglang.srt.managers.schedule_batch import FINISH_ABORT, Req, ScheduleBatch
 from sglang.srt.managers.utils import (
@@ -41,6 +43,7 @@ from sglang.srt.observability.req_time_stats import set_time_batch
 from sglang.srt.managers import pp_bubble_diag, pp_ce_push, pp_decouple
 from sglang.srt.managers.pp_decouple import PPRecvInbox, PPSendWindow, PPSendWindows
 from sglang.srt.mem_cache.allocator.forward_safe_free import arm_forward_safe_frees
+from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
 from sglang.srt.observability.scheduler_stage_metrics import (
     SCHEDULER_STAGE_BUILD_BATCH,
     SCHEDULER_STAGE_DISAGG_BOOKKEEPING,
@@ -72,6 +75,7 @@ _K31_L3_WALK = (
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from sglang.srt.managers.schedule_policy import PrefillAdder
     from sglang.srt.managers.scheduler import Scheduler
     from sglang.srt.observability.forward_pass_metrics import FpmTiming
 
@@ -112,6 +116,22 @@ def _pp_exchange_outputs_before_forward(
     return not (cur_batch.forward_mode.is_extend() or cur_batch.is_extend_in_batch)
 
 
+class PPDiverged(RuntimeError):
+    """A PP stage's state differs from PP0's where every stage must have the same."""
+
+
+class _PPNameVote:
+    """PP0's vote (0/1) to name an inflight request, reduced as a poll (MIN over ranks)."""
+
+    __slots__ = ("vote",)
+
+    def __init__(self, vote: int):
+        self.vote = vote
+
+    def poll_pp_consensus(self) -> int:
+        return self.vote
+
+
 @dataclass
 class PPBatchMetadata:
     can_run_cuda_graph: bool
@@ -142,6 +162,13 @@ class SchedulerPPMixin:
     # SGLANG_PP_DECOUPLE_HOST; the PD prefill loop replaces both when it is on.
     pp_send_windows: PPSendWindows = PPSendWindows()
     _pp_dict_inbox: Optional[PPRecvInbox] = None
+    # PP PD prefill admission relay (_pp_admit_init): PP0 records each pass's admission
+    # (_pp_admit_rec); stages 1..n-1 build their batch from it (_pp_admit_replaying).
+    _pp_admit_rec: bool = False
+    _pp_admit_replaying: bool = False
+    _pp_admit_cur: Optional[PPAdmitPlanReq] = None
+    _pp_admit_word: Optional[PPAdmitPlanReq] = None
+    _pp_admit_cap0: Optional[Tuple[int, int, int]] = None
     _pp_late_recv: bool = False
     # SGLANG_PP_CHECK_PROXY_BATCH: proxy messages carry their batch's identity.
     _pp_check_proxy_batch: bool = False
@@ -323,7 +350,7 @@ class SchedulerPPMixin:
         if early_send:
             self.disagg_prefill_early_sent_rids = set()
             self.disagg_prefill_early_send_pending = deque()
-            self.disagg_prefill_early_send_stats = {"early": 0, "waited": 0}
+            self.disagg_prefill_early_send_stats = {"early": 0, "deferred": 0}
             self._pp_early_send_when_ready = envs.SGLANG_PP_PD_EARLY_SEND_WHEN_READY.get()
             self._pp_early_send_hold_loaded = (
                 self.enable_unified_cache_external_linker
@@ -339,6 +366,9 @@ class SchedulerPPMixin:
             early_send=early_send, release_relay=release_relay
         )
         self._wd_init(release_relay=release_relay)
+        if self._wd_on:
+            # A load is judged PP-wide (_wd_judge), so loaded requests early-send too.
+            self._pp_early_send_hold_loaded = False
         self._pp_pd_send_on_arrival = (
             release_relay
             and get_disagg().disaggregation_decode_allocation_policy
@@ -346,12 +376,32 @@ class SchedulerPPMixin:
             # The consensus insert must hold its dedup frees while a stage sends.
             and hasattr(self.tree_cache, "defer_device_frees")
         )
+        # (a stage may post before the binding only where an end waits for PP0's naming)
+        self._pp_pd_launched_on_arrival = (
+            self._pp_ready_at_last_launch
+            and envs.SGLANG_PP_PD_SEND_LAUNCHED_ON_ARRIVAL.get()
+            and self._pp_pd_send_on_arrival
+            and self._pp_se_store is not None
+        )
+        if envs.SGLANG_PP_PD_SEND_LAUNCHED_ON_ARRIVAL.get():
+            logger.info(
+                "PP PD prefill: launched last chunks sent when decode's destinations reach "
+                "this stage (SGLANG_PP_PD_SEND_LAUNCHED_ON_ARRIVAL): %s (needs ready at the "
+                "last launch %s, send on arrival %s, the PP consensus store %s).",
+                self._pp_pd_launched_on_arrival,
+                self._pp_ready_at_last_launch,
+                self._pp_pd_send_on_arrival,
+                self._pp_se_store is not None,
+            )
         fence_reads = self._pp_fence_init()
         # An external linker whose loads write allocated slots off-stream: frees held until safe, no load fence.
         fsf = arm_forward_safe_frees(self)
-        local_release = self._pp_local_release_rounds > 0
+        self._pp_pd_init_release_own(fsf)
+        self._pp_stas_init()
         decoupled = self._pp_maybe_init_decouple()
         self._pp_check_proxy_batch = envs.SGLANG_PP_CHECK_PROXY_BATCH.get()
+        admit_out = self._pp_admit_init()
+        self._pp_admit_require(release_relay)
         overlap_input_wait = (
             decoupled and early_send and not self.pp_group.is_first_rank
         )
@@ -445,6 +495,8 @@ class SchedulerPPMixin:
                     else:
                         prefill_plan = self.get_new_batch_prefill(self.running_batch)
                     batch = prefill_plan.batch_to_run
+                    if admit_out is not None:
+                        self._pp_admit_emit(admit_out)
                     if self._pp_ready_at_admit:
                         self._pp_pd_note_admitted(batch)
                     if diag is not None:
@@ -539,6 +591,10 @@ class SchedulerPPMixin:
                         SCHEDULER_STAGE_PP_OUTPUT_WAIT
                     ), pp_bubble_diag.wait("d2h"):
                         d2h_event.synchronize()
+                    if self._wd_on:
+                        # Its forward passed every layer wait: its loads are judged
+                        # here at the latest, before anything of them is sent.
+                        self._wd_judge(self.mbs[next_mb_id].forward_iter)
                     if early_send:
                         # This result must find its early sends made and ended. Forwards
                         # before the one just launched are done by now or nearly, and
@@ -564,26 +620,35 @@ class SchedulerPPMixin:
                         next_batch_result,
                     )
                     self._pp_pd_local_placeholder = False
+                    if self._pp_rowf:
+                        # (after the result's hooks: the state store's end state is the row's until the release)
+                        self._pp_free_rows_due(self.mbs[next_mb_id])
                     self.last_mbs[next_mb_id] = self.mbs[next_mb_id]
 
                 if diag is not None:
                     diag.phase("release")
                 if release_relay:
-                    self.process_disagg_prefill_inflight_queue(
-                        pp_consensus_polls=self._pp_pd_relay_prefill_release_polls()
-                    )
+                    polls, named = self._pp_pd_relay_prefill_release_polls()
+                    self.process_disagg_prefill_inflight_queue(pp_consensus_polls=polls)
                     if self._wd_on:
-                        self._wd_requeue_voided()
+                        self._wd_requeue_voided(named)
                     if self._pp_pd_send_on_arrival:
                         self.send_parked_on_arrival()
-                    if local_release:
+                    if named:
                         # After the consensus, which concludes what it can first.
-                        self._pp_pd_local_release_due()
+                        self._pp_pd_release_named(named)
+                    if self._pp_se_store is not None and not self.pp_group.is_first_rank:
+                        self._pp_pd_publish_ended()
                 elif tmbs[next_mb_id] is not None:
                     self.process_disagg_prefill_inflight_queue(next_release_rids)
                 if diag is not None:
                     diag.phase("send")
                 if not self.pp_group.is_last_rank:
+                    if admit_out:
+                        recv_reqs = recv_reqs + admit_out
+                        admit_out.clear()
+                    if self._wd_on:
+                        recv_reqs = self._wd_relay_out(recv_reqs)
                     self.send_req_work = self._pp_send_reqs_to_next_stage(recv_reqs)
                     if not release_relay:
                         send_transfer_work = self._pp_send_pyobj_to_next_stage(
@@ -1291,28 +1356,40 @@ class SchedulerPPMixin:
         return transferred_rids
 
     @scheduler_stage_method(SCHEDULER_STAGE_PD_CONSENSUS)
-    def _pp_pd_relay_prefill_release_polls(self: Scheduler) -> List[int]:
-        """PP0 polls the inflight queue against every stage's transfer status
-        and relays the polls, so all stages release the same requests now."""
-        rids = [req.rid for req in self.disagg_prefill_inflight_queue]
+    def _pp_pd_relay_prefill_release_polls(
+        self: Scheduler,
+    ) -> Tuple[List[int], List[Req]]:
+        """PP0 polls the inflight queue against every stage's transfer status and names
+        the requests whose frees waited for every stage's send to end (prefill.py
+        _pp_pd_name_ready); it relays both, so all stages release the same requests now.
+        The word is (rids, polls, load verdicts or None, named positions, rids whose KV
+        goes before their result or None: SGLANG_PP_PD_RELEASE_KV_AT_FORWARD)."""
+        queue = self.disagg_prefill_inflight_queue
+        rids = [req.rid for req in queue]
+        self._pp_release_pass += 1
         data = None
         if self.pp_group.is_first_rank:
-            data = (
-                rids,
-                poll_pp_consensus_and_all_reduce(
-                    [
-                        req.disagg_kv_sender
-                        for req in self.disagg_prefill_inflight_queue
-                    ],
-                    self.attn_cp_cpu_group,
-                    self.attn_tp_cpu_group,
-                ),
+            votes = self._pp_pd_name_ready() if self._pp_se_store is not None else []
+            # The votes ride the polls' MIN reduce over attention TP/CP: no collective added.
+            reduced = poll_pp_consensus_and_all_reduce(
+                [req.disagg_kv_sender for req in queue] + [_PPNameVote(v) for v in votes],
+                self.attn_cp_cpu_group,
+                self.attn_tp_cpu_group,
             )
+            n = len(queue)
+            data = [
+                rids,
+                reduced[:n],
+                None,
+                [i for i, v in enumerate(reduced[n:]) if v],
+                self._pp_kvf_names() if self._pp_kvf else None,
+            ]
         # External load verdicts ride along, read after the polls (prefill.py _wd_*).
         wd = self._wd_relay_word() if self._wd_on else None
-        if wd is not None:
-            data = data + (wd,)
-        relayed = pp_sync_polls(
+        if data is not None:
+            data[2] = wd
+            data = tuple(data)
+        relayed_rids, polls, wd, named, kvf = pp_sync_polls(
             data,
             self.pp_group,
             get_parallel().pp_rank,
@@ -1321,13 +1398,14 @@ class SchedulerPPMixin:
             tag=P2PTag.DISAGG_RELEASE_PP_SYNC,
             window=pp_sync_window(),
         )
-        relayed_rids, polls = relayed[0], relayed[1]
         assert (
             relayed_rids == rids
         ), f"PP rank {get_parallel().pp_rank}: inflight queue differs from PP0's"
-        if len(relayed) > 2:
-            self._wd_apply(*relayed[2])
-        return polls
+        if wd is not None:
+            self._wd_apply(*wd)
+        if kvf:
+            self._pp_kvf_apply(kvf)
+        return polls, [queue[i] for i in named]
 
     def _pp_pd_send_consensus_bootstrapped_ids(
         self: Scheduler,
@@ -1716,10 +1794,257 @@ class SchedulerPPMixin:
                 expected_kind="proxy",
                 all_gather_group=(self.attn_tp_group),
             )
-            if self._wd_on:
-                self._wd_upstream_taint = tensor_dict.pop(self._WD_TAINT_KEY, 0)
             pp_proxy_tensors = PPProxyTensors(tensor_dict)
         return pp_proxy_tensors
+
+    def _pp_admit_init(self: Scheduler) -> Optional[List[PPAdmitPlanReq]]:
+        """event_loop_pp_disagg_prefill entry. PP0 alone runs admission; its pass's
+        decisions ride that pass's request relay, and stages 1..n-1 build the same batch
+        from them instead of admitting against their own pool counts, which differ between
+        stages. Returns PP0's outbox (None elsewhere)."""
+        self._pp_admit_seq = 0
+        if get_parallel().pp_size <= 1:
+            return None
+        off = [
+            why
+            for why, on in (
+                ("hicache storage", self.enable_hicache_storage),
+                ("lmcache", self.enable_lmcache),
+                ("priority preemption", self.enable_priority_preemption),
+                ("prefill delayer", self.prefill_delayer is not None),
+                ("lora", self.enable_lora),
+                ("dllm", self.dllm_config is not None),
+                ("mixed chunk", self.is_mixed_chunk),
+            )
+            if on
+        ]
+        if off:
+            logger.warning(
+                "PP PD prefill: every stage admits on its own (%s).", ", ".join(off)
+            )
+            return None
+        if self.pp_group.is_first_rank:
+            self._pp_admit_rec = True
+            self.policy.match_log = []
+            return []
+        self._pp_admit_replaying = True
+        return None
+
+    def _pp_admit_require(self: Scheduler, release_relay: bool) -> None:
+        """Under the admission relay every stage's capacity follows PP0's word, so a free
+        that waits on the stages' sends must reach that word (prefill.py
+        _pp_pd_name_ready): the release relay, the PP consensus store and a transfer
+        backend that counts each room's jobs (room_sends_ended); and a failed external
+        load is voided PP-wide, not settled per stage."""
+        if not (self._pp_admit_rec or self._pp_admit_replaying):
+            return
+        kv_manager = self.disagg_prefill_bootstrap_queue.kv_manager
+        missing = [
+            why
+            for why, bad in (
+                ("SGLANG_PP_PD_PREFILL_RELEASE_RELAY off", not release_relay),
+                (
+                    "no PP consensus store",
+                    not isinstance(kv_manager.request_status, PPConsensusStore),
+                ),
+                (
+                    "a transfer backend without per-room job counts (room_sends_ended)",
+                    not hasattr(kv_manager, "room_sends_ended"),
+                ),
+                (
+                    "an external linker without void recompute "
+                    "(SGLANG_ENABLE_EXTERNAL_LOAD_QUARANTINE and its needs)",
+                    self.enable_unified_cache_external_linker and not self._wd_on,
+                ),
+            )
+            if bad
+        ]
+        if missing:
+            raise ValueError(
+                "PP PD prefill: PP0 admits for every stage, which needs "
+                + "; ".join(missing)
+            )
+
+    def _pp_admit_note(
+        self: Scheduler,
+        adder: PrefillAdder,
+        matched: List[Req],
+        prior_chunked_req: Optional[Req],
+    ) -> PPAdmitPlanReq:
+        """PP0, after its admission loop: what it committed, before any undo."""
+        admitted = {id(r) for r in adder.can_run_list}
+        word = self._pp_admit_cur = PPAdmitPlanReq(
+            chunk_end=(
+                None
+                if prior_chunked_req is None
+                else prior_chunked_req.extend_end
+                if id(prior_chunked_req) in admitted
+                else -1
+            ),
+            reqs=[
+                (
+                    r.rid,
+                    r.extend_end if id(r) in admitted else -1,
+                    r.prefix_len,
+                    r.rid in adder.loads_tried,
+                )
+                for r in matched
+            ],
+            cap0=self._pp_admit_cap0,
+        )
+        if self._pp_ready_on_room:
+            word.ready_now = [
+                r.rid
+                for r in adder.can_run_list
+                if r.disagg_ready_now and not r.disagg_admit_noted
+            ]
+        return word
+
+    def _pp_admit_caps(self: Scheduler) -> Tuple[int, int, int]:
+        """(free request rows, Mamba free + takeable, KV free + takeable). Every
+        capacity change of a stage follows PP0's word, so at the same point of the
+        same pass every stage has PP0's. Takeable, because a take PP0 makes while it
+        builds the batch reaches the others at their ingest, before theirs (held
+        forward-safe frees count as free; no launch is being built here)."""
+        tree = self.tree_cache
+        pool = self.req_to_token_pool
+        mamba = 0
+        if isinstance(pool, HybridReqToTokenPool):
+            mamba = pool.mamba_allocator.available_size()
+            if tree.supports_mamba():
+                mamba += tree.mamba_evictable_size()
+        return (
+            pool.available_size(),
+            mamba,
+            self.token_to_kv_pool_allocator.available_size() + tree.evictable_size(),
+        )
+
+    def _pp_admit_check(
+        self: Scheduler, cap0: Optional[Tuple[int, int, int]], at: str, seq: int
+    ) -> None:
+        """Stages 1..n-1: this stage's capacity equals PP0's at ``at`` of pass ``seq``,
+        before anything of the pass is allocated here."""
+        if cap0 is None:
+            return
+        here = self._pp_admit_caps()
+        if tuple(here) == tuple(cap0):
+            return
+        diff = ", ".join(
+            f"{name} {h - c:+d} ({h} here, {c} on PP0)"
+            for name, h, c in zip(("rows", "mamba", "kv"), here, cap0)
+            if h != c
+        )
+        raise PPDiverged(
+            f"PP rank {get_parallel().pp_rank}: capacity differs from PP0's at {at} "
+            f"of pass {seq}: {diff}"
+        )
+
+    def _pp_admit_emit(self: Scheduler, out: List[PPAdmitPlanReq]) -> None:
+        """PP0, after get_new_batch_prefill: queue this pass's word for the relay."""
+        word, self._pp_admit_cur = self._pp_admit_cur, None
+        prio = self.policy.match_log
+        if prio:
+            self.policy.match_log = []
+        if word is not None or prio:
+            if word is None:
+                word = PPAdmitPlanReq()
+            word.prio = prio or None
+            word.seq = self._pp_admit_seq
+            out.append(word)
+        self._pp_admit_seq += 1
+
+    def handle_pp_admit_plan(self: Scheduler, recv_req: PPAdmitPlanReq) -> None:
+        if self._pp_admit_word is not None:
+            raise RuntimeError(
+                f"PP rank {get_parallel().pp_rank}: PP0's admission {recv_req.seq} arrived "
+                f"before {self._pp_admit_word.seq} was built"
+            )
+        self._pp_admit_word = recv_req
+
+    def _pp_admit_replay(
+        self: Scheduler, running_batch: ScheduleBatch
+    ) -> Tuple[Optional[ScheduleBatch], ScheduleBatch]:
+        """Stages 1..n-1: PP0's batch of this pass, with the same matches, loads,
+        commits and undos in the same order, so every allocation and every relayed
+        Atrium word is the same as PP0's; no budget of this stage is read."""
+        word, self._pp_admit_word = self._pp_admit_word, None
+        seq = self._pp_admit_seq
+        self._pp_admit_seq += 1
+        if word is None:
+            return None, running_batch
+        if word.seq != seq:
+            raise RuntimeError(
+                f"PP rank {get_parallel().pp_rank}: PP0's admission {word.seq} at pass {seq}"
+            )
+        waiting = {r.rid: r for r in self.waiting_queue}
+
+        def waiting_req(rid: str) -> Req:
+            req = waiting.get(rid)
+            if req is None:
+                raise RuntimeError(
+                    f"PP rank {get_parallel().pp_rank}: PP0 matched {rid} in pass {seq}; "
+                    "it is not waiting here"
+                )
+            return req
+
+        if word.prio:
+            self.policy.replay_prefix_matches([waiting_req(rid) for rid in word.prio])
+        if word.chunk_end is None and not word.reqs:
+            return None, running_batch
+        if (word.chunk_end is None) != (self.chunked_req is None):
+            raise RuntimeError(
+                f"PP rank {get_parallel().pp_rank}: chunked request here "
+                f"{getattr(self.chunked_req, 'rid', None)}, PP0's chunk end {word.chunk_end}"
+            )
+        self._pp_admit_check(word.cap0, "the admission's entry", seq)
+        adder = self._new_prefill_adder(running_batch, self.chunked_prefill_size, None)
+        prior_chunked_req = self.chunked_req
+        prior_chunk_end = None
+        if prior_chunked_req is not None:
+            prior_chunk_end = prior_chunked_req.extend_end
+            prior_chunked_req.init_next_round_input()
+            if word.chunk_end >= 0:
+                self.chunked_req = adder.replay_chunked_req(
+                    prior_chunked_req, word.chunk_end
+                )
+        mamba_allocator = getattr(self.req_to_token_pool, "mamba_allocator", None)
+        if mamba_allocator is not None:
+            mamba_allocator.alloc_group_begin(len(self.waiting_queue))
+        ready_now = set(word.ready_now)
+        for rid, extend_end, prefix_len, loaded in word.reqs:
+            req = waiting_req(rid)
+            req.init_next_round_input(self.tree_cache)
+            if self._pp_ready_on_room:
+                req.disagg_ready_now = rid in ready_now
+            if extend_end >= 0:
+                adder.replay_one_req(req, extend_end, prefix_len, loaded)
+                continue
+            if loaded:
+                adder.replay_load(req)
+            self._revert_unadmitted_mamba(req)
+        if mamba_allocator is not None:
+            mamba_allocator.alloc_group_end()
+        if word.kv_deferred:
+            self._defer_unallocatable_prefill(adder, prior_chunked_req, prior_chunk_end)
+            return None, running_batch
+        if word.deferred:
+            deferred = set(word.deferred)
+            for req in adder.can_run_list:
+                if req.rid in deferred:
+                    self._undo_prefill_admission(adder, req)
+            adder.can_run_list[:] = [
+                r for r in adder.can_run_list if r.rid not in deferred
+            ]
+        if word.fork_skip:  # (PP0's decision, never this stage's: its tier gives back nothing)
+            skip = set(word.fork_skip)
+            for req in adder.can_run_list:
+                if req.rid in skip:
+                    req.kv_fork_at, req.kv_fork_more = None, ()
+            self.fork_skipped_no_slot += len(skip)
+        if not adder.can_run_list:
+            return None, running_batch
+        self._pp_admit_check(word.cap1, "the commit", seq)
+        return self._commit_new_batch_prefill(adder, running_batch)
 
     def _pp_assert_proxy_batch(
         self: Scheduler, pp_proxy_tensors: Optional[PPProxyTensors], batch: ScheduleBatch

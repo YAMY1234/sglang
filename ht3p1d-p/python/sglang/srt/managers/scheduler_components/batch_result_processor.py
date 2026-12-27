@@ -56,6 +56,7 @@ from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 if TYPE_CHECKING:
     from sglang.srt.beam_search.coordinator import BeamCoordinator
     from sglang.srt.configs.model_config import ModelConfig
+    from sglang.srt.disaggregation.common.headroom import ReleaseRate
     from sglang.srt.disaggregation.decode_kvcache_offload_manager import (
         DecodeKVCacheOffloadManager,
     )
@@ -113,6 +114,8 @@ class SchedulerBatchResultProcessor:
     output_streamer: SchedulerOutputStreamer
     beam_coordinator: BeamCoordinator
     abort_request: Callable
+    # PD decode, SGLANG_PD_DECODE_CREDIT_SOL: the prealloc queue's release rate (requests).
+    release_rate: Optional[ReleaseRate] = None
 
     def process_batch_result_prebuilt(self, batch: ScheduleBatch):
         assert self.disaggregation_mode == DisaggregationMode.DECODE
@@ -124,6 +127,8 @@ class SchedulerBatchResultProcessor:
             req.update_finish_state()
             if req.finished():
                 req.time_stats.set_quick_finish_time()
+                if self.release_rate is not None:
+                    self.release_rate.finish()
                 if get_memory().enable_hisparse:
                     self.hisparse_coordinator.request_finished(req)
                 release_kv_cache(req, self.tree_cache, checkpoint=True)
@@ -1456,6 +1461,8 @@ class SchedulerBatchResultProcessor:
             self._maybe_collect_routed_experts(req)
             self._maybe_collect_indexer_topk(req)
 
+            if self.release_rate is not None:
+                self.release_rate.finish()
             if get_disagg().disaggregation_decode_enable_offload_kvcache:
                 # Asynchronously offload KV cache; release_kv_cache will be called after Device->Host transfer completes
                 if not self.decode_offload_manager.offload_kv_cache(req):

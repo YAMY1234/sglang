@@ -151,6 +151,48 @@ def conv_window_dedup_enabled(
     )
 
 
+def fork_points_at_extend(
+    req: "Req", extend_end: Optional[int] = None
+) -> Tuple[bool, Tuple[int, ...]]:
+    """What ``req``'s extend up to ``extend_end`` (default ``req.extend_end``) forks: whether
+    it reaches its fork point (``req.kv_fork_at``) with no fork state taken yet, and the
+    stride points of ``req.kv_fork_more`` it reaches. alloc() takes a slot for each."""
+    end = req.extend_end if extend_end is None else extend_end
+    fork_at = req.kv_fork_at
+    due = fork_at is not None and req.kv_fork is None and req.prefix_len < fork_at <= end
+    if not req.kv_fork_more:
+        return due, ()
+    return due, tuple(p for p in req.kv_fork_more if req.prefix_len < p <= end)
+
+
+def forks_at_extend(req: "Req", extend_end: Optional[int] = None) -> int:
+    """How many fork-state slots ``req``'s extend up to ``extend_end`` takes (alloc())."""
+    due, more = fork_points_at_extend(req, extend_end)
+    return int(due) + len(more)
+
+
+def state_slots_needed(
+    req: "Req",
+    track: int,
+    extend_end: Optional[int] = None,
+    holds_mamba: Optional[bool] = None,
+    has_track: Optional[bool] = None,
+) -> int:
+    """Mamba slots HybridReqToTokenPool.alloc takes for ``req``: its state slot unless
+    held, ``track`` ping-pong slots unless it has its buffer, and the fork slot when the
+    extend reaches ``req.kv_fork_at`` (and each of ``req.kv_fork_more``). ``holds_mamba`` / ``has_track``: as they were
+    before this admission took them (default: now)."""
+    if holds_mamba is None:
+        holds_mamba = req.kv.holds_mamba
+    if has_track is None:
+        has_track = req.kv.mamba_ping_pong_track_buffer is not None
+    return (
+        int(not holds_mamba)
+        + (0 if has_track else track)
+        + int(forks_at_extend(req, extend_end))
+    )
+
+
 def get_tensor_size_bytes(t: Union[torch.Tensor, List[torch.Tensor]]):
     if isinstance(t, list):
         return sum(get_tensor_size_bytes(x) for x in t)
@@ -385,6 +427,9 @@ class ReqToTokenPool:
     # Class default: some decode pools borrow another __init__ (see
     # DecodeReqToTokenPool) but inherit alloc_rows.
     _on_alloc_rows: Optional[Callable[[List[int]], None]] = None
+    # forward_safe_free.FreeHold of rows (SGLANG_PP_PD_RELEASE_ROW_AT_FORWARD): rows freed while their forward or
+    # send may still read them; counted as free.
+    hold = None
 
     def __init__(
         self,
@@ -415,6 +460,8 @@ class ReqToTokenPool:
         self.req_to_token[indices] = values
 
     def available_size(self):
+        if self.hold is not None:
+            return len(self.free_slots) + self.hold.n
         return len(self.free_slots)
 
     def alloc(self, reqs: list[Req]) -> Optional[List[int]]:
@@ -438,6 +485,10 @@ class ReqToTokenPool:
     def alloc_rows(self, need_size: int) -> Optional[List[int]]:
         """Take need_size rows and bump their generation, with no Req bound to
         them. alloc() layers Req binding on top; beam member rows have no Req."""
+        if self.hold is not None and need_size > len(self.free_slots):
+            taken = self.hold.take(need_size - len(self.free_slots))
+            if taken:
+                self._give_back_rows(*taken)
         if need_size > len(self.free_slots):
             return None
         if need_size == 0:
@@ -453,6 +504,15 @@ class ReqToTokenPool:
         return select_index
 
     def free_rows(self, indices: List[int]) -> None:
+        if self.hold is not None and self.hold.put((torch.tensor(indices, dtype=torch.int64),)):
+            return
+        self._free_rows_now(indices)
+
+    def _give_back_rows(self, *held: torch.Tensor) -> None:
+        for t in held:
+            self._free_rows_now(t.tolist())
+
+    def _free_rows_now(self, indices: List[int]) -> None:
         # Per-row, so beam member rows release their aux entries too: they reach
         # alloc_aux_to_lengths via the decode batch's req_pool_indices_cpu.
         if self._aux_cache is not None:
@@ -467,6 +527,8 @@ class ReqToTokenPool:
 
     def clear(self):
         self.free_slots = list(range(1, self._alloc_size))
+        if self.hold is not None:
+            self.hold.clear()
         # req_generation must stay monotonic: readers detect row reuse by
         # equality with a generation they stored, so zeroing it here can give a
         # row's next request the same generation as its previous one.
@@ -1440,6 +1502,58 @@ class MambaPool:
         return self.mamba_cache.mem_usage_bytes()
 
 
+class QuarantinedMamba:
+    """One occupied state slot. The PP scheduler retires both possible users.
+
+    The linker receives this entry as one slot. A pending STATE_DST send
+    shares it until the existing send consensus or abort. No request retained.
+    """
+
+    __slots__ = ("index", "load", "send", "seq", "waits")
+
+    def __init__(self, pool, req, cache):
+        self.index = req.kv.mamba_pool_idx.unsqueeze(0).clone()
+        self.load = True
+        self.send = req.disagg_hold_mamba
+        self.waits = ()
+        self.seq = cache._held_puts + 1
+        if self.send:
+            req.disagg_held_mamba = (req.disagg_held_mamba or []) + [self]
+        req.kv.mamba_pool_idx = None
+        req._quarantined_mamba = self
+        a = pool.mamba_allocator
+        free = a.takeable_size()
+        pool._mq_pending = getattr(pool, "_mq_pending", 0) + 1
+        if not free or self.seq <= 8 or self.seq.bit_count() == 1:
+            logger.warning(
+                "MQ13 detach seq=%d cap=%d used=%d takeable=%d deferred=%d "
+                "load_inflight=%d state_inflight=%d send=%d",
+                self.seq, a.size, a.size - free, free, a.hold.n if a.hold is not None else 0,
+                cache._held_failed_loads, pool._mq_pending, int(self.send),
+            )
+
+    def __len__(self):
+        return 1
+
+    def retire(self, pool, *, load):
+        hold = pool.mamba_allocator.hold
+        if load:
+            assert self.load
+            self.load = False
+        else:
+            assert self.send
+            self.send = False
+            if hold is not None:  # (a load that ends later still frees behind these sends)
+                self.waits = hold.clock.scoped
+        if not self.load and not self.send:
+            with hold.clock.holding(*self.waits) if hold is not None else nullcontext():
+                pool.mamba_allocator.free(self.index)
+            pool._mq_pending -= 1
+            if self.seq <= 8 or self.seq.bit_count() == 1 or not pool._mq_pending:
+                logger.warning("MQ13 return seq=%d last=%s state_inflight=%d",
+                               self.seq, "load" if load else "send", pool._mq_pending)
+
+
 class HybridReqToTokenPool(ReqToTokenPool):
     """A memory pool that maps a request to its token locations."""
 
@@ -1662,9 +1776,17 @@ class HybridReqToTokenPool(ReqToTokenPool):
     # For chunk prefill req, we do not need to allocate mamba cache,
     # We could use allocated mamba cache instead.
     def alloc(self, reqs: List[Req]) -> Optional[List[int]]:
+        # All or nothing: the batch's Mamba slots are taken at once, before any
+        # row or request is touched; None when the pool cannot place it.
+        need = self.mamba_slots_needed(reqs)
+        mamba_slots = self.mamba_allocator.alloc(need) if need else None
+        if need and mamba_slots is None:
+            return None
         fresh_req_rows = [req.kv.req_pool_idx is None for req in reqs]
         select_index = super().alloc(reqs)
         if select_index is None:
+            if mamba_slots is not None:
+                self.mamba_allocator._free_now(mamba_slots)
             return None
 
         spec_write_pos = self.mamba_pool.replayssm_spec_write_pos
@@ -1683,14 +1805,13 @@ class HybridReqToTokenPool(ReqToTokenPool):
         mamba_indices: list[torch.Tensor] = []
         fresh_mamba_indices: list[torch.Tensor] = []
         mamba_ping_pong_track_buffers: list[torch.Tensor] = []
+        taken = 0
         for req in reqs:
             if req.kv.holds_mamba:  # for radix cache / continuing chunked
                 pass
             else:
-                mid = self.mamba_allocator.alloc(1)
-                assert mid is not None, (
-                    f"Not enough space for mamba cache, try to increase --mamba-full-memory-ratio or --max-mamba-cache-size. {mid=}, {self.mamba_pool.size=}, {self.mamba_allocator.available_size()=}, {len(reqs)=}"
-                )
+                mid = mamba_slots[taken : taken + 1]
+                taken += 1
                 req.kv.mamba_pool_idx = mid[0]
                 req.kv.mamba_needs_clear = True
                 fresh_mamba_indices.append(mid[0])
@@ -1703,10 +1824,24 @@ class HybridReqToTokenPool(ReqToTokenPool):
             mamba_indices.append(req.kv.mamba_pool_idx)
             if self.enable_mamba_extra_buffer:
                 if req.kv.mamba_ping_pong_track_buffer is None:
-                    self._alloc_ping_pong_buffer(req)
+                    n = self.mamba_initial_tracking_slots
+                    self._alloc_ping_pong_buffer(req, mamba_slots[taken : taken + n])
+                    taken += n
                 mamba_ping_pong_track_buffers.append(
                     req.kv.mamba_ping_pong_track_buffer
                 )
+            due, more = fork_points_at_extend(req)
+            if due:
+                # Out of the same all-or-nothing take: a stage forks exactly where
+                # PP0's admission counted the slot (prepare_for_extend writes it).
+                req.kv_fork = (req.kv_fork_at, mamba_slots[taken : taken + 1])
+                taken += 1
+            if more:
+                req.kv_forks_more += tuple(
+                    (p, mamba_slots[taken + i : taken + i + 1]) for i, p in enumerate(more)
+                )
+                req.kv_fork_more = tuple(p for p in req.kv_fork_more if p not in more)
+                taken += len(more)
         assert len(select_index) == len(mamba_indices), (
             "Not enough space for mamba cache, try to increase --mamba-full-memory-ratio or --max-mamba-cache-size."
         )
@@ -1880,18 +2015,31 @@ class HybridReqToTokenPool(ReqToTokenPool):
         """Return the ping-pong index holding the most recent tracked state."""
         return req.kv.mamba_last_track_idx
 
-    def _alloc_ping_pong_buffer(self, req: Req):
+    def mamba_slots_needed(self, reqs: List[Req]) -> int:
+        """Mamba slots alloc() takes for ``reqs``: a state slot unless one is held,
+        plus the ping-pong buffer's initial slots for a request without one, plus
+        the fork-state slot of an extend that reaches ``req.kv_fork_at``."""
+        track = self.mamba_track_slots
+        return sum(state_slots_needed(req, track) for req in reqs)
+
+    @property
+    def mamba_track_slots(self) -> int:
+        """Ping-pong slots alloc() takes for a request without its buffer."""
+        return self.mamba_initial_tracking_slots if self.enable_mamba_extra_buffer else 0
+
+    def _alloc_ping_pong_buffer(self, req: Req, slots: Optional[torch.Tensor] = None) -> bool:
         """Allocate the ping-pong track buffer for a new request.
 
         Lazy mode allocates 1 slot with the second set to -1 (allocated
         on demand at track boundaries). Normal mode allocates all slots upfront.
+        ``slots``: taken by the caller already. False, taking nothing, when the
+        pool is short.
         """
         n = self.mamba_initial_tracking_slots
-        slots = self.mamba_allocator.alloc(n)
-        assert slots is not None, (
-            "Not enough space for mamba ping pong idx, "
-            "try to increase --mamba-full-memory-ratio."
-        )
+        if slots is None:
+            slots = self.mamba_allocator.alloc(n)
+            if slots is None:
+                return False
         buf = torch.full(
             (self.mamba_ping_pong_track_buffer_size,),
             -1,
@@ -1910,6 +2058,7 @@ class HybridReqToTokenPool(ReqToTokenPool):
             if self.enable_mamba_extra_buffer_lazy
             else self.get_mamba_ping_pong_other_idx(0)
         )
+        return True
 
     def set_mamba_ping_pong_slot(self, req: Req, idx: int, value):
         """Update a ping-pong slot value and sync the device-side mapping.
@@ -1924,9 +2073,10 @@ class HybridReqToTokenPool(ReqToTokenPool):
             assert value == -1, f"expected a slot tensor or -1, got {value!r}"
             # fill_ stays on the device; assigning the int is a blocking host copy.
             req.kv.mamba_ping_pong_track_buffer[idx].fill_(-1)
-        self.req_index_to_mamba_ping_pong_track_buffer_mapping[req.kv.req_pool_idx] = (
-            req.kv.mamba_ping_pong_track_buffer
-        )
+        if req.kv.holds_kv:  # (a row freed before the release is the next owner's: SGLANG_PP_PD_RELEASE_ROW_AT_FORWARD)
+            self.req_index_to_mamba_ping_pong_track_buffer_mapping[req.kv.req_pool_idx] = (
+                req.kv.mamba_ping_pong_track_buffer
+            )
         # value is polymorphic: a slot tensor fills the entry, the int -1 empties it.
         req.kv.mamba_ping_pong_empty[idx] = not torch.is_tensor(value)
 
@@ -1953,12 +2103,30 @@ class HybridReqToTokenPool(ReqToTokenPool):
         self.set_mamba_ping_pong_slot(req, donate_idx, new_slot[0])
         return mamba_value_donated
 
+    def free_stale_tracks(self, req: Req) -> int:
+        """SGLANG_PP_PD_RELEASE_ROW_AT_FORWARD, before the row goes: free the ping-pong slots other than the last
+        track point's (the state store detaches that one at the release). Returns the slots freed."""
+        if not self.enable_mamba_extra_buffer or req.kv.mamba_ping_pong_track_buffer is None:
+            return 0
+        k = req.kv.mamba_last_track_idx
+        empty = req.kv.mamba_ping_pong_empty
+        positions = [p for p in range(self.mamba_ping_pong_track_buffer_size) if p != k and not empty[p]]
+        for p in positions:
+            self.mamba_allocator.free(req.kv.mamba_ping_pong_track_buffer[p : p + 1])
+            self.set_mamba_ping_pong_slot(req, p, -1)
+        return len(positions)
+
     def free_mamba_cache(
         self, req: Req, mamba_ping_pong_track_buffer_to_keep: Optional[int] = None
     ):
         mamba_index = req.kv.mamba_pool_idx
-        assert mamba_index is not None, "double free? mamba_index is None"
-        if req.disagg_hold_mamba:
+        if mamba_index is None:
+            # Only the main slot moved. Retire the row's actual ping-pong slots below.
+            assert isinstance(getattr(req, "_quarantined_mamba", None), QuarantinedMamba), (
+                "double free? mamba_index is None"
+            )
+            del req._quarantined_mamba
+        elif req.disagg_hold_mamba:
             req.disagg_held_mamba = (req.disagg_held_mamba or []) + [mamba_index]
         else:
             self.mamba_allocator.free(mamba_index.unsqueeze(0))
@@ -1972,9 +2140,11 @@ class HybridReqToTokenPool(ReqToTokenPool):
             )
             empty = req.kv.mamba_ping_pong_empty
             positions = [p for p in range(size) if p != keep and not empty[p]]
-            row = self.req_index_to_mamba_ping_pong_track_buffer_mapping[
-                req.kv.req_pool_idx
-            ]
+            row = (
+                self.req_index_to_mamba_ping_pong_track_buffer_mapping[req.kv.req_pool_idx]
+                if req.kv.holds_kv
+                else req.kv.mamba_ping_pong_track_buffer  # (the row went first; the request's copy is the same)
+            )
             if len(positions) == size:
                 self.mamba_allocator.free(row)
             else:
@@ -1995,6 +2165,7 @@ class HybridReqToTokenPool(ReqToTokenPool):
 
     def clear(self):
         logger.info("Reset HybridReqToTokenPool")
+        self._mq_pending = 0
         super().clear()
         self.mamba_allocator.clear()
         self.short_conv_pool.clear()

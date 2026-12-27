@@ -366,7 +366,7 @@ def checkpoint_kv_cache(req: Req, tree_cache: BasePrefixCache) -> None:
     assert not req.finished(), f"checkpointing finished request {req.rid}"
     # A load with no PP-wide verdict yet stays the row's: no insert, no dedup free
     # (prefill.py _wd_*; every stage holds the same pending set).
-    if not req.skip_radix_cache_insert and not req.wd_pending:
+    if not req.skip_radix_cache_insert and not req.wd_pending and not req.disagg_kv_freed:
         if req.fsf_forward is None:
             tree_cache.checkpoint(req, up_to=req.extend_end)
         else:
@@ -522,8 +522,40 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool)
         _release_kv_cache(req, tree_cache, checkpoint=checkpoint)
         return
     # Forward-safe frees: the row waits for the request's own last forward only.
-    with tree_cache.forward_clock.request(req.fsf_forward, release=True):
+    clock = tree_cache.forward_clock
+    with clock.request(req.fsf_forward, release=True), clock.holding(req.wd_load_wait):
         _release_kv_cache(req, tree_cache, checkpoint=checkpoint)
+
+
+def free_kv_pages(req: Req, tree_cache: BasePrefixCache) -> int:
+    """SGLANG_PP_PD_RELEASE_KV_OWN_VERDICT: free the KV pages ``release_kv_cache`` would free (the row's own range
+    and the over-allocated tail), nothing else: the row, its state slots, the tree lock and the prompt tail stay for
+    the release, which then skips these pages and inserts nothing. Returns the tokens freed."""
+    assert req.kv.holds_kv and not req.disagg_kv_freed and req.load_quarantine is None
+    owned_kv_len = req.owned_kv_len()
+    clock = tree_cache.forward_clock
+    with clock.request(req.fsf_forward), clock.holding(req.wd_load_wait):
+        tree_cache.free_kv_row(req.kv, [(req.kv.cache_protected_len, owned_kv_len)])
+        _release_overallocated_kv_indices(
+            req, owned_kv_len, req.kv.kv_allocated_len, tree_cache
+        )
+    req.disagg_kv_freed = True
+    return max(owned_kv_len - req.kv.cache_protected_len, 0)
+
+
+def free_row_early(req: Req, tree_cache: BasePrefixCache) -> int:
+    """SGLANG_PP_PD_RELEASE_ROW_AT_FORWARD, after ``free_kv_pages``: free the row and its stale track slot (the
+    caller holds them behind the request's forward, send and load). The working slot, the end-state track slot, the
+    fork slots and the tree lock stay on the request for the release, which then frees no row. Returns the slots freed."""
+    assert req.disagg_kv_freed and req.kv.holds_kv
+    draft_ring = get_draft_kv_ring()
+    if draft_ring is not None:
+        draft_ring.forget_request(int(req.kv.req_pool_idx))
+    pool = tree_cache.req_to_token_pool
+    slots = pool.free_stale_tracks(req) if req.kv.holds_mamba else 0
+    pool.free(req)
+    req.disagg_row_freed = True
+    return slots
 
 
 def _release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool):
@@ -531,6 +563,14 @@ def _release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool
     if draft_ring is not None and req.kv.req_pool_idx is not None:
         # A pending draft KV unstage of this row has no request left to serve.
         draft_ring.forget_request(int(req.kv.req_pool_idx))
+    if req.disagg_row_freed:
+        # Row and KV pages went before (free_row_early): nothing to insert; the lock and the states that stayed go now.
+        req.disagg_row_freed = False
+        tree_cache.unlock(req.lock)
+        req.lock = None
+        tree_cache.on_release(req, checkpointed=False)
+        req.kv.mark_kv_released()
+        return
     assert (not req.kv.holds_kv) == req.kv.is_kv_released
     # A mamba-capable cache may alloc mamba state before alloc KV cache
     if not req.kv.holds_kv:
@@ -552,12 +592,16 @@ def _release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool
         return
 
     owned_kv_len = req.owned_kv_len()
+    kv_freed = req.disagg_kv_freed
     if req.wd_pending:
         # A load with no PP-wide verdict yet, or a voided one (prefill.py _wd_*): not
-        # the tree's, and what it may still write is held on every stage.
+        # the tree's, and what it may still write is held on every stage (KV pages
+        # freed early: on the stage whose own load failed only, req.wd_load_wait).
         checkpoint = False
-        tree_cache.hold_load_slots(req)
-    checkpoint = checkpoint and not req.skip_radix_cache_insert
+        if not kv_freed:
+            tree_cache.hold_load_slots(req)
+    # Pages freed before the PP-wide verdict (free_kv_pages) never enter the tree.
+    checkpoint = checkpoint and not req.skip_radix_cache_insert and not kv_freed
     if checkpoint:
         # A tree that takes over component state (mamba) must see the request
         # finished, or the insert forks the state and the slot leaks.
@@ -568,7 +612,9 @@ def _release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool
         req.refresh_fill_ids()
         tree_cache.checkpoint(req, up_to=owned_kv_len)
     # The protected prefix is not this req's to free.
-    if req.load_quarantine is None:
+    if kv_freed:
+        pass
+    elif req.load_quarantine is None:
         ranges = [(req.kv.cache_protected_len, owned_kv_len)]
         if req.kv_detach_from is not None and not checkpoint and not req.wd_pending:
             ranges = _detach_kv(req, tree_cache, owned_kv_len)
@@ -577,9 +623,10 @@ def _release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool
         tree_cache.free_kv_row_quarantining_load(req, owned_kv_len=owned_kv_len)
     tree_cache.unlock(req.lock)
     req.lock = None
-    _release_overallocated_kv_indices(
-        req, owned_kv_len, req.kv.kv_allocated_len, tree_cache
-    )
+    if not kv_freed:
+        _release_overallocated_kv_indices(
+            req, owned_kv_len, req.kv.kv_allocated_len, tree_cache
+        )
     tree_cache.on_release(req, checkpointed=checkpoint)
 
     # The DSV4-NPU ReqToTokenPool subclass's free() additionally releases the

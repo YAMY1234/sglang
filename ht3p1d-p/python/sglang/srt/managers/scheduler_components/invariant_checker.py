@@ -74,6 +74,7 @@ class SchedulerInvariantChecker:
     count_memory_leak_warnings: int = 0
     detached_log_t: float = 0.0
     detached_held: bool = False
+    quarantine_held: bool = False
     recent_busy_msgs: Deque[str] = field(
         default_factory=lambda: deque(maxlen=BUSY_MEM_CHECK_LOG_RING_SIZE)
     )
@@ -87,13 +88,16 @@ class SchedulerInvariantChecker:
         session_held: int,
         total: int,
         uncached: int = 0,
+        quarantined: int = 0,
     ) -> Tuple[bool, str]:
-        """Check: available + evictable + protected + session_held + uncached == total."""
-        total_accounted = available + evictable + protected + session_held + uncached
+        """Each physical unit must have exactly one owner, including in-flight reads."""
+        total_accounted = (
+            available + evictable + protected + session_held + uncached + quarantined
+        )
         leak = total_accounted != total
         msg = (
             f"[{pool_name}] {total=}, {available=}, {evictable=}, "
-            f"{protected=}, {session_held=}, {uncached=}"
+            f"{protected=}, {session_held=}, {uncached=}, {quarantined=}"
         )
         return leak, msg
 
@@ -147,6 +151,7 @@ class SchedulerInvariantChecker:
             session_held,
             total,
             uncached,
+            quarantined=self.tree_cache.quarantined_tokens,
         )
         msg += class_watermark_msg
         if kv_shard_size > 1:
@@ -161,6 +166,7 @@ class SchedulerInvariantChecker:
                     ("protected", protected),
                     ("session_held", session_held),
                     ("uncached", uncached),
+                    ("quarantined", self.tree_cache.quarantined_tokens),
                     ("total", total),
                 )
                 if value % allocator.page_size != 0
@@ -209,6 +215,7 @@ class SchedulerInvariantChecker:
             self.pool_stats_observer.session_held_mamba_slots()
             + self.tree_cache.detached_mamba_slots,
             self.req_to_token_pool.mamba_pool.size,
+            quarantined=getattr(self.req_to_token_pool, "_mq_pending", 0),
         )
         if leak:
             # Pools without a page free list return None; skip the census rather
@@ -266,6 +273,7 @@ class SchedulerInvariantChecker:
             self.pool_stats_observer.session_held_mamba_slots()
             + self.tree_cache.detached_mamba_slots,
             self.req_to_token_pool.mamba_pool.size,
+            quarantined=getattr(self.req_to_token_pool, "_mq_pending", 0),
         )
         int8_leak, int8_msg = self._check_pool_invariant(
             "mamba-int8",
@@ -441,10 +449,12 @@ class SchedulerInvariantChecker:
         )
 
         session_req_count = self.pool_stats_observer.session_held_req_count()
-        if len(self.req_to_token_pool.free_slots) + session_req_count != req_total_size:
+        hold = getattr(self.req_to_token_pool, "hold", None)  # (decode pools are not ReqToTokenPools)
+        free_rows = len(self.req_to_token_pool.free_slots) + (0 if hold is None else hold.n)
+        if free_rows + session_req_count != req_total_size:
             msg = (
                 "req_to_token_pool memory leak detected!"
-                f"available_size={len(self.req_to_token_pool.free_slots)}, "
+                f"available_size={free_rows}, "
                 f"session_held={session_req_count}, "
                 f"total_size={self.req_to_token_pool.size}\n"
             )
@@ -492,6 +502,15 @@ class SchedulerInvariantChecker:
         """Detached KV (session_held's out-of-tree peer): a line per second while any is held
         at a check, one when all of it is back."""
         cache = self.tree_cache
+        # A send can outlive the read, so count its state slot independently.
+        pending = getattr(self.req_to_token_pool, "_mq_pending", 0)
+        held = bool(cache.quarantined_tokens or pending)
+        if held != self.quarantine_held:
+            self.quarantine_held = held
+            logger.info(
+                "Load quarantine at check: tokens=%d mamba_slots=%d",
+                cache.quarantined_tokens, pending,
+            )
         tokens, slots = cache.detached_tokens, cache.detached_mamba_slots
         if tokens or slots:
             now = time.monotonic()

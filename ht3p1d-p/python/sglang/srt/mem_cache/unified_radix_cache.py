@@ -36,6 +36,7 @@ from sglang.srt.managers.scheduler_components.shm_tag_exchange import (
     get_shm_exchange,
 )
 from sglang.srt.mem_cache import pmicro_hoststats
+from sglang.srt.mem_cache.allocator.forward_safe_free import LoadQuietWait
 from sglang.srt.mem_cache.allocator.page_interleave import (
     page_interleave_shard_size,
 )
@@ -81,7 +82,7 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     PrefetchOperation,
 )
 from sglang.srt.mem_cache.l3_lifetime_ledger import L3LifetimeLedger
-from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, QuarantinedMamba
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.storage_prefetch import StoragePrefetchRetries
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
@@ -2516,6 +2517,10 @@ class UnifiedRadixCache(BasePrefixCache):
     # Set by the PP PD prefill loop (prefill.py _wd_init): a failed load is voided on
     # every stage and computed again, not aborted here.
     load_void_recompute = False
+    # SGLANG_PP_PD_RELEASE_KV_OWN_VERDICT (use_local_quarantine): the linker's quarantine FIFO, one item per entry
+    # (None: PP-wide, a LoadQuietWait: this stage's own), and the PP-wide entries popped quiet, for the relayed take.
+    _q_mirror: Optional[deque] = None
+    _q_pp_ready: Optional[deque] = None
     # SGLANG_HICACHE_WB_EVICT_BATCH in scope (init_hicache); the walk below
     # takes the per-victim path unless it is set.
     _wb_evict_batch = False
@@ -2949,8 +2954,15 @@ class UnifiedRadixCache(BasePrefixCache):
             if self.external_load_quarantine:
                 # The allocator clear after every reset returns the held slots.
                 self.linker.cache_linker.quarantine_clear()
+                if self._q_mirror is not None:
+                    for wait in self._q_mirror:
+                        if wait is not None:
+                            wait.quiet = True
+                    self._q_mirror.clear()
+                    self._q_pp_ready.clear()
                 self._held_failed_loads = 0
                 self._held_given_back = self._held_puts
+                self.quarantined_tokens = 0
             self.linker.reset()
         self._reset_full()
 
@@ -9931,6 +9943,44 @@ class UnifiedRadixCache(BasePrefixCache):
         self.load_void_recompute = True
         self.__dict__.pop("check_hicache_events", None)
 
+    def use_local_quarantine(self) -> None:
+        """SGLANG_PP_PD_RELEASE_KV_OWN_VERDICT (prefill.py): stage-local entries share the linker's FIFO with the
+        PP-wide ones; quiet entries are popped at once, the PP-wide ones kept for the relayed take."""
+        assert self._held_puts == self._held_given_back, "armed with entries held"
+        self._q_mirror, self._q_pp_ready = deque(), deque()
+
+    def quarantine_local(self, rid: str):
+        """This stage's own load of ``rid`` failed and its row is freed now (counted free on every stage): the
+        wait the frees are held behind until no read of it can write, or None (no load of it here)."""
+        cache_linker = self.linker.cache_linker
+        if cache_linker.load_keeps_slots(rid) is None:
+            return None
+        cache_linker.quarantine(rid, {PoolName.KV: torch.empty(0, dtype=torch.int64)})
+        wait = LoadQuietWait(self._q_reap)
+        self._q_mirror.append(wait)
+        return wait
+
+    def _q_reap(self) -> None:
+        """Pop the linker's quiet head: a local entry ends its wait, a PP-wide one waits for the take."""
+        if not self._q_mirror:
+            return
+        n = self.linker.cache_linker.quarantine_ready()
+        if not n:
+            return
+        for slots in self.linker.cache_linker.quarantine_take(n):
+            wait = self._q_mirror.popleft()
+            if wait is None:
+                self._q_pp_ready.append(slots)
+            else:
+                wait.quiet = True
+
+    def quarantine_ready_pp(self) -> int:
+        """PP-wide entries no read can write any more (``quarantine_ready`` of the PP-wide FIFO)."""
+        if self._q_mirror is None:
+            return self.linker.cache_linker.quarantine_ready()
+        self._q_reap()
+        return len(self._q_pp_ready)
+
     def hold_load_slots(self, req: Req) -> None:
         """Withhold from req's release what its external load may still write. Called
         at the same point on every rank of the group that frees together."""
@@ -9960,17 +10010,12 @@ class UnifiedRadixCache(BasePrefixCache):
             req.kv, [(a, b) for a, b in ((lo, kept_start), (kept_end, hi)) if a < b]
         )
         if ComponentType.MAMBA in self.components and req.kv.holds_mamba:
-            slots[PoolName.MAMBA] = self._swap_out_loaded_state(req)
+            slots[PoolName.MAMBA] = QuarantinedMamba(self.req_to_token_pool, req, self)
         self.linker.cache_linker.quarantine(req.rid, slots)
+        if self._q_mirror is not None:
+            self._q_mirror.append(None)
+        self.quarantined_tokens += len(slots[PoolName.KV])
         self._held_puts += 1
-
-    def _swap_out_loaded_state(self, req: Req) -> torch.Tensor:
-        # The load wrote req's own state slot (MambaComponent PREPARE); the release
-        # that follows frees a fresh slot in its place.
-        fresh = self.components[ComponentType.MAMBA]._alloc_mamba_slot()
-        held = req.kv.mamba_pool_idx.unsqueeze(0).clone()
-        req.kv.mamba_pool_idx = fresh[0]
-        return held
 
     def _check_linker_events_with_quarantine(self) -> None:
         """``check_hicache_events`` with a linker and the load quarantine: the same
@@ -9995,14 +10040,19 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def give_back_held_loads(self, n: int) -> None:
         """Free the first ``n`` quarantine entries (every rank of the group takes the same n)."""
-        taken = self.linker.cache_linker.quarantine_take(n)
+        if self._q_mirror is None:
+            taken = self.linker.cache_linker.quarantine_take(n)
+        else:
+            self._q_reap()
+            taken = [self._q_pp_ready.popleft() for _ in range(n)]
         self._held_failed_loads -= len(taken)
         self._held_given_back += len(taken)
         for slots in taken:
             # A held range starts on a page (the load's first page).
             self.token_to_kv_pool_allocator.free_segment(slots[PoolName.KV], start_pos=0)
+            self.quarantined_tokens -= len(slots[PoolName.KV])
             if PoolName.MAMBA in slots:
-                self.req_to_token_pool.mamba_allocator.free(slots[PoolName.MAMBA])
+                slots[PoolName.MAMBA].retire(self.req_to_token_pool, load=True)
 
     def check_hicache_events(self) -> None:
         """Called per scheduler step to poll async HiCache events."""

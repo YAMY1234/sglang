@@ -118,7 +118,12 @@ from sglang.srt.mem_cache.common import (
     match_kv_cache,
     release_kv_cache,
 )
-from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool, ReqToTokenPool
+from sglang.srt.mem_cache.memory_pool import (
+    HybridReqToTokenPool,
+    QuarantinedMamba,
+    ReqToTokenPool,
+    fork_points_at_extend,
+)
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.model_executor.encoder_swa_replay import resets_swa_window
 from sglang.srt.model_executor.forward_batch_info import (
@@ -1060,6 +1065,10 @@ class Req(ReqDllmMixin):
     # also writes to a slot of its own; kv_fork is then (position, slot), and the store frees the slot.
     kv_fork_at: Optional[int] = None
     kv_fork: Optional[Tuple[int, Any]] = None
+    # Atrium stride snapshots: further positions whose states the extend covering them also writes, each to a slot
+    # of its own; once taken they move to kv_forks_more as (position, slot), freed by the store like kv_fork.
+    kv_fork_more: Tuple[int, ...] = ()
+    kv_forks_more: Tuple[Tuple[int, Any], ...] = ()
     # PP PD prefill void recompute: a load of this round has no PP-wide verdict yet (no tree insert);
     # this stage's KV of the round is void (a load here or upstream failed); this stage sends nothing
     # of the round; the result checkpoint waits for the verdict; this round may not load.
@@ -1074,10 +1083,38 @@ class Req(ReqDllmMixin):
     wd_posted = False
     # The relayed PP-wide verdict voided the round: requeue for recompute (_wd_requeue_voided).
     wd_void = False
+    # The release pass that voided it (_wd_apply): a naming in that pass was voted for an earlier kind.
+    wd_void_pass = -1
+    # This stage has no verdict yet (its own and its upstream's) on the load of this round: it sends
+    # nothing of the round until _wd_judge has one.
+    wd_unjudged = False
+    # SGLANG_PP_PD_RELEASE_KV_OWN_VERDICT: this stage's own load of the round failed (_wd_judge); the KV pages were
+    # freed at PP0's "kv" naming, before the PP-wide verdict (the row and state slots stay); the wait of a failed own
+    # load every later free of the request is held behind (forward_safe_free.LoadQuietWait).
+    wd_own_bad = False
+    disagg_kv_freed = False
+    wd_load_wait = None
+    # SGLANG_PP_PD_RELEASE_KV_AT_FORWARD: the forward_iter of its last chunk's launch here.
+    disagg_kvf_iter = -1
+    # SGLANG_PP_PD_RELEASE_ROW_AT_FORWARD: its KV went before its result (free the row at the result); the row went.
+    disagg_row_due = False
+    disagg_row_freed = False
+    # PP PD prefill frees named by PP0 (prefill.py _pp_pd_release_named): aborted after a send,
+    # it waits to be named; its sender was told of the abort; this stage reported its sends of
+    # the round ended; PP0 named it; the round; the release pass after its result.
+    disagg_abort_due = False
+    disagg_abort_sent = False
+    disagg_se_published = False
+    disagg_release_named = False
+    disagg_round = 0
+    disagg_result_pass: Optional[int] = None
+    # The release pass it ended outside its result (prefill.py _pp_pd_abort_inflight): a failure
+    # or abort whose frees and sender cleanup wait for PP0's naming.
+    disagg_fail_pass: Optional[int] = None
     # SGLANG_PD_MAMBA_STATE_LAST (prefill): a free before the release consensus keeps the
     # main mamba slot here, as the stage may still send its final state from it.
     disagg_hold_mamba = False
-    disagg_held_mamba: Optional[List[torch.Tensor]] = None
+    disagg_held_mamba: Optional[List[Union[torch.Tensor, QuarantinedMamba]]] = None
     # SGLANG_PP_PD_READY_AT_ADMIT (prefill.py _pp_pd_note_admitted): decode was told to allocate;
     # this stage's last-chunk forward (event, first-token D2H, row) awaiting the relayed binding;
     # the last chunk's result came before the binding (the parked path owns the request).
@@ -1089,6 +1126,18 @@ class Req(ReqDllmMixin):
     # known yet, so not admissible).
     disagg_headroom_counted = False
     disagg_dst_dp = None
+    # SGLANG_PD_DECODE_CREDIT_SOL (PP0): when it was admitted and its last chunk launched, and
+    # the admission-to-readiness time PP0 forecast with then (_pp_pd_note_lead).
+    disagg_admitted_at: Optional[float] = None
+    disagg_launched_at: Optional[float] = None
+    disagg_lead_forecast: Optional[float] = None
+    # SGLANG_PP_PD_READY_ON_ROOM: PP0 told decode at admission (relayed in PP0's admission
+    # word); and this stage's admission time, for the row-life line (_pp_note_row_life).
+    disagg_ready_now = False
+    disagg_row_at: Optional[float] = None
+    # SGLANG_PP_PD_RELEASE_STATE_AT_SEND: this stage's admission time, for the working-slot life (prefill.py
+    # _pp_free_state_at_send).
+    disagg_state_at: Optional[float] = None
 
     def __init__(
         self,
@@ -3024,6 +3073,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                         "positional_embed_overrides"
                     )
             self.encoder_swa_reset = [resets_swa_window(r) for r in reqs]
+        forking = [fork_points_at_extend(r) for r in reqs]
         # Allocate memory
         out_cache_loc, req_pool_indices_tensor, req_pool_indices_cpu = alloc_for_extend(
             self
@@ -3116,13 +3166,17 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 mamba_track_positions_cpu.append(track_entry.track_position)
                 mamba_track_seqlens_cpu.append(track_entry.track_seqlen)
 
-            if req.kv_fork_at is not None and req.kv_fork is None and pre_len < req.kv_fork_at <= seq_len:
-                slot = self.req_to_token_pool.mamba_allocator.alloc(1)
-                if slot is not None:
-                    self.tree_cache.detached_mamba_slots += 1  # (free_detached_state gives it back)
-                    req.kv_fork = (req.kv_fork_at, slot)
+            due, more = forking[i]
+            if due:  # (its slot came with the batch's Mamba slots, HybridReqToTokenPool.alloc)
+                self.tree_cache.detached_mamba_slots += 1  # (free_detached_state gives it back)
+                fork_rows.append(i)
+                fork_offsets.append(req.kv_fork_at - pre_len)
+                fork_slots.append(req.kv_fork[1])
+            for pos, slot in req.kv_forks_more if more else ():
+                if pos in more:
+                    self.tree_cache.detached_mamba_slots += 1
                     fork_rows.append(i)
-                    fork_offsets.append(req.kv_fork_at - pre_len)
+                    fork_offsets.append(pos - pre_len)
                     fork_slots.append(slot)
 
             if self.return_logprob:
