@@ -32,6 +32,12 @@ TransferInfo arrives and the pages wait for no stage. Any other prefill message 
 room are relayed to its rank. Such a request adds no step work until its KV lands, so its rank's loads leave it out
 until then (``num_context_tokens`` and ``num_context_reqs``). A prefill's stage endpoints come from the first rank
 that resolves them; until then its requests are placed at arrival.
+
+Bind when a rank has room (``MSPARK_DP_BIND_WHEN_ROOM=1`` on top of bind at landing): a landed request waits in one
+queue at the controller until some rank's KV pool and running cap take its context plus the admission's reserve for
+each request there, then ``step_pick`` places it among those ranks. A later request may pass a waiting one until that
+one has waited ``MSPARK_DP_BIND_AGE_S``. A request past the waiting timeout, one no empty rank could take, and an
+aborted one go out at once as without the queue.
 """
 
 import logging
@@ -54,6 +60,12 @@ BIND_AT_LANDING_ENV = "SGLANG_DP_DECODE_BIND_AT_LANDING"
 # On top of bind at landing: place a request once every prefill stage reported it complete, not the first.
 # (No SGLANG_ prefix: the launcher hashes those into the compile-cache key.)
 LAND_AFTER_ALL_STAGES_ENV = "MSPARK_DP_LAND_AFTER_ALL_STAGES"
+# On top of bind at landing: a landed request waits at the controller until a rank has room for it.
+BIND_WHEN_ROOM_ENV = "MSPARK_DP_BIND_WHEN_ROOM"
+BIND_AGE_ENV = "MSPARK_DP_BIND_AGE_S"
+DEFAULT_BIND_AGE_S = 5.0
+# --num-reserved-decode-tokens: the decode admission's reserve per running request.
+DEFAULT_RESERVED_DECODE_TOKENS = 512
 
 # Fixed per-request work in context-token equivalents: 0.206 ms per request per step over a KV read of
 # 0.176 ms per step per 140.5k tokens (Muse Spark DEP16 decode step model, an estimate).
@@ -79,6 +91,10 @@ def bind_at_landing_enabled() -> bool:
 
 def land_after_all_stages_enabled() -> bool:
     return os.environ.get(LAND_AFTER_ALL_STAGES_ENV, "0") == "1"
+
+
+def bind_when_room_enabled() -> bool:
+    return os.environ.get(BIND_WHEN_ROOM_ENV, "0") == "1"
 
 
 def rank_input_enabled() -> bool:
@@ -179,6 +195,8 @@ def decode_landing_from_env(send=None):
     """The decode rank's side of bind at landing, or None when off."""
     if land_after_all_stages_enabled() and not bind_at_landing_enabled():
         raise ValueError(f"{LAND_AFTER_ALL_STAGES_ENV}=1 needs {BIND_AT_LANDING_ENV}=1")
+    if bind_when_room_enabled() and not bind_at_landing_enabled():
+        raise ValueError(f"{BIND_WHEN_ROOM_ENV}=1 needs {BIND_AT_LANDING_ENV}=1")
     return DecodeLanding(send) if bind_at_landing_enabled() else None
 
 
@@ -402,12 +420,18 @@ class LandingBinder:
     completes. A dispatched room's rank takes the endpoint over at the prefill (REBIND), so the controller never
     forwards a prefill message. Pure bookkeeping; the controller does the I/O. Every call is O(1) amortized."""
 
-    def __init__(self, endpoint, waiting_timeout_s, status_tag=None, clock=time.time):
+    def __init__(self, endpoint, waiting_timeout_s, status_tag=None, clock=time.time,
+                 reserve=DEFAULT_RESERVED_DECODE_TOKENS):
         # (host, port) of the controller's input for prefill messages; the BOOTSTRAP names it.
         self.endpoint = endpoint
         self.waiting_timeout_s = waiting_timeout_s
         self.status_tag = status_tag
         self.clock = clock
+        # Bind when a rank has room: (landing time, BOOTSTRAP time, request, not yet drained) in landing order.
+        self.when_room = bind_when_room_enabled()
+        self.bind_age_s = _env_float(BIND_AGE_ENV, DEFAULT_BIND_AGE_S)
+        self.reserve = reserve
+        self.landed = deque()
         self.prefills = {}  # bootstrap_addr -> (dp_size, follow_bootstrap_room)
         self.targets = {}  # (bootstrap_addr, prefill_dp_rank) -> ([(ip, port), ...], fan_in)
         self.held = {}  # room -> (request, time of its BOOTSTRAP, number of prefill ranks it went to)
@@ -422,6 +446,9 @@ class LandingBinder:
         # other stages and the ms from the first report to the release.
         self.counts = dict.fromkeys(
             ("land", "bootstrapped", "dropped", "expired", "arrival", "moved", "waiting", "wait_ms"), 0)
+        if self.when_room:
+            # Bound from the queue, kept past their first drain, ms queued until bound, the queue's peak length.
+            self.counts.update(dict.fromkeys(("bound", "bind_waited", "bind_wait_ms", "bind_peak"), 0))
         self.next_report = clock() + 60.0
 
     def learn(self, msg) -> None:
@@ -471,8 +498,9 @@ class LandingBinder:
 
     def on_message(self, frames):
         """A prefill message to the controller's endpoint: the held request it releases, or None for a ready report
-        that waits for the room's other stages and to drop a later PP stage's message for a dispatched room, sent
-        before its rank's REBIND (the prefill sends the rank what that room still needs at the REBIND)."""
+        that waits for the room's other stages, for a landed request queued for ``drain``, and to drop a later PP
+        stage's message for a dispatched room, sent before its rank's REBIND (the prefill sends the rank what that
+        room still needs at the REBIND)."""
         try:
             room = _room_of(frames)
         except (IndexError, ValueError):
@@ -490,15 +518,53 @@ class LandingBinder:
         self.counts[kind] += 1
         if self.trace:
             logger.info("[room-trace] controller room=%s ready=%s -> %s", room, ready, kind)
-        return None if kind in ("dropped", "waiting") else self._release(room, ready)
+        if kind in ("dropped", "waiting"):
+            return None
+        if self.when_room and kind == "land":
+            t0 = self.held[room][1]
+            self.landed.append((self.clock(), t0, self._release(room, True), True))
+            self.counts["bind_peak"] = max(self.counts["bind_peak"], len(self.landed))
+            return None
+        return self._release(room, ready)
+
+    def drain(self, budget, candidates):
+        """The queued landed requests to send now, as (request, rank) in landing order, each recorded in ``budget``.
+        A request goes to a candidate with room for its context plus ``reserve`` per request there; a later one passes
+        a waiting one until that one has waited ``bind_age_s``. Rank None: no candidate; dispatch as without the
+        queue."""
+        b, now, out, keep, closed = budget, self.clock(), [], deque(), False
+        horizon = now - self.waiting_timeout_s
+        for t, t0, req, new in self.landed:
+            n = len(req.input_ids)
+            room = [] if closed else [r for r in candidates if fits(
+                r, b.tokens, b.reqs, b.cap_tokens, b.cap_reqs, n + self.reserve * (b.reqs[r] + 1))]
+            if room:
+                self.counts["bound"] += 1
+                self.counts["bind_wait_ms"] += round(1000 * (now - t))
+                out.append((req, b.place_at_landing(room, n)))
+            elif t0 <= horizon or all(0 < b.cap_tokens[r] < n + self.reserve for r in candidates):
+                # Past the waiting timeout, or no empty rank would take it: never held.
+                out.append((req, b.place_at_landing(candidates, n) if candidates else None))
+            else:
+                self.counts["bind_waited"] += new
+                keep.append((t, t0, req, False))
+                closed = closed or now - t >= self.bind_age_s
+        self.landed = keep
+        return out
 
     def take(self, abort):
-        """Held requests an AbortReq names, released as bootstrapped so their rank aborts them natively."""
+        """Held requests an AbortReq names, released as bootstrapped so their rank aborts them natively, and queued
+        landed ones (their rank takes the KV, then the abort)."""
         if abort.abort_all:
             rooms = list(self.held)
         else:
             rooms = [room for rid, room in self.held_rid.items() if abort.matches(rid)]
-        return [self._release(room, False) for room in rooms]
+        taken = [self._release(room, False) for room in rooms]
+        if self.landed:
+            hits = [abort.abort_all or e[2].rid is not None and abort.matches(e[2].rid) for e in self.landed]
+            taken += [e[2] for e, hit in zip(self.landed, hits) if hit]
+            self.landed = deque(e for e, hit in zip(self.landed, hits) if not hit)
+        return taken
 
     def expired(self):
         """Held requests whose prefill has not completed within the waiting timeout, released as bootstrapped

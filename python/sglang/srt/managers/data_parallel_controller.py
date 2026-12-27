@@ -286,7 +286,9 @@ class DataParallelController:
             )
             # Mooncake status messages carry no tag (CommonKVManager default).
             self.landing = LandingBinder(
-                (host, port), envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT.get()
+                (host, port),
+                envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT.get(),
+                reserve=get_disagg().num_reserved_decode_tokens,
             )
             logger.info("[DPC] decode bind at landing: bootstrap endpoint %s:%d", host, port)
         self.load_snapshot_reader = create_load_snapshot_reader(
@@ -1130,17 +1132,23 @@ class DataParallelController:
             sock.send_multipart(msg)
         return True
 
-    def _dispatch_released(self, req: TokenizedGenerateReqInput) -> int | None:
+    def _dispatch_released(
+        self, req: TokenizedGenerateReqInput, target: int | None = None
+    ) -> int | None:
         """Place a request the controller held, now that its prefill completed
-        (or it failed, timed out or was aborted). The rank takes the room's
-        endpoint over at the prefill (REBIND), which then messages it directly."""
+        (or it failed, timed out or was aborted), or send it to ``target`` the
+        binder recorded it for. The rank takes the room's endpoint over at the
+        prefill (REBIND), which then messages it directly."""
         # dispatching_with_trace unwrapped the stats after the arrival dispatch.
         stats = req.time_stats
         req.time_stats = wrap_as_pickle(stats)
         try:
-            target = self._send_placed(
-                req, len(req.input_ids) if req.input_ids is not None else len(req.input_embeds)
-            )
+            if target is None:
+                target = self._send_placed(
+                    req, len(req.input_ids) if req.input_ids is not None else len(req.input_embeds)
+                )
+            else:
+                self._send_numbered(target, req)
         except DPRoutingUnavailable as exc:
             logger.warning("[DPC] %s (held rid=%s)", exc, req.rid)
             self._abort_undispatchable(req, str(exc))
@@ -1162,6 +1170,13 @@ class DataParallelController:
                 self._dispatch_released(req)
         for req in self.landing.expired():
             self._dispatch_released(req)
+        if self.landing.landed:
+            # Bind when a rank has room: on every pass while landed requests wait.
+            self.refresh_load_budget()
+            for req, target in self.landing.drain(
+                self.decode_placement, self._routable_workers()
+            ):
+                self._dispatch_released(req, target)
 
     def abort_request(self, abort: AbortReq) -> None:
         if self.landing is not None:

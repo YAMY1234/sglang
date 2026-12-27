@@ -1307,6 +1307,256 @@ class TestDecodeBindAtLanding(CustomTestCase):
         with patch.dict("os.environ", env):
             self.assertIsNotNone(decode_landing_from_env())
 
+    def _when_room(self, now, timeout_s=30.0):
+        with patch.dict("os.environ", {"MSPARK_DP_BIND_WHEN_ROOM": "1"}):
+            binder = self._binder(now, timeout_s)
+        binder.learn(self._endpoints())
+        return binder
+
+    def _land(self, binder, room, tokens=50, rid=None):
+        """Hold a request of ``tokens`` for odd ``room`` (prefill DP rank 1) and report it ready."""
+        req = self._gen(room, rid=rid or f"r{room}")
+        req.input_ids = [0] * tokens
+        binder.hold(req)
+        return req, binder.on_message([str(room).encode(), b"2", b"0"])
+
+    @staticmethod
+    def _fill(budget, timestamp, *context):
+        """Rank r reports ``context[r]`` tokens, no running request and every dispatch received."""
+        budget.update_budget(
+            [
+                _load(
+                    dp_rank=r,
+                    timestamp=timestamp,
+                    num_context_tokens=c,
+                    num_context_reqs=0,
+                    last_dispatch_seq=budget.dispatched[r],
+                )
+                for r, c in enumerate(context)
+            ]
+        )
+
+    def test_bind_when_room_off_releases_at_landing_as_before(self):
+        """Off: same picks and counters as today; on, with room on every rank, the same picks."""
+        sent = []
+        for env in ({}, {"MSPARK_DP_BIND_WHEN_ROOM": "1"}):
+            now = [100.0]
+            ctl = self._controller(now)
+            with patch.dict("os.environ", env):
+                ctl.landing = self._binder(now)
+            ctl.landing.learn(self._endpoints())
+            reqs = [self._gen(room, rid=f"r{room}") for room in (7, 9, 11, 13, 15)]
+            for req in reqs:
+                ctl.landing.hold(req)
+            ctl.recv_from_prefill.recv_multipart.side_effect = [
+                [str(r.bootstrap_room).encode(), b"2", b"0"] for r in reqs
+            ] + [zmq.Again()]
+            ctl.poll_prefill_messages()
+            sent.append(
+                [
+                    [c.args[0].rid for c in w.send_pyobj.call_args_list]
+                    for w in ctl.workers
+                ]
+            )
+            self.assertEqual(len(ctl.landing.landed), 0)
+        self.assertEqual(sent[0], [["r7", "r11", "r15"], ["r9", "r13"]])
+        self.assertEqual(sent[1], sent[0])
+        binder = self._binder([100.0])
+        binder.learn(self._endpoints())
+        req, released = self._land(binder, 7)
+        self.assertIs(released, req)
+        self.assertNotIn("bound", binder.counts)
+
+    def test_bind_when_room_waits_until_a_finish_frees_a_rank(self):
+        now = [100.0]
+        binder = self._when_room(now)
+        budget = TestDecodeRebind._placement(2, now)
+        # 4000 + 50 + 512 > 4096 on rank 0; rank 1 has room.
+        self._fill(budget, 2.0, 4000, 0)
+        req, released = self._land(binder, 7)
+        self.assertIsNone(released)
+        self.assertEqual(binder.drain(budget, [0, 1]), [(req, 1)])
+        self.assertTrue(req.disagg_landed)
+        # Both full: it waits, and a pass with no change keeps it.
+        self._fill(budget, 3.0, 4000, 4000)
+        waiting, _ = self._land(binder, 9)
+        self.assertEqual(binder.drain(budget, [0, 1]), [])
+        now[0] = 101.5
+        self.assertEqual(binder.drain(budget, [0, 1]), [])
+        # A finish on rank 0 frees it.
+        self._fill(budget, 4.0, 1000, 4000)
+        self.assertEqual(binder.drain(budget, [0, 1]), [(waiting, 0)])
+        self.assertEqual(len(binder.landed), 0)
+        counts = binder.counts
+        self.assertEqual(
+            [counts[k] for k in ("bound", "bind_waited", "bind_wait_ms", "bind_peak")],
+            [2, 1, 1500, 1],
+        )
+
+    def test_bind_when_room_counts_the_reserve_of_each_request_there(self):
+        now = [100.0]
+        binder = self._when_room(now)
+        budget = TestDecodeRebind._placement(1, now)
+        # 2 running: 2500 + 50 + 512 * 3 = 4086 fits; a 3rd recorded makes it 4648.
+        budget.update_budget(
+            [
+                _load(
+                    dp_rank=0,
+                    timestamp=2.0,
+                    num_context_tokens=2500,
+                    num_context_reqs=2,
+                )
+            ]
+        )
+        first, _ = self._land(binder, 7)
+        second, _ = self._land(binder, 9)
+        self.assertEqual(binder.drain(budget, [0]), [(first, 0)])
+        self.assertEqual([e[2] for e in binder.landed], [second])
+
+    def test_bind_when_room_a_small_request_passes_a_big_one_until_the_age_limit(self):
+        now = [100.0]
+        binder = self._when_room(now)
+        budget = TestDecodeRebind._placement(2, now)
+        # 2500 + n + 512 <= 4096: room for 50 tokens, not for 2000.
+        self._fill(budget, 2.0, 2500, 2500)
+        big, _ = self._land(binder, 7, tokens=2000)
+        small, _ = self._land(binder, 9)
+        self.assertEqual(binder.drain(budget, [0, 1]), [(small, 0)])
+        now[0] = 104.9
+        late, _ = self._land(binder, 11)
+        self.assertEqual(binder.drain(budget, [0, 1]), [(late, 1)])
+        # The big one has waited 5 s: nobody behind it is bound.
+        now[0] = 105.0
+        blocked, _ = self._land(binder, 13)
+        self.assertEqual(binder.drain(budget, [0, 1]), [])
+        self.assertEqual([e[2] for e in binder.landed], [big, blocked])
+        # Room for the big one: both go, in landing order.
+        self._fill(budget, 3.0, 0, 0)
+        self.assertEqual(binder.drain(budget, [0, 1]), [(big, 0), (blocked, 1)])
+
+    def test_bind_when_room_never_holds_a_timed_out_or_oversized_request(self):
+        now = [100.0]
+        binder = self._when_room(now, timeout_s=30.0)
+        budget = TestDecodeRebind._placement(2, now)
+        self._fill(budget, 2.0, 4000, 4000)
+        # 4000 + 512 > 4096: no empty rank takes it; placed as without the queue.
+        oversized, _ = self._land(binder, 7, tokens=4000)
+        self.assertEqual(binder.drain(budget, [0, 1]), [(oversized, 0)])
+        # Held at 100, it waits from 110 and reaches the waiting timeout at 130.
+        req = self._gen(9, rid="late")
+        binder.hold(req)
+        now[0] = 110.0
+        self.assertIsNone(binder.on_message([b"9", b"2", b"0"]))
+        now[0] = 129.9
+        self.assertEqual(binder.drain(budget, [0, 1]), [])
+        now[0] = 130.0
+        self.assertEqual(binder.drain(budget, [0, 1]), [(req, 1)])
+        # Landed past it: out at the first drain.
+        stale = self._gen(11, rid="stale")
+        binder.hold(stale)
+        now[0] = 161.0
+        binder.on_message([b"11", b"2", b"0"])
+        self.assertEqual(binder.drain(budget, [0, 1]), [(stale, 1)])
+        # A failure is released at once, as bootstrapped.
+        failed = self._gen(13, rid="failed")
+        binder.hold(failed)
+        self.assertIs(binder.on_message([b"13", b"0", b"0", b"boom"]), failed)
+        self.assertFalse(failed.disagg_landed)
+        self.assertEqual((len(binder.landed), binder.counts["bound"]), (0, 0))
+
+    def test_bind_when_room_abort_takes_queued_requests(self):
+        now = [100.0]
+        binder = self._when_room(now)
+        a1, _ = self._land(binder, 7, rid="a-1")
+        b1, _ = self._land(binder, 9, rid="b-1")
+        a2, _ = self._land(binder, 11, rid="a-2")
+        held = self._gen(13, rid="a-3")
+        binder.hold(held)
+        self.assertEqual(binder.take(AbortReq(rid="a-")), [held, a1, a2])
+        self.assertEqual([e[2] for e in binder.landed], [b1])
+        self.assertEqual(binder.take(AbortReq(abort_all=True)), [b1])
+        self.assertEqual(len(binder.landed), 0)
+        self.assertEqual([r.disagg_landed for r in (a1, a2, held)], [True, True, False])
+
+    def test_bind_when_room_controller_dispatches_before_the_abort_and_on_later_passes(
+        self,
+    ):
+        now = [100.0]
+        ctl = self._controller(now)
+        ctl.landing = self._when_room(now)
+        ctl.control_message_step = 1
+        ctl.init_dispatcher()
+        self._fill(ctl.decode_placement, 2.0, 4000, 4000)
+        victim, waiting = self._gen(7, rid="victim"), self._gen(9, rid="waiting")
+        for req in (victim, waiting):
+            ctl.landing.hold(req)
+        ctl.recv_from_prefill.recv_multipart.side_effect = [
+            [b"7", b"2", b"0"],
+            [b"9", b"2", b"0"],
+            zmq.Again(),
+        ]
+        ctl.poll_prefill_messages()
+        for worker in ctl.workers:
+            worker.send_pyobj.assert_not_called()
+
+        abort = AbortReq(rid="victim")
+        ctl._request_dispatcher(abort)
+        sent = [[c.args[0] for c in w.send_pyobj.call_args_list] for w in ctl.workers]
+        self.assertEqual(sent, [[victim, abort], [abort]])
+        self.assertEqual(victim.dp_dispatch_seq, 1)
+
+        # A later pass with no message: rank 1 has room now.
+        self._fill(ctl.decode_placement, 3.0, 4000, 0)
+        ctl.recv_from_prefill.recv_multipart.side_effect = [zmq.Again()]
+        ctl.poll_prefill_messages()
+        self.assertEqual(ctl.workers[1].send_pyobj.call_args.args[0], waiting)
+        self.assertEqual((waiting.dp_dispatch_seq, len(ctl.landing.landed)), (1, 0))
+
+    def test_bind_when_room_no_routable_rank_aborts_queued_requests(self):
+        now = [100.0]
+        ctl = self._controller(now)
+        ctl.landing = self._when_room(now)
+        ctl._active_workers = []
+        ctl._abort_undispatchable = MagicMock()
+        req = self._gen(7)
+        ctl.landing.hold(req)
+        ctl.recv_from_prefill.recv_multipart.side_effect = [
+            [b"7", b"2", b"0"],
+            zmq.Again(),
+        ]
+        ctl.poll_prefill_messages()
+        ctl._abort_undispatchable.assert_called_once_with(
+            req, "No active DP workers are available for routing."
+        )
+        self.assertEqual(len(ctl.landing.landed), 0)
+
+    def test_bind_when_room_totals_in_the_minute_line(self):
+        now = [100.0]
+        binder = self._when_room(now)
+        budget = TestDecodeRebind._placement(1, now)
+        self._fill(budget, 2.0, 4000)
+        self._land(binder, 7)
+        self._land(binder, 9)
+        binder.drain(budget, [0])
+        binder.drain(budget, [0])
+        now[0] = 100.25
+        self._fill(budget, 3.0, 0)
+        binder.drain(budget, [0])
+        now[0] = 160.0
+        with self.assertLogs("sglang.srt.managers.dp_decode_placement", "INFO") as logs:
+            binder.expired()
+        self.assertIn(
+            "bound=2 bind_waited=2 bind_wait_ms=500 bind_peak=2", logs.output[0]
+        )
+
+    def test_bind_when_room_needs_bind_at_landing(self):
+        env = {
+            "MSPARK_DP_BIND_WHEN_ROOM": "1",
+            "SGLANG_DP_DECODE_BIND_AT_LANDING": "0",
+        }
+        with patch.dict("os.environ", env), self.assertRaises(ValueError):
+            decode_landing_from_env()
+
     def test_scheduler_bootstraps_at_the_controller_whatever_the_pin(self):
         ctl = self._controller([100.0])
         socks = {}
