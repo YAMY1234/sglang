@@ -50,7 +50,7 @@ program order on sender and receiver; only the interleaving between channels
 changes. Proxies use one NCCL group per edge (_ProxyEdges); outputs use the
 shm fan-out, so no NCCL message needs demultiplexing.
 
-SGLANG_PP_CE_HANDOFF (pp_ce_handoff.py) replaces _ProxyEdges: step 3 takes the
+MSPARK_PP_CE_HANDOFF (pp_ce_handoff.py) replaces _ProxyEdges: step 3 takes the
 proxy as views of a receive slot that stage k-1 fills by copy engine, and
 step 4 copies this stage's proxy into stage k+1's slot on its own stream.
 

@@ -1,4 +1,4 @@
-"""Copy-engine PP activation handoff (SGLANG_PP_CE_HANDOFF=1, executor mode).
+"""Copy-engine PP activation handoff (MSPARK_PP_CE_HANDOFF=1, executor mode).
 
 Without it, stage k sends its proxy (hidden, residual, DFlash taps) to k+1 on
 a per-edge NCCL group (pp_executor._ProxyEdges): one send and one receive
@@ -391,7 +391,7 @@ class PPCEHandoff:
 def maybe_install_pp_ce_handoff(sched) -> Optional[PPCEHandoff]:
     """Every PP rank calls this at the same point (executor mode, before the
     loop); collectives run on the PP CPU group."""
-    if not _env_on("SGLANG_PP_CE_HANDOFF"):
+    if not _env_on("MSPARK_PP_CE_HANDOFF"):
         return None
     import torch.distributed as dist
 
@@ -400,7 +400,7 @@ def maybe_install_pp_ce_handoff(sched) -> Optional[PPCEHandoff]:
 
     reason = _unsupported(sched)
     if reason:
-        logger.warning("SGLANG_PP_CE_HANDOFF ignored: %s", reason)
+        logger.warning("MSPARK_PP_CE_HANDOFF ignored: %s", reason)
         return None
     from sglang.srt.runtime_context import get_parallel
 
@@ -414,7 +414,7 @@ def maybe_install_pp_ce_handoff(sched) -> Optional[PPCEHandoff]:
     dist.all_gather_object(allv, me, group=group)
     if len({a[0] for a in allv}) != 1:
         logger.warning(
-            "SGLANG_PP_CE_HANDOFF ignored: PP ranks on hosts %s", {a[0] for a in allv}
+            "MSPARK_PP_CE_HANDOFF ignored: PP ranks on hosts %s", {a[0] for a in allv}
         )
         return None
     token = allv[0][1]
@@ -444,7 +444,7 @@ def maybe_install_pp_ce_handoff(sched) -> Optional[PPCEHandoff]:
     if rx is not None:
         os.unlink(rx.path)  # every peer has mapped it (or failed)
     if any(errs):
-        raise RuntimeError(f"SGLANG_PP_CE_HANDOFF setup failed on some PP rank: {errs}")
+        raise RuntimeError(f"MSPARK_PP_CE_HANDOFF setup failed on some PP rank: {errs}")
     dev = torch.cuda.current_device()
     peer_done = (
         [torch.cuda.Event.from_ipc_handle(dev, h) for h in handles[k - 1][0]]
