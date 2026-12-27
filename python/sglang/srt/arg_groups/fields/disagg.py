@@ -81,6 +81,13 @@ class Disagg(msgspec.Struct):
         "Seconds the source DP rank waits for the target's ack of a late-binding "
         "handoff before it fails the request and releases prefill KV.",
     ] = 10.0
+    disaggregation_decode_late_binding_room: A[
+        bool,
+        "Requires --disaggregation-decode-late-binding. Bind by room: each decode "
+        "DP rank also gathers its admission room net of its ready queue, and a "
+        "ready request whose KV does not fit goes to a rank where it fits now; "
+        "a count-rule move needs room on its target. Off by default.",
+    ] = False
     disaggregation_transfer_backend: A[
         str,
         Arg(

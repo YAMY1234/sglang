@@ -13,6 +13,8 @@
 # ==============================================================================
 
 import concurrent.futures
+import hashlib
+import json
 import logging
 import math
 import os
@@ -104,6 +106,95 @@ def _mla_latent_scale(self_attn) -> float:
         return 1.0
     rms = norm.weight.float().pow(2).mean().sqrt().item()
     return 2.0 ** round(math.log2(target / rms)) if rms > 0 else 1.0
+
+
+EXPERT_PERMUTATION_ENV = "SGLANG_EXPERT_PERMUTATION_FILE"
+_expert_permutation_tables: Dict[str, Tuple[Dict[int, List[int]], str]] = {}
+
+
+@dataclass(frozen=True)
+class ExpertPermutation:
+    """Per-layer placement of the routed experts, applied once at load.
+
+    perm[L][p] is the logical expert stored in physical slot p (EP rank p // experts per rank);
+    inv[L][e] is the slot of logical expert e. The gate rows and e_score_correction_bias are
+    reordered by perm, so the router emits physical ids and nothing after it changes."""
+
+    sha256: str
+    perm: Dict[int, torch.Tensor]
+    inv: Dict[int, List[int]]
+
+
+def read_expert_permutation_table(path: str) -> Tuple[Dict[int, List[int]], str]:
+    """{"layers": {"<L>": [ints]}, "sha256": sha256 of json.dumps(layers, sort_keys, compact)}."""
+    if path not in _expert_permutation_tables:
+        with open(path, "rb") as f:
+            doc = json.loads(f.read())
+        if not isinstance(doc, dict) or set(doc) != {"layers", "sha256"}:
+            raise ValueError(f"{path}: want exactly the keys 'layers' and 'sha256'")
+        layers, sha = doc["layers"], doc["sha256"]
+        if not isinstance(layers, dict) or not layers or not isinstance(sha, str):
+            raise ValueError(f"{path}: 'layers' must be a non-empty object, 'sha256' a string")
+        digest = hashlib.sha256(
+            json.dumps(layers, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+        if sha != digest:
+            raise ValueError(f"{path}: sha256 {sha!r} does not match its layers ({digest})")
+        table = {}
+        for key, row in layers.items():
+            if not re.fullmatch(r"0|[1-9][0-9]*", key):
+                raise ValueError(f"{path}: layer key {key!r} is not a decimal layer id")
+            if not (
+                isinstance(row, list)
+                and all(type(v) is int for v in row)
+                and sorted(row) == list(range(len(row)))
+            ):
+                raise ValueError(f"{path}: layer {key} is not a permutation of 0..n-1")
+            table[int(key)] = row
+        _expert_permutation_tables[path] = (table, sha)
+    return _expert_permutation_tables[path]
+
+
+def expert_permutation_sha256() -> str:
+    """The table's sha256 when SGLANG_EXPERT_PERMUTATION_FILE is set, else "" (number order)."""
+    path = os.environ.get(EXPERT_PERMUTATION_ENV, "")
+    return read_expert_permutation_table(path)[1] if path else ""
+
+
+def load_expert_permutation(
+    config: PretrainedConfig, is_nextn: bool
+) -> Optional[ExpertPermutation]:
+    """The target model's table, checked against the model and the expert location; None when unset.
+    The NextN draft keeps number order."""
+    path = os.environ.get(EXPERT_PERMUTATION_ENV, "")
+    if not path or is_nextn:
+        return None
+    table, sha = read_expert_permutation_table(path)
+    n = config.n_routed_experts
+    first = config.first_k_dense_replace
+    freq = getattr(config, "moe_layer_freq", 1)
+    n_hash = getattr(config, "num_hash_layers", 0)
+    for layer_id, row in table.items():
+        if len(row) != n:
+            raise ValueError(f"{path}: layer {layer_id} has {len(row)} entries, the model {n} routed experts")
+        if not (max(first, n_hash) <= layer_id < config.num_hidden_layers and layer_id % freq == 0):
+            raise ValueError(f"{path}: layer {layer_id} is not a routed (non-hash) MoE layer of the target model")
+    from sglang.srt.runtime_context import get_exec
+
+    moe = get_exec().moe
+    if moe.init_expert_location != "trivial" or moe.enable_eplb or moe.ep_num_redundant_experts:
+        raise ValueError(
+            f"{EXPERT_PERMUTATION_ENV} needs the trivial expert location (got --init-expert-location "
+            f"{moe.init_expert_location!r}, --enable-eplb {moe.enable_eplb}, "
+            f"--ep-num-redundant-experts {moe.ep_num_redundant_experts}): two remappings would compose"
+        )
+    inv = {}
+    for layer_id, row in table.items():
+        inv[layer_id] = [0] * n
+        for slot, expert in enumerate(row):
+            inv[layer_id][expert] = slot
+    perm = {layer_id: torch.tensor(row, dtype=torch.long) for layer_id, row in table.items()}
+    return ExpertPermutation(sha256=sha, perm=perm, inv=inv)
 
 _EXPERT_INPUT_SCALE_RE = re.compile(r"(?:^|\.)experts\.\d+\.w[123]\.input_scale$")
 
@@ -244,6 +335,7 @@ def _load_fused_expert_tensor(
     name: str,
     loaded_weight: torch.Tensor,
     params_dict: Dict[str, torch.Tensor],
+    expert_slot: Optional[List[int]] = None,
 ) -> bool:
     mappings = (
         (".experts.gate_up_proj_scale", ".experts.w13_weight_scale_inv", "w13"),
@@ -260,6 +352,8 @@ def _load_fused_expert_tensor(
             return False
         weight_loader = param.weight_loader
         for expert_id, expert_weight in enumerate(loaded_weight):
+            if expert_slot is not None and expert_id < len(expert_slot):
+                expert_id = expert_slot[expert_id]
             if shard_id == "w13":
                 gate, up = expert_weight.chunk(2, dim=0)
                 weight_loader(
@@ -316,6 +410,8 @@ class DeepseekV2WeightLoaderMixin:
             is_nextn: Whether loading NextN speculative decoding weights
         """
         nextn_conf = self._initialize_nextn_conf(is_nextn)
+        expert_perm = load_expert_permutation(self.config, is_nextn)
+        expert_perm_seen: Dict[int, set] = {}
 
         weights = self._maybe_quant_weights_to_fp8_ue8m0(
             weights, NVFP4_CKPT_FP8_ATTN_QUANT_MODULES, nextn_conf
@@ -429,7 +525,25 @@ class DeepseekV2WeightLoaderMixin:
                     if name is None:
                         continue
 
-                if _load_fused_expert_tensor(name, loaded_weight, params_dict):
+                expert_slot = (
+                    expert_perm.inv.get(layer_id) if expert_perm is not None else None
+                )
+                if expert_slot is not None and ".mlp.gate." in name:
+                    part = name.rsplit(".mlp.gate.", 1)[1]
+                    if part not in ("weight", "e_score_correction_bias"):
+                        raise ValueError(f"{name}: no expert permutation rule for this gate tensor")
+                    if loaded_weight.shape[0] != len(expert_slot):
+                        raise ValueError(f"{name}: {loaded_weight.shape[0]} rows, the table {len(expert_slot)}")
+                    loaded_weight = loaded_weight.index_select(
+                        0, expert_perm.perm[layer_id].to(loaded_weight.device)
+                    )
+                    expert_perm_seen.setdefault(layer_id, set()).add(part)
+
+                if _load_fused_expert_tensor(
+                    name, loaded_weight, params_dict, expert_slot
+                ):
+                    if expert_slot is not None:
+                        expert_perm_seen.setdefault(layer_id, set()).add("experts")
                     continue
 
                 if "rotary_emb.inv_freq" in name:
@@ -491,6 +605,9 @@ class DeepseekV2WeightLoaderMixin:
                         name = name.replace(weight_name, param_name)
                         if name not in params_dict:
                             continue
+                        if expert_slot is not None and expert_id < len(expert_slot):
+                            expert_id = expert_slot[expert_id]
+                            expert_perm_seen.setdefault(layer_id, set()).add("experts")
                         param = params_dict[name]
                         weight_loader = param.weight_loader
                         maybe_executor_submit(
@@ -637,6 +754,22 @@ class DeepseekV2WeightLoaderMixin:
             # Wait for all tasks to complete and raise any exceptions.
             for future in concurrent.futures.as_completed(futures):
                 future.result()
+
+        if expert_perm is not None:
+            # A layer whose gate went through the table must have its experts placed by it too, and back.
+            for layer_id, seen in sorted(expert_perm_seen.items()):
+                want = {"weight", "experts"}
+                if f"model.layers.{layer_id}.mlp.gate.e_score_correction_bias" in params_dict:
+                    want.add("e_score_correction_bias")
+                if want - seen:
+                    raise RuntimeError(
+                        f"expert permutation: layer {layer_id} loaded no {sorted(want - seen)} through the table"
+                    )
+            logger.info(
+                "expert permutation applied: %d layers, sha=%s",
+                len(expert_perm_seen),
+                expert_perm.sha256,
+            )
 
         self.post_load_weights(is_nextn=is_nextn, weight_names=weight_names)
 

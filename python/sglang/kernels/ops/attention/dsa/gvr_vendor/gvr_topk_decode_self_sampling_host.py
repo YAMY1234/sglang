@@ -19,7 +19,7 @@ Three sections:
 
 1. dispatch — the CUDA host dispatch as a pure function
    ``route(b, n, npad, k)``;
-2. workspace — one zero-initialised per-device slab (20,973,568 B) via the
+2. workspace — one zero-initialised per-device slab (33,557,504 B) via the
    torch caching allocator, with keep-alive + double-checked locking;
 3. operator entry — ``run(logits, pre_idx, n_valid, indices)`` /
    ``run_ws(..., workspace)`` DPS forms with input hardening and a
@@ -44,6 +44,7 @@ unit tests and benchmarking only, and must not be substituted for
 CUDA-graph capture.
 """
 
+import logging
 import math
 import operator
 import os
@@ -71,6 +72,14 @@ def _sm_budget():
             else 148
         )
     return _SM_BUDGET
+
+
+# SGLANG_DSA_IDX_BALANCED=1: every varlen gvr_main launch of 6..256 rows runs
+# the balanced split (_balanced_launcher), _BAL_CTAS_PER_SM CTAs of _BAL_BLK
+# threads an SM (two 512-thread CTAs: the most CTAs at the 64-register wall)
+_IDX_BALANCED = os.environ.get("SGLANG_DSA_IDX_BALANCED", "0") == "1"
+_BAL_BLK = 512
+_BAL_CTAS_PER_SM = 2
 
 
 def _device():
@@ -590,7 +599,7 @@ def route_streaming(
         R = max(min(r1, r2), 1)
     elif b <= 74 and (n >> 2) >= 16384 and k <= 1024:
         R = 2
-    split_rows = _GVR_SPLIT4 and force_main and b <= _MAXC and 1 <= k <= 2048
+    split_rows = _GVR_SPLIT4 and force_main and b <= _SPLIT_MAX_ROWS and 1 <= k <= 2048
     if split_rows:
         R = 4
     useclus = False
@@ -708,13 +717,15 @@ _VARLEN_CACHE = {}
 
 
 def _varlen_key(num_rows, npad, k, n_env, next_n, cr, hf, sm_budget=None):
-    """_VARLEN_CACHE key; an SM budget extends the default key."""
+    """_VARLEN_CACHE key; an SM budget or the balanced switch extends it."""
     key = (num_rows, npad, k, n_env, next_n, cr, bool(hf))
+    if _IDX_BALANCED:
+        key += ("bal", _BAL_BLK, _BAL_CTAS_PER_SM)
     return key if sm_budget is None else key + (sm_budget,)
 
 
 def _varlen_plan(b: int, n: int, npad: int, k: int) -> dict[str, object]:
-    if _GVR_SPLIT4 and b <= _MAXC and 1 <= k <= 2048:
+    if _GVR_SPLIT4 and b <= _SPLIT_MAX_ROWS and 1 <= k <= 2048:
         return route_streaming(b, n, npad, k, force_main=True)
     return route(b, n, npad, k)
 
@@ -749,16 +760,22 @@ def _balanced_fits(num_rows, k, tpl, r_const, sm_budget):
         not tpl[5]
         and r_const == 1
         and tpl[0] == 1024
-        and num_rows <= _MAXC
+        and num_rows <= _SPLIT_MAX_ROWS
         and 1 <= k <= 2048
         and num_ctas >= num_rows
     )
 
 
-def _balanced_launcher(num_rows, npad, k, next_n, cr_shift, hf, sm_budget):
+def _idx_balanced_fits(num_rows, k):
+    """SGLANG_DSA_IDX_BALANCED: the balanced split for 6..256 rows, k <= 2,048."""
+    return _IDX_BALANCED and 6 <= num_rows <= _MAXC and 1 <= k <= 2048
+
+
+def _balanced_launcher(num_rows, npad, k, next_n, cr_shift, hf, sm_budget, blk=1024, per_sm=1):
     """Build the balanced split of gvr_main.
 
-    A 1-D grid of one CTA per SM of the budget (sm_budget, else every SM).
+    A 1-D grid of per_sm CTAs of blk threads per SM of the budget (sm_budget,
+    else every SM), at least one per row.
     Each CTA maps its index to (row, part) from the per-row lengths on the
     device (the rows share the CTAs in proportion to their lengths) and runs
     the SPLIT body for that row: one sample and threshold per row, the
@@ -766,10 +783,12 @@ def _balanced_launcher(num_rows, npad, k, next_n, cr_shift, hf, sm_budget):
     ladder (R > 2). Every row's selected set is the exact top-k, as with one
     CTA per row; the order of the indices within a row (atomics) may differ.
     """
-    num_ctas = sm_budget if sm_budget is not None else _sm_count(torch.cuda.current_device())
-    kpt = 1 if k <= 1024 else 2
+    nsm = sm_budget if sm_budget is not None else _sm_count(torch.cuda.current_device())
+    num_ctas = max(nsm * per_sm, num_rows)
+    kpt = 1 if k <= blk else (2 if k <= 2 * blk else 4)
+    minb = 1024 // blk
     fn = _device().get_compiled(
-        (1024, 8, 1, SNB, kpt, True, False, next_n, cr_shift, 3, (num_rows + 31) // 32), hf=hf
+        (blk, 8, minb, SNB, kpt, True, False, next_n, cr_shift, 3, (num_rows + 31) // 32), hf=hf
     )
     pre = (0, npad, k, 8192, 4096 if k > 1024 else 2048, num_ctas, 0, 0, 0, 0, 0)
     tail = (2 * k, 48 if k > 1024 else 16, (7 * k) // 2, 0, 1 if k <= 1024 else 0)
@@ -864,6 +883,15 @@ def _varlen_launcher(num_rows, npad, k, n_env, next_n, cr, hf=False, sm_budget=N
     tpl = tuple(plan["tpl"])  # (BLK, U, MINB, SNB, KPT, SPLIT, TSHG)
     rt = plan["rt"]
     r_const = rt["R"]
+    if _idx_balanced_fits(num_rows, k):
+        lc = _balanced_launcher(
+            num_rows, npad, k, next_n, cr_shift, hf, sm_budget, _BAL_BLK, _BAL_CTAS_PER_SM
+        )
+        _VARLEN_CACHE[key] = lc
+        logging.getLogger(__name__).info(
+            "GVR balanced split engaged: rows=%d next_n=%d k=%d", num_rows, next_n, k
+        )
+        return lc
     if _mid_batch_dep_decode() and _balanced_fits(num_rows, k, tpl, r_const, sm_budget):
         lc = _balanced_launcher(num_rows, npad, k, next_n, cr_shift, hf, sm_budget)
         _VARLEN_CACHE[key] = lc
@@ -940,7 +968,7 @@ Concurrent STREAMS on one device that may both take the multi-CTA SPLIT path
 must pass their own workspace via run_ws().
 
 Size: workspace_bytes() = GVR_WS_BUF_OFF + MAXC*GCAP*sizeof(int2)
-    = 2048 + 160*16384*8 = 20,973,568 B.
+    = 3072 + 256*16384*8 = 33,557,504 B.
 
 Kernel-facing view: the compiled main-family signature takes the workspace
 as a 1-D contiguous int32 tensor (fake tensor dtype Int32, assumed_align=16
@@ -953,11 +981,12 @@ the tensor's byte offset.
 
 # workspace geometry constants -- must match the device kernels
 GVR_MAX_DEV = 64
-_MAXC = 160
+_MAXC = 256
+_SPLIT_MAX_ROWS = 160  # row cap of the vendored split routes; SGLANG_DSA_IDX_BALANCED takes up to _MAXC
 _GCAP = 16384
-_GVR_WS_BUF_OFF = 2048
-WS_BYTES = _GVR_WS_BUF_OFF + _MAXC * _GCAP * 8  # 20,973,568
-assert WS_BYTES == 20_973_568
+_GVR_WS_BUF_OFF = 3072
+WS_BYTES = _GVR_WS_BUF_OFF + _MAXC * _GCAP * 8  # 33,557,504
+assert WS_BYTES == 33_557_504
 
 _mu = threading.Lock()  # slow-path mutex
 _ws_keep = {}  # device index -> keep-alive int32 view

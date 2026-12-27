@@ -80,14 +80,14 @@ Conventions
 FULLM = 0xFFFFFFFF
 NB = 1024  # register-family base bin count
 SNB = 256  # streaming-path bin count — MUST stay 256
-MAXC = 160  # multi-CTA SPLIT row cap
+MAXC = 256  # multi-CTA SPLIT row cap
 GCAP = 16384  # per-row slab capacity in int2
 QUADC = 96  # O(mc^2) rank gate, streaming/reg
 QUADC_CLUS = 288  # clus + gvr_main gate
 IDXB = 22  # packed candidate index bits
 IDXM = (1 << IDXB) - 1
 GVR_WS_OFF_OFF = MAXC * 8  # workspace g_off byte offset
-GVR_WS_BUF_OFF = 2048  # workspace g_buf byte offset
+GVR_WS_BUF_OFF = 3072  # workspace g_buf byte offset (after g_don, g_off)
 
 # degenerate-hint sentinels (exact-equality flag values)
 SENT_LO = -3.0e38
@@ -1154,7 +1154,7 @@ GCAP__main = C.GCAP
 IDXB__main = C.IDXB
 IDXM__main = C.IDXM
 QUADC_CLUS__main = C.QUADC_CLUS
-WS_BYTES = C.GVR_WS_BUF_OFF + MAXC__main * GCAP__main * 8  # 20,973,568
+WS_BYTES = C.GVR_WS_BUF_OFF + MAXC__main * GCAP__main * 8  # 33,557,504
 
 _NEG_INF = float("-inf")
 
@@ -1166,6 +1166,25 @@ BALANCED_SECOND_RUNG = True
 # kernel at 64 registers without spills (8 spills and is no faster: one CTA
 # re-reads at ~60 GB/s either way)
 _RUNG_U = 4
+# rows of at most this many positions keep one CTA in the balanced split
+BAL_MIN_SPLIT = 16384
+# slab entries per thread in flight when the last CTA reloads its row's union
+_SLAB_U = 4
+
+
+@dsl_user_op
+def _exit_cta(*, loc=None, ip=None):
+    """PTX exit; every thread of the CTA takes it before any barrier."""
+    mlir_llvm.inline_asm(
+        res=None,
+        operands_=[],
+        asm_string="exit;",
+        constraints="",
+        has_side_effects=True,
+        asm_dialect=mlir_llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1185,11 +1204,6 @@ def _fmaf(a, b, c, *, loc=None, ip=None):
             ip=ip,
         )
     )
-
-
-def _udiv(a, b):
-    """Unsigned 32-bit a / b (b > 0; the balanced split's map)."""
-    return a // b
 
 
 def _st_g_u64(addr_i64, val_u64):
@@ -1381,7 +1395,7 @@ class GvrMainKernel:
         self.nj = int(nj)
         if self.balanced:
             assert self.split and self.varlen and self.r_const > 2
-            assert 1 <= self.nj <= (MAXC + 31) // 32
+            assert 1 <= self.nj <= min(self.blk // 32, (MAXC + 31) // 32)  # map warps
         if self.varlen:
             assert self.next_n >= 1 and self.cr_shift in (0, 2) and self.r_const >= 1
         # TSH-floor staging arm.  SPLIT-only compile-time key; the CUDA form
@@ -1483,16 +1497,38 @@ class GvrMainKernel:
     # s_hist; values above the range land in the top bin
     # ------------------------------------------------------------------
     @cute.jit
-    def _sample_rebin(self, x_addr, SMIN, sc, SMP, SS2, s_hist, tidx):
+    def _sample_group(self, atom, x_addr, j, SS2, fa, fb, scat):
+        """Sample group j into fa, fb: the pair of float4 at quad 2 * j * SS2,
+        or (balanced split, scat != 0) 8 scores SS2 apart from a hashed
+        offset in [0, SS2), the same window, so the group spans pages."""
+        if cutlass.const_expr(self.balanced):
+            if scat != cutlass.Int32(0):
+                h = (cutlass.Uint32(j) * cutlass.Uint32(0x9E3779B1)) >> cutlass.Uint32(16)
+                p = j * SS2 * cutlass.Int32(8) + cutlass.Int32(
+                    (h * cutlass.Uint32(SS2)) >> cutlass.Uint32(16)
+                )
+                for t in cutlass.range_constexpr(4):
+                    fa[t] = C.ldg_f32(x_addr, p + cutlass.Int32(t) * SS2)
+                for t in cutlass.range_constexpr(4):
+                    fb[t] = C.ldg_f32(x_addr, p + cutlass.Int32(t + 4) * SS2)
+            else:
+                p4 = j * SS2 * cutlass.Int32(2)
+                C.ld_g_f32x4(atom, x_addr, p4, fa)
+                C.ld_g_f32x4(atom, x_addr, p4 + cutlass.Int32(1), fb)
+        else:
+            p4 = j * SS2 * cutlass.Int32(2)
+            C.ld_g_f32x4(atom, x_addr, p4, fa)
+            C.ld_g_f32x4(atom, x_addr, p4 + cutlass.Int32(1), fb)
+
+    @cute.jit
+    def _sample_rebin(self, x_addr, SMIN, sc, SMP, SS2, s_hist, tidx, scat):
         NBS = self.nbs
         atom = C.g2r_atom_f32(128, invariant=True)
         ra = cute.make_rmem_tensor((4,), cutlass.Float32)
         rb = cute.make_rmem_tensor((4,), cutlass.Float32)
         j = tidx
         while j < SMP:
-            p4 = j * SS2 * cutlass.Int32(2)
-            C.ld_g_f32x4(atom, x_addr, p4, ra)
-            C.ld_g_f32x4(atom, x_addr, p4 + cutlass.Int32(1), rb)
+            self._sample_group(atom, x_addr, j, SS2, ra, rb, scat)
             for t in cutlass.range_constexpr(8):
                 v = ra[t] if t < 4 else rb[t - 4]
                 bq = C.f2s_rz((v - SMIN) * sc)
@@ -1548,132 +1584,136 @@ class GvrMainKernel:
     # balanced split: CTA g of the 1-D grid -> (row, part, CTAs of row)
     # ------------------------------------------------------------------
     @cute.jit
-    def _balanced_map(self, g, num_ctas, nrows, kv_lens, npad, k, lane):
+    def _ceil_div_f(self, w, c, rc):
+        """ceil(w / c) for 0 <= w, 1 <= c < 2^24 (rc = rcp.approx(c)): one
+        f32 estimate, then one correction each way."""
+        q = cutlass.Int32(cutlass.Float32(w) * rc)
+        if q * c < w:
+            q = q + cutlass.Int32(1)
+        if (q - cutlass.Int32(1)) * c >= w:
+            q = q - cutlass.Int32(1)
+        return q
+
+    @cute.jit
+    def _balanced_map(self, g, num_ctas, nrows, kv_lens, npad, k, tidx, s_map):
         """Map CTA g of the 1-D grid to (row, part, CTAs of the row).
 
-        Every warp computes the same map from the row lengths: lane l holds
-        rows l + 32 j. A row is long when n > k (the rows the body splits);
-        a short row gets one CTA. A long row gets ceil(n4 / chunk) CTAs
-        (n4 = n / 4, float4 quads), with chunk = ceil(sum(n4) / (A - L / 2))
-        (A: the CTAs for the long rows, L: the long rows; the L / 2 allows for
-        the round-ups) when those counts fit in A, else
-        ceil(sum(n4) / (A - L)), which always fits. The CTAs left over go
-        round the long rows in row order (row 0 takes them when no row is
-        long), so the counts sum to num_ctas. CTA g serves row r, part
-        g - start_r, start_r = the CTAs of the rows before r.
+        Warp w < nj holds row 32 * w + lane. A row of n > BAL_MIN_SPLIT
+        positions gets ceil(n4 / chunk) CTAs (n4 = n / 4, float4 quads), any
+        other row one. chunk is the smallest of ceil(sum(n4) / A') * {1, 9/8,
+        5/4, 3/2, 2} (A' = A - one-CTA rows) whose counts fit in the A =
+        num_ctas CTAs, else ceil(sum(n4) / (A - rows)), which always fits
+        (each split row rounds up by less than one). Rows take CTAs in row order; CTAs past the last
+        row's get row -1 (the caller exits them). With no row to split, CTA g
+        takes row g. Per-warp sums meet in s_map across 1 or 4 barriers.
         """
+        NJ = self.nj
         nn = cutlass.Int32(self.next_n)
         one = cutlass.Int32(1)
-        n4s = []
-        lngs = []
-        total4 = cutlass.Int32(0)
-        nlong = cutlass.Int32(0)
-        mx = cutlass.Int32(0)
-        for j in cutlass.range_constexpr(self.nj):
-            r = lane + cutlass.Int32(32 * j)
-            n4 = cutlass.Int32(0)
-            lg = cutlass.Int32(0)
+        warp = tidx >> cutlass.Int32(5)
+        lane = tidx & cutlass.Int32(31)
+        r = warp * cutlass.Int32(32) + lane
+        w = cutlass.Int32(-1)  # -1: no row
+        if warp < cutlass.Int32(NJ):
             if r < nrows:
+                w = cutlass.Int32(0)
                 nv = (kv_lens[r // nn] - nn + r % nn + one) >> cutlass.Int32(self.cr_shift)
                 if nv > npad:
                     nv = npad
-                if nv > k:
-                    lg = one
-                    n4 = nv >> cutlass.Int32(2)
-            n4s.append(n4)
-            lngs.append(lg)
-            total4 = total4 + n4
-            nlong = nlong + lg
-            if n4 > mx:
-                mx = n4
-        total4 = C.warp_add_i32(total4)
-        nlong = C.warp_add_i32(nlong)
-        mx = cute.arch.warp_redux_sync(mx, "max")
-        avail = num_ctas - (nrows - nlong)
-        # candidate chunks: "safe" always fits (one CTA per long row at most
-        # mx; else room for every round-up); "guess" allows for half of them
-        safe = mx
-        guess = mx
-        if nlong != cutlass.Int32(0):
-            if avail > nlong:
-                spare = cutlass.Uint32(avail - nlong)
-                c1 = cutlass.Int32(_udiv(cutlass.Uint32(total4) + spare - cutlass.Uint32(1), spare))
-                if c1 < safe:
-                    safe = c1
-            den = avail - (nlong >> one)
-            guess = cutlass.Int32(_udiv(cutlass.Uint32(total4 + den - one), cutlass.Uint32(den)))
-        if safe < one:
-            safe = one
-        if guess < one:
-            guess = one
-        ug = cutlass.Uint32(guess)
-        us = cutlass.Uint32(safe)
-        rgs = []
-        rss = []
-        need_g = cutlass.Int32(0)
-        need_s = cutlass.Int32(0)
-        for j in cutlass.range_constexpr(self.nj):
-            rg = cutlass.Int32(0)
-            rsf = cutlass.Int32(0)
-            if lngs[j] != cutlass.Int32(0):
-                rg = cutlass.Int32(_udiv(cutlass.Uint32(n4s[j] + guess - one), ug))
-                rsf = cutlass.Int32(_udiv(cutlass.Uint32(n4s[j] + safe - one), us))
-            rgs.append(rg)
-            rss.append(rsf)
-            need_g = need_g + rg
-            need_s = need_s + rsf
-        need_g = C.warp_add_i32(need_g)
-        need_s = C.warp_add_i32(need_s)
-        use_g = cutlass.Int32(0)
-        if need_g <= avail:
-            if guess < safe:
-                use_g = one
-        used = need_s
-        if use_g != cutlass.Int32(0):
-            used = need_g
-        left = avail - used
-        each = cutlass.Int32(0)
-        rem = cutlass.Int32(0)
-        if nlong != cutlass.Int32(0):
-            each = cutlass.Int32(_udiv(cutlass.Uint32(left), cutlass.Uint32(nlong)))
-            rem = left - each * nlong
-        lm = cutlass.Int32(cute.arch.lanemask_lt())
-        base = cutlass.Int32(0)
-        carry = cutlass.Int32(0)
-        row = cutlass.Int32(0)
+                if nv > cutlass.Int32(BAL_MIN_SPLIT):
+                    w = nv >> cutlass.Int32(2)
+        wp = w
+        if wp < cutlass.Int32(0):
+            wp = cutlass.Int32(0)
+        tw = C.warp_add_i32(wp)
+        ns = cutlass.Int32(C.popc(C.ballot(w == cutlass.Int32(0))))  # short rows of the warp
+        if lane == cutlass.Int32(0):
+            if warp < cutlass.Int32(NJ):
+                s_map[warp] = tw
+                s_map[48 + warp] = ns
+        if tidx == cutlass.Int32(0):
+            s_map[40] = cutlass.Int32(-1)
+        cute.arch.barrier()  # ---- barrier (map: lengths) ----
+        tot = cutlass.Int32(0)
+        nshort = cutlass.Int32(0)
+        for v in cutlass.range_constexpr(NJ):
+            tot = tot + s_map[v]
+            nshort = nshort + s_map[48 + v]
+        row = cutlass.Int32(-1)
         part = cutlass.Int32(0)
         cnt = one
-        for j in cutlass.range_constexpr(self.nj):
-            r = lane + cutlass.Int32(32 * j)
-            m = C.ballot(lngs[j] != cutlass.Int32(0))
-            rk = base + cutlass.Int32(C.popc(m & lm))
-            rj = cutlass.Int32(0)
-            if r < nrows:
-                rj = one
-                if lngs[j] != cutlass.Int32(0):
-                    rj = rss[j]
-                    if use_g != cutlass.Int32(0):
-                        rj = rgs[j]
-                    rj = rj + each
-                    if rk < rem:
-                        rj = rj + one
-                if nlong == cutlass.Int32(0):
-                    if r == cutlass.Int32(0):
-                        rj = rj + left
-            base = base + cutlass.Int32(C.popc(m))
-            inc = C.warp_incl_scan_add(rj, lane)
-            st0 = carry + inc - rj
-            hit = cutlass.Int32(0)
-            if g >= st0:
-                if g < st0 + rj:
-                    hit = one
-            hm = C.ballot(hit != cutlass.Int32(0))
-            if hm != cutlass.Int32(0):
-                src_l = C.ffs_m1(hm)
-                row = cute.arch.shuffle_sync(r, src_l)
-                part = cute.arch.shuffle_sync(g - st0, src_l)
-                cnt = cute.arch.shuffle_sync(rj, src_l)
-            carry = carry + cute.arch.shuffle_sync(inc, cutlass.Int32(31))
+        if tot == cutlass.Int32(0):  # no row to split: CTA g takes row g
+            if g < nrows:
+                row = g
+        else:
+            nlong = num_ctas - nshort  # CTAs left for the rows to split
+            c0 = (tot + nlong - one) // nlong
+            if c0 < one:
+                c0 = one
+            spare = num_ctas - nrows
+            csafe = cutlass.Int32(1 << 30)
+            if spare > cutlass.Int32(0):
+                csafe = (tot + spare - one) // spare
+                if csafe < one:
+                    csafe = one
+            # five candidate chunks, their CTA counts packed 16 bits apiece
+            cs = [(c0 * cutlass.Int32(m)) >> cutlass.Int32(3) for m in (8, 9, 10, 12, 16)]
+            rr = []
+            for m in cutlass.range_constexpr(5):
+                q = cutlass.Int32(0)
+                if w >= cutlass.Int32(0):
+                    q = one
+                    if w > cs[m]:
+                        q = self._ceil_div_f(w, cs[m], cute.arch.rcp_approx(cutlass.Float32(cs[m])))
+                rr.append(q)
+            p01 = C.warp_add_i32(rr[0] + (rr[1] << cutlass.Int32(16)))
+            p23 = C.warp_add_i32(rr[2] + (rr[3] << cutlass.Int32(16)))
+            p4 = C.warp_add_i32(rr[4])
+            if lane == cutlass.Int32(0):
+                if warp < cutlass.Int32(NJ):
+                    s_map[8 + warp] = p01
+                    s_map[16 + warp] = p23
+                    s_map[24 + warp] = p4
+            cute.arch.barrier()  # ---- barrier (map: counts) ----
+            p01 = cutlass.Int32(0)
+            p23 = cutlass.Int32(0)
+            p4 = cutlass.Int32(0)
+            for v in cutlass.range_constexpr(NJ):
+                p01 = p01 + s_map[8 + v]
+                p23 = p23 + s_map[16 + v]
+                p4 = p4 + s_map[24 + v]
+            m16 = cutlass.Int32(0xFFFF)
+            need = [p01 & m16, p01 >> cutlass.Int32(16), p23 & m16, p23 >> cutlass.Int32(16), p4]
+            chunk = csafe
+            for m in [4, 3, 2, 1, 0]:  # smallest fitting wins
+                if need[m] <= num_ctas:
+                    if cs[m] < chunk:
+                        chunk = cs[m]
+            q = cutlass.Int32(0)
+            if w >= cutlass.Int32(0):
+                q = one
+                if w > chunk:
+                    q = self._ceil_div_f(w, chunk, cute.arch.rcp_approx(cutlass.Float32(chunk)))
+            incl = C.warp_incl_scan_add(q, lane)
+            wt = cute.arch.shuffle_sync(incl, cutlass.Int32(31))
+            if lane == cutlass.Int32(0):
+                if warp < cutlass.Int32(NJ):
+                    s_map[32 + warp] = wt
+            cute.arch.barrier()  # ---- barrier (map: warp totals) ----
+            acc = incl - q
+            for v in cutlass.range_constexpr(NJ):
+                if cutlass.Int32(v) < warp:
+                    acc = acc + s_map[32 + v]
+            if q > cutlass.Int32(0):  # at most one thread of the CTA holds g
+                if g >= acc:
+                    if g < acc + q:
+                        s_map[40] = r
+                        s_map[41] = g - acc
+                        s_map[42] = q
+            cute.arch.barrier()  # ---- barrier (map: result) ----
+            row = s_map[40]
+            part = s_map[41]
+            cnt = s_map[42]
         return row, part, cnt
 
     # ------------------------------------------------------------------
@@ -1721,12 +1761,91 @@ class GvrMainKernel:
         if cutlass.const_expr(self.split):
             part = bx
         lane = tidx & cutlass.Int32(31)
+        # ---- shared memory (one blob, compile-time offsets) ----
+        smem = SmemAllocator()
+        s_hist = smem.allocate_tensor(
+            cutlass.Int32, cute.make_ordered_layout((self.hb,), order=(0,)), byte_alignment=128
+        )
+        s_ws = smem.allocate_tensor(  # balanced page test; else unused, byte parity  # noqa: F841
+            cutlass.Uint32, cute.make_ordered_layout((NW,), order=(0,)), byte_alignment=16
+        )
+        s_wmn = smem.allocate_tensor(
+            cutlass.Uint32, cute.make_ordered_layout((NW,), order=(0,)), byte_alignment=16
+        )
+        s_wmx = smem.allocate_tensor(
+            cutlass.Uint32, cute.make_ordered_layout((NW,), order=(0,)), byte_alignment=16
+        )
+        # crossing-scan result slots (RES_B/M/ABOVE/TOT/B2/B3)
+        s_res = smem.allocate_tensor(
+            cutlass.Int32, cute.make_ordered_layout((8,), order=(0,)), byte_alignment=16
+        )
+        # scalar block: [0]=s_bufn [1]=s_o1 [2]=s_o2 [3]=s_base
+        s_scal = smem.allocate_tensor(
+            cutlass.Int32, cute.make_ordered_layout((4,), order=(0,)), byte_alignment=16
+        )
+        s_pk = smem.allocate_tensor(
+            cutlass.Int64, cute.make_ordered_layout((1,), order=(0,)), byte_alignment=8
+        )
+        s_tsh = smem.allocate_tensor(
+            cutlass.Float32, cute.make_ordered_layout((1,), order=(0,)), byte_alignment=4
+        )
+        # STATIC smem word for the walk's byte stride — kept out of the blob
+        # so dyn_bytes stays equal to the CUDA dispatch's smem. blk==512 VSTG
+        # only.
+        if cutlass.const_expr(self.vstg and self.blk == 512):
+            s_x4 = smem.allocate_tensor(
+                cutlass.Int32, cute.make_ordered_layout((1,), order=(0,)), byte_alignment=4
+            )
+        s_kmm = smem.allocate_tensor(  # [0]=kmin [1]=kmax
+            cutlass.Uint32, cute.make_ordered_layout((2,), order=(0,)), byte_alignment=8
+        )
+        if cutlass.const_expr(self.varlen):
+            # ladder broadcast slots: [0]=SMP [1]=SS2 [2]=TGT [3]=TGT2
+            # (static like s_x4, so dyn_bytes keeps CUDA dispatch parity)
+            s_lad = smem.allocate_tensor(
+                cutlass.Int32, cute.make_ordered_layout((4,), order=(0,)), byte_alignment=16
+            )
+        if cutlass.const_expr(self.balanced):
+            # balanced map scratch: [0,8) [8,32) [32,40) [48,56) per-warp sums, [40,43) result
+            s_map = smem.allocate_tensor(
+                cutlass.Int32, cute.make_ordered_layout((56,), order=(0,)), byte_alignment=16
+            )
+        blob = smem.allocate_tensor(  # dynamic-equivalent region
+            cutlass.Int8, cute.make_ordered_layout((self.dyn_bytes,), order=(0,)), byte_alignment=16
+        )
+        sbase = blob.iterator.toint()
+        s_cbuf = cute.make_tensor(
+            cute.make_ptr(cutlass.Int32, sbase, cute.AddressSpace.smem, assumed_align=16),
+            cute.make_layout((SCPB + 4,)),
+        )
+        s_cbuf2 = cute.make_tensor(
+            cute.make_ptr(cutlass.Uint64, sbase, cute.AddressSpace.smem, assumed_align=16),
+            cute.make_layout((SCPB + 4,)),
+        )
+        ck_addr = sbase + cutlass.Int32(self.ck_off)
+        s_ck64 = cute.make_tensor(
+            cute.make_ptr(cutlass.Uint64, ck_addr, cute.AddressSpace.smem, assumed_align=16),
+            cute.make_layout((CMPB + 1,)),
+        )
+
         # CTAs of this row (the uniform split's R)
         r_row = R
         if cutlass.const_expr(self.balanced):
             row, part, r_row = self._balanced_map(
-                bx, R, cute.size(logits, mode=[0]), kv_lens, npad, k, lane
+                bx, R, cute.size(logits, mode=[0]), kv_lens, npad, k, tidx, s_map
             )
+            if row < cutlass.Int32(0):  # a CTA no row needs (uniform per CTA)
+                _exit_cta()
+            if r_row == cutlass.Int32(1):  # one CTA: route_streaming's one-CTA ladder (b > 148)
+                amin = cutlass.Int32(0)
+                if k >= cutlass.Int32(1024):
+                    aim_base = (k * cutlass.Int32(11)) >> cutlass.Int32(3)
+                    sfac = cutlass.Int32(64)
+                else:
+                    aim_base = (k * cutlass.Int32(3)) >> cutlass.Int32(1)
+                    sfac = cutlass.Int32(32)
+                if k > cutlass.Int32(1024):
+                    sd_en = cutlass.Int32(1)
 
         # ================= per-row varlen prologue (varlen mode only) =========
         # Production contract: row r serves request r // next_n with
@@ -1789,68 +1908,13 @@ class GvrMainKernel:
             if tsh_en != cutlass.Int32(0):
                 if (n >> cutlass.Int32(2)) <= cutlass.Int32(32768):
                     tsh_run = cutlass.Int32(1)
-
-        # ---- shared memory (one blob, compile-time offsets) ----
-        smem = SmemAllocator()
-        s_hist = smem.allocate_tensor(
-            cutlass.Int32, cute.make_ordered_layout((self.hb,), order=(0,)), byte_alignment=128
-        )
-        s_ws = smem.allocate_tensor(  # unused; byte parity  # noqa: F841
-            cutlass.Uint32, cute.make_ordered_layout((NW,), order=(0,)), byte_alignment=16
-        )
-        s_wmn = smem.allocate_tensor(
-            cutlass.Uint32, cute.make_ordered_layout((NW,), order=(0,)), byte_alignment=16
-        )
-        s_wmx = smem.allocate_tensor(
-            cutlass.Uint32, cute.make_ordered_layout((NW,), order=(0,)), byte_alignment=16
-        )
-        # crossing-scan result slots (RES_B/M/ABOVE/TOT/B2/B3)
-        s_res = smem.allocate_tensor(
-            cutlass.Int32, cute.make_ordered_layout((8,), order=(0,)), byte_alignment=16
-        )
-        # scalar block: [0]=s_bufn [1]=s_o1 [2]=s_o2 [3]=s_base
-        s_scal = smem.allocate_tensor(
-            cutlass.Int32, cute.make_ordered_layout((4,), order=(0,)), byte_alignment=16
-        )
-        s_pk = smem.allocate_tensor(
-            cutlass.Int64, cute.make_ordered_layout((1,), order=(0,)), byte_alignment=8
-        )
-        s_tsh = smem.allocate_tensor(
-            cutlass.Float32, cute.make_ordered_layout((1,), order=(0,)), byte_alignment=4
-        )
-        # STATIC smem word for the walk's byte stride — kept out of the blob
-        # so dyn_bytes stays equal to the CUDA dispatch's smem. blk==512 VSTG
-        # only.
-        if cutlass.const_expr(self.vstg and self.blk == 512):
-            s_x4 = smem.allocate_tensor(
-                cutlass.Int32, cute.make_ordered_layout((1,), order=(0,)), byte_alignment=4
-            )
-        s_kmm = smem.allocate_tensor(  # [0]=kmin [1]=kmax
-            cutlass.Uint32, cute.make_ordered_layout((2,), order=(0,)), byte_alignment=8
-        )
-        if cutlass.const_expr(self.varlen):
-            # ladder broadcast slots: [0]=SMP [1]=SS2 [2]=TGT [3]=TGT2
-            # (static like s_x4, so dyn_bytes keeps CUDA dispatch parity)
-            s_lad = smem.allocate_tensor(
-                cutlass.Int32, cute.make_ordered_layout((4,), order=(0,)), byte_alignment=16
-            )
-        blob = smem.allocate_tensor(  # dynamic-equivalent region
-            cutlass.Int8, cute.make_ordered_layout((self.dyn_bytes,), order=(0,)), byte_alignment=16
-        )
-        sbase = blob.iterator.toint()
-        s_cbuf = cute.make_tensor(
-            cute.make_ptr(cutlass.Int32, sbase, cute.AddressSpace.smem, assumed_align=16),
-            cute.make_layout((SCPB + 4,)),
-        )
-        s_cbuf2 = cute.make_tensor(
-            cute.make_ptr(cutlass.Uint64, sbase, cute.AddressSpace.smem, assumed_align=16),
-            cute.make_layout((SCPB + 4,)),
-        )
-        ck_addr = sbase + cutlass.Int32(self.ck_off)
-        s_ck64 = cute.make_tensor(
-            cute.make_ptr(cutlass.Uint64, ck_addr, cute.AddressSpace.smem, assumed_align=16),
-            cute.make_layout((CMPB + 1,)),
-        )
+            if cutlass.const_expr(self.balanced):
+                # A row on one CTA has no other CTA to share a second pass
+                # with: a short union would make it re-read its whole row
+                # (the second rung). It stages below T in its one pass
+                # (TSH-floor staging below).
+                if r_row == cutlass.Int32(1):
+                    tsh_run = cutlass.Int32(1)
 
         # emission smem bases pinned ONCE, outside the attempt/tile loops
         # (asm identity mov) — LLVM otherwise refolds the shared-window
@@ -1956,7 +2020,7 @@ class GvrMainKernel:
                     if r6 > aim:
                         aim = r6
                     if cutlass.const_expr(self.r_const > 1):
-                        if aim < amin:
+                        if aim < amin:  # balanced: 0 on one-CTA rows
                             aim = amin
                     scap_c = cutlass.Int32(SCPB)  # SCAP == SCPB for gvr_main (proven identity)
                     if aim > (scap_c >> cutlass.Int32(1)):
@@ -2055,10 +2119,9 @@ class GvrMainKernel:
         shas = cutlass.Int32(0)
         if tidx < SMP:
             shas = cutlass.Int32(1)
+        scat = cutlass.Int32(0)  # balanced: 1 = the row's sample is reloaded spread over pages
         if shas != cutlass.Int32(0):
-            p4 = tidx * SS2 * cutlass.Int32(2)
-            C.ld_g_f32x4(atom128, x_addr, p4, fsa)
-            C.ld_g_f32x4(atom128, x_addr, p4 + cutlass.Int32(1), fsb)
+            self._sample_group(atom128, x_addr, tidx, SS2, fsa, fsb, scat)
 
         # ============ P2: quantile rung from the sample ======================
         smn = cutlass.Float32(float("inf"))
@@ -2074,9 +2137,7 @@ class GvrMainKernel:
         fmb_ = cute.make_rmem_tensor((4,), cutlass.Float32)
         j = tidx + cutlass.Int32(BLK)  # strided tail
         while j < SMP:
-            p4 = j * SS2 * cutlass.Int32(2)
-            C.ld_g_f32x4(atom128, x_addr, p4, fma_)
-            C.ld_g_f32x4(atom128, x_addr, p4 + cutlass.Int32(1), fmb_)
+            self._sample_group(atom128, x_addr, j, SS2, fma_, fmb_, scat)
             for t in cutlass.range_constexpr(4):
                 smn = C.fmin_f32(smn, fma_[t])
                 smx = C.fmax_f32(smx, fma_[t])
@@ -2089,6 +2150,29 @@ class GvrMainKernel:
         if lane == cutlass.Int32(0):
             s_wmn[tidx >> cutlass.Int32(5)] = a0
             s_wmx[tidx >> cutlass.Int32(5)] = c0m
+        if cutlass.const_expr(self.balanced):
+            # page test, warp 0's groups (SMP is row-uniform): a group votes
+            # when 4+ of its 7 neighbour steps are 8x below its step to the
+            # partner group (another page); s_ws[0] = votes | groups << 16
+            if SMP > cutlass.Int32(1):
+                if tidx < cutlass.Int32(32):
+                    pa = cute.arch.shuffle_sync(fsa[0], lane ^ cutlass.Int32(1))
+                    pc = cutlass.Int32(0)
+                    gok = cutlass.Int32(0)
+                    if shas != cutlass.Int32(0):
+                        if (tidx ^ cutlass.Int32(1)) < SMP:
+                            gok = cutlass.Int32(1)
+                            db = C.fmax_f32(fsa[0] - pa, pa - fsa[0])
+                            for t in cutlass.range_constexpr(7):
+                                v0 = fsa[t] if t < 4 else fsb[t - 4]
+                                v1 = fsa[t + 1] if t + 1 < 4 else fsb[t - 3]
+                                dw = C.fmax_f32(v1 - v0, v0 - v1) * cutlass.Float32(8.0)
+                                if dw < db:
+                                    pc = pc + cutlass.Int32(1)
+                    nv = cutlass.Int32(C.popc(C.ballot(pc >= cutlass.Int32(4))))
+                    ng = cutlass.Int32(C.popc(C.ballot(gok != cutlass.Int32(0))))
+                    if tidx == cutlass.Int32(0):
+                        s_ws[0] = cutlass.Uint32(nv + (ng << cutlass.Int32(16)))
         cute.arch.barrier()  # ---- barrier (sample redux publish) ----
 
         # PRIME-LATE prefetch block: strictly after the barrier.
@@ -2138,6 +2222,46 @@ class GvrMainKernel:
                             ic = lim4
                         C._prefetch_l2(x_addr + cutlass.Int64(ic) * cutlass.Int64(16))
 
+        if cutlass.const_expr(self.balanced):
+            # Scores correlated inside a page (iid scores: a group votes with
+            # p ~ 0.001, a page-constant row: every group): more than half the
+            # groups voting reloads the sample spread over pages, else the
+            # threshold overshoots and the second rung re-reads the row on one
+            # CTA. Same data in every CTA of the row, so the choice and the
+            # threshold stay row-uniform.
+            if SMP > cutlass.Int32(1):
+                pv = cutlass.Int32(s_ws[0])
+                if (pv & cutlass.Int32(0xFFFF)) * cutlass.Int32(2) > (pv >> cutlass.Int32(16)):
+                    scat = cutlass.Int32(1)
+            if scat != cutlass.Int32(0):
+                smn = cutlass.Float32(float("inf"))
+                smx = cutlass.Float32(float("-inf"))
+                if shas != cutlass.Int32(0):
+                    self._sample_group(atom128, x_addr, tidx, SS2, fsa, fsb, scat)
+                    for t in cutlass.range_constexpr(4):
+                        smn = C.fmin_f32(smn, fsa[t])
+                        smx = C.fmax_f32(smx, fsa[t])
+                    for t in cutlass.range_constexpr(4):
+                        smn = C.fmin_f32(smn, fsb[t])
+                        smx = C.fmax_f32(smx, fsb[t])
+                j = tidx + cutlass.Int32(BLK)
+                while j < SMP:
+                    self._sample_group(atom128, x_addr, j, SS2, fma_, fmb_, scat)
+                    for t in cutlass.range_constexpr(4):
+                        smn = C.fmin_f32(smn, fma_[t])
+                        smx = C.fmax_f32(smx, fma_[t])
+                    for t in cutlass.range_constexpr(4):
+                        smn = C.fmin_f32(smn, fmb_[t])
+                        smx = C.fmax_f32(smx, fmb_[t])
+                    j = j + cutlass.Int32(BLK)
+                a0 = C.warp_min_u32(C.fkey(smn))
+                c0m = C.warp_max_u32(C.fkey(smx))
+                # no warp reads s_wmn / s_wmx before the barrier below
+                if lane == cutlass.Int32(0):
+                    s_wmn[tidx >> cutlass.Int32(5)] = a0
+                    s_wmx[tidx >> cutlass.Int32(5)] = c0m
+                cute.arch.barrier()  # ---- barrier (spread sample publish) ----
+
         # cross-warp sample reduce
         av = cutlass.Uint32(0xFFFFFFFF)
         cv = cutlass.Uint32(0)
@@ -2174,9 +2298,7 @@ class GvrMainKernel:
                     C.atomic_add_cta(s_hist.iterator + bq, cutlass.Int32(1))
             j = tidx + cutlass.Int32(BLK)  # tail re-loads
             while j < SMP:
-                p4 = j * SS2 * cutlass.Int32(2)
-                C.ld_g_f32x4(atom128, x_addr, p4, fma_)
-                C.ld_g_f32x4(atom128, x_addr, p4 + cutlass.Int32(1), fmb_)
+                self._sample_group(atom128, x_addr, j, SS2, fma_, fmb_, scat)
                 for t in cutlass.range_constexpr(4):
                     bq = C.f2s_rz((fma_[t] - SMIN) * sc_s)
                     if bq > cutlass.Int32(NBS - 1):
@@ -2225,7 +2347,7 @@ class GvrMainKernel:
                 # barrier; warp 0 rewrites them only after it
                 SMAX = _fmaf(cutlass.Float32(s_res[C.RES_B] + cutlass.Int32(1)), w, SMIN)
                 w = (SMAX - SMIN) * cutlass.Float32(1.0 / 256.0)
-                self._sample_rebin(x_addr, SMIN, cute.arch.rcp_approx(w), SMP, SS2, s_hist, tidx)
+                self._sample_rebin(x_addr, SMIN, cute.arch.rcp_approx(w), SMP, SS2, s_hist, tidx, scat)
                 cute.arch.barrier()  # ---- barrier (rescan histogram) ----
                 C.scan_cross0(
                     s_hist,
@@ -2296,7 +2418,15 @@ class GvrMainKernel:
             if tsh_run != cutlass.Int32(0):
                 if t5s > cutlass.Float32(_NEG_INF):
                     if t5s < T:
-                        T = t5s
+                        if cutlass.const_expr(self.balanced):
+                            if r_row == cutlass.Int32(1):
+                                # half way down: ~1.4 x aim values, so the
+                                # second rung keeps the TSH floor below it
+                                T = _fmaf(cutlass.Float32(0.5), t5s - T, T)
+                            else:
+                                T = t5s
+                        else:
+                            T = t5s
         # balanced split: the second rung's floor = the TSH floor when it lies
         # below T (else T: no second rung, e.g. after the TSH staging above)
         T2 = T
@@ -2499,80 +2629,95 @@ class GvrMainKernel:
 
             if cutlass.const_expr(self.split):
                 # ---- SLAB HAND-OFF; exactly ONE attempt ----
-                if tidx == cutlass.Int32(0):
-                    pgo = cute.make_ptr(
-                        cutlass.Int32,
-                        goff_addr + row64 * cutlass.Int64(4),
-                        cute.AddressSpace.gmem,
-                        assumed_align=4,
-                    )
-                    s_scal[3] = cutlass.Int32(cute.arch.atomic_add(pgo, myn))
-                cute.arch.barrier()  # ---- barrier (slab offset) ----
-                base = s_scal[3]
-                if myn <= cutlass.Int32(SCPB):  # coalesced publish
-                    i = tidx
-                    while i < myn:
-                        p = base + i
-                        if p < cutlass.Int32(GCAP__main):
-                            _st_g_u64(gbuf_row + cutlass.Int64(p) * cutlass.Int64(8), s_cbuf2[i])
-                        i = i + cutlass.Int32(BLK)
-                else:  # overflow re-sweep
+                # Balanced split, a row on one CTA whose union fits in smem
+                # (lslab): no hand-off and no other CTA, so no fence or
+                # arrival word; the selection reads s_cbuf2 directly.
+                lslab = cutlass.Int32(0)
+                if cutlass.const_expr(self.balanced):
+                    if r_row == cutlass.Int32(1):
+                        if myn <= cutlass.Int32(SCPB):
+                            lslab = cutlass.Int32(1)
+                pk = cutlass.Int64(0)
+                alive = cutlass.Int32(1)
+                if lslab == cutlass.Int32(0):
                     if tidx == cutlass.Int32(0):
-                        s_scal[0] = cutlass.Int32(0)
-                    cute.arch.barrier()  # ---- barrier (overflow reset) ----
-                    lo2 = c0 << cutlass.Int32(2)
-                    hi2 = c1 << cutlass.Int32(2)
-                    i = lo2 + tidx
-                    while i < hi2:
-                        x = C.ldg_f32(x_addr, i)
-                        if x >= TF:
-                            pq = C.atomic_add_cta(s_scal.iterator + 0, cutlass.Int32(1))
-                            p = base + pq
+                        pgo = cute.make_ptr(
+                            cutlass.Int32,
+                            goff_addr + row64 * cutlass.Int64(4),
+                            cute.AddressSpace.gmem,
+                            assumed_align=4,
+                        )
+                        s_scal[3] = cutlass.Int32(cute.arch.atomic_add(pgo, myn))
+                    cute.arch.barrier()  # ---- barrier (slab offset) ----
+                    base = s_scal[3]
+                    if myn <= cutlass.Int32(SCPB):  # coalesced publish
+                        i = tidx
+                        while i < myn:
+                            p = base + i
                             if p < cutlass.Int32(GCAP__main):
-                                _st_g_u64(
-                                    gbuf_row + cutlass.Int64(p) * cutlass.Int64(8),
-                                    (cutlass.Uint64(cutlass.Uint32(i)) << cutlass.Uint64(32))
-                                    | cutlass.Uint64(C.u32_of_f32(x)),
-                                )
-                        i = i + cutlass.Int32(BLK)
-                    i = tidx  # true tail
-                    while i < tailn:
-                        x = C.ldg_f32(x_addr, tail0 + i)
-                        if x >= TF:
-                            pq = C.atomic_add_cta(s_scal.iterator + 0, cutlass.Int32(1))
-                            p = base + pq
-                            if p < cutlass.Int32(GCAP__main):
-                                _st_g_u64(
-                                    gbuf_row + cutlass.Int64(p) * cutlass.Int64(8),
-                                    (
-                                        cutlass.Uint64(cutlass.Uint32(tail0 + i))
-                                        << cutlass.Uint64(32)
+                                _st_g_u64(gbuf_row + cutlass.Int64(p) * cutlass.Int64(8), s_cbuf2[i])
+                            i = i + cutlass.Int32(BLK)
+                    else:  # overflow re-sweep
+                        if tidx == cutlass.Int32(0):
+                            s_scal[0] = cutlass.Int32(0)
+                        cute.arch.barrier()  # ---- barrier (overflow reset) ----
+                        lo2 = c0 << cutlass.Int32(2)
+                        hi2 = c1 << cutlass.Int32(2)
+                        i = lo2 + tidx
+                        while i < hi2:
+                            x = C.ldg_f32(x_addr, i)
+                            if x >= TF:
+                                pq = C.atomic_add_cta(s_scal.iterator + 0, cutlass.Int32(1))
+                                p = base + pq
+                                if p < cutlass.Int32(GCAP__main):
+                                    _st_g_u64(
+                                        gbuf_row + cutlass.Int64(p) * cutlass.Int64(8),
+                                        (cutlass.Uint64(cutlass.Uint32(i)) << cutlass.Uint64(32))
+                                        | cutlass.Uint64(C.u32_of_f32(x)),
                                     )
-                                    | cutlass.Uint64(C.u32_of_f32(x)),
-                                )
-                        i = i + cutlass.Int32(BLK)
-                cute.arch.barrier()  # ---- barrier (slab publish) ----
-                if tidx == cutlass.Int32(0):  # release + RMW
-                    C.threadfence_gpu()
-                    pdon = cute.make_ptr(
-                        cutlass.Int64,
-                        gdon_addr + row64 * cutlass.Int64(8),
-                        cute.AddressSpace.gmem,
-                        assumed_align=8,
-                    )
-                    s_pk[0] = C.atomic_add_u64_gpu(
-                        pdon, cutlass.Int64(1 << 32) + cutlass.Int64(myn)
-                    )
-                cute.arch.barrier()  # ---- barrier (arrival word) ----
-                pk = s_pk[0]
-                alive = cutlass.Int32(0)  # last-CTA test
-                if cutlass.Int32(pk >> cutlass.Int64(32)) == r_row - cutlass.Int32(1):
-                    alive = cutlass.Int32(1)
+                            i = i + cutlass.Int32(BLK)
+                        i = tidx  # true tail
+                        while i < tailn:
+                            x = C.ldg_f32(x_addr, tail0 + i)
+                            if x >= TF:
+                                pq = C.atomic_add_cta(s_scal.iterator + 0, cutlass.Int32(1))
+                                p = base + pq
+                                if p < cutlass.Int32(GCAP__main):
+                                    _st_g_u64(
+                                        gbuf_row + cutlass.Int64(p) * cutlass.Int64(8),
+                                        (
+                                            cutlass.Uint64(cutlass.Uint32(tail0 + i))
+                                            << cutlass.Uint64(32)
+                                        )
+                                        | cutlass.Uint64(C.u32_of_f32(x)),
+                                    )
+                            i = i + cutlass.Int32(BLK)
+                    cute.arch.barrier()  # ---- barrier (slab publish) ----
+                    if tidx == cutlass.Int32(0):  # release + RMW
+                        C.threadfence_gpu()
+                        pdon = cute.make_ptr(
+                            cutlass.Int64,
+                            gdon_addr + row64 * cutlass.Int64(8),
+                            cute.AddressSpace.gmem,
+                            assumed_align=8,
+                        )
+                        s_pk[0] = C.atomic_add_u64_gpu(
+                            pdon, cutlass.Int64(1 << 32) + cutlass.Int64(myn)
+                        )
+                        if cutlass.const_expr(self.balanced):
+                            C.threadfence_gpu()  # acquire; the barrier orders the other threads after it
+                    cute.arch.barrier()  # ---- barrier (arrival word) ----
+                    pk = s_pk[0]
+                    alive = cutlass.Int32(0)  # last-CTA test
+                    if cutlass.Int32(pk >> cutlass.Int64(32)) == r_row - cutlass.Int32(1):
+                        alive = cutlass.Int32(1)
+                    if alive != cutlass.Int32(0):
+                        if cutlass.const_expr(not self.balanced):
+                            C.threadfence_gpu()  # acquire
+                        if tidx == cutlass.Int32(0):  # ZERO-RESTORE
+                            _st_g_u32(goff_addr + row64 * cutlass.Int64(4), cutlass.Int32(0))
+                            _st_g_u64(gdon_addr + row64 * cutlass.Int64(8), cutlass.Uint64(0))
                 if alive != cutlass.Int32(0):
-                    C.threadfence_gpu()  # acquire
-                    if tidx == cutlass.Int32(0):  # ZERO-RESTORE
-                        _st_g_u32(goff_addr + row64 * cutlass.Int64(4), cutlass.Int32(0))
-                        _st_g_u64(gdon_addr + row64 * cutlass.Int64(8), cutlass.Uint64(0))
                     total = cutlass.Int32(pk & cutlass.Int64(0xFFFFFFFF)) + myn
                     if cutlass.const_expr(self.balanced):
                         # ---- SECOND RUNG (balanced split) ----
@@ -2587,6 +2732,20 @@ class GvrMainKernel:
                         # narrowing as before. Rows that reach k never get here.
                         if total < k:
                             if T2 < TF:
+                                # the rung appends behind; this CTA reads both back
+                                # after the rung barriers (bar.sync orders them)
+                                if lslab != cutlass.Int32(0):
+                                    i = tidx
+                                    while i < myn:
+                                        _st_g_u64(
+                                            gbuf_row + cutlass.Int64(i) * cutlass.Int64(8),
+                                            s_cbuf2[i],
+                                        )
+                                        i = i + cutlass.Int32(BLK)
+                                    lslab = cutlass.Int32(0)
+                                    # a one-CTA row took no barrier since myn was
+                                    # loaded from the word reset below
+                                    cute.arch.barrier()
                                 if tidx == cutlass.Int32(0):
                                     s_scal[0] = cutlass.Int32(0)
                                 cute.arch.barrier()  # ---- barrier (rung counter) ----
@@ -2611,21 +2770,82 @@ class GvrMainKernel:
                         listN = total
                         if total > cutlass.Int32(SCPB):
                             fromg = cutlass.Int32(1)
-                        i = tidx
-                        while i < listN:
-                            gvx, gvy = C._ldcg_v2_i32(
-                                gbuf_row + cutlass.Int64(i) * cutlass.Int64(8)
-                            )
-                            if fromg == cutlass.Int32(0):
-                                s_cbuf2[i] = (
-                                    cutlass.Uint64(cutlass.Uint32(gvy)) << cutlass.Uint64(32)
-                                ) | cutlass.Uint64(cutlass.Uint32(gvx))
-                            bq = C.f2s_rz((C.f32_of_i32(gvx) - TF) * SC)
-                            if bq > cutlass.Int32(NBS - 1):
-                                bq = cutlass.Int32(NBS - 1)
-                            # resultless red off the pinned hist base
-                            _red_shared_add1(hb_pin + (bq << cutlass.Int32(2)))
-                            i = i + cutlass.Int32(BLK)
+                        if lslab != cutlass.Int32(0):  # the union is in s_cbuf2
+                            # bin over the union's exact [min, max]: histogram
+                            # and emit share the bins, and a tight window keeps
+                            # the crossing bin small (no-sample rows: all in one)
+                            kmn = cutlass.Uint32(0xFFFFFFFF)
+                            kmx = cutlass.Uint32(0)
+                            i = tidx
+                            while i < listN:
+                                kq = C.fkey_bits(
+                                    cutlass.Uint32(s_cbuf2[i] & cutlass.Uint64(0xFFFFFFFF))
+                                )
+                                if kq < kmn:
+                                    kmn = kq
+                                if kq > kmx:
+                                    kmx = kq
+                                i = i + cutlass.Int32(BLK)
+                            kmn = C.warp_min_u32(kmn)
+                            kmx = C.warp_max_u32(kmx)
+                            if lane == cutlass.Int32(0):
+                                s_wmn[tidx >> cutlass.Int32(5)] = kmn
+                                s_wmx[tidx >> cutlass.Int32(5)] = kmx
+                            cute.arch.barrier()  # ---- barrier (union window) ----
+                            kmn = cutlass.Uint32(0xFFFFFFFF)
+                            kmx = cutlass.Uint32(0)
+                            if lane < cutlass.Int32(NW):
+                                kmn = s_wmn[lane]
+                                kmx = s_wmx[lane]
+                            ulo = C.invkey(C.warp_min_u32(kmn))
+                            uhi = C.invkey(C.warp_max_u32(kmx))
+                            TF = ulo
+                            WD2 = (uhi - ulo) * cutlass.Float32(1.0 / 256.0)
+                            wd2ok = cutlass.Int32(0)
+                            if WD2 > cutlass.Float32(0.0):
+                                wd2ok = cutlass.Int32(1)
+                            if wd2ok == cutlass.Int32(0):
+                                WD2 = cutlass.Float32(1e-30)
+                            SC = cutlass.Float32(1.0) / WD2
+                            i = tidx
+                            while i < listN:
+                                gvx = cutlass.Int32(
+                                    cutlass.Uint32(s_cbuf2[i] & cutlass.Uint64(0xFFFFFFFF))
+                                )
+                                bq = C.f2s_rz((C.f32_of_i32(gvx) - TF) * SC)
+                                if bq > cutlass.Int32(NBS - 1):
+                                    bq = cutlass.Int32(NBS - 1)
+                                _red_shared_add1(hb_pin + (bq << cutlass.Int32(2)))
+                                i = i + cutlass.Int32(BLK)
+                        else:  # _SLAB_U slab loads per thread in flight
+                            cxs = cute.make_rmem_tensor((_SLAB_U,), cutlass.Int32)
+                            cys = cute.make_rmem_tensor((_SLAB_U,), cutlass.Int32)
+                            i0 = tidx
+                            while i0 < listN:
+                                for uu in cutlass.range_constexpr(_SLAB_U):
+                                    ic = i0 + cutlass.Int32(uu * BLK)
+                                    if ic >= listN:
+                                        ic = listN - cutlass.Int32(1)
+                                    gx, gy = C._ldcg_v2_i32(
+                                        gbuf_row + cutlass.Int64(ic) * cutlass.Int64(8)
+                                    )
+                                    cxs[uu] = gx
+                                    cys[uu] = gy
+                                for uu in cutlass.range_constexpr(_SLAB_U):
+                                    i = i0 + cutlass.Int32(uu * BLK)
+                                    if i < listN:
+                                        gvx = cxs[uu]
+                                        if fromg == cutlass.Int32(0):
+                                            s_cbuf2[i] = (
+                                                cutlass.Uint64(cutlass.Uint32(cys[uu]))
+                                                << cutlass.Uint64(32)
+                                            ) | cutlass.Uint64(cutlass.Uint32(gvx))
+                                        bq = C.f2s_rz((C.f32_of_i32(gvx) - TF) * SC)
+                                        if bq > cutlass.Int32(NBS - 1):
+                                            bq = cutlass.Int32(NBS - 1)
+                                        # resultless red off the pinned hist base
+                                        _red_shared_add1(hb_pin + (bq << cutlass.Int32(2)))
+                                i0 = i0 + cutlass.Int32(BLK * _SLAB_U)
                         cute.arch.barrier()  # ---- barrier (slab histogram) ----
                         C.scan_cross0(
                             s_hist,
@@ -3377,7 +3597,7 @@ def workspace_bytes() -> int:
 def run(logits, pre_idx, n: int, out, ws):
     """torch-facing single-call entry: routes (b, n, k) through ct_dispatch,
     asserts the shape lands on gvr_main, launches the matching variant.
-    ws: zero-initialised >=20,973,568-B CUDA buffer (reused across launches;
+    ws: zero-initialised >=33,557,504-B CUDA buffer (reused across launches;
     the kernel restores the zeros it consumes)."""
     try:
         from . import gvr_topk_decode_self_sampling_host as ct_dispatch

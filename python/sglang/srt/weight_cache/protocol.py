@@ -54,6 +54,9 @@ class CacheConfig(msgspec.Struct):
     # Comparing these turns that into a clean mismatch. See compute_env_stamp().
     device_capability: str  # local compute capability, e.g. "8.0" ("" if N/A)
     torch_version: str  # torch.__version__ of the process that built the weights
+    # SGLANG_EXPERT_PERMUTATION_FILE's table sha256 ("" = number order): it reorders the
+    # gate rows and the expert slots at load. See expert_permutation_sha256().
+    expert_permutation_sha256: str = ""
 
     def matches(self, other: "CacheConfig") -> bool:
         """Check if two configs are compatible for weight sharing."""
@@ -237,6 +240,15 @@ def _recv_exact(sock, n: int) -> Optional[bytes]:
             return None
         buf.extend(chunk)
     return bytes(buf)
+
+
+def expert_permutation_sha256() -> str:
+    """The expert placement the weights were (or will be) loaded with; "" when unset."""
+    from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
+        expert_permutation_sha256 as table_sha256,
+    )
+
+    return table_sha256()
 
 
 def compute_env_stamp() -> Dict[str, str]:

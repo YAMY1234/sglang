@@ -8,6 +8,9 @@ import torch
 
 from sglang.srt.batch_overlap.two_batch_overlap import TboDPAttentionPreparer
 from sglang.srt.configs.model_config import ModelConfig
+from sglang.srt.disaggregation.late_binding import (
+    inactive_row as late_binding_inactive_row,
+)
 from sglang.srt.distributed.utils import all_gather_single
 from sglang.srt.environ import envs
 from sglang.srt.layers.cp.utils import get_cp_strategy
@@ -64,10 +67,9 @@ MLP_SYNC_CARRIES_DRAIN_STATE = True
 # The drain-state value of a gathered row with no listener behind it: an
 # inactive slot, or a rank that hosts no listener.
 DRAIN_STATE_NO_LISTENER = 8
-# Fixed MLP-sync columns before the optional late-binding load row, and the
-# row an inactive slot decodes as (see late_binding.INACTIVE_LOAD_ROW).
+# Fixed MLP-sync columns before the optional late-binding load row; an
+# inactive slot decodes as late_binding.inactive_row of the row's width.
 _MLP_SYNC_FIXED_COLUMNS = 13
-_LATE_BINDING_INACTIVE = (1 << 40, 1000, -1)
 
 
 def exchange_sync_rows(
@@ -232,7 +234,11 @@ class MLPSyncBatchInfo:
                 0,  # attention_pairs
                 0,  # is_shutting_down
                 DRAIN_STATE_NO_LISTENER,  # drain_state
-                *(() if self.late_binding_row is None else _LATE_BINDING_INACTIVE),
+                *(
+                    ()
+                    if self.late_binding_row is None
+                    else late_binding_inactive_row(len(self.late_binding_row))
+                ),
             ],
             device=device,
             dtype=dtype,

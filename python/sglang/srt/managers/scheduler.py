@@ -2728,10 +2728,13 @@ class Scheduler(
         if queue is None or queue.late_binding is None:
             return {}
 
+        room = queue.late_binding.room
+
         def get_row():
             return queue.late_binding.local_row(
                 queue.late_binding_committed(),
                 self.pool_stats_observer.get_pool_stats().full_token_usage,
+                queue.late_binding_room_columns() if room else None,
             )
 
         return dict(

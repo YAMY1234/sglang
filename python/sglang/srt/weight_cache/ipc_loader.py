@@ -29,6 +29,7 @@ from .protocol import (
     CacheConfig,
     check_ipc_quant_support,
     compute_env_stamp,
+    expert_permutation_sha256,
     get_quant_method_name,
     get_socket_path,
     hash_quant_config,
@@ -541,6 +542,7 @@ class IpcModelLoader(BaseModelLoader):
                 dtype=str(model_config.dtype),
                 revision=model_config.revision or "",
                 **compute_env_stamp(),
+                expert_permutation_sha256=expert_permutation_sha256(),
             )
 
             logger.info(

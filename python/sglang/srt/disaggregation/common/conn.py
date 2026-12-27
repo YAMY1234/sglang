@@ -797,18 +797,24 @@ class CommonKVManager(BaseKVManager):
                 # the backend still consumes it.
                 try:
                     accepted = self.deferred_bootstrap.note_metadata(
-                        int(msg[0]), (msg[1].decode("ascii"), int(msg[2]))
+                        int(msg[0]), (msg[1].decode("ascii"), int(msg[2])), msg
                     )
                 except (ValueError, UnicodeDecodeError):
                     accepted = True
-                # A stale endpoint's destination never reaches the backend.
+                # Only the current owner's destination reaches the backend now.
                 return not accepted
             return msg[0] == self.REBIND_WAKE  # (the worker drains recompute rebinds)
         try:
             room = int(msg[1])
             endpoint = (msg[2].decode("ascii"), int(msg[3]))
             if msg[0] == b"REBIND":
+                # [REBIND, room, ip, port, old ip, old port, gen, (prior ip, port)...]
                 old_endpoint = (msg[4].decode("ascii"), int(msg[5]))
+                gen = int(msg[6]) if len(msg) > 6 else 1
+                priors = tuple(
+                    (msg[i].decode("ascii"), int(msg[i + 1]))
+                    for i in range(7, len(msg) - 1, 2)
+                )
         except (IndexError, ValueError, UnicodeDecodeError):
             logger.error("Dropping malformed bootstrap control message %r", msg[:1])
             return True
@@ -821,10 +827,16 @@ class CommonKVManager(BaseKVManager):
             # Late binding: decode moved this request to another DP rank before
             # allocating; a reject notifies the new endpoint Failed.
             notification, _ = self.deferred_bootstrap.rebind(
-                room, endpoint, old_endpoint
+                room, endpoint, old_endpoint, gen, priors
             )
             self._notify_bootstrap(room, notification)
-            return True
+            replay = self.deferred_bootstrap.replay
+            if not replay:
+                return True
+            # The new owner's destination came before this REBIND (parked):
+            # the backend gets it now, in place of the REBIND.
+            msg[:] = replay.pop()
+            return not self.deferred_bootstrap.note_metadata(room, endpoint, msg)
         # Retain cancellation even if it beats source creation. Let the backend
         # process ABORT normally as well, including ACK/draining after allocation.
         if not self.deferred_bootstrap.cancel(room, endpoint):
@@ -3023,6 +3035,10 @@ class CommonKVReceiver(BaseKVReceiver):
     # (init sends REBIND instead of BOOTSTRAP), and whether this receiver
     # handed its room to another rank.
     rebind_from: Optional[Tuple[str, int]] = None
+    # Generation of this receiver's binding of the room (0 BOOTSTRAP, +1 per
+    # handoff) and the endpoints of the earlier ones, oldest first.
+    bind_gen: int = 0
+    bind_chain: Tuple[Tuple[str, int], ...] = ()
     handed_off: bool = False
     # Set once send_metadata starts publishing destinations (hard binding).
     metadata_sent: bool = False
@@ -3147,7 +3163,10 @@ class CommonKVReceiver(BaseKVReceiver):
             message += [
                 self.rebind_from[0].encode("ascii"),
                 str(self.rebind_from[1]).encode("ascii"),
+                str(self.bind_gen).encode("ascii"),
             ]
+            for ip, port in self.bind_chain[:-1]:
+                message += [ip.encode("ascii"), str(port).encode("ascii")]
         try:
             for info in self.bootstrap_infos:
                 sock, lock = self._connect_to_bootstrap_server(info)

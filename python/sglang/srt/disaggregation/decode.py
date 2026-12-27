@@ -635,6 +635,11 @@ class DecodeRequest:
     num_prealloc_overtakes: int = 0
     # Late binding: 1 once this request was handed here from another DP rank.
     late_binding_hops: int = 0
+    # Room binding: the admission need, computed once (0: not yet); whether it is
+    # in the ready-queue sum; whether a room move brought it here (at most one).
+    late_binding_room_need: int = 0
+    late_binding_room_counted: bool = False
+    late_binding_room_moved: bool = False
     # The hit prefix prefill freed, landing here (HitPrefixLandings).
     hit_prefix: Optional[HitPrefixLanding] = None
 
@@ -667,6 +672,18 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     _defer_publish: bool = False
     prealloc_max_overtakes: int = 0
     late_binding: Optional[DecodeLateBinding] = None
+    # Room binding: O(1) sum and count of the counted requests' needs (ready, or
+    # handed here), this pass's head, the budget parts the last admission pass
+    # published, and whether that pass's columns still stand (_lb_open).
+    _late_binding_room: bool = False
+    _lb_ready_need: int = 0
+    _lb_ready_n: int = 0
+    _lb_pass_head_tried: bool = False
+    _lb_pass_head_need: int = 0
+    _lb_room_budget: int = 0
+    _lb_slot_budget: int = 0
+    _lb_head_need: int = 0
+    _lb_open: bool = False
     hit_prefix: Optional[HitPrefixLandings] = None
     _num_overtaking_admissions: int = 0
     _num_overtake_limit_stops: int = 0
@@ -781,6 +798,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             self.transfer_queue.hit_prefix = self.hit_prefix
         if get_disagg().disaggregation_decode_late_binding:
             self.late_binding = self._init_late_binding()
+            self._late_binding_room = self.late_binding.room
+        elif get_disagg().disaggregation_decode_late_binding_room:
+            raise ValueError(
+                "--disaggregation-decode-late-binding-room requires "
+                "--disaggregation-decode-late-binding"
+            )
 
         if (
             self.scheduler.tp_worker.is_hybrid_swa
@@ -837,6 +860,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     parallel.attn_tp_size * parallel.attn_cp_size != 1,
                 ),
                 ("mooncake transfer backend", self.transfer_backend != TransferBackend.MOONCAKE),
+                (
+                    "no hybrid-SWA reservation (room binding prices the full pool only)",
+                    get_disagg().disaggregation_decode_late_binding_room
+                    and self._uses_swa_reservation(),
+                ),
             )
             if bad
         ]
@@ -852,6 +880,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             local_ip=self.kv_manager.local_ip,
             kv_manager=self.kv_manager,
             ack_timeout=get_disagg().disaggregation_decode_late_binding_ack_timeout,
+            room=get_disagg().disaggregation_decode_late_binding_room,
         )
         late_binding.on_timeout = self._late_binding_timeout_abort
         from sglang.srt.managers.io_struct import AbortReq
@@ -866,11 +895,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         # skipped as targets until their handshake completes.
         late_binding.connect_peers()
         logger.info(
-            "Decode late binding ON: DP%d of %d, threshold %d, handoff peers %s, "
+            "Decode late binding ON: DP%d of %d, threshold %d, room %s, handoff peers %s, "
             "connected %s",
             late_binding.dp_rank,
             late_binding.num_dp_ranks,
             late_binding.threshold,
+            late_binding.room,
             late_binding.peers,
             sorted(late_binding.connected),
         )
@@ -887,6 +917,104 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             + len(self.transfer_queue.queue)
             + sum(1 for d in self.queue.items() if d.late_binding_hops)
         )
+
+    def late_binding_room_columns(self) -> Tuple[int, int, int]:
+        """(room, head_need, free_slots) for the gather: the budget parts of the
+        last admission pass, net of the live ready-queue sums, so a handoff is
+        counted from its enqueue (before its ACK). Zero while retracted requests
+        block admission or memory is released: such a rank is neither a target
+        nor a source. A non-polling pass keeps them (budget at most K passes
+        old, like any drift until the request's own check)."""
+        if not self._lb_open:
+            return 0, 0, 0
+        return (
+            self._lb_room_budget - self._lb_ready_need,
+            self._lb_head_need,
+            self._lb_slot_budget - self._lb_ready_n,
+        )
+
+    def late_binding_room_close(self) -> None:
+        """A rank that cannot admit (retracted requests wait, or memory is
+        released) publishes no room, no slot and no head until its next
+        admission pass."""
+        self._lb_open = False
+        self._lb_head_need = 0
+
+    def _late_binding_room_need(self, req: Req) -> int:
+        """Admission need of ``req`` on any rank, in integers: the first term of
+        _required_admission_tokens with no prefix (decode radix is off under
+        prefill_complete; a prefix only lowers it), i.e. the page-rounded fill
+        plus the decode reserve. Its second term is at most this + CLIP - R -
+        retractable, which _late_binding_room_publish takes off the room. So
+        room >= need implies the fit against the budget of the pass that
+        published it; budget drift until the request's own check (running
+        growth, retractions, restores) is not covered, and a moved request that
+        misses waits first in its target's queue (one room move per request)."""
+        page_size = self.token_to_kv_pool_allocator.page_size
+        return (
+            -(-pre_alloc_fill_len(req) // page_size) * page_size
+            + self.num_reserved_decode_tokens
+        )
+
+    def _late_binding_room_add(self, decode_req: DecodeRequest) -> None:
+        if not decode_req.late_binding_room_need:
+            decode_req.late_binding_room_need = self._late_binding_room_need(decode_req.req)
+        decode_req.late_binding_room_counted = True
+        self._lb_ready_need += decode_req.late_binding_room_need
+        self._lb_ready_n += 1
+
+    def _late_binding_room_forget(self, decode_req: DecodeRequest) -> None:
+        if decode_req.late_binding_room_counted:
+            self._lb_ready_need -= decode_req.late_binding_room_need
+            self._lb_ready_n -= 1
+            decode_req.late_binding_room_counted = False
+
+    def _late_binding_room_publish(
+        self, full_allocatable_tokens: int, retractable_tokens: int
+    ) -> None:
+        """End of an admission pass: the budget parts of what this rank's own
+        fit check leaves a request queued behind its counted ones (see
+        _late_binding_room_need); late_binding_room_columns nets them live."""
+        self._lb_room_budget = full_allocatable_tokens - max(
+            0,
+            CLIP_MAX_NEW_TOKEN - self.num_reserved_decode_tokens - retractable_tokens,
+        )
+        self._lb_slot_budget = min(
+            self.req_to_token_pool.available_size(),
+            self.req_to_metadata_buffer_idx_allocator.available_size(),
+        )
+        self._lb_head_need, self._lb_pass_head_need = self._lb_pass_head_need, 0
+        self._lb_pass_head_tried = False
+        self._lb_open = True
+
+    def _late_binding_room_move(self, decode_req: DecodeRequest) -> bool:
+        """At a failed fit check: hand the request to the rank the room matching
+        assigns this rank's head, else make it the head this pass publishes
+        (the first eligible ready request that does not fit and has not moved
+        by room yet; withheld when its target would be unconnected). True: it
+        left."""
+        if (
+            self._lb_pass_head_tried
+            or decode_req.late_binding_room_moved
+            or self._late_binding_ineligible_reason(decode_req)
+            or not decode_req.kv_receiver.can_detach_for_handoff()
+        ):
+            return False
+        self._lb_pass_head_tried = True
+        need = decode_req.late_binding_room_need
+        target = self.late_binding.decide_room(need)
+        if target is not None:
+            at_limit = 0 < self.prealloc_max_overtakes <= decode_req.num_prealloc_overtakes
+            second_hop = decode_req.late_binding_hops > 0
+            if self._late_binding_hand_off(decode_req, target, room_move=True):
+                stats = self.late_binding.stats
+                stats["room_rebind"] += 1
+                stats["room_head_move"] += int(at_limit)
+                stats["room_second_hop"] += int(second_hop)
+                return True
+        if self.late_binding.room_head_reachable(need):
+            self._lb_pass_head_need = need
+        return False
 
     def _late_binding_ineligible_reason(self, decode_req: DecodeRequest) -> Optional[str]:
         req = decode_req.req
@@ -912,7 +1040,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     def _late_binding_eligible(self, decode_req: DecodeRequest) -> bool:
         return self._late_binding_ineligible_reason(decode_req) is None
 
-    def _late_binding_hand_off(self, decode_req: DecodeRequest, target: int) -> bool:
+    def _late_binding_hand_off(
+        self, decode_req: DecodeRequest, target: int, room_move: bool = False
+    ) -> bool:
         """Move a ready, unallocated request to DP rank ``target`` without ABORT.
 
         The payload is queued (non-blocking) first; only then is the request
@@ -934,11 +1064,17 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             target_dp_rank=target,
             sent_at=time.time(),
             handoff_id=self.late_binding.new_handoff_id(req.bootstrap_room),
+            room_move=room_move,
+            bind_gen=receiver.bind_gen + 1,
+            prior_endpoints=receiver.bind_chain,
         )
-        if not self.late_binding.send_handoff(handoff, decode_req):
+        if not self.late_binding.send_handoff(
+            handoff, decode_req, decode_req.late_binding_room_need
+        ):
             return False
         receiver.detach_for_handoff()
         self.queue.leave([req])
+        self._late_binding_room_forget(decode_req)
         self.pending_reqs = [r for r in self.pending_reqs if r is not decode_req]
         logger.debug(
             "Late binding: handed rid=%s room=%s DP%d -> DP%d",
@@ -950,16 +1086,23 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         return True
 
     def _late_binding_timeout_abort(
-        self, handoff: LateBindingHandoff, decode_req: DecodeRequest
+        self,
+        handoff: LateBindingHandoff,
+        decode_req: DecodeRequest,
+        refused: Optional[str] = None,
     ) -> None:
-        """No ack in time: the source fails the request (never silently) and
-        releases P's KV via an ABORT from the old endpoint."""
+        """No ack in time, or a refused one: the source fails the request (never
+        silently) and releases P's KV via an ABORT from the old endpoint."""
         decode_req.kv_receiver.send_abort_after_handoff_timeout()
         req = decode_req.req
         prepare_abort(
             req,
             f"Late binding handoff {handoff.handoff_id} to DP{handoff.target_dp_rank} "
-            f"not acknowledged within {self.late_binding.ack_timeout:.0f}s",
+            + (
+                refused
+                if refused is not None
+                else f"not acknowledged within {self.late_binding.ack_timeout:.0f}s"
+            ),
             status_code=HTTPStatus.SERVICE_UNAVAILABLE,
         )
         self.scheduler.output_streamer.stream_output([req], req.return_logprob)
@@ -1465,7 +1608,16 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             if handoff is not None:
                 # Bind the room here with REBIND (see CommonKVReceiver.init).
                 kv_receiver.rebind_from = handoff.old_endpoint
+                kv_receiver.bind_gen = handoff.bind_gen
+                kv_receiver.bind_chain = handoff.prior_endpoints + (handoff.old_endpoint,)
                 decode_req.late_binding_hops = 1
+                if self._late_binding_room:
+                    # Counted from arrival (before the ACK), and first in the queue:
+                    # it takes the room the source checked or the matching reserved.
+                    decode_req.late_binding_room_moved = handoff.room_move
+                    self._late_binding_room_add(decode_req)
+                    self.queue.prepend([decode_req])
+                    return decode_req
         self.queue.join([decode_req])
         return decode_req
 
@@ -1563,6 +1715,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     def release_memory_occupation(self):
         self._cancel_prefill_dp_rank_queries()
         self.queue.clear()
+        self._lb_ready_need = self._lb_ready_n = 0
+        self.late_binding_room_close()
         self._pending_publish.clear()
         for req in self.retracted_queue:
             discard_kv_cache_backup(req, self.tree_cache)
@@ -1824,7 +1978,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                         self.late_binding.stats["eligible"] += 1
                         if decode_req.req.session_id is not None:
                             self.late_binding.stats["eligible_with_session_id"] += 1
-                        target = self.late_binding.decide(decode_req)
+                        need = None
+                        if self._late_binding_room:
+                            need = decode_req.late_binding_room_need = (
+                                decode_req.late_binding_room_need
+                                or self._late_binding_room_need(decode_req.req)
+                            )
+                        target = self.late_binding.decide(decode_req, need)
                         self.late_binding.stats[
                             "decide_no_target" if target is None else "decide_target"
                         ] += 1
@@ -1833,6 +1993,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                         ):
                             continue
                 decode_req.waiting_for_input = True
+                if self._late_binding_room and not decode_req.late_binding_room_counted:
+                    self._late_binding_room_add(decode_req)
                 decode_req.req.time_stats.set_bootstrap_done_time()
             elif poll == KVPoll.Failed:
                 error_message = f"Decode handshake failed for request rank={self.tp_rank} {decode_req.req.rid=} {decode_req.req.bootstrap_room=}"
@@ -2262,6 +2424,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 if prefix_match is not None and prefix_match.l1_prefix_len > 0:
                     self.tree_cache.unlock(decode_req.req.lock)
                     decode_req.req.lock = None
+                if self._late_binding_room and self._late_binding_room_move(decode_req):
+                    continue
                 if not self._may_pass_over(decode_req):
                     break
                 passed_over.append(decode_req)
@@ -2384,6 +2548,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 self.scheduler.request_retirer.release(decode_req.req, checkpoint=False)
 
         self.queue.leave([queue[i].req for i in indices_to_remove])
+        if self._late_binding_room:
+            for i in indices_to_remove:
+                self._late_binding_room_forget(queue[i])
+            self._late_binding_room_publish(full_allocatable_tokens, retractable_tokens)
 
         return preallocated_reqs, failed_reqs
 
@@ -4756,6 +4924,7 @@ class SchedulerDisaggregationDecodeMixin:
         self.waiting_queue.join(resumed_reqs)
         if len(self.disagg_decode_prealloc_queue.retracted_queue) > 0:
             # if there are still retracted requests, we do not allocate new requests
+            self.disagg_decode_prealloc_queue.late_binding_room_close()
             return False
 
         if not hasattr(self, "polling_count"):
