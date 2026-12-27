@@ -3891,6 +3891,23 @@ class Scheduler(
                 self._reject_bad_request(req, error_msg)
                 return
 
+        if (
+            recv_req.mm_inputs is not None
+            and self.disaggregation_mode == DisaggregationMode.DECODE
+            and is_decode_local_prefill(req)
+            and is_muse_spark_architecture(self.model_config.hf_config.architectures[0])
+        ):
+            from sglang.srt.models.muse_spark_omni import builds_towers
+
+            if not builds_towers():
+                self._reject_bad_request(
+                    req,
+                    "This decode server has no vision or audio encoder "
+                    "(MSPARK_TOWERS_WHERE_USED=1); send media requests through a "
+                    "prefill server.",
+                )
+                return
+
         # Handle multimodal inputs
         if recv_req.mm_inputs is not None:
             try:
