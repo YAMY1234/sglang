@@ -7626,10 +7626,6 @@ class Scheduler(
     def handle_freeze_gc(self, recv_req: FreezeGCReq):
         """Handle freeze_gc request: freeze scheduler's GC and forward to detokenizer."""
         freeze_gc("Scheduler", recv_req.gc_threshold)
-        # The HTTP server broadcasts this after its last warmup request.
-        if (manager := self.tp_worker.model_runner.online_rebalance) is not None:
-            with self.forward_stream_ctx:
-                manager.start()
         # The embedded Rust server's detokenizer runs in this process, which is
         # now frozen; no detokenizer process reads the socket.
         if self.rust_server is None:

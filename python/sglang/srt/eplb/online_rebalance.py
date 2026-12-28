@@ -252,8 +252,8 @@ class OnlineRebalance:
         return new, swaps, metrics
 
     def on_forward_pass_end(self):
-        if not self.started:
-            return
+        # Armed by the first request: some front ends send no end-of-warmup message.
+        self.start()
         self.step += 1
         offset = self.step - self.next
         if self.step == 1 or offset == 1:
