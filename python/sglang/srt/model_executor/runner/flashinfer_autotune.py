@@ -416,6 +416,41 @@ def maybe_flashinfer_autotune_speculative_draft(
     tuned_phases.add(phase_key)
 
 
+_mla_q_fp8_gemm_tuned = False
+
+
+def maybe_mla_q_fp8_gemm_autotune(model_runner: ModelRunner) -> None:
+    """SGLANG_MLA_Q_FP8_GEMM: once per process, before any real batch, pick the absorbed-q FP8 GEMM tactic at the
+    prefill token ceiling and byte-check it against today's path. Any failure leaves it off (today's path)."""
+    global _mla_q_fp8_gemm_tuned
+    if not envs.SGLANG_MLA_Q_FP8_GEMM.get() or _mla_q_fp8_gemm_tuned:
+        return
+    _mla_q_fp8_gemm_tuned = True
+    try:
+        from sglang.kernels.ops.attention import mla_q_fp8_gemm
+
+        if not any(
+            isinstance(getattr(m, "w_kc", None), torch.Tensor)
+            and mla_q_fp8_gemm.accepts_w_kc(m.w_kc)
+            for m in model_runner.model.modules()
+        ):
+            line = "MLA_Q_FP8_GEMM OFF no attention layer has w_kc as BF16 [64, 256, 512] K-major"
+        else:
+            num_tokens = max_prefill_buffer_tokens() or get_schedule().max_prefill_tokens
+            line = mla_q_fp8_gemm.autotune(
+                num_tokens, torch.device("cuda", torch.cuda.current_device())
+            )
+    except Exception as e:
+        line = f"MLA_Q_FP8_GEMM OFF autotune failed: {type(e).__name__}: {str(e)[:300]}"
+    finally:
+        # release the dummy tensors before capture / KV sizing measures free memory
+        torch.cuda.empty_cache()
+    if " ENGAGED " in line:
+        logger.info(line)
+    else:
+        logger.error(line)
+
+
 def maybe_flashinfer_autotune_extend(
     runner: BaseRunner, *, decode_num_tokens: int
 ) -> None:

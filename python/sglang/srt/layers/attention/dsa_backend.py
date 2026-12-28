@@ -4809,6 +4809,9 @@ class DeepseekSparseAttnBackend(
                     is_neox,
                     self.kv_lora_rank,
                     self.qk_rope_head_dim,
+                    # SGLANG_MLA_Q_FP8_GEMM hands q over as the FP8 [T, H, 576] buffer with the nope part written:
+                    # RoPE only q_rope into it and skip the dead K.
+                    need_k=q.dtype != torch.float8_e4m3fn,
                 )
             merge_query = False
 

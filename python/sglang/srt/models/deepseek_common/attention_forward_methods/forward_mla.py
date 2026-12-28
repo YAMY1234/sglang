@@ -14,7 +14,10 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers import deep_gemm_wrapper
-from sglang.srt.layers.attention.dsa.utils import is_graph_dsa_split_op_surface
+from sglang.srt.layers.attention.dsa.utils import (
+    is_dsa_enable_prefill_cp,
+    is_graph_dsa_split_op_surface,
+)
 from sglang.srt.layers.attention.dsa_backend import prepare_kv_for_attention
 from sglang.srt.layers.attention.graph_utils import padded_extend_real_tokens
 from sglang.srt.layers.cp.interleave import (
@@ -70,6 +73,9 @@ _ENABLE_FUSED_MLA_QKV_A_NORM = envs.SGLANG_OPT_FUSED_MLA_QKV_A_NORM.get()
 # NVFP4 DSA cache: Q takes the FP8 path's fused RoPE + quantize in the backend; K is still RoPE'd here in BF16.
 _NVFP4_FUSED_Q_ROPE = os.environ.get("SGLANG_NVFP4_FUSED_Q_ROPE", "0") == "1"
 _P_RECORDS_FUSED_Q = envs.SGLANG_DSA_P_RECORDS.get() and envs.SGLANG_DSA_P_RECORDS_FUSED_Q.get()
+_MLA_Q_FP8_GEMM = envs.SGLANG_MLA_Q_FP8_GEMM.get()
+if _MLA_Q_FP8_GEMM:
+    from sglang.kernels.ops.attention import mla_q_fp8_gemm
 
 from sglang.srt.model_executor.runner_utils.forward_batch import get_forward_batch
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
@@ -228,6 +234,8 @@ class DeepseekMLAForwardMixin:
         self.flashinfer_mla_disable_ragged = (
             get_exec().kernel.flashinfer_mla_disable_ragged
         )
+        # SGLANG_MLA_Q_FP8_GEMM per-layer gate, decided on the first extend after start-up engaged the kernel.
+        self._mla_q_fp8_gemm_ok: Optional[bool] = None
 
     def should_run_indexer(
         self: DeepseekV2AttentionMLA,
@@ -381,6 +389,30 @@ class DeepseekMLAForwardMixin:
         if eligible is None or not eligible(forward_batch, self.num_local_heads):
             return None
         return backend
+
+    def _mla_q_fp8_gemm_layer_ok(
+        self: DeepseekV2AttentionMLA, forward_batch: ForwardBatch
+    ) -> bool:
+        """The fixed part of the SGLANG_MLA_Q_FP8_GEMM gate: the FP8 q must reach the NVFP4 fused-Q-RoPE branch
+        of DSA _forward_trtllm, the only reader that takes it, and w_kc must be the layout the kernel was built for.
+        """
+        if self._mla_q_fp8_gemm_ok is None:
+            self._mla_q_fp8_gemm_ok = (
+                self.current_attention_backend == "dsa"
+                and get_exec().kernel.dsa_prefill_backend == "trtllm"
+                and self._fuse_rope_for_trtllm_mla(forward_batch)
+                and self._nvfp4_fused_q_rope()
+                and not _P_RECORDS_FUSED_Q
+                and not is_dsa_enable_prefill_cp()
+                and self.dcp_size == 1
+                and not self.use_deep_gemm_bmm
+                and not self.needs_unfused_mla_qkv
+                and not getattr(self, "_kimi_split_gguf_kv_b", False)
+                and not is_kv_b_lora_active(self)
+                and not _SGLANG_EXPERIMENTAL_LORA_OPTI
+                and mla_q_fp8_gemm.accepts_w_kc(self.w_kc)
+            )
+        return self._mla_q_fp8_gemm_ok
 
     def run_mla_indexer(
         self: DeepseekV2AttentionMLA,
@@ -631,6 +663,21 @@ class DeepseekMLAForwardMixin:
             born_q_backend = self._q8kv8_born_fp8_q_backend(
                 forward_batch, llama_4_scaling
             )
+        q_fp8_gemm = (
+            _MLA_Q_FP8_GEMM
+            and mla_q_fp8_gemm.RUNNER is not None
+            and q_nope.shape[0] >= mla_q_fp8_gemm.MIN_ROWS
+            and forward_batch.forward_mode.is_extend_without_speculative()
+            and fusion_plan is None
+            and born_q_backend is None
+            and cp_overlap is None
+            and not q_replicate_active
+            and llama_4_scaling is None
+            and not is_in_prefill_graph_scope()
+            and not torch.cuda.is_current_stream_capturing()
+            and self._mla_q_fp8_gemm_layer_ok(forward_batch)
+            and mla_q_fp8_gemm.accepts_q_nope(q_nope)
+        )
         if q_replicate_active:
             # full-head absorb with the pre-gathered w_kc (q_nope already full-head)
             q_nope_out = torch.bmm(q_nope.transpose(0, 1), self.w_kc_qrep).transpose(
@@ -656,6 +703,10 @@ class DeepseekMLAForwardMixin:
             # bmm+concat+cast kernel (launched after rope below) writes the
             # fp8 q directly into the q8kv8 backend buffer.
             q_nope_out = None
+        elif q_fp8_gemm:
+            # The FP8 [T, H, 576] attention q with [..., :512] written; dsa_backend's NVFP4 fused-Q-RoPE branch
+            # sees the dtype and fills [..., 512:] (rope-only).
+            q_nope_out = mla_q_fp8_gemm.run(q_nope, self.w_kc)
         else:
             kv_b_lora = kv_b_lora_correction(self)
             if _SGLANG_EXPERIMENTAL_LORA_OPTI:
