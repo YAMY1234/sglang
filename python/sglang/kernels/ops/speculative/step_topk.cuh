@@ -9,6 +9,7 @@
 // lists and writes the k values and int64 ids, sorted descending.
 
 #include <sgl_kernel/tensor.h>
+#include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/type.cuh>
 #include <sgl_kernel/utils.cuh>
 #include <sgl_kernel/vec.cuh>
@@ -91,7 +92,7 @@ prune(unsigned long long* buf, uint32_t& s_cnt, unsigned long long* s_max, unsig
 }
 
 template <typename DType, uint32_t K>
-__global__ void __launch_bounds__(kThreads) topk_kernel(const Params p) {
+__global__ void __launch_bounds__(kThreads, 3) topk_kernel(const Params p) {
   constexpr uint32_t kVec = device::kMaxVecBytes / sizeof(DType);
   constexpr uint32_t kUnroll = kTile / (kThreads * kVec);
   using vec_t = device::AlignedVector<packed_t<DType>, kVec / 2>;
@@ -231,10 +232,16 @@ struct StepTopK {
     constexpr uint32_t kVec = device::kMaxVecBytes / sizeof(DType);
     const auto rows = static_cast<uint32_t>(N.unwrap());
     const auto cols = static_cast<uint32_t>(input.size(1));
-    const auto split = static_cast<uint32_t>(num_split);
     if (rows == 0) return;
-    CHECK_HOST(cols % kVec == 0 && cols >= K);
+    CHECK_HOST(rows <= 65535u && cols % kVec == 0 && cols >= K);
     CHECK_HOST(input.stride(0) % kVec == 0);
+    const auto device = device_.unwrap();
+    // 0: as many CTAs per row as one resident wave holds, each over at least 8 tiles.
+    const auto split = num_split > 0 ? static_cast<uint32_t>(num_split) : [&] {
+      static const uint32_t blocks_per_sm = runtime::get_blocks_per_sm(topk_kernel<DType, K>, kThreads);
+      const auto wave = runtime::get_sm_count(device.device_id) * blocks_per_sm;
+      return std::clamp(std::min(wave / rows, cols / (8 * kTile)), 1u, kMaxSplit);
+    }();
     CHECK_HOST(split >= 1 && split <= kMaxSplit);
     CHECK_HOST(keys.size(0) >= static_cast<int64_t>(rows) * split * K);
     CHECK_HOST(arrivals.size(0) >= static_cast<int64_t>(rows));
@@ -249,7 +256,7 @@ struct StepTopK {
         .num_vecs = num_vecs,
         .vecs_per_split = div_ceil(num_vecs, split),
     };
-    const auto stream = LaunchKernel::resolve_device(device_.unwrap());
+    const auto stream = LaunchKernel::resolve_device(device);
     LaunchKernel({split, rows}, kThreads, stream)(topk_kernel<DType, K>, params);
   }
 };

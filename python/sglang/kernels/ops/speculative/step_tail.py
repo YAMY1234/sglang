@@ -28,7 +28,7 @@ _BLOCK_V = 4096
 _TOPK_MAX_K = 64
 _TOPK_MAX_SPLIT = 16
 _TOPK_VEC_BYTES = 32
-_TOPK_MAX_ROWS = 1 << 16
+_TOPK_MAX_ROWS = 65535
 _topk_arrivals = {}
 
 
@@ -65,12 +65,7 @@ def topk_once(scores: torch.Tensor, k: int, num_split: int = 0):
     """radix_topk(scores, k) (sorted, int64 ids) reading each row once. A tie at the k-th
     place keeps the smaller id, and equal values inside the list are in ascending id
     order; NaN ranks below -inf. The row count is part of the captured launch."""
-    rows, cols = scores.shape
-    if not num_split:
-        # About four CTAs per SM, each over at least 32k columns.
-        sms = torch.cuda.get_device_properties(scores.device).multi_processor_count
-        num_split = min(-(-4 * sms // max(rows, 1)), cols // 32768, _TOPK_MAX_SPLIT)
-    num_split = max(int(num_split), 1)
+    rows = scores.shape[0]
     # One set of counters per stream: calls on one stream never overlap.
     slot = (scores.device, torch.cuda.current_stream(scores.device).cuda_stream)
     arrivals = _topk_arrivals.get(slot)
@@ -80,9 +75,10 @@ def topk_once(scores: torch.Tensor, k: int, num_split: int = 0):
         _topk_arrivals[slot] = arrivals
     values = torch.empty((rows, k), dtype=scores.dtype, device=scores.device)
     ids = torch.empty((rows, k), dtype=torch.int64, device=scores.device)
-    keys = torch.empty(rows * num_split * k, dtype=torch.int64, device=scores.device)
+    keys = torch.empty(rows * _TOPK_MAX_SPLIT * k, dtype=torch.int64, device=scores.device)
+    # num_split 0: the kernel's launcher picks it (one resident wave).
     _jit_step_topk(scores.dtype, int(k)).run(
-        scores, values, ids, keys, arrivals, num_split
+        scores, values, ids, keys, arrivals, int(num_split)
     )
     return values, ids
 
