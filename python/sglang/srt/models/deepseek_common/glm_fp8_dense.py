@@ -1,11 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Load-time GLM projection weights, adapted from TensorRT-LLM's quantize_weight."""
+"""Load-time GLM projection weights in MXFP8."""
 
 import torch
 
 
-# W8GLM/lowm/weights.py with the final scale packing changed for MXFP8.
 def _pack_scales(scale: torch.Tensor) -> torch.Tensor:
     # A 128x128 block has one exponent across all 128 rows and four MX groups.
     exp = (scale.view(torch.int32) >> 23).to(torch.uint8)
@@ -21,16 +20,10 @@ def quantize_weight(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         weight = torch.nn.functional.pad(weight, (0, 0, 0, -n % 128))
     blocks = weight.contiguous().view(-1, 128, k // 128, 128)
 
-    # DeepGEMM per_block_cast_to_fp8(use_ue8m0=False). Keep the first FP8 rounding.
-    scale = blocks.abs().amax((1, 3), keepdim=True).float().clamp_min_(1e-4) / 448.0
-    first = (blocks * (1.0 / scale)).to(torch.float8_e4m3fn)
-
-    # TensorRT-LLM resmooth_to_fp8_e8m0 recomputes amax on the decoded values.
-    decoded = first.float().mul_(scale)
-    del first
-    amax = decoded.abs().amax((1, 3), keepdim=True).clamp_min_(1e-4)
+    # One rounding, straight to the power-of-two scale: rounding to a free scale first adds a second FP8 rounding error.
+    amax = blocks.abs().amax((1, 3), keepdim=True).float().clamp_min_(1e-4)
     scale = torch.exp2(torch.ceil(torch.log2(amax / 448.0)))
-    codes = decoded.mul_(1.0 / scale).to(torch.float8_e4m3fn)
+    codes = (blocks * (1.0 / scale)).to(torch.float8_e4m3fn)
     return codes.view(-1, k)[:n], _pack_scales(scale.view(-1, k // 128))
 
 
