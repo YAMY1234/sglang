@@ -355,6 +355,7 @@ class ModelRunner:
     # Unlimited-OCR v2 only; see maybe_init_uocr_greedy_graph.
     uocr_greedy_graph: Optional[UocrGreedyGraph] = None
     canary_manager: Optional[CanaryManager] = None
+    online_rebalance = None
 
     @property
     def sampling_observer(self) -> Optional[SamplingObserver]:
@@ -866,6 +867,8 @@ class ModelRunner:
             is_draft=self.is_draft_worker,
         )
         allocate_mega_moe_buffers(self.model)
+        if not self.is_draft_worker and hasattr(self.model, "init_online_rebalance"):
+            self.online_rebalance = self.model.init_online_rebalance()
 
     def init_memory_saver_adapter(self):
         self.memory_saver_adapter = TorchMemorySaverAdapter.create(
@@ -2094,6 +2097,10 @@ class ModelRunner:
         # should_advance_eplb_counter is always True on non-hip platform
         if self.eplb_manager is not None and should_advance_eplb_counter(forward_batch):
             self.eplb_manager.on_forward_pass_end()
+        if self.online_rebalance is not None and not forward_batch.is_extend_in_batch:
+            mode = forward_batch.forward_mode
+            if mode.is_decode_or_idle() or mode.is_target_verify():
+                self.online_rebalance.on_forward_pass_end()
 
         if dumper.may_enable:
             dumper.step()

@@ -110,6 +110,30 @@ def _get_skdec_runner(device, max_batch: int, num_kv_heads: int = 4):
     )
     return runner
 
+
+# ---- SWAK: Muse sliding-window verify decode (q_len 8, 8 q heads per KV head, D 64, FP8 KV, page 128) via a
+# warp-specialized Gluon kernel (skdec/swak.py in the same package), behind SGLANG_MUSE_SWAK=1 (D only).
+# Batches below 10 requests and ineligible calls keep trtllm-gen.
+_SWAK_RUNNERS: dict = {}
+
+
+def _get_swak_runner(device):
+    import sys
+
+    key = str(device)
+    if key in _SWAK_RUNNERS:
+        return _SWAK_RUNNERS[key]
+    path = os.environ.get("SGLANG_MUSE_SKDEC_PATH", "/w24skdec")
+    if path not in sys.path:
+        sys.path.insert(0, path)
+    from skdec.swak import SwakRunner
+
+    runner = SwakRunner(torch.device(device))
+    _SWAK_RUNNERS[key] = runner
+    logger.info(f"w24 swak: Muse sliding-window verify decode via swak (min B {runner.min_b}, path {path})")
+    return runner
+
+
 if is_flashinfer_available():
     import flashinfer
 
@@ -512,6 +536,11 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         self._skdec_runner = None
         self._skdec_skips: set = set()
         self._skdec_used = False
+        self._swak_runner = None
+        self._swak_skips: set = set()
+        self._swak_used = False
+        if os.environ.get("SGLANG_MUSE_SWAK", "0") == "1" and not self.is_xqa_impl:
+            self._swak_runner = _get_swak_runner(self.device)
         if os.environ.get("SGLANG_MUSE_SKDEC", "0") == "1" and not self.is_xqa_impl:
             # One runner per KV-head count: 4 at TP4, all 16 on an attention-DP rank.
             self._skdec_runner = _get_skdec_runner(
@@ -1809,6 +1838,67 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             )
         return r.run(query, k_cache, v_cache, block_tables, seq_lens, out, float(bmm1_scale), float(bmm2_scale))
 
+    def _swak_skip(self, reason: str):
+        if reason not in self._swak_skips:
+            self._swak_skips.add(reason)
+            logger.info(f"w24 swak: not eligible ({reason}); using trtllm-gen")
+        return None
+
+    def _swak_verify(
+        self, query, kv_cache, block_tables, seq_lens, bmm1_scale, bmm2_scale,
+        window_left, sinks, q_len_per_req, kv_cache_sf, out, out_dtype, mask,
+    ):
+        """SWAK: sliding-window FP8 verify (q_len 8, 8 q heads per KV head, D 64, page 128); None if not eligible.
+        Same per-query window as trtllm-gen: query at position p sees keys [p - window_left, p]."""
+        if window_left < 0 or q_len_per_req != 8:
+            return None
+        if sinks is not None or kv_cache_sf is not None or mask is not None:
+            return self._swak_skip("sinks / kv scale factors / mask")
+        if not isinstance(bmm1_scale, (float, int)) or not isinstance(bmm2_scale, (float, int)):
+            return self._swak_skip("tensor bmm scales")
+        if envs.SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR.get():
+            return self._swak_skip("skip-softmax threshold set")
+        if not isinstance(kv_cache, (tuple, list)) or len(kv_cache) != 2:
+            return self._swak_skip("kv_cache not a (k, v) pair")
+        k_cache, v_cache = kv_cache
+        r = self._swak_runner
+        B = seq_lens.shape[0]
+        hkv = k_cache.shape[1]
+        if (
+            query.dtype != torch.float8_e4m3fn
+            or k_cache.dtype != torch.float8_e4m3fn
+            or v_cache.dtype != torch.float8_e4m3fn
+            or tuple(query.shape) != (B * 8, 8 * hkv, 64)
+            or not query.is_contiguous()
+            or tuple(k_cache.shape[2:]) != (128, 64)
+            or tuple(v_cache.shape) != tuple(k_cache.shape)
+            or k_cache.stride() != v_cache.stride()
+            or not r.eligible_layout(k_cache)
+            or seq_lens.dtype != torch.int32
+            or block_tables.dtype != torch.int32
+            or block_tables.stride(-1) != 1
+            or out_dtype != torch.bfloat16
+        ):
+            return self._swak_skip(
+                f"shape/dtype q {tuple(query.shape)} {query.dtype} k {tuple(k_cache.shape)} "
+                f"{k_cache.dtype} stride {k_cache.stride()} sl {seq_lens.dtype} bt {block_tables.dtype} "
+                f"B {B} out {out_dtype}"
+            )
+        if B < r.min_b:
+            return None
+        if out is None:
+            out = torch.empty((B * 8, 8 * hkv, 64), dtype=torch.bfloat16, device=query.device)
+        elif out.dtype != torch.bfloat16 or not out.is_contiguous() or out.numel() != B * 8 * 8 * hkv * 64:
+            return self._swak_skip("out buffer layout")
+        if not self._swak_used:
+            self._swak_used = True
+            logger.info(
+                f"w24 swak: active (B {B}, window_left {window_left}, k stride {k_cache.stride()}, "
+                f"bmm1 {float(bmm1_scale):.6g}, bmm2 {float(bmm2_scale):.6g})"
+            )
+        return r.run(query, k_cache, v_cache, block_tables, seq_lens, out, float(bmm1_scale), float(bmm2_scale),
+                     window_left)
+
     def _run_fixed_q_len_decode(
         self,
         query: torch.Tensor,
@@ -1838,6 +1928,14 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             o = self._skdec_verify(
                 query, kv_cache, block_tables, seq_lens, bmm1_scale, bmm2_scale,
                 window_left, sinks, q_len_per_req, kv_cache_sf, out, resolved_out_dtype,
+            )
+            if o is not None:
+                return o
+
+        if self._swak_runner is not None and window_left >= 0:
+            o = self._swak_verify(
+                query, kv_cache, block_tables, seq_lens, bmm1_scale, bmm2_scale,
+                window_left, sinks, q_len_per_req, kv_cache_sf, out, resolved_out_dtype, mask,
             )
             if o is not None:
                 return o
