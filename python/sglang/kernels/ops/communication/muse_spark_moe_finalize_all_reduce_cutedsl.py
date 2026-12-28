@@ -54,6 +54,11 @@ except ImportError:
     HAS_CUTEDSL = False
 
 
+def _push_pair_start(worker, half):
+    # Pair the two halves of each peer window so the live prefix spreads over CTAs.
+    return worker + worker // half * half
+
+
 # =====================================================================
 # CuTeDSL kernel
 # =====================================================================
@@ -764,7 +769,8 @@ if HAS_CUTEDSL:
             self.dynamic_m = bool(dynamic_m) and ar_world_size == 0
             # A2A push: (ep, rank, workspace row stride in elements). Row r*T + t goes to
             # row rank*T + t of rank r's region, which is out + (r - rank) * stride.
-            self.push = push
+            self.pair_stride = push[3] if push and len(push) == 4 else 0
+            self.push = push[:3] if push else None
             self.cfg = MOEFinalizeRMSNormConfig(
                 dtype, hidden_dim, hidden_dim_padded, threads_per_row, cluster_size
             )
@@ -871,6 +877,8 @@ if HAS_CUTEDSL:
                 num_blocks = num_tokens * self.cluster_size
             if cutlass.const_expr(self.is_persistent):
                 num_blocks = min(self.ar_controller_count, num_blocks)
+            if cutlass.const_expr(self.pair_stride > 0):
+                num_blocks = num_blocks // 2
             self.kernel(mGemm2, mOut, mW, mExpW, mIdx, ar).launch(
                 grid=[num_blocks, 1, 1],
                 block=[cfg.num_threads * self.rows, 1, 1],
@@ -946,7 +954,24 @@ if HAS_CUTEDSL:
             token_end = token_start + 1
             token_stride = 1
             token_iterations = 1
-            if cutlass.const_expr(self.is_persistent):
+            if cutlass.const_expr(self.pair_stride > 0):
+                token_stride = self.pair_stride
+                token_start = _push_pair_start(worker, token_stride)
+                if cutlass.const_expr(self.use_pdl):
+                    cute.arch.griddepcontrol_wait()
+                # Every warp checks both top-8 maps. Empty pairs still trigger the
+                # combine dependency, but skip the expert loop and remote stores.
+                idx = Int32(-1)
+                if lane < 2 * topk:
+                    slot = token_start + (lane // topk) * token_stride
+                    idx = mIdx[slot * topk + lane % topk]
+                mask = cute.arch.vote_ballot_sync(idx >= 0)
+                token_iterations = Int32(0)
+                if mask != 0:
+                    token_iterations = Int32(1)
+                if mask >> topk != 0:
+                    token_iterations = Int32(2)
+            elif cutlass.const_expr(self.is_persistent):
                 token_end = self.num_tokens
                 token_stride = self.ar_controller_count * self.rows
                 token_iterations = (
@@ -984,7 +1009,9 @@ if HAS_CUTEDSL:
             for token_iteration in cutlass.range(token_iterations):
                 token_idx = token_start + token_iteration * token_stride
                 # ---- PDL: wait for prior kernel to complete ----
-                if cutlass.const_expr(self.use_pdl and self.ar_world_size == 0):
+                if cutlass.const_expr(
+                    self.use_pdl and self.ar_world_size == 0 and not self.pair_stride
+                ):
                     cute.arch.griddepcontrol_wait()
 
                 acc = cute.make_rmem_tensor(reg_layout, Float32)

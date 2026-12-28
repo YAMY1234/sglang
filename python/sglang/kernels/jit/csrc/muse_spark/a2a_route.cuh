@@ -128,7 +128,7 @@ SGL_DEVICE void block_scan(uint32_t (&v)[kWords], uint32_t (&total)[kWords], uin
 }  // namespace device::a2a_route
 
 // One CTA per peer in one cluster of ep CTAs.
-template <int kTopK, bool kUsePDL, bool kCountPicks>
+template <int kTopK, bool kUsePDL, bool kCountPicks, bool kLiveOnly>
 __global__ void __launch_bounds__(device::a2a_route::kThreads)
     muse_spark_a2a_route_kernel(const __grid_constant__ A2ARouteParams p) {
   using namespace device;
@@ -171,7 +171,7 @@ __global__ void __launch_bounds__(device::a2a_route::kThreads)
     const int r = threadIdx.x + i * kThreads;
     const int64_t row = static_cast<int64_t>(peer) * T + r;
     uint32_t v[kWords] = {};
-    if (r < T) {
+    if (r < (kLiveOnly ? count : T)) {
       auto scale = reinterpret_cast<uint4*>(p.sf + row * p.sf_row);
       const uint4 s0 = scale[0], s1 = scale[1];
       const uint32_t w[8] = {s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w};
@@ -185,6 +185,8 @@ __global__ void __launch_bounds__(device::a2a_route::kThreads)
       scale[0] = make_uint4(s0.x & 0x7F7F7F7Fu, s0.y & 0x7F7F7F7Fu, s0.z & 0x7F7F7F7Fu, s0.w & 0x7F7F7F7Fu);
       scale[1] = make_uint4(s1.x & 0x7F7F7F7Fu, s1.y & 0x7F7F7F7Fu, s1.z & 0x7F7F7F7Fu, s1.w & 0x7F7F7F7Fu);
       p.pts[row] = __uint_as_float(bits);
+    }
+    if (r < T) {
       auto id_row = reinterpret_cast<int4*>(p.ids + row * kTopK);
       if (r < count) {
         const int4 a = id_row[0], b = id_row[1];
@@ -198,7 +200,7 @@ __global__ void __launch_bounds__(device::a2a_route::kThreads)
         id_row[0] = id_row[1] = make_int4(p.invalid_id, p.invalid_id, p.invalid_id, p.invalid_id);
       }
     }
-    if (i * kThreads < T) {
+    if (i * kThreads < (kLiveOnly ? count : T)) {
       uint32_t total[kWords];
       block_scan(v, total, warp_sums);
 #pragma unroll
@@ -306,7 +308,7 @@ __global__ void __launch_bounds__(device::a2a_route::kThreads)
   __cluster_barrier_wait();
 }
 
-template <int kTopK, bool kUsePDL>
+template <int kTopK, bool kUsePDL, bool kLiveOnly = false>
 struct MuseSparkA2ARoute {
   static void
   run(const tvm::ffi::TensorView workspace,
@@ -383,7 +385,7 @@ struct MuseSparkA2ARoute {
         .picks = picks.has_value() ? static_cast<int64_t*>(picks.value().data_ptr()) : nullptr,
     };
     const auto launch = [&]<bool kCountPicks>() {
-      const auto kernel = muse_spark_a2a_route_kernel<kTopK, kUsePDL, kCountPicks>;
+      const auto kernel = muse_spark_a2a_route_kernel<kTopK, kUsePDL, kCountPicks, kLiveOnly>;
       static const bool non_portable = [&] {
         CHECK_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
         return true;

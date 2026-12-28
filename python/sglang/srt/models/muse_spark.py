@@ -138,6 +138,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     eager_on_graph,
 )
+from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.model_executor.runner_utils.forward_batch import get_forward_batch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.runtime_context import (
@@ -179,6 +180,7 @@ _A2A_DIRECT = os.environ.get("MSPARK_A2A_DIRECT", "0") == "1" or _A2A_PUSH
 # metadata, replacing FlashInfer's id sanitize, the scale unpack and the MoE routing kernel.
 _ROUTE_FUSED = os.environ.get("MSPARK_ROUTE_FUSED", "0") == "1"
 _SEND_FUSED = os.environ.get("MSPARK_SEND_FUSED", "0") == "1"
+_OWN_BATCH = os.environ.get("MSPARK_OWN_BATCH") == "1"
 
 # MSPARK_PP_FFN_NEXT=s[,s...]: each listed PP stage's last layer runs only its attention
 # half; its FFN half (norms, residual gate, experts) runs first on stage s + 1. The
@@ -1753,6 +1755,7 @@ class MuseSpark1xMoE(nn.Module):
                 self.experts.local_expert_offset,
                 tile or 8,
                 picks,
+                live_only=_OWN_BATCH and rows > n and get_is_capture_mode(),
             )
             routed = (moe_kwargs, slot if tile else None)
         elif bits:
@@ -3040,7 +3043,7 @@ class MuseSparkTextForCausalLM(nn.Module):
         self.nvfp4_checkpoint = quant_name == "modelopt_fp4"
         self.int4_checkpoint = int4_checkpoint
         self.model = MuseSparkModel(config, quant_config, add_prefix("model", prefix))
-        if os.environ.get("MSPARK_OWN_BATCH") == "1":
+        if _OWN_BATCH:
             lm = self.model.language_model
             self.muse_own_batch = (
                 lm._dp_moe_dispatcher is not None

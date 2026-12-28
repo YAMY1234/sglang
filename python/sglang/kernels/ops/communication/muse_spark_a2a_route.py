@@ -33,8 +33,10 @@ MAX_ROWS_PER_PEER = 1024
 
 
 @cache_once
-def _jit_module(top_k: int) -> Module:
+def _jit_module(top_k: int, live_only: bool = False) -> Module:
     args = make_cpp_args(top_k, is_arch_support_pdl())
+    if live_only:
+        args.append("true")
     return load_jit(
         "muse_spark_a2a_route",
         *args,
@@ -89,6 +91,7 @@ def route_received(
     expert_offset: int,
     tile: int,
     picks: torch.Tensor | None = None,
+    live_only: bool = False,
 ):
     """Run the route kernel on the open fence round of `a2a` (ids [ep*T, top_k] int32 and
     sf [ep*T, H/16] uint8 are its receive views; pts [ep*T] fp32 gets the per-token scales)
@@ -98,7 +101,7 @@ def route_received(
     state, index, meta = a2a._round, a2a._index, a2a.metainfo
     rows = ids.shape[0]
     b = buffers
-    _jit_module(b.top_k).run(
+    _jit_module(b.top_k, live_only).run(
         a2a.workspace,
         ids,
         sf,

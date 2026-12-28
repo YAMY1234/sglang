@@ -14,6 +14,7 @@ Backends:
 from __future__ import annotations
 
 import logging
+import os
 from typing import TYPE_CHECKING
 
 import torch
@@ -33,6 +34,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 _missing_cutedsl_warning_logged = False
+_OWN_BATCH = os.environ.get("MSPARK_OWN_BATCH") == "1"
 
 # Upper bound on the finalize grid (num_tokens * cluster_size) for launching with
 # PDL. PDL blocks camp on their SM slots in griddepcontrol_wait and cannot
@@ -313,6 +315,20 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
 
         torch_stream = torch.cuda.current_stream()
         stream = cuda.CUstream(torch_stream.cuda_stream)
+
+        if _OWN_BATCH and push is not None and cluster_size == 1 and self.topk == 8:
+            from sglang.srt.layers.dp_attention import get_local_dp_buffer_len
+            from sglang.srt.model_executor.runner_utils.capture_mode import (
+                get_is_capture_mode,
+            )
+
+            rows = num_tokens // push[0]
+            if (
+                get_is_capture_mode()
+                and rows % 2 == 0
+                and rows > get_local_dp_buffer_len()
+            ):
+                push = (*push, rows // 2)
 
         compiled_kernel = kernel_module._get_compiled_kernel(
             cutlass_dtype,

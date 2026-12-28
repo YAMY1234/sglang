@@ -8,11 +8,27 @@ from unittest.mock import MagicMock, patch
 import torch
 import torch.distributed._symmetric_memory as symm_mem
 
+from sglang.kernels.ops.communication.muse_spark_moe_finalize_all_reduce_cutedsl import (
+    _push_pair_start,
+)
 from sglang.srt.layers.muse_spark import muse_spark_dynamic_guests as guests
 from sglang.srt.layers.muse_spark import muse_spark_sp_experts as sp
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+
+
+class TestPushFinalize(unittest.TestCase):
+    def test_pairs_cover_each_peer_window_once(self):
+        for ep in (4, 16):
+            for stride in (96, 240, 384):
+                half = stride // 2
+                workers = torch.arange(ep * half)
+                first = _push_pair_start(workers, half)
+                second = first + half
+                torch.testing.assert_close(first // stride, second // stride)
+                rows = torch.cat((first, second)).sort().values
+                torch.testing.assert_close(rows, torch.arange(ep * stride))
 
 
 class _Group:
