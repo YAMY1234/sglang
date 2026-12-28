@@ -1,4 +1,6 @@
 import datetime
+import itertools
+import random
 import socket
 import time
 import unittest
@@ -20,7 +22,7 @@ from sglang.test.test_utils import (
 maybe_stub_sgl_kernel()
 
 from sglang.srt.environ import envs  # noqa: E402
-from sglang.srt.managers.scheduler_components import dp_attn  # noqa: E402
+from sglang.srt.managers.scheduler_components import decode_turns, dp_attn  # noqa: E402
 from sglang.srt.model_executor.cuda_graph_config import Backend  # noqa: E402
 from sglang.srt.model_executor.forward_mode import ForwardMode  # noqa: E402
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm  # noqa: E402
@@ -33,6 +35,96 @@ _CPU_GROUP = object()
 
 
 class TestDPBalanceStats(CustomTestCase):
+    def test_turns_against_exhaustive_choices(self):
+        rng = random.Random(1228)
+        for _ in range(500):
+            costs = [
+                [rng.randrange(7) for _ in range(rng.randrange(1, 7))] for _ in range(4)
+            ]
+            loads = [len(row) + sum(row) for row in costs]
+            rows = sum(map(len, costs))
+            choices = []
+            for row in costs:
+                free = [i for i, c in enumerate(row) if c]
+                options = [
+                    (n, sum(row[i] for i in ids), ids)
+                    for n in (0, 1, 2)
+                    for ids in itertools.combinations(free, n)
+                ]
+                choices.append(options)
+                self.assertEqual(
+                    decode_turns.offer(row),
+                    tuple(max(c for k, c, _ in options if k <= n) for n in (1, 2)),
+                )
+                excess = rng.randrange(16)
+                feasible = [(k, c, ids) for k, c, ids in options if c >= excess]
+                if feasible:
+                    expected = list(min(feasible)[2])
+                else:
+                    descending = sorted(free, key=lambda i: -row[i])
+                    prefix = itertools.accumulate(row[i] for i in descending)
+                    k = next(
+                        (k for k, total in enumerate(prefix, 1) if total >= excess),
+                        len(free),
+                    )
+                    expected = descending[:k]
+                self.assertEqual(decode_turns.pick_held(row, excess), expected)
+
+            def score(cap):
+                counts = [
+                    min((k for k, c, _ in opts if load - c <= cap), default=rows)
+                    for load, opts in zip(loads, choices)
+                ]
+                return (rows - sum(counts)) / (14 + cap), cap
+
+            expected = max(loads, key=score)
+            self.assertEqual(
+                decode_turns.step_cap(
+                    loads, [decode_turns.offer(row) for row in costs], rows, 14
+                ),
+                expected,
+            )
+
+    def test_turns_gather_and_rest(self):
+        turns = decode_turns.DecodeTurns("3,1,0,10", 0)
+        reqs = [
+            SimpleNamespace(
+                rid=str(i),
+                seqlen=100000,
+                turns_steps=0,
+                turns_holds=0,
+                turns_last_hold=None,
+                kv=SimpleNamespace(kv_committed_len=100000, restore_done_event=None),
+                to_finish=None,
+                discard_output_reason=None,
+                is_retracted=False,
+                custom_logit_processor=None,
+            )
+            for i in range(8)
+        ]
+        reqs[0].to_finish = object()
+        reqs[1].is_retracted = True
+        reqs[2].kv.restore_done_event = object()
+        for expected in [[], [], [3], [4], [5], [6], [3]]:
+            batch = self._prepare_dp2_batch(
+                ForwardMode.DECODE,
+                8,
+                8,
+                reqs=reqs,
+                peer_attention_pairs=700000,
+                turns=turns,
+            )
+            self.assertEqual(batch.turns_held.nonzero().flatten().tolist(), expected)
+        self.assertEqual(turns.held, 8)  # Last step still in flight, peer mirrors us.
+
+        # A serial prompt on DP2 only takes turns in the forced test arm.
+        for force, expected in [(None, []), (1.0, [3, 4, 5, 6, 7]), (0.0, [])]:
+            turns.force = force
+            batch = self._prepare_dp2_batch(
+                ForwardMode.DECODE, 8, 0, reqs=reqs, turns=turns
+            )
+            self.assertEqual(batch.turns_held.nonzero().flatten().tolist(), expected)
+
     def _prepare_dp2_batch(
         self,
         forward_mode,
@@ -47,6 +139,7 @@ class TestDPBalanceStats(CustomTestCase):
         wait_seconds=None,
         runs_ahead_of_forwards=False,
         disable_overlap_schedule=True,
+        turns=None,
     ):
         if reqs is None:
             # One-token rows, the shortest a decode row can be.
@@ -54,6 +147,7 @@ class TestDPBalanceStats(CustomTestCase):
                 SimpleNamespace(rid=f"req-{i}", seqlen=1) for i in range(local_tokens)
             ]
         batch = SimpleNamespace(
+            device="cpu",
             forward_mode=forward_mode,
             batch_size=lambda: local_tokens,
             spec_info=None,
@@ -132,6 +226,7 @@ class TestDPBalanceStats(CustomTestCase):
                 require_mlp_tp_gather=True,
                 offload_tags=set(),
                 sync_wait_carry=sync_wait_carry,
+                turns=turns,
             )
 
     def test_attached_to_batch_after_dp_gather(self):

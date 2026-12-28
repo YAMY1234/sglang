@@ -19,6 +19,7 @@ from sglang.srt.layers.dp_attention import (
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.managers.dp_decode_placement import rebind_enabled
 from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.managers.scheduler_components.decode_turns import DecodeTurns
 from sglang.srt.managers.scheduler_components.metrics_reporter import (
     _decode_total_seq_lens,
     _prefill_attention_pairs,
@@ -178,6 +179,7 @@ class MLPSyncBatchInfo:
     is_shutting_down: bool = False
     # This rank's listener drain state (see DPDrainColumn).
     drain_state: int = 0
+    turns_columns: tuple = ()
 
     # some gathered elements
     tp0_info_cpu: torch.Tensor = None
@@ -209,6 +211,7 @@ class MLPSyncBatchInfo:
                 self.attention_pairs,
                 int(self.is_shutting_down),
                 self.drain_state,
+                *self.turns_columns,
                 # Read as the last column; new fields go before it.
                 int(departure_pending()),
             ],
@@ -232,6 +235,7 @@ class MLPSyncBatchInfo:
                 0,  # attention_pairs
                 0,  # is_shutting_down
                 DRAIN_STATE_NO_LISTENER,  # drain_state
+                *((0,) * len(self.turns_columns)),
                 0,  # departure_pending: an absent slot cannot post an mlp_sync.
             ],
             device=device,
@@ -646,6 +650,7 @@ def prepare_mlp_sync_batch_raw(
     shutdown_vote: Optional[DPShutdownVote] = None,
     drain_column: Optional[DPDrainColumn] = None,
     load_rows: Optional[DPLoadRows] = None,
+    turns: Optional[DecodeTurns] = None,
 ):
     parallel = get_parallel()
     num_dp_ranks = parallel.num_dp_ranks
@@ -770,6 +775,10 @@ def prepare_mlp_sync_batch_raw(
         drain_state=drain_column.local if drain_column is not None else 0,
     )
 
+    if turns is not None:
+        decode = local_batch is not None and local_batch.forward_mode.is_decode()
+        mlp_sync_info.turns_columns = turns.publish(local_batch.reqs if decode else ())
+
     if num_dp_ranks == 1:
         mlp_sync_info.finalize_local()
     elif not skip_all_gather:
@@ -782,6 +791,8 @@ def prepare_mlp_sync_batch_raw(
         )
 
     metadata_ready = mlp_sync_info.tp0_info_cpu is not None
+    if turns is not None and metadata_ready:
+        turns.select(local_batch, mlp_sync_info)
     if shutdown_vote is not None and metadata_ready:
         shutdown_vote.any = mlp_sync_info.any_shutting_down
     if drain_column is not None and metadata_ready:
@@ -885,6 +896,17 @@ class SchedulerDPAttnAdapter:
         init=False,
     )
 
+    turns: Optional[DecodeTurns] = field(init=False, default=None)
+
+    def __post_init__(self):
+        config = envs.MSPARK_TURNS.get()
+        if config is not None and self.spec_algorithm.is_dflash():
+            parallel = get_parallel()
+            if parallel.num_dp_ranks > 1:
+                object.__setattr__(
+                    self, "turns", DecodeTurns(config, parallel.attn_dp_rank)
+                )
+
     def shutdown_vote_pending(self) -> bool:
         """This rank honored a ShutdownReq that no MLP-sync gather has carried yet.
 
@@ -929,6 +951,7 @@ class SchedulerDPAttnAdapter:
             shutdown_vote=shutdown_vote,
             drain_column=drain_column,
             load_rows=self.load_rows,
+            turns=self.turns,
         )
         if drain_column.rows is not None and self.on_drain_rows is not None:
             self.on_drain_rows(drain_column.rows)
