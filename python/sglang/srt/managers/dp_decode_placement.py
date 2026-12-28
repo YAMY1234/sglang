@@ -36,8 +36,9 @@ that resolves them; until then its requests are placed at arrival.
 Bind when a rank has room (``MSPARK_DP_BIND_WHEN_ROOM=1`` on top of bind at landing): a landed request waits in one
 queue at the controller until some rank's KV pool and running cap take its context plus the admission's reserve for
 each request there, then ``step_pick`` places it among those ranks. A later request may pass a waiting one until that
-one has waited ``MSPARK_DP_BIND_AGE_S``. A request past the waiting timeout, one no empty rank could take, and an
-aborted one go out at once as without the queue.
+one has waited ``MSPARK_DP_BIND_AGE_S``. For its first ``MSPARK_DP_BIND_WAIT_S`` (default 0) it takes only a rank it
+leaves within the largest request count and context of all ranks: the lockstep step pays those two. A request past
+the waiting timeout, one no empty rank could take, and an aborted one go out at once as without the queue.
 """
 
 import logging
@@ -64,6 +65,7 @@ LAND_AFTER_ALL_STAGES_ENV = "MSPARK_DP_LAND_AFTER_ALL_STAGES"
 BIND_WHEN_ROOM_ENV = "MSPARK_DP_BIND_WHEN_ROOM"
 BIND_AGE_ENV = "MSPARK_DP_BIND_AGE_S"
 DEFAULT_BIND_AGE_S = 5.0
+BIND_WAIT_ENV = "MSPARK_DP_BIND_WAIT_S"
 # --num-reserved-decode-tokens: the decode admission's reserve per running request.
 DEFAULT_RESERVED_DECODE_TOKENS = 512
 
@@ -430,6 +432,7 @@ class LandingBinder:
         # Bind when a rank has room: (landing time, BOOTSTRAP time, request, not yet drained) in landing order.
         self.when_room = bind_when_room_enabled()
         self.bind_age_s = _env_float(BIND_AGE_ENV, DEFAULT_BIND_AGE_S)
+        self.bind_wait_s = _env_float(BIND_WAIT_ENV, 0.0)
         self.reserve = reserve
         self.landed = deque()
         self.prefills = {}  # bootstrap_addr -> (dp_size, follow_bootstrap_room)
@@ -530,14 +533,17 @@ class LandingBinder:
     def drain(self, budget, candidates):
         """The queued landed requests to send now, as (request, rank) in landing order, each recorded in ``budget``.
         A request goes to a candidate with room for its context plus ``reserve`` per request there; a later one passes
-        a waiting one until that one has waited ``bind_age_s``. Rank None: no candidate; dispatch as without the
-        queue."""
+        a waiting one until that one has waited ``bind_age_s``. In its first ``bind_wait_s`` it takes only a rank it
+        does not make the step's largest. Rank None: no candidate; dispatch as without the queue."""
         b, now, out, keep, closed = budget, self.clock(), [], deque(), False
         horizon = now - self.waiting_timeout_s
         for t, t0, req, new in self.landed:
             n = len(req.input_ids)
             room = [] if closed else [r for r in candidates if fits(
                 r, b.tokens, b.reqs, b.cap_tokens, b.cap_reqs, n + self.reserve * (b.reqs[r] + 1))]
+            if room and now - t < self.bind_wait_s:
+                top_reqs, top_tokens = max(b.reqs[r] for r in candidates), max(b.tokens[r] for r in candidates)
+                room = [r for r in room if b.reqs[r] < top_reqs and b.tokens[r] + n <= top_tokens]
             if room:
                 self.counts["bound"] += 1
                 self.counts["bind_wait_ms"] += round(1000 * (now - t))
