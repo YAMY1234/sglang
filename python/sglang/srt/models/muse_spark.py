@@ -157,6 +157,12 @@ _EXPERT_SHARD_IDS = {"gate_proj": "w1", "up_proj": "w3", "down_proj": "w2"}
 # node and reads its rows over NVLink-C2C; lm_head stays in HBM.
 _D_EMBED_HOST = os.environ.get("MSPARK_D_EMBED_HOST", "0") == "1"
 
+# Per-token-scale FP4 DEP decode all-to-all (SGLANG_MUSE_DEP_A2A_PTFP4=1).
+# MSPARK_A2A_DIRECT=1: one global-scale tensor per device, finalize writes into the
+# combine region. MSPARK_A2A_SENTINEL=1: steps that fit take the NVFP4 sentinel.
+_A2A_DIRECT = os.environ.get("MSPARK_A2A_DIRECT", "0") == "1"
+_A2A_SENTINEL = os.environ.get("MSPARK_A2A_SENTINEL", "0") == "1"
+
 
 class _HostTable:
     """`__cuda_array_interface__` over registered host memory; keeps the mapping alive."""
@@ -587,6 +593,87 @@ def _ptfp4_output_cls():
         """FlashinferDispatchOutput that also carries received per-token scales."""
 
     return PtFp4DispatchOutput
+
+
+def _ptfp4_global_scale() -> float:
+    """Same global scale as fused_experts_none_to_flashinfer_trtllm_fp4."""
+    e4m3_max = (
+        256.0
+        if envs.FLASHINFER_NVFP4_4OVER6.get()
+        and envs.FLASHINFER_NVFP4_4OVER6_E4M3_USE_256.get()
+        else 448.0
+    )
+    return 1.0 / (e4m3_max * 6.0)
+
+
+@functools.cache
+def _ptfp4_global_inv(device: int, value: float) -> torch.Tensor:
+    return torch.full((1,), value, dtype=torch.float32, device=device)
+
+
+@triton.jit
+def _ptfp4_scale_bits_kernel(
+    sf_ptr, pts_ptr, rows, SF_ROW: tl.constexpr, PACK: tl.constexpr, BLOCK: tl.constexpr
+):
+    # Bit i of a row's 32-bit per-token scale is bit 7 (sign) of its block scale i.
+    r = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    i = tl.arange(0, 32)[None, :]
+    m = r < rows
+    p = sf_ptr + r[:, None] * SF_ROW + i
+    b = tl.load(p, mask=m[:, None], other=0).to(tl.int32)
+    if PACK:
+        bits = tl.load(pts_ptr + r, mask=m, other=0)
+        b |= ((bits[:, None] >> i) & 1) << 7
+    else:
+        tl.store(pts_ptr + r, tl.sum(((b >> 7) & 1) << i, axis=1), mask=m)
+        b &= 0x7F
+    tl.store(p, b.to(tl.uint8), mask=m[:, None])
+
+
+def _ptfp4_scale_bits(sf: torch.Tensor, pts: torch.Tensor, pack: bool) -> None:
+    """pack: move `pts` [rows] fp32 into the sign bits of `sf` [rows, H/16] e4m3 (all
+    >= 0). unpack: rebuild `pts` from them and clear them. Both in place."""
+    rows = sf.shape[0]
+    if rows:
+        _ptfp4_scale_bits_kernel[(triton.cdiv(rows, 64),)](
+            sf, pts.view(torch.int32), rows, sf.shape[1], pack, 64
+        )
+
+
+def _ptfp4_sentinel_a2a(dispatcher, group, max_tokens: int):
+    """MSPARK_A2A_SENTINEL=1: an NVFP4-format all-to-all beside the dispatcher's own;
+    steps of up to `max_tokens` rows per rank take its sentinel protocol."""
+    import dataclasses
+
+    from flashinfer.fused_moe import QuantFormat
+    from flashinfer.moe_ep import (
+        BootstrapConfig,
+        NVLinkOneSidedConfig,
+        create_communication,
+    )
+
+    from sglang.srt.layers.moe.token_dispatcher.flashinfer_utils import (
+        TorchDistributedCommBackend,
+    )
+
+    params = dataclasses.replace(
+        dispatcher.moe_a2a.params,
+        max_tokens_per_rank=max_tokens,
+        dispatch_format=QuantFormat.NVFP4,
+    )
+    with torch.device("cpu"):
+        return create_communication(
+            BootstrapConfig(
+                world_size=dispatcher.ep_size,
+                rank=dispatcher.ep_rank,
+                process_group=group,
+            ),
+            params,
+            backend=NVLinkOneSidedConfig(
+                comm_backend=TorchDistributedCommBackend(group),
+                sync_protocol="sentinel",
+            ),
+        )
 
 
 class _PPStageExit:
@@ -1095,6 +1182,12 @@ class MuseSpark1xMoE(nn.Module):
             and not getattr(self.experts, "use_marlin", False)
             and self.experts.quant_config.use_per_token_activation
         )
+        self._dp_ptfp4_inv = (
+            _ptfp4_global_inv(torch.cuda.current_device(), _ptfp4_global_scale())
+            if self._dp_ptfp4 and _A2A_DIRECT
+            else None
+        )
+        self.dp_sentinel_a2a = None
 
     def set_finalize_ar_workspace(self, workspace) -> None:
         """Bind the model-scoped decode finalize/all-reduce workspace."""
@@ -1373,17 +1466,22 @@ class MuseSpark1xMoE(nn.Module):
         )
 
         d, n, h = self.dp_dispatcher, expert_input.shape[0], self.expert_hidden_size
+        rows = _max_tokens_per_scattered_source(
+            get_dp_global_num_tokens(), get_parallel().attn_tp_size
+        )
+        # The sentinel step carries the per-token scale in the block scales' sign bits
+        # (rows of exactly the NVFP4 format), the fence step as 4 bytes after them.
+        sentinel_a2a = self.dp_sentinel_a2a
+        sentinel = sentinel_a2a is not None and rows <= sentinel_a2a.sentinel_max_tokens
         if n:
-            # Same call and global scale as fused_experts_none_to_flashinfer_trtllm_fp4.
-            e4m3_max = (
-                256.0
-                if envs.FLASHINFER_NVFP4_4OVER6.get()
-                and envs.FLASHINFER_NVFP4_4OVER6_E4M3_USE_256.get()
-                else 448.0
-            )
-            inv = torch.full(
-                (1,), 1.0 / (e4m3_max * 6.0), dtype=torch.float32, device=expert_input.device
-            )
+            inv = self._dp_ptfp4_inv
+            if inv is None:
+                inv = torch.full(
+                    (1,),
+                    _ptfp4_global_scale(),
+                    dtype=torch.float32,
+                    device=expert_input.device,
+                )
             fp4, sf, pts = nvfp4_quantize(
                 expert_input,
                 inv,
@@ -1392,18 +1490,20 @@ class MuseSpark1xMoE(nn.Module):
                 backend="cute-dsl",
             )
             x = fp4.view(torch.uint8).reshape(n, h // 2)
-            x_sf = torch.cat(
-                [sf.view(torch.uint8).reshape(n, h // 16), pts.reshape(n, 1).view(torch.uint8)],
-                dim=1,
-            )
+            x_sf = sf.view(torch.uint8).reshape(n, h // 16)
+            if sentinel:
+                _ptfp4_scale_bits(x_sf, pts, pack=True)
+            else:
+                x_sf = torch.cat([x_sf, pts.reshape(n, 1).view(torch.uint8)], dim=1)
         else:
             x = expert_input.new_zeros((0, h // 2), dtype=torch.uint8)
-            x_sf = expert_input.new_zeros((0, h // 16 + 4), dtype=torch.uint8)
-        rows = _max_tokens_per_scattered_source(
-            get_dp_global_num_tokens(), get_parallel().attn_tp_size
-        )
+            x_sf = expert_input.new_zeros(
+                (0, h // 16 + (0 if sentinel else 4)), dtype=torch.uint8
+            )
         d.quant_config = {}
         d._start_a2a(sp_prefill=False)
+        if sentinel:
+            d.active_moe_a2a = sentinel_a2a
         try:
             rec = d.active_moe_a2a.dispatch(
                 x,
@@ -1416,14 +1516,27 @@ class MuseSpark1xMoE(nn.Module):
             d._clear_active_a2a()
             raise
         rsf = rec.hidden_states_scale
+        if sentinel:
+            pts = torch.empty(rsf.shape[0], dtype=torch.float32, device=rsf.device)
+            _ptfp4_scale_bits(rsf, pts, pack=False)
+        else:
+            rsf, pts = rsf[:, : h // 16].contiguous(), rsf[:, h // 16 :]
+            pts = pts.contiguous().view(torch.float32).reshape(-1)
+        # MSPARK_A2A_DIRECT=1: the experts' finalize writes into the fence combine
+        # region, so combine finds its payload in place and skips the staging copy.
+        moe_output = (
+            d.active_moe_a2a.get_combine_input_buffer(torch.bfloat16)
+            if _A2A_DIRECT and not sentinel
+            else None
+        )
         out = _ptfp4_output_cls()(
             rec.hidden_states,
-            rsf[:, : h // 16].contiguous(),
+            rsf,
             StandardTopKOutput(rec.topk_weights, rec.topk_ids, router_logits),
-            None,
+            moe_output,
             torch.bfloat16,
         )
-        out.per_token_scale = rsf[:, h // 16 :].contiguous().view(torch.float32).reshape(-1)
+        out.per_token_scale = pts
         return out
 
     def _check_dp_a2a(
@@ -2142,6 +2255,18 @@ class MuseSpark1xModel(nn.Module):
                 moe_layer.set_dp_dispatcher(self._dp_moe_dispatcher, nvfp4_dispatch)
                 moe_layer.dp_stats = stats
             moe_layers[-1].dp_stats_last = True
+            if _A2A_SENTINEL and any(m._dp_ptfp4 for m in moe_layers):
+                from flashinfer.moe_ep.backends.split.comm.nvlink_one_sided.config import (
+                    AUTO_SENTINEL_MAX_TOKENS,
+                )
+
+                sentinel_a2a = _ptfp4_sentinel_a2a(
+                    self._dp_moe_dispatcher,
+                    parallel.tp_group.device_group,
+                    AUTO_SENTINEL_MAX_TOKENS,
+                )
+                for moe_layer in moe_layers:
+                    moe_layer.dp_sentinel_a2a = sentinel_a2a
             logger.info(
                 "B1 DEP a2a decode MoE on: %d MoE layers, EP %d, NVFP4 dispatch %s, "
                 "max tokens per rank %d, stats %s",
