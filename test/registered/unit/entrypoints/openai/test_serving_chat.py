@@ -2847,6 +2847,43 @@ class ServingChatTestCase(CustomTestCase):
 
     # ------------- dsv4 task -------------
 
+    def test_local_prefill_wakes_only_its_waiter_and_emits_empty_success(self):
+        from sglang.srt.managers.io_struct import LocalPrefillOutput
+        from sglang.srt.managers.tokenizer_manager import TokenizerManager
+
+        async def run():
+            for stream in (True, False):
+                obj = GenerateReqInput(rid="p", stream=stream, bootstrap_room=17)
+                state = Mock(
+                    obj=obj,
+                    event=asyncio.Event(),
+                    out_list=[],
+                    customized_info_reported_keys=set(),
+                )
+                tm = Mock(rid_to_state={"p": state}, incremental_streaming_output=False)
+                for room in (16, 17, 17):
+                    TokenizerManager._handle_local_prefill(
+                        tm, LocalPrefillOutput(rid="p", bootstrap_room=room)
+                    )
+                    self.assertEqual(state.event.is_set(), room == 17)
+                self.assertFalse(tm.rid_to_state)
+                self.assertEqual(len(state.out_list), 1)
+                self.tm.generate_request.return_value = (
+                    TokenizerManager._stream_one_response(tm, obj, state)
+                )
+                request = self.stream_req if stream else self.basic_req
+                with patch.object(
+                    self.chat,
+                    "_convert_to_internal_request",
+                    return_value=(obj, request),
+                ):
+                    result = await self.chat.handle_request(
+                        request, self.fastapi_request
+                    )
+                self.assertEqual((result.status_code, result.body), (200, b""))
+
+        get_or_create_event_loop().run_until_complete(run())
+
     def test_streaming_abort_yields_error(self):
         """Test that an abort finish reason during streaming correctly yields an error and stops."""
         err_msg = "Aborted by scheduler"

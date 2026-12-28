@@ -2837,6 +2837,7 @@ class Envs:
     # ===================================================================
     # Ergo
     # ===================================================================
+    SGLANG_ERGO_D_SHORT_TURN = EnvBool(False)
     # Sequence-parallel extend under attention TP: the fp32 residual stream and
     # its norms stay on each rank's ceil(T / tp) token rows, the attention and
     # shared-expert row-parallel outputs are reduce-scattered onto them instead
