@@ -64,7 +64,6 @@ from .protocol import (
     check_ipc_quant_support,
     cleanup_stale_daemon_files,
     compute_env_stamp,
-    expert_permutation_sha256,
     compute_global_rank,
     compute_local_gpu_id,
     get_quant_method_name,
@@ -353,7 +352,6 @@ class WeightCacheDaemon:
             dtype=str(model_config.dtype),
             revision=self.revision or "",
             **compute_env_stamp(),
-            expert_permutation_sha256=expert_permutation_sha256(),
         )
 
         current_platform.empty_cache()
