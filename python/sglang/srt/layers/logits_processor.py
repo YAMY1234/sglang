@@ -579,6 +579,10 @@ class LogitsProcessor(nn.Module):
         # full-vocabulary gather even when the runtime master switch is on.
         self.sharded_verify = False
         self._sharded_verify_temperature_keys = False
+        # SGLANG_DSPARK_VOCAB_SHARD_VERIFY: >= 1 gathers into the logits buffer in one
+        # copy; the DSpark worker sets the flag (level 2) before verify graph capture.
+        self._one_copy_gather = envs.SGLANG_DSPARK_VOCAB_SHARD_VERIFY.get() >= 1
+        self.verify_keeps_vocab_shards = False
         self.final_logit_softcapping = getattr(
             self.config, "final_logit_softcapping", None
         )
@@ -850,6 +854,21 @@ class LogitsProcessor(nn.Module):
         self, lm_head: VocabParallelEmbedding, logits_metadata: LogitsMetadata
     ):
         """The VocabShard a target verify keeps its logits in, or None for the gather."""
+        if (
+            self.verify_keeps_vocab_shards
+            and logits_metadata.forward_mode.is_target_verify()
+            and self.final_logit_softcapping is None
+            and isinstance(lm_head, VocabParallelEmbedding)
+            and lm_head.shard_indices.num_added_elements_padded == 0
+        ):
+            from sglang.srt.speculative.sharded_verify import VocabShard
+
+            indices = lm_head.shard_indices
+            return VocabShard(
+                start=indices.org_vocab_start_index,
+                valid=indices.num_org_elements,
+                vocab_size=self.vocab_size,
+            )
         if not (
             self.sharded_verify
             and logits_metadata.verify_vocab_shards
@@ -1274,7 +1293,14 @@ class LogitsProcessor(nn.Module):
                 "tp_logits_gather_enter", logits_shape=tuple(logits.shape)
             )
             if self.use_attn_tp_group:
-                logits = self._gather_attn_tp_logits(logits)
+                logits = self._gather_attn_tp_logits(
+                    logits,
+                    out=(
+                        logits_metadata.next_token_logits_buffer
+                        if self._one_copy_gather and use_logits_buffer
+                        else None
+                    ),
+                )
             elif self._can_use_tp_lm_head_all_to_all(
                 logits, local_hidden_states, lm_head, logits_metadata
             ):
@@ -1545,7 +1571,9 @@ class LogitsProcessor(nn.Module):
             return hidden_states, local_hidden_states
         return hidden_states, hidden_states
 
-    def _gather_attn_tp_logits(self, logits: torch.Tensor) -> torch.Tensor:
+    def _gather_attn_tp_logits(
+        self, logits: torch.Tensor, out: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
         if self.vocab_size % self.attn_tp_size == 0:
             global_logits = torch.empty(
                 (
@@ -1557,6 +1585,17 @@ class LogitsProcessor(nn.Module):
                 dtype=logits.dtype,
             )
             attn_tp_all_gather_into_tensor(global_logits, logits)
+            if (
+                out is not None
+                and out.dtype == logits.dtype
+                and out.is_contiguous()
+                and tuple(out.shape) == (logits.shape[0], self.vocab_size)
+            ):
+                # The permute lands in the logits buffer: _copy_logits_to_buffer is a no-op.
+                out.view(logits.shape[0], self.attn_tp_size, -1).copy_(
+                    global_logits.permute(1, 0, 2)
+                )
+                return out
             global_logits = global_logits.permute(1, 0, 2).reshape(
                 logits.shape[0], self.vocab_size
             )

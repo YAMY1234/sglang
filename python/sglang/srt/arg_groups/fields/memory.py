@@ -94,6 +94,17 @@ class Memory(msgspec.Struct):
         "backends; the allowed backends and the supported PD-disaggregation and "
         "speculative-decoding configurations are validated at startup.",
     ] = False
+    swa_kv_cache_dtype: A[
+        str,
+        Arg(
+            help=(
+                "Sliding-window KV cache dtype. 'auto' follows --kv-cache-dtype. "
+                "'bf16' keeps window KV and attention queries in BF16 with "
+                "trtllm_mha. Both disaggregated roles must use the same KV dtypes."
+            ),
+            choices=["auto", "bf16"],
+        ),
+    ] = "auto"
     enable_session_radix_cache: A[
         bool,
         "Track per-session references on UnifiedRadixCache KV: eviction consumes unreferenced entries before referenced ones, and closing a session only dereferences its KV.",

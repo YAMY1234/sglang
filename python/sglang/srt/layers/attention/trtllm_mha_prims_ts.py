@@ -38,6 +38,36 @@ logger = logging.getLogger(__name__)
 SUPPORTED_COMPUTE_CAPABILITIES = ((10, 0), (10, 3), (10, 7))
 
 
+# BF16 SWA verify plans by (compute capability, KV heads per rank).
+# Rows are inclusive batch limit, window splits, KV stages and Q tile (0 = auto).
+# The last limit is where trtllm-gen's persistent kernel takes over.
+_SWA_BF16_PLANS = {
+    ((10, 7), 1): ((4, 5, 6, 0), (8, 5, 0, 16), (20, 1, 6, 0), (106, 1, 0, 0)),
+    ((10, 3), 1): ((3, 5, 0, 0), (7, 5, 0, 16), (40, 1, 6, 0), (76, 1, 4, 0)),
+    ((10, 3), 2): (
+        (1, 5, 0, 0),
+        (3, 5, 0, 16),
+        (5, 3, 0, 16),
+        (16, 1, 6, 0),
+        (38, 1, 4, 0),
+    ),
+}
+
+
+def bf16_swa_plan(cc, kv_heads: int) -> tuple:
+    plan = _SWA_BF16_PLANS.get((cc, kv_heads), ())
+    if not plan:
+        return ()
+    try:
+        from flashinfer.attention.prims_ts.variants.decode.kernel import config
+    except ImportError:
+        config = None
+    if hasattr(config, "_max_sliding_window_span_kv"):
+        return plan
+    # Without window splitting, extend the first single-split plan down to batch 1.
+    return tuple(row for row in plan if row[1] == 1)
+
+
 class PrimsTSFamily(msgspec.Struct, frozen=True):
     """One kind of verify attention call served by Prims-TS."""
 
@@ -52,6 +82,18 @@ class PrimsTSFamily(msgspec.Struct, frozen=True):
     # When > 0, the split count is split_ctas // (batch * kv_heads), clamped
     # to [2, SMs]; it overrides ``splits``.
     split_ctas: int = 0
+    batch_plan: tuple = ()
+
+    def plan_for(self, batch_size: int, sm_count: int):
+        for limit, splits, stages, tile in self.batch_plan:
+            if batch_size <= limit:
+                fields = {"num_insts_kv": 1}
+                if stages:
+                    fields["kv_stages"] = stages
+                if tile:
+                    fields["tile_size_q"] = tile
+                return splits if splits > 1 else 0, fields
+        return self.splits_for(batch_size, sm_count), None
 
     def splits_for(self, batch_size: int, sm_count: int) -> int:
         if self.split_ctas > 0:
@@ -61,30 +103,50 @@ class PrimsTSFamily(msgspec.Struct, frozen=True):
 
 
 @contextlib.contextmanager
-def forced_kv_splits(splits: int):
+def forced_kv_splits(splits: int, fields=None):
     """Make Prims-TS decode planning use ``splits`` KV splits per (request,
     KV head): wrap the private make_decode_config the planner calls and drop
     its memoized policies on entry and exit."""
-    if splits <= 0:
+    if splits <= 0 and not fields:
         yield
         return
-    import flashinfer.attention.prims_ts.decode as pts_decode
-    import flashinfer.attention.prims_ts.kernels.fmha_decode.fmha_decode_config as fdc
+    resolve = None
+    if fields:
+        try:
+            from flashinfer.attention.prims_ts.variants.decode import launch
+            from flashinfer.attention.prims_ts.variants.decode.kernel import (
+                selection as fdc,
+            )
+
+            resolve = launch.resolve_decode_launch_spec
+        except ImportError:
+            pass
+    if resolve is None:
+        import flashinfer.attention.prims_ts.decode as pts_decode
+        import flashinfer.attention.prims_ts.kernels.fmha_decode.fmha_decode_config as fdc
+
+        resolve = pts_decode._resolve_decode_launch_spec
 
     original = fdc.make_decode_config
 
     def make_decode_config(*args, **kwargs):
-        kwargs["splits_kv"] = splits
-        kwargs["max_splits_kv"] = splits
+        if splits > 0:
+            kwargs["splits_kv"] = splits
+            kwargs["max_splits_kv"] = splits
+            if fields:
+                kwargs["min_loop_iters_per_split"] = 1
+                kwargs["split_kv_mode"] = "cluster_smem_reduction"
+        if fields:
+            kwargs["args"] = (kwargs.get("args"), fields)
         return original(*args, **kwargs)
 
-    pts_decode._resolve_decode_launch_spec.cache_clear()
+    resolve.cache_clear()
     fdc.make_decode_config = make_decode_config
     try:
         yield
     finally:
         fdc.make_decode_config = original
-        pts_decode._resolve_decode_launch_spec.cache_clear()
+        resolve.cache_clear()
 
 
 class PrimsTSVerifyAttention:
@@ -176,12 +238,14 @@ class PrimsTSVerifyAttention:
             # peak below the largest batch.
             batches = (
                 range(1, max_batch_size + 1)
-                if fam.split_ctas > 0
+                if fam.split_ctas > 0 or fam.batch_plan
                 else (max_batch_size,)
             )
             try:
                 for bs in batches:
-                    with forced_kv_splits(fam.splits_for(bs, self.sm_count)):
+                    if fam.batch_plan and bs > fam.batch_plan[-1][0]:
+                        break
+                    with forced_kv_splits(*fam.plan_for(bs, self.sm_count)):
                         sizes.append(self._workspace_size(fam, bs, q_len))
             except Exception as e:  # noqa: BLE001 - experimental API
                 self.disable(name, f"workspace sizing failed: {e!r}")
@@ -234,6 +298,8 @@ class PrimsTSVerifyAttention:
         fam = self.families.get(name)
         if fam is None or not self._family_fits(fam, q_len):
             return None
+        if fam.batch_plan and batch_size > fam.batch_plan[-1][0]:
+            return None
         if torch.cuda.is_current_stream_capturing():
             self._log_once(
                 ("capture", key),
@@ -244,11 +310,11 @@ class PrimsTSVerifyAttention:
                 q_len,
             )
             return None
-        splits = fam.splits_for(batch_size, self.sm_count)
+        splits, fields = fam.plan_for(batch_size, self.sm_count)
         t0 = time.perf_counter()
         try:
             wrapper = self._prims_ts.BatchDecodePagedTSWrapper("HND")
-            with forced_kv_splits(splits):
+            with forced_kv_splits(splits, fields):
                 workspace = self._ensure_workspace(
                     self._workspace_size(fam, batch_size, q_len)
                 )

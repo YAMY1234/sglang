@@ -1348,14 +1348,30 @@ class ModelRunner:
         )
         if is_scale_joiner:
             self._validate_elastic_cuda_graph_recapture()
-        capture = capture_cuda_graphs(
-            model_runner=self,
-            capture_decode_cuda_graph=(
-                capture_decode_cuda_graph and not defer_decode_capture
-            ),
-            finalize=not defer_decode_capture,
-            defer_distributed_setup=defer_decode_capture,
-        )
+        with contextlib.ExitStack() as hooks:
+            if not self.is_draft_worker and get_memory().swa_kv_cache_dtype == "bf16":
+                from sglang.srt.layers.radix_attention import RadixAttention
+
+                # Inspect real Q tensors during eager warmup and capture only.
+                def check_query(layer, inputs):
+                    if inputs[0].dtype != torch.bfloat16:
+                        raise RuntimeError(
+                            f"Layer {layer.layer_id} received {inputs[0].dtype} attention Q, "
+                            "expected BF16 with --swa-kv-cache-dtype bf16"
+                        )
+
+                for layer in self.model.modules():
+                    if isinstance(layer, RadixAttention):
+                        hooks.enter_context(layer.register_forward_pre_hook(check_query))
+
+            capture = capture_cuda_graphs(
+                model_runner=self,
+                capture_decode_cuda_graph=(
+                    capture_decode_cuda_graph and not defer_decode_capture
+                ),
+                finalize=not defer_decode_capture,
+                defer_distributed_setup=defer_decode_capture,
+            )
         self.eager_runner = capture.eager_runner
         self.prefill_cuda_graph_runner = capture.prefill.runner
         self.decode_cuda_graph_runner = capture.decode.runner

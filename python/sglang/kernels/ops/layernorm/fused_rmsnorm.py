@@ -297,8 +297,8 @@ def _to_fp8_e4m3_satfinite(x):
 
 
 # `_fused_qk_rmsnorm_from_qkv_kernel`, then (sliding-window layers) the interleaved
-# RoPE of `elementwise/rope.cuh`, then the FP8 Q quant and K/V cache store of
-# `fused_fp8_qkv_kv_cache`, in one launch. Programs [0, num_q_rows) are q heads,
+# RoPE of `elementwise/rope.cuh`, then optional FP8 Q quantization and K/V cache
+# store in one launch. Programs [0, num_q_rows) are q heads,
 # then num_kv_rows k heads, then num_kv_rows v heads.
 #
 # Bit-identical to the three-launch path by construction:
@@ -348,13 +348,14 @@ def _fused_qk_rmsnorm_rope_kv_kernel(
     BLOCK_SIZE: tl.constexpr,
     APPLY_ROPE: tl.constexpr,
     QUANTIZE_Q: tl.constexpr,
+    STORE_FP8_KV: tl.constexpr,
 ):
     pid = tl.program_id(axis=0).to(tl.int64)
     offsets = tl.arange(0, BLOCK_SIZE)
     mask = offsets < head_dim
     num_qk_rows = num_q_rows + num_kv_rows
     if pid >= num_qk_rows:
-        # A V head: quantized and stored, nothing else.
+        # A BF16 cache takes V as loaded.
         v_row = pid - num_qk_rows
         v_token = v_row // num_k_heads
         v_head = v_row - v_token * num_k_heads
@@ -363,12 +364,14 @@ def _fused_qk_rmsnorm_rope_kv_kernel(
             qkv_ptr + v_token * qkv_row_stride + v_column + offsets,
             mask=mask,
             other=0.0,
-        ).to(tl.float32)
-        inv_v = tl.div_rn(1.0, tl.load(v_scale_ptr))
+        )
+        if STORE_FP8_KV:
+            v = v.to(tl.float32)
+            inv_v = tl.div_rn(1.0, tl.load(v_scale_ptr))
         v_loc = tl.load(cache_loc_ptr + v_token).to(tl.int64)
         tl.store(
             v_cache_ptr + v_loc * v_cache_row_stride + v_head * head_dim + offsets,
-            _to_fp8_e4m3_satfinite(v * inv_v),
+            _to_fp8_e4m3_satfinite(v * inv_v) if STORE_FP8_KV else v,
             mask=mask,
         )
         return
@@ -387,7 +390,8 @@ def _fused_qk_rmsnorm_rope_kv_kernel(
     a = a_.to(tl.float32)
     rms = tl.sqrt(tl.sum(a * a, axis=0) / head_dim + eps)
 
-    inv_k = tl.div_rn(1.0, tl.load(k_scale_ptr))
+    if STORE_FP8_KV:
+        inv_k = tl.div_rn(1.0, tl.load(k_scale_ptr))
     loc = tl.load(cache_loc_ptr + token).to(tl.int64)
     q_dst = q_out_ptr + row * head_dim
     k_dst = k_cache_ptr + loc * k_cache_row_stride + head * head_dim
@@ -420,8 +424,12 @@ def _fused_qk_rmsnorm_rope_kv_kernel(
             qy = ry
         tl.store(q_dst + 2 * pair, qx, mask=is_q)
         tl.store(q_dst + 2 * pair + 1, qy, mask=is_q)
-        kx = _to_fp8_e4m3_satfinite(rx.to(tl.float32) * inv_k)
-        ky = _to_fp8_e4m3_satfinite(ry.to(tl.float32) * inv_k)
+        if STORE_FP8_KV:
+            kx = _to_fp8_e4m3_satfinite(rx.to(tl.float32) * inv_k)
+            ky = _to_fp8_e4m3_satfinite(ry.to(tl.float32) * inv_k)
+        else:
+            kx = rx
+            ky = ry
         tl.store(k_dst + 2 * pair, kx, mask=is_k)
         tl.store(k_dst + 2 * pair + 1, ky, mask=is_k)
     else:
@@ -434,7 +442,10 @@ def _fused_qk_rmsnorm_rope_kv_kernel(
         else:
             q_val = normed
         tl.store(q_dst + offsets, q_val, mask=mask & is_q)
-        k_val = _to_fp8_e4m3_satfinite(normed.to(tl.float32) * inv_k)
+        if STORE_FP8_KV:
+            k_val = _to_fp8_e4m3_satfinite(normed.to(tl.float32) * inv_k)
+        else:
+            k_val = normed
         tl.store(k_dst + offsets, k_val, mask=mask & is_k)
 
 
@@ -458,13 +469,12 @@ def fused_qk_rmsnorm_rope_kv_from_qkv(
 ):
     """`fused_qk_rmsnorm_from_qkv`, then (when `cos_sin_cache` is given) the
     interleaved (GPT-J) RoPE of `apply_rope_with_cos_sin_cache_inplace(...,
-    is_neox=False)` with rotary_dim == head_dim, then `fused_fp8_qkv_kv_cache`,
-    in one launch, with bit-identical results.
+    is_neox=False)` with rotary_dim == head_dim, then the K/V store in one launch.
 
     `qkv` is [num_tokens, q_size + 2 * k_size] (q, then k, then v columns; unit
-    column stride). K and V are stored as FP8 E4M3 at `k_cache[cache_loc[t]]` /
+    column stride). K and V are stored at `k_cache[cache_loc[t]]` /
     `v_cache[cache_loc[t]]` ([num_slots, k_size] views, unit column stride),
-    divided by the float32 [1] `k_scale` / `v_scale`. Returns q [num_tokens,
+    unscaled for BF16 or divided by `k_scale` / `v_scale` for FP8. Returns q [num_tokens,
     q_size]: FP8 E4M3 (scale 1) when `quantize_q`, else in `qkv`'s dtype."""
     assert qkv.dim() == 2 and qkv.stride(1) == 1
     assert qkv.dtype in (torch.bfloat16, torch.float16)
@@ -473,12 +483,15 @@ def fused_qk_rmsnorm_rope_kv_from_qkv(
     assert q_weight.shape == (head_dim,) and k_weight.shape == (head_dim,)
     assert q_weight.is_contiguous() and k_weight.is_contiguous()
     assert q_weight.dtype == k_weight.dtype
-    assert k_cache.dtype == v_cache.dtype == torch.float8_e4m3fn
+    assert k_cache.dtype == v_cache.dtype
+    store_fp8_kv = k_cache.dtype == torch.float8_e4m3fn
+    assert store_fp8_kv or k_cache.dtype == torch.bfloat16
     assert k_cache.dim() == v_cache.dim() == 2
     assert k_cache.shape[1] == v_cache.shape[1] == k_size
     assert k_cache.stride(1) == v_cache.stride(1) == 1
-    assert k_scale.dtype == v_scale.dtype == torch.float32
-    assert k_scale.numel() == v_scale.numel() == 1
+    if store_fp8_kv:
+        assert k_scale.dtype == v_scale.dtype == torch.float32
+        assert k_scale.numel() == v_scale.numel() == 1
     apply_rope = cos_sin_cache is not None
     if apply_rope:
         assert head_dim == triton.next_power_of_2(head_dim)
@@ -532,6 +545,7 @@ def fused_qk_rmsnorm_rope_kv_from_qkv(
         head_dim=head_dim,
         APPLY_ROPE=apply_rope,
         QUANTIZE_Q=quantize_q,
+        STORE_FP8_KV=store_fp8_kv,
         **config,
     )
     return q_out

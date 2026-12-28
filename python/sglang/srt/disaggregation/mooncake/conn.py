@@ -25,6 +25,7 @@ from sglang.srt.disaggregation.common.conn import (
     CommonKVManager,
     CommonKVReceiver,
     CommonKVSender,
+    SendRecord,
 )
 from sglang.srt.disaggregation.common.head_slice_layout import (
     draft_window_chunk_start,
@@ -3948,6 +3949,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             0,
                         )
                         self.update_status(room, KVPoll.WaitingForInput)
+                        self.dispatch_parked_sends(room)
 
         t = threading.Thread(target=bootstrap_thread, daemon=True)
         t.start()
@@ -3980,12 +3982,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 parsed = self.parse_kv_status_message(msg)
                 if parsed is None:
                     continue
-                room, status, prefill_rank, reason = parsed
+                room, status, prefill_rank, reason, draft_tail_payload = parsed
                 self.apply_prefill_status(
                     bootstrap_room=room,
                     status=status,
                     prefill_rank=prefill_rank,
                     failure_reason=reason,
+                    draft_tail_payload=draft_tail_payload,
                 )
 
         t = threading.Thread(target=decode_thread, daemon=True)
@@ -4007,7 +4010,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         wait_event: Optional[object] = None,
         indices_event: Optional[object] = None,
         trace_ctx: Optional[Union[TraceReqContext, TraceNullContext]] = None,
+        send_record: Optional[SendRecord] = None,
     ):
+        """``send_record``: a parked send, counted when the scheduler built it."""
         assert self.disaggregation_mode == DisaggregationMode.PREFILL
         assert not is_last_chunk or (is_last_chunk and aux_index is not None)
 
@@ -4048,10 +4053,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 trace_ctx=trace_ctx,
                 wait_event=wait_event,
                 indices_event=indices_event,
-                send_record=self.send_record(bootstrap_room),
+                send_record=send_record or self.send_record(bootstrap_room),
             )
         )
-        self.note_send_enqueued(bootstrap_room)
+        if send_record is None:
+            self.note_send_enqueued(bootstrap_room)
 
     def get_session_id(self):
         return self.transport.session_id
