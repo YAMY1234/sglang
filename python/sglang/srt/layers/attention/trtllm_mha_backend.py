@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 from dataclasses import dataclass
 from itertools import accumulate
 from typing import TYPE_CHECKING, NamedTuple, Optional
@@ -82,6 +83,10 @@ from sglang.srt.speculative.ragged_verify import build_ragged_target_verify_geom
 from sglang.srt.utils import is_flashinfer_available, print_info_once
 
 logger = logging.getLogger(__name__)
+
+_GLOBAL_BF16Q = os.environ.get("SGLANG_ERGO_P_GLOBAL_BF16Q") == "1"
+if _GLOBAL_BF16Q:
+    from sglang.srt.layers.attention.ergo_q16b import kwiden, q16b
 
 if is_flashinfer_available():
     import flashinfer
@@ -238,6 +243,7 @@ class TRTLLMMHAMetadata:
     fmha_v2_block_table: torch.Tensor = None
     # Per-forward memoization of pre-expanded [B, 2, M] fmha_v2 block tables
     fmha_v2_block_tables: Optional[dict] = None
+    q16b_page_ids: torch.Tensor = None
 
 
 class TRTLLMHAAttnBackend(FlashInferAttnBackend):
@@ -258,6 +264,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
     _prims_ts: Optional[PrimsTSVerifyAttention] = None
     _bqv: Optional[tuple] = None
     _bf16_q = False
+    _q16b_layers = ()
     _full_attn_kv_split_table = None
 
     def shared_read_ends(self, fm: ForwardMode) -> SharedReadEnds:
@@ -569,9 +576,40 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 mask.unsqueeze(0).expand(max_bs, -1, -1).contiguous().to(self.device)
             )
         self._prims_ts = self._init_prims_ts(model_runner)
+        if (
+            _GLOBAL_BF16Q
+            and prefill_is_trtllm_mha
+            and not skip_prefill
+            and not self.is_draft_runner
+            and not self.use_fmha_v2
+            and self.page_size == ergo_fmha49.PAGE
+            and self.q_data_type == torch.bfloat16
+            and self.data_type == torch.float8_e4m3fn
+        ):
+            self._init_q16b(model_runner)
         if self._bf16_q:
             self._bqv = self._init_bqv(model_runner)
             self._log_bf16_attention()
+
+    def _init_q16b(self, model_runner):
+        from sglang.srt.layers.radix_attention import RadixAttention
+
+        self._q16b_layers = set()
+        for layer in model_runner.model.modules():
+            if not (
+                isinstance(layer, RadixAttention)
+                and layer.attn_type == AttentionType.DECODER
+                and (layer.sliding_window_size is None or layer.sliding_window_size < 0)
+                and (layer.tp_q_head_num, layer.tp_k_head_num, layer.head_dim)
+                == (16, 2, 128)
+            ):
+                continue
+            k, v = self.kv_layers.read(layer.layer_id).kv()
+            if k.dim() == 3 and k.dtype == v.dtype == torch.float8_e4m3fn:
+                if not self._q16b_layers:
+                    # Include the pool's padding page, exactly as paged_kv_view does.
+                    q16b.initialize(k.shape[0] // self.page_size, self.device)
+                self._q16b_layers.add(layer.layer_id)
 
     def layer_kv_dtype(self, layer: RadixAttention) -> torch.dtype:
         if self._bf16_q:
@@ -595,6 +633,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         prefill = (
             "gather + BF16 context or k_only for few Q tiles" if fp8 else "BF16 context"
         )
+        if self._q16b_layers:
+            prefill = "K widen + BF16-Q FMHA49 on eligible batches"
         verify = "bqv" if self._bqv else generation
         print_info_once(
             f"TRTLLM MHA rank {get_parallel().tp_rank} Q={self.q_data_type}, "
@@ -1621,7 +1661,11 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             cache_loc=self._get_layer_cache_loc(layer, forward_batch),
             k_scale=k_scale.to(torch.float32).reshape(1),
             v_scale=v_scale.to(torch.float32).reshape(1),
-            quantize_q=not self.is_xqa_impl and not self._bf16_q,
+            quantize_q=(
+                not self.is_xqa_impl
+                and not self._bf16_q
+                and not (extend and layer.layer_id in self._q16b_layers)
+            ),
         )
 
     def init_forward_metadata_out_graph(
@@ -2450,12 +2494,31 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 "Native NVFP4 TRT-LLM prefill does not yet support context parallelism."
             )
 
+        uses_decode_kernel = (
+            forward_batch.forward_mode.is_target_verify()
+            or forward_batch.forward_mode.is_draft_extend_v2()
+        )
+        # Preserve the producer's BF16 Q until the full FMHA gate below.
+        keep_q = (
+            layer.layer_id in self._q16b_layers
+            and not uses_decode_kernel
+            and not cp_active
+            and q.dtype == torch.bfloat16
+            and q.is_contiguous()
+            and (
+                forward_batch._attn_output is None
+                or forward_batch._attn_output.is_contiguous()
+            )
+        )
+
         # The fused path writes rank-local K/V directly to cache. CP needs
         # the strategy to gather K/V into full logical token order first.
         use_fused_fp8_path = self._should_use_fused_fp8_path(
             save_kv_cache, k, forward_batch, layer
         )
-        use_fused_qkv = use_fused_fp8_path and not self.is_xqa_impl and not self._bf16_q
+        use_fused_qkv = (
+            use_fused_fp8_path and not self.is_xqa_impl and not self._bf16_q and not keep_q
+        )
 
         if use_fused_fp8_path:
             fused_q = self._fused_fp8_qkv_kv_cache(
@@ -2493,11 +2556,6 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                         *self._kv_write_scales(layer),
                     )
 
-        uses_decode_kernel = (
-            forward_batch.forward_mode.is_target_verify()
-            or forward_batch.forward_mode.is_draft_extend_v2()
-        )
-
         q_scale = 1.0
         if uses_native_fp4:
             q = q.to(torch.float8_e4m3fn)
@@ -2506,6 +2564,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             and self.data_type == torch.float8_e4m3fn
             and (not self.is_xqa_impl or not uses_decode_kernel)
             and not use_fused_qkv
+            and not keep_q
         ):
             q = q.to(torch.float8_e4m3fn)
         if self.use_fmha_v2:
@@ -2556,6 +2615,24 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
 
         page_table = self._get_layer_page_table(layer, forward_batch)
         native_out = self._nvfp4_output_view(q) if uses_native_fp4 else None
+        # Both global prefill kernels use the same mask, layout and scale contract.
+        fmha49_on = (
+            (keep_q or (ergo_fmha49.ENABLED and q.dtype == torch.float8_e4m3fn))
+            and not cp_active
+            and not uses_native_fp4
+            and not self.use_fmha_v2
+            and attention_sink is None
+            and layer.attn_type == AttentionType.DECODER
+            and (layer.sliding_window_size is None or layer.sliding_window_size < 0)
+            and self.q_data_type == torch.bfloat16
+            and self.page_size == ergo_fmha49.PAGE
+            and k_cache_raw.dim() == 3
+            and not isinstance(bmm1_scale, torch.Tensor)
+            and not envs.SGLANG_SKIP_SOFTMAX_PREFILL_THRESHOLD_SCALE_FACTOR.get()
+        )
+        q16b_on = keep_q and fmha49_on
+        if keep_q and not fmha49_on and not self._bf16_q:
+            q = q.to(torch.float8_e4m3fn)
 
         # Fixed-width kernels derive the causal boundary from the real verify rows.
         pad_rows = 0
@@ -2773,6 +2850,44 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     if zigzag_swa_pt is not None:
                         if self._is_window_layer(layer):
                             block_tables = zigzag_swa_pt
+                elif (
+                    fmha49_on
+                    and q_chunk.is_contiguous()
+                    and (out is None or out.is_contiguous())
+                ):
+                    if out is None:
+                        out = torch.empty_like(q_chunk, dtype=torch.bfloat16)
+                    args = (
+                        q_chunk,
+                        paged_kv_view(
+                            k_cache_raw,
+                            self.page_size,
+                            layer.tp_k_head_num,
+                            layer.head_dim,
+                        ),
+                        paged_kv_view(
+                            v_cache_raw,
+                            self.page_size,
+                            layer.tp_v_head_num,
+                            layer.head_dim,
+                        ),
+                        block_tables,
+                        cu_seqlens_q,
+                        cu_seqlens_kv,
+                        max_seqlen_q,
+                        bmm1_scale,
+                        bmm2_scale,
+                        out,
+                    )
+                    if q16b_on:
+                        md = self.forward_metadata
+                        if md.q16b_page_ids is None:
+                            md.q16b_page_ids = kwiden.page_ids(
+                                block_tables, cache_seqlens
+                            )
+                        return q16b.run(*args, md.q16b_page_ids)
+                    print_info_once(f"ergo_fmha49 global-layer prefill: {ergo_fmha49.SO}")
+                    return ergo_fmha49.run(*args)
                 if bf16q_fp8kv:
                     # The context cubins require matching Q and KV dtypes.
                     return self._bf16q_fp8kv_context(
@@ -2835,7 +2950,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     prefix_reqs >= 0
                     and self.layer_kv_dtype(layer)
                     in (torch.float16, torch.bfloat16, torch.float8_e4m3fn)
-                    and (bf16q_fp8kv or q.dtype == self.layer_kv_dtype(layer))
+                    and (q16b_on or bf16q_fp8kv or q.dtype == self.layer_kv_dtype(layer))
                     and layer.attn_type == AttentionType.DECODER
                 ):
                     if out is None:
@@ -2857,8 +2972,11 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     tail_end = prefix_tokens + (
                         self.forward_metadata.cache_seqlens_int32.shape[0] - prefix_reqs
                     )
+                    tail_q = q[prefix_tokens:tail_end]
+                    if q16b_on and not self._bf16_q:
+                        tail_q = tail_q.to(torch.float8_e4m3fn)
                     self._run_fixed_q_len_decode(
-                        q[prefix_tokens:tail_end],
+                        tail_q,
                         kv_cache,
                         page_table[prefix_reqs:],
                         self.forward_metadata.cache_seqlens_int32[prefix_reqs:],
@@ -2871,6 +2989,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     o = out
                 elif (
                     bf16q_fp8kv
+                    and not q16b_on
                     and attention_sink is None
                     and layer.attn_type == AttentionType.DECODER
                     and self._pf_ctx_use_gen_kernel(
