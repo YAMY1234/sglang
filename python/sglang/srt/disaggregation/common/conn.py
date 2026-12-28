@@ -2898,7 +2898,14 @@ class CommonKVSender(BaseKVSender):
         return self._poll_with_status(self.kv_mgr.check_status)
 
     def poll_pp_consensus(self) -> KVPoll:
-        return self._poll_with_status(self.kv_mgr.check_status_pp_consensus)
+        if self.conclude_state != KVPoll.Success:
+            return self._poll_with_status(self.kv_mgr.check_status_pp_consensus)
+        # PP0's own send ended before the consensus (SGLANG_DISAGG_PP_PREFILL_OWN_SEND):
+        # that outcome stays for its own poll and is not every stage's.
+        self.conclude_state = None
+        status = self._poll_with_status(self.kv_mgr.check_status_pp_consensus)
+        self.conclude_state = KVPoll.Success
+        return status
 
     def peek_pp_consensus(self) -> KVPoll:
         """Every PP stage's lowest status, read without concluding this sender:

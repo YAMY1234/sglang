@@ -58,10 +58,13 @@ from sglang.srt.layers.attention.graph_variants import DSA_DENSE
 from sglang.srt.layers.attention.mqa_logits_utils import (
     MQA_LOGITS_BYTES_PER_ELEM,
     MQA_LOGITS_MAX_BYTES_ROCM,
+    MQA_LOGITS_ROWS_ALIGN,
     MQA_LOGITS_STATIC_SKIP_ELEMS,
     MQA_LOGITS_TOTAL_MEM_FRACTION,
+    mqa_logits_alloc_scope,
     mqa_logits_budget_bytes,
     mqa_logits_free_mem_fraction,
+    mqa_logits_row_bytes,
     mqa_logits_should_chunk,
     mqa_logits_static_budget_bytes,
 )
@@ -1354,16 +1357,17 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         ke: torch.Tensor,
     ) -> torch.Tensor:
         q_padded, w_padded, _ = self._pad_heads_for_deep_gemm(q_fp8, weights)
-        if _MQA_LOGITS_BALANCED:
-            return _mqa_logits_balanced(q_padded, kv_fp8, w_padded, ks, ke)
-        return resolve_fp8_mqa_logits_fn()(
-            q_padded,
-            kv_fp8,
-            w_padded,
-            ks,
-            ke,
-            clean_logits=False,
-        )
+        with mqa_logits_alloc_scope():
+            if _MQA_LOGITS_BALANCED:
+                return _mqa_logits_balanced(q_padded, kv_fp8, w_padded, ks, ke)
+            return resolve_fp8_mqa_logits_fn()(
+                q_padded,
+                kv_fp8,
+                w_padded,
+                ks,
+                ke,
+                clean_logits=False,
+            )
 
     def _mask_init_and_local_tokens(
         self,
@@ -1843,8 +1847,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
         max_rows = max(1, row_hi - row_lo)
         if need_chunk:
-            bytes_per_row = k_offset * self._MQA_LOGITS_BYTES_PER_ELEM
-            max_rows = max(1, int(logits_budget_bytes // max(bytes_per_row, 1)))
+            max_rows = int(logits_budget_bytes // mqa_logits_row_bytes(k_offset))
+            max_rows = max(1, max_rows // MQA_LOGITS_ROWS_ALIGN) * MQA_LOGITS_ROWS_ALIGN
             max_rows = min(max_rows, q_offset)
 
         global_topk_offset = metadata.attn_metadata.topk_indices_offset
@@ -1925,6 +1929,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             )
             if raw_topk_chunk is not dst_chunk:
                 topk_dst[start:end] = raw_topk_chunk
+            # Free this chunk before the next one is allocated.
+            del logits_chunk
             start = end
 
         if split:

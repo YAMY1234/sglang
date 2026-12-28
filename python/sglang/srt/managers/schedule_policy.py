@@ -121,6 +121,7 @@ IGNORE_EOS_RESERVE_TOKENS = 1
 # so non-AMD vendors keep the exact legacy scheduler behavior.
 _IS_HIP = is_hip()
 PREFILL_TILE_BUDGET = envs.SGLANG_PREFILL_TILE_BUDGET.get()
+PREFILL_MAX_BATCH_CONTEXT = envs.SGLANG_PREFILL_MAX_BATCH_CONTEXT.get()
 PREFILL_TILE_BUDGET_MODE = envs.SGLANG_PREFILL_TILE_BUDGET_MODE.get().strip().lower()
 if PREFILL_TILE_BUDGET_MODE not in {"legacy", "compact"}:
     logger.warning(
@@ -1471,6 +1472,14 @@ class PrefillAdder:
         self, req: Req, has_chunked_req: bool, truncation_align_size: Optional[int]
     ):
         if (x := self.prefill_max_requests) is not None and len(self.can_run_list) >= x:
+            return AddReqResult.OTHER
+        if (
+            PREFILL_MAX_BATCH_CONTEXT > 0
+            and self.can_run_list
+            and sum(r.prefix_len + r.extend_len for r in self.can_run_list)
+            + len(req.full_untruncated_fill_ids)
+            > PREFILL_MAX_BATCH_CONTEXT
+        ):
             return AddReqResult.OTHER
 
         if req.sampling_params.ignore_eos and getattr(self.tree_cache, "disable", True):

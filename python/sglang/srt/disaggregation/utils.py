@@ -66,21 +66,12 @@ KV_POLL_VETOED = -2
 RELEASE_VOID = 2
 
 
-def _drain_pp_sync_sends(sync_work_list: List, window: int) -> None:
-    """Wait the sends of every earlier round but the newest ``window - 1``
-    (``sync_work_list`` holds one list of works per round)."""
-    while len(sync_work_list) >= window:
-        for p2p_work in sync_work_list.pop(0):
-            p2p_work.work.wait()
-
-
 def pp_sync_polls(
     polls: Optional[list],
     pp_group: GroupCoordinator,
     pp_rank: int,
     pp_size: int,
     sync_work_list: List,
-    window: int = 1,
 ) -> list:
     """Synchronize poll states from PP0 through the PP pipeline.
 
@@ -91,7 +82,9 @@ def pp_sync_polls(
         assert polls is not None
         return polls
 
-    _drain_pp_sync_sends(sync_work_list, window)
+    for p2p_work in sync_work_list:
+        p2p_work.work.wait()
+    sync_work_list.clear()
 
     data = polls
     if pp_rank > 0:
@@ -100,7 +93,7 @@ def pp_sync_polls(
             tag=P2PTag.DISAGG_BOOTSTRAP_PP_SYNC,
         )
     if pp_rank + 1 < pp_size:
-        sync_work_list.append(
+        sync_work_list.extend(
             pp_group.send_object(
                 data,
                 dst=pp_rank + 1,
@@ -117,7 +110,6 @@ def pp_sync_polls_void(
     pp_size: int,
     sync_work_list: List,
     fold=None,
-    window: int = 1,
 ) -> list:
     """Synchronize poll states from PP0 through the PP pipeline.
 
@@ -129,7 +121,9 @@ def pp_sync_polls_void(
         assert polls is not None
         return polls if fold is None else fold(polls)
 
-    _drain_pp_sync_sends(sync_work_list, window)
+    for p2p_work in sync_work_list:
+        p2p_work.work.wait()
+    sync_work_list.clear()
 
     data = polls
     if pp_rank > 0:
@@ -140,7 +134,7 @@ def pp_sync_polls_void(
     if fold is not None:
         data = fold(data)
     if pp_rank + 1 < pp_size:
-        sync_work_list.append(
+        sync_work_list.extend(
             pp_group.send_object(
                 data,
                 dst=pp_rank + 1,
@@ -176,16 +170,13 @@ def poll_and_all_reduce_prefill_pp(
     pp_group: GroupCoordinator,
     pp_rank: int,
     pp_size: int,
-    pp_poll_sync_work_list: List,
-    window: int = 1,
+    pp_poll_sync_work_list: List[torch.distributed.Work],
 ) -> List[int]:
     polls: List[int] = []
     if pp_rank == 0:
         polls = _poll_prefill_pp0(pollers, attn_cp_cpu_group, attn_tp_cpu_group)
     # Propagate PP0's data to other ranks
-    polls = pp_sync_polls(
-        polls, pp_group, pp_rank, pp_size, pp_poll_sync_work_list, window
-    )
+    polls = pp_sync_polls(polls, pp_group, pp_rank, pp_size, pp_poll_sync_work_list)
     return polls
 
 
@@ -196,8 +187,7 @@ def poll_and_all_reduce_prefill_pp_sections(
     pp_group: GroupCoordinator,
     pp_rank: int,
     pp_size: int,
-    pp_poll_sync_work_list: List,
-    window: int = 1,
+    pp_poll_sync_work_list: List[torch.distributed.Work],
 ) -> List[List[int]]:
     """PP0's consensus polls, one list per section, in a single PP sync.
 
@@ -217,7 +207,7 @@ def poll_and_all_reduce_prefill_pp_sections(
         )
         payload = [rooms, [[next(flat) for _ in section] for section in sections]]
     pp0_rooms, polls = pp_sync_polls(
-        payload, pp_group, pp_rank, pp_size, pp_poll_sync_work_list, window
+        payload, pp_group, pp_rank, pp_size, pp_poll_sync_work_list
     )
     assert pp0_rooms == rooms, (
         f"PP stages disagree on polled requests: PP0 polled rooms {pp0_rooms}, "
@@ -232,9 +222,8 @@ def poll_and_all_reduce_prefill_pp_sections_void(
     pp_group: GroupCoordinator,
     pp_rank: int,
     pp_size: int,
-    pp_poll_sync_work_list: List,
+    pp_poll_sync_work_list: List[torch.distributed.Work],
     veto: Optional[Tuple[int, List[int]]] = None,
-    window: int = 1,
 ) -> List[List[int]]:
     """PP0's consensus polls, one list per section, in a single PP sync.
 
@@ -273,7 +262,7 @@ def poll_and_all_reduce_prefill_pp_sections_void(
             return [data_rooms, data_polls]
 
     pp0_rooms, polls = pp_sync_polls_void(
-        payload, pp_group, pp_rank, pp_size, pp_poll_sync_work_list, fold, window
+        payload, pp_group, pp_rank, pp_size, pp_poll_sync_work_list, fold=fold
     )
     assert pp0_rooms == rooms, (
         f"PP stages disagree on polled requests: PP0 polled rooms {pp0_rooms}, "
