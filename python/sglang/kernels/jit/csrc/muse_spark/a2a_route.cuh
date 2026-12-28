@@ -75,8 +75,19 @@ SGL_DEVICE void wait(const uint32_t* address, uint32_t expected, int64_t timeout
   asm volatile("trap;" ::: "memory");
 }
 
+// Counter x of a packed vector; selects over constant indices keep the vector in registers.
 SGL_DEVICE uint32_t lane16(const uint32_t (&v)[kWords], int x) {
-  return (v[x >> 1] >> ((x & 1) * 16)) & 0xFFFFu;
+  uint32_t w = 0;
+#pragma unroll
+  for (int j = 0; j < kWords; ++j)
+    w = (x >> 1) == j ? v[j] : w;
+  return (w >> ((x & 1) * 16)) & 0xFFFFu;
+}
+
+SGL_DEVICE void add16(uint32_t (&v)[kWords], int x) {
+#pragma unroll
+  for (int j = 0; j < kWords; ++j)
+    v[j] += (x >> 1) == j ? 1u << ((x & 1) * 16) : 0u;
 }
 
 // Exclusive scan of one 16-counter vector per thread over the CTA; `total` gets the CTA sum.
@@ -182,7 +193,7 @@ __global__ void __launch_bounds__(device::a2a_route::kThreads)
 #pragma unroll
         for (int k = 0; k < kTopK; ++k) {
           const int x = e[k] - lo;
-          if (x >= 0 && x < kLocalExperts) v[x >> 1] += 1u << ((x & 1) * 16);
+          if (x >= 0 && x < kLocalExperts) add16(v, x);
         }
       } else {
         ids[i][0] = ids[i][1] = make_int4(p.invalid_id, p.invalid_id, p.invalid_id, p.invalid_id);
