@@ -3,7 +3,11 @@
 import os
 
 import torch
-from sglang.srt.eplb.online_rebalance import OnlineLayer, OnlineRebalance
+from sglang.srt.eplb.online_rebalance import (
+    OnlineLayer,
+    OnlineRebalance,
+    exchange_group,
+)
 
 
 def online_layer(moe) -> OnlineLayer:
@@ -58,7 +62,7 @@ def make_online_rebalance(moe_layers, group) -> OnlineRebalance:
 
     manager = OnlineRebalance(
         [online_layer(moe) for moe in moe_layers],
-        group,
+        exchange_group(group),
         schedule,
         moe_layers[0].top_k,
         check_ties=os.environ.get("MSPARK_EPLB_CHECK_TIES") == "1",

@@ -327,7 +327,12 @@ def muse_spark(d):
 
 
 def second_shape():
-    from sglang.srt.eplb.online_rebalance import OnlineLayer, OnlineRebalance, plan
+    from sglang.srt.eplb.online_rebalance import (
+        OnlineLayer,
+        OnlineRebalance,
+        exchange_group,
+        plan,
+    )
 
     rank = dist.get_rank()
     local = slice(8 * rank, 8 * (rank + 1))
@@ -344,7 +349,8 @@ def second_shape():
         layers.append(
             OnlineLayer([t[local].clone().contiguous() for t in pair], permute)
         )
-    manager = OnlineRebalance(layers, dist.group.WORLD, (1, 160, 6, 2), 1)
+    group = exchange_group(dist.group.WORLD)
+    manager = OnlineRebalance(layers, group, (1, 160, 6, 2), 1)
     identity = np.tile(np.arange(32), (3, 1))
     hot = np.arange(3)[:, None]
     before = np.where(identity // 8 == hot, 10, 1)
