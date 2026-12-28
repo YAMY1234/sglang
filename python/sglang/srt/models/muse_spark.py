@@ -169,6 +169,13 @@ _A2A_SCALEBITS = os.environ.get("MSPARK_A2A_SCALEBITS", "0") == "1"
 _A2A_PUSH = os.environ.get("MSPARK_A2A_PUSH", "0") == "1"
 _A2A_DIRECT = os.environ.get("MSPARK_A2A_DIRECT", "0") == "1" or _A2A_PUSH
 
+# MSPARK_PP_FFN_NEXT=s[,s...]: each listed PP stage's last layer runs only its attention
+# half; its FFN half (norms, residual gate, experts) runs first on stage s + 1. The
+# layer partition, KV and the PP send (the stream's bf16 split) are unchanged.
+_PP_FFN_NEXT = frozenset(
+    int(s) for s in os.environ.get("MSPARK_PP_FFN_NEXT", "").split(",") if s.strip()
+)
+
 
 class _HostTable:
     """`__cuda_array_interface__` over registered host memory; keeps the mapping alive."""
@@ -663,6 +670,30 @@ def _ptfp4_scale_bits(sf: torch.Tensor, pts: torch.Tensor, pack: bool) -> None:
         _ptfp4_scale_bits_kernel[(triton.cdiv(rows, 64),)](
             sf, pts.view(torch.int32), rows, sf.shape[1], pack, 64
         )
+
+
+def _log_dep_a2a(moe_layers) -> None:
+    """Start-up line: which decode a2a switches the built MoE layers run with
+    (`moe_layers` None: no DEP decode a2a was built)."""
+    if moe_layers is None:
+        unused = [
+            name
+            for name in ("MSPARK_A2A_DIRECT", "MSPARK_A2A_PUSH", "MSPARK_A2A_SCALEBITS")
+            if os.environ.get(name, "0") == "1"
+        ]
+        if unused:
+            logger.warning(
+                "muse_spark: %s set but no DEP decode a2a is built; ignored",
+                ", ".join(unused),
+            )
+        return
+    logger.info(
+        "muse_spark: decode a2a direct=%d push=%d scalebits=%d",
+        *(
+            any(getattr(m, attr) for m in moe_layers)
+            for attr in ("_dp_a2a_direct", "_dp_a2a_push", "_dp_a2a_scalebits")
+        ),
+    )
 
 
 def _ptfp4_sentinel_a2a(dispatcher, group, max_tokens: int):
@@ -1207,9 +1238,12 @@ class MuseSpark1xMoE(nn.Module):
             and not getattr(self.experts, "use_marlin", False)
             and self.experts.quant_config.use_per_token_activation
         )
+        self._dp_a2a_direct = self._dp_ptfp4 and _A2A_DIRECT
+        self._dp_a2a_push = self._dp_ptfp4 and _A2A_PUSH
+        self._dp_a2a_scalebits = self._dp_ptfp4 and _A2A_SCALEBITS
         self._dp_ptfp4_inv = (
             _ptfp4_global_inv(torch.cuda.current_device(), _ptfp4_global_scale())
-            if self._dp_ptfp4 and _A2A_DIRECT
+            if self._dp_a2a_direct
             else None
         )
         self.dp_sentinel_a2a = None
@@ -1503,7 +1537,7 @@ class MuseSpark1xMoE(nn.Module):
         # unless MSPARK_A2A_SCALEBITS=1.
         sentinel_a2a = self.dp_sentinel_a2a
         sentinel = sentinel_a2a is not None and rows <= sentinel_a2a.sentinel_max_tokens
-        bits = sentinel or _A2A_SCALEBITS
+        bits = sentinel or self._dp_a2a_scalebits
         if n:
             inv = self._dp_ptfp4_inv
             if inv is None:
@@ -1559,7 +1593,7 @@ class MuseSpark1xMoE(nn.Module):
         a2a = d.active_moe_a2a
         moe_output = (
             a2a.get_combine_input_buffer(torch.bfloat16)
-            if _A2A_DIRECT and not sentinel
+            if self._dp_a2a_direct and not sentinel
             else None
         )
         out = _ptfp4_output_cls()(
@@ -1570,7 +1604,7 @@ class MuseSpark1xMoE(nn.Module):
             torch.bfloat16,
         )
         out.per_token_scale = pts
-        if _A2A_PUSH and not sentinel:
+        if self._dp_a2a_push and not sentinel:
             out.push = (a2a.ep_size, a2a.ep_rank, a2a.workspace.stride(0) // 2)
         return out
 
@@ -2055,6 +2089,176 @@ def _install_pre_attn_norm(
     )
 
 
+# Checkpoint names below ``layers.<i>.`` that belong to a layer's FFN half.
+_FFN_HALF_NAMES = (
+    "mlp.",
+    "pre_feedforward_layernorm.",
+    "post_feedforward_layernorm.",
+    "post_feedforward_residual_gate.",
+)
+
+
+class MuseSpark1xAttentionHalf(nn.Module):
+    """MSPARK_PP_FFN_NEXT: attention half of a stage's last layer, whose FFN half runs
+    on the next stage. Returns the PP split of the stream after the attention add."""
+
+    is_moe_layer = False
+    post_feedforward_layernorm = post_feedforward_residual_gate = None
+
+    def __init__(self, config: MuseSparkTextConfig, layer_idx: int, prefix: str):
+        super().__init__()
+        self.layer_idx = layer_idx
+        self.operator_dtype = config.dtype
+        self.self_attn = MuseSpark1xAttention(
+            config, layer_idx, add_prefix("self_attn", prefix)
+        )
+        self.post_attn_norm = MuseSpark1xRMSNorm(
+            config.hidden_size,
+            eps=config.post_norm_eps,
+            has_weight=False,
+            is_post_norm=True,
+            zero_centered_gamma=True,
+            post_norm_gain_center_type="one",
+            residual_id=2 * layer_idx + 1,
+        )
+        self.post_attention_residual_gate = MuseSpark1xNormPreservingResidualConnection(
+            config.hidden_size, temperature=config.residual_gate_temperature
+        )
+        # pp_exit_split scales its input by the post-norm weight; this norm has none.
+        self.register_buffer(
+            "_post_attn_weight",
+            torch.ones(config.hidden_size, dtype=torch.bfloat16),
+            persistent=False,
+        )
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        stream: torch.Tensor,
+        attn_input: torch.Tensor,
+        forward_batch: ForwardBatch,
+        rows: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Returns the (head, tail) split, as a stage's last layer does."""
+        attn_output = self.self_attn(positions, attn_input, forward_batch)
+        gate = self.post_attention_residual_gate
+        return pp_exit_split(
+            attn_output,
+            stream,
+            self._post_attn_weight,
+            gate._alpha.reshape(-1),
+            gate._beta.reshape(-1),
+            self.post_attn_norm.eps,
+        )
+
+
+class MuseSpark1xFfnHalf(nn.Module):
+    """MSPARK_PP_FFN_NEXT: FFN half of the previous stage's last layer, run first on
+    this stage; its boundary joins the first own layer as inside a stage."""
+
+    post_attention_residual_gate = None
+
+    def __init__(
+        self,
+        config: MuseSparkTextConfig,
+        layer_idx: int,
+        nvfp4_checkpoint: bool,
+        prefix: str,
+        quant_config: Optional[QuantizationConfig] = None,
+    ):
+        super().__init__()
+        self.layer_idx = layer_idx
+        self.operator_dtype = config.dtype
+        self.pre_feedforward_layernorm = MuseSpark1xRMSNorm(
+            config.hidden_size,
+            eps=config.rms_norm_eps,
+            has_weight=True,
+            zero_centered_gamma=True,
+            residual_id=2 * layer_idx + 2,
+        )
+        self.post_feedforward_layernorm = MuseSpark1xRMSNormWithInputScale(
+            config.hidden_size,
+            eps=config.post_norm_eps,
+            has_weight=True,
+            is_post_norm=True,
+            zero_centered_gamma=True,
+            post_norm_gain_center_type="one",
+            residual_id=2 * layer_idx + 2,
+        )
+        self.is_moe_layer = MuseSpark1xDecoderLayer._is_moe_layer(config, layer_idx)
+        self.mlp = (
+            MuseSpark1xMoE(
+                config,
+                layer_idx,
+                nvfp4_checkpoint,
+                add_prefix("mlp", prefix),
+                quant_config,
+            )
+            if self.is_moe_layer
+            else MuseSpark1xMLP(config, add_prefix("mlp", prefix))
+        )
+        self.post_feedforward_residual_gate = (
+            MuseSpark1xNormPreservingResidualConnection(
+                config.hidden_size, temperature=config.residual_gate_temperature
+            )
+        )
+        self._fused_ffn_boundary = None
+
+    bind_next_pre_attn_norm = MuseSpark1xDecoderLayer.bind_next_pre_attn_norm
+
+    @property
+    def input_layernorm(self) -> MuseSpark1xRMSNorm:
+        """The stage's entry norm (pp_entry_norm) is this half's pre-FFN norm."""
+        return self.pre_feedforward_layernorm
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        stream: torch.Tensor,
+        ffn_input: torch.Tensor,
+        forward_batch: ForwardBatch,
+        rows: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Returns the updated residual stream and the next layer's attention input."""
+        if self.is_moe_layer:
+            ffn_output = self.mlp(ffn_input, None, forward_batch)
+        else:
+            ffn_output = self.mlp(ffn_input)
+        if ffn_output.shape[-1] != stream.shape[-1]:
+            next_attn_input, stream = all_gather_norm_residual(
+                muse_workspace(),
+                ffn_output,
+                stream,
+                **self._fused_ffn_boundary.jit_kernel_kwargs(),
+            )
+            return stream, next_attn_input
+        next_attn_input, stream, _ = self._fused_ffn_boundary(
+            stream, ffn_output, branch_dtype=self.operator_dtype
+        )
+        return stream, next_attn_input
+
+
+def _drop_other_halves(
+    weights: Iterable[Tuple[str, torch.Tensor]], layers: nn.ModuleList, prefix: str
+) -> Iterable[Tuple[str, torch.Tensor]]:
+    """The checkpoint without the half of each split layer that the other stage runs."""
+    for name, weight in weights:
+        layer_id = get_layer_id(name)
+        layer = (
+            layers[layer_id]
+            if layer_id is not None and layer_id < len(layers)
+            else None
+        )
+        head = f"{prefix}.{layer_id}."
+        if isinstance(
+            layer, (MuseSpark1xAttentionHalf, MuseSpark1xFfnHalf)
+        ) and name.startswith(head):
+            ffn_name = name[len(head) :].startswith(_FFN_HALF_NAMES)
+            if ffn_name != isinstance(layer, MuseSpark1xFfnHalf):
+                continue
+        yield name, weight
+
+
 class MuseSpark1xModel(nn.Module):
     def __init__(
         self,
@@ -2087,7 +2291,18 @@ class MuseSpark1xModel(nn.Module):
             self.pp_group.rank_in_group,
             self.pp_group.world_size,
         )
+        # The first layer this stage runs: start_layer, or the layer before it when
+        # this stage runs that layer's FFN half (MSPARK_PP_FFN_NEXT).
+        self.pp_first_layer = self.start_layer
+        halves = (
+            self._pp_ffn_halves(config, quant_config, prefix, side_stream)
+            if _PP_FFN_NEXT
+            else {}
+        )
         for layer_idx in range(config.num_hidden_layers):
+            if layer_idx in halves:
+                self.layers.append(halves[layer_idx]())
+                continue
             if not self.start_layer <= layer_idx < self.end_layer:
                 self.layers.append(PPMissingLayer())
                 continue
@@ -2103,7 +2318,7 @@ class MuseSpark1xModel(nn.Module):
                 layer.mlp.side_stream = side_stream
             _install_pre_attn_norm(config, layer)
             self.layers.append(layer)
-        local_layers = list(self.layers)[self.start_layer : self.end_layer]
+        local_layers = list(self.layers)[self.pp_first_layer : self.end_layer]
         for layer, next_layer in zip(local_layers[:-1], local_layers[1:]):
             layer.bind_next_pre_attn_norm(next_layer.input_layernorm)
         self._sp_moe_dispatcher = None
@@ -2311,6 +2526,7 @@ class MuseSpark1xModel(nn.Module):
                 self._dp_moe_dispatcher.max_num_tokens,
                 stats_dir,
             )
+        _log_dep_a2a(moe_layers if self._dp_moe_dispatcher is not None else None)
         self.norm = MuseSpark1xRMSNorm(
             config.hidden_size,
             eps=config.rms_norm_eps,
@@ -2335,7 +2551,10 @@ class MuseSpark1xModel(nn.Module):
                     pre_norm_dtype=self.operator_dtype,
                 ),
             )
-        elif self.pp_group.world_size > 1:
+        elif (
+            self.pp_group.world_size > 1
+            and local_layers[-1].post_feedforward_layernorm is not None
+        ):
             # A stage's last layer has no next input norm: the last stage folds the
             # final norm into its FFN boundary, the others emit the PP send's split.
             last = local_layers[-1]
@@ -2357,6 +2576,78 @@ class MuseSpark1xModel(nn.Module):
                     )
                 ),
             )
+
+    def _pp_ffn_halves(self, config, quant_config, prefix, side_stream) -> dict:
+        """MSPARK_PP_FFN_NEXT: builders of the split-layer halves this stage runs, by
+        layer index. Every stage checks the whole list, so all refuse alike."""
+        world, rank = self.pp_group.world_size, self.pp_group.rank_in_group
+        if _hopper_kernels_enabled() or layernorm_sp.layernorm_sp_enabled():
+            raise ValueError(
+                "MSPARK_PP_FFN_NEXT does not support the hopper or layernorm SP paths"
+            )
+        if get_exec().features.enable_return_routed_experts:
+            # Each stage returns the routes of its own [start_layer, end_layer).
+            raise ValueError(
+                "MSPARK_PP_FFN_NEXT does not support returning routed experts"
+            )
+        nvfp4 = _quantization_name(quant_config) == "modelopt_fp4"
+        halves, split = {}, set()
+        for stage in sorted(_PP_FFN_NEXT):
+            if not 0 <= stage < world - 1:
+                raise ValueError(
+                    f"MSPARK_PP_FFN_NEXT names stage {stage}; only stages 0.."
+                    f"{world - 2} of PP{world} have a next stage"
+                )
+            start, end = get_pp_indices(config.num_hidden_layers, stage, world)
+            next_start, next_end = get_pp_indices(
+                config.num_hidden_layers, stage + 1, world
+            )
+            if start == end or next_start == next_end:
+                raise ValueError(
+                    f"MSPARK_PP_FFN_NEXT: stage {stage} or {stage + 1} has no layers"
+                )
+            layer_idx = end - 1
+            layer_prefix = add_prefix(f"layers.{layer_idx}", prefix)
+            if nvfp4 and not _uses_nvfp4_experts(quant_config, layer_prefix):
+                raise ValueError(
+                    f"MSPARK_PP_FFN_NEXT: layer {layer_idx}, the last of stage "
+                    f"{stage}, has BF16 experts in an NVFP4 checkpoint"
+                )
+            split.add(layer_idx)
+            if rank not in (stage, stage + 1):
+                continue
+            logger.info(
+                "muse_spark: FFN half of layer %d runs on stage %d (stage %d)",
+                layer_idx,
+                stage + 1,
+                rank,
+            )
+            if rank == stage:
+
+                def attention_half(layer_idx=layer_idx, layer_prefix=layer_prefix):
+                    layer = MuseSpark1xAttentionHalf(config, layer_idx, layer_prefix)
+                    _install_pre_attn_norm(config, layer)
+                    return layer
+
+                halves[layer_idx] = attention_half
+            else:
+
+                def ffn_half(layer_idx=layer_idx, layer_prefix=layer_prefix):
+                    layer = MuseSpark1xFfnHalf(
+                        config,
+                        layer_idx,
+                        _uses_nvfp4_experts(quant_config, layer_prefix),
+                        layer_prefix,
+                        quant_config,
+                    )
+                    if layer.is_moe_layer:
+                        layer.mlp.side_stream = side_stream
+                    return layer
+
+                halves[layer_idx] = ffn_half
+                self.pp_first_layer = layer_idx
+        self.pp_split_layers = frozenset(split)
+        return halves
 
     def forward(
         self,
@@ -2449,11 +2740,11 @@ class MuseSpark1xModel(nn.Module):
                     if relayed is not None
                     else []
                 )
-            input_norm = self.layers[self.start_layer].input_layernorm
+            input_norm = self.layers[self.pp_first_layer].input_layernorm
             stream, attn_input = pp_entry_norm(
                 head, tail, input_norm._get_effective_weight(), input_norm.eps
             )
-            for layer_idx in range(self.start_layer, self.end_layer):
+            for layer_idx in range(self.pp_first_layer, self.end_layer):
                 stream, attn_input = self.layers[layer_idx](
                     positions, stream, attn_input, forward_batch
                 )
@@ -2711,6 +3002,13 @@ class MuseSparkTextForCausalLM(nn.Module):
                 f"DFLASH target layer ids {bad} are out of range for a "
                 f"{num_layers}-layer Muse Spark target."
             )
+        if _PP_FFN_NEXT and (
+            split := set(layer_ids) & self.model.language_model.pp_split_layers
+        ):
+            raise ValueError(
+                f"DFLASH target layers {sorted(split)} are split across PP stages "
+                "by MSPARK_PP_FFN_NEXT"
+            )
         self.capture_aux_hidden_states = True
         self.model.language_model.layers_to_capture = list(layer_ids)
 
@@ -2926,7 +3224,12 @@ class MuseSparkTextForCausalLM(nn.Module):
         stacked.append((".qkv_proj", ".gate_proj", "g"))
 
         skipped = 0
-        start_layer, end_layer = self.start_layer, self.end_layer
+        language_model = self.model.language_model
+        start_layer, end_layer = language_model.pp_first_layer, self.end_layer
+        if _PP_FFN_NEXT:
+            weights = _drop_other_halves(
+                weights, language_model.layers, "model.language_model.layers"
+            )
         for raw_name, loaded_weight in weights:
             name = raw_name
             layer_id = get_layer_id(name)
