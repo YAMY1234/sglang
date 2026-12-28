@@ -25,6 +25,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_accept import (
 from sglang.kernels.ops.speculative.step_tail import (
     STEP_TAIL,
     accept_sampling_sparse,
+    prepare_topk,
     tail_transform,
 )
 from sglang.srt.configs.hybrid_arch import mambaish_config
@@ -584,6 +585,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._warned_lilicorr_eager = False
         self._draft_probs_buf = None
         self._step_tail_raw = False
+        if STEP_TAIL:
+            prepare_topk(torch.device("cuda", gpu_id))
         self._full_embed_gpu: Optional[torch.Tensor] = None
         # Under dp attention, peer DP ranks run different (idle) paths, so
         # spec broadcasts must stay within the attn-TP group.

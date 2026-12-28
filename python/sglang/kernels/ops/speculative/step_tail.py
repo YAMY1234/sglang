@@ -61,18 +61,24 @@ def can_topk_once(scores: torch.Tensor, k: int) -> bool:
     )
 
 
+def prepare_topk(device) -> torch.Tensor:
+    """The kernel's zeroed arrival counters. Call once before any graph capture: a capture would
+    record the zeroing in one graph, and another graph replayed first would read garbage."""
+    device = torch.device(device)
+    if device not in _topk_arrivals:
+        assert not torch.cuda.is_current_stream_capturing(), "prepare_topk before graph capture"
+        _topk_arrivals[device] = torch.zeros(_TOPK_MAX_ROWS, dtype=torch.int32, device=device)
+    return _topk_arrivals[device]
+
+
 def topk_once(scores: torch.Tensor, k: int, num_split: int = 0):
     """radix_topk(scores, k) (sorted, int64 ids) reading each row once. A tie at the k-th
     place keeps the smaller id, and equal values inside the list are in ascending id
     order; NaN ranks below -inf. The row count is part of the captured launch."""
     rows = scores.shape[0]
-    # One set of counters per stream: calls on one stream never overlap.
-    slot = (scores.device, torch.cuda.current_stream(scores.device).cuda_stream)
-    arrivals = _topk_arrivals.get(slot)
-    if arrivals is None:
-        # Zero once; the last CTA of each row puts its counter back to zero.
-        arrivals = torch.zeros(_TOPK_MAX_ROWS, dtype=torch.int32, device=scores.device)
-        _topk_arrivals[slot] = arrivals
+    # Calls on one device follow each other on its forward stream; the last CTA of each row
+    # puts the row's counter back to zero.
+    arrivals = prepare_topk(scores.device)
     values = torch.empty((rows, k), dtype=scores.dtype, device=scores.device)
     ids = torch.empty((rows, k), dtype=torch.int64, device=scores.device)
     keys = torch.empty(rows * _TOPK_MAX_SPLIT * k, dtype=torch.int64, device=scores.device)
