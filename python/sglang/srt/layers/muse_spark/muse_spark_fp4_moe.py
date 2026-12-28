@@ -297,6 +297,112 @@ class MuseSpark1xFp4Experts(nn.Module):
             self._pre_norm_weight_cache = cached
         return cached[1]
 
+    def routed_moe_call(self, hidden_states, hidden_states_scale, topk_ids, topk_weights, per_token_scale):
+        """MSPARK_ROUTE_FUSED: the trtllm_fp4_block_scale_routed_moe arguments of a deferred-finalize
+        step on pre-quantized rows (as fused_experts_none_to_flashinfer_trtllm_fp4 builds them) and
+        the tile of their tuned tactic, None while tuning or without a tuned tactic."""
+        from flashinfer.autotuner import AutoTuner
+        from flashinfer.fused_moe.core import get_trtllm_moe_sm100_module
+        from flashinfer.fused_moe.shared.inputs import MoeRunnerInputs
+        from flashinfer.quantization.nvfp4_quantization_utils import (
+            NVFP4_4OVER6_CODE_FROM_ENV,
+        )
+        from flashinfer.tllm_enums import (
+            Fp8QuantizationType,
+            RoutingInputMode,
+            WeightLayout,
+            deduce_trtllm_gen_tensor_dtype,
+        )
+
+        from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+            get_activation_type,
+            trtllm_moe_enable_pdl,
+        )
+        from sglang.srt.utils.triton_utils import next_power_of_2
+
+        n, hidden_size = hidden_states.shape[0], hidden_states.shape[1] * 2
+        config = self.moe_runner_config
+        kwargs = dict(
+            topk_ids=(topk_ids, topk_weights),
+            routing_bias=None,
+            hidden_states=hidden_states,
+            hidden_states_scale=hidden_states_scale.view(torch.float8_e4m3fn),
+            gemm1_weights=self.gate_up_proj,
+            gemm1_weights_scale=self.gate_up_proj_weight_scale.view(torch.float8_e4m3fn),
+            gemm1_bias=None,
+            gemm1_alpha=getattr(self, "gemm1_alpha", None),
+            gemm1_beta=getattr(self, "gemm1_beta", None),
+            gemm1_clamp_limit=getattr(self, "gemm1_clamp_limit", None),
+            gemm2_weights=self.down_proj,
+            gemm2_weights_scale=self.down_proj_weight_scale.view(torch.float8_e4m3fn),
+            gemm2_bias=None,
+            output1_scale_scalar=self.g1_scale_c,
+            output1_scale_gate_scalar=self.g1_alphas,
+            output2_scale_scalar=self.g2_alphas,
+            per_token_scale=per_token_scale,
+            num_experts=self.global_num_experts,
+            top_k=topk_ids.shape[1],
+            n_group=0,
+            topk_group=0,
+            intermediate_size=self.intermediate_size_per_partition,
+            local_expert_offset=self.local_expert_offset,
+            local_num_experts=self.num_local_experts,
+            routed_scaling_factor=None,
+            routing_method_type=1,
+            do_finalize=False,
+            activation_type=get_activation_type(config.activation, is_gated=config.is_gated),
+            tune_max_num_tokens=next_power_of_2(n),
+            enable_pdl=trtllm_moe_enable_pdl(n),
+            output=torch.empty(n, hidden_size, dtype=torch.bfloat16, device=hidden_states.device),
+        )
+        tuner = AutoTuner.get()
+        if tuner.is_tuning_mode:
+            return kwargs, None
+        # The tactic lookup of FlashInfer's trtllm_fp4_block_scale_moe op for these arguments.
+        module = get_trtllm_moe_sm100_module()
+        runner = module.MoERunner(
+            module.moe_op,
+            top_k=kwargs["top_k"],
+            num_local_experts=self.num_local_experts,
+            dtype_act=deduce_trtllm_gen_tensor_dtype(hidden_states, kwargs["hidden_states_scale"]),
+            dtype_weights=deduce_trtllm_gen_tensor_dtype(
+                self.gate_up_proj, kwargs["gemm1_weights_scale"]
+            ),
+            fp8_quantization_type=Fp8QuantizationType.NoneFp8,
+            hidden_size=hidden_size,
+            hidden_size_output=hidden_size,
+            intermediate_size=self.intermediate_size_per_partition,
+            activation_type=kwargs["activation_type"],
+            weight_layout=WeightLayout.MajorK,
+            use_shuffled_weight=True,
+            use_per_token_scaling=True,
+            num_experts=self.global_num_experts,
+            num_fused_shared_experts=0,
+            nvfp4_4over6_code=NVFP4_4OVER6_CODE_FROM_ENV,
+        )
+        inputs = MoeRunnerInputs(
+            output=kwargs["output"],
+            routing_logits=None,
+            topk_ids=topk_ids,
+            expert_weights=topk_weights,
+            hidden_states=hidden_states,
+            hidden_states_scale=kwargs["hidden_states_scale"],
+            gemm1_lora_delta=None,
+            per_token_scale=per_token_scale,
+        )
+        tuning_config = runner._make_tuning_config(
+            inputs,
+            tune_max_num_tokens=kwargs["tune_max_num_tokens"],
+            routing_input_mode=RoutingInputMode.UnpackedPrecomputed,
+            hidden_states_scale_layout=None,
+            use_cold_l2_cache=True,
+            use_cuda_graph=True,
+        )
+        _, tactic = tuner.choose_one(
+            "flashinfer::trtllm_fp4_block_scale_moe", [runner], tuning_config, inputs.to_list()
+        )
+        return kwargs, None if tactic == -1 else int(tactic[0])
+
     def forward_dispatched(
         self,
         dispatch_output: FlashinferDispatchOutput,
@@ -340,14 +446,29 @@ class MuseSpark1xFp4Experts(nn.Module):
             gemm1_beta=getattr(self, "gemm1_beta", None),
             gemm1_clamp_limit=getattr(self, "gemm1_clamp_limit", None),
         )
-        with flashinfer_trtllm_deferred_finalize_context():
-            runner_output = fused_experts_none_to_flashinfer_trtllm_fp4(
-                dispatch_output,
-                quant_info,
-                self.moe_runner_config,
-                use_routed_topk=True,
+        routed = getattr(dispatch_output, "routed", None)
+        if routed is not None:
+            # MSPARK_ROUTE_FUSED: the route kernel already wrote the routing metadata.
+            from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe
+
+            from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+                _make_deferred_finalize_output,
             )
-        deferred_output = runner_output.hidden_states
+
+            moe_kwargs, slot = routed
+            deferred_output = _make_deferred_finalize_output(
+                trtllm_fp4_block_scale_routed_moe(**moe_kwargs, routing_metadata=slot),
+                top_k=self.top_k,
+            )
+        else:
+            with flashinfer_trtllm_deferred_finalize_context():
+                runner_output = fused_experts_none_to_flashinfer_trtllm_fp4(
+                    dispatch_output,
+                    quant_info,
+                    self.moe_runner_config,
+                    use_routed_topk=True,
+                )
+            deferred_output = runner_output.hidden_states
         if not isinstance(deferred_output, FlashInferTrtllmDeferredFinalizeOutput):
             raise TypeError(
                 "Muse Spark SP prefill requires deferred TRTLLM FP4 output, got "
