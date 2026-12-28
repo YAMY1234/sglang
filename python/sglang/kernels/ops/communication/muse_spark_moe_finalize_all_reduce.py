@@ -218,6 +218,7 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
         output: torch.Tensor,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        push: tuple[int, int, int] | None = None,
     ) -> None:
         """CuTeDSL kernel: vectorized unpermute + RMSNorm + weighted accumulate.
 
@@ -229,6 +230,9 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
             rms_norm_weight: RMSNorm weight [hidden_dim] with 1.0 pre-added.
             output: Output tensor [num_tokens, hidden_dim].
             ar_workspace: Optional workspace for all-reduced output.
+            push: (ep, rank, workspace stride in elements): `output` is this rank's
+                A2A combine region [ep * T, hidden_dim]; row r * T + t is written to
+                row rank * T + t of rank r's region instead, live rows only.
         """
         if ar_workspace is not None and gemm2_output.shape[1] % 8:
             if not ar_workspace.fallback_logged:
@@ -330,6 +334,7 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
             ar_controller_count=ar_workspace.controller_count
             if ar_workspace is not None
             else 0,
+            push=push,
         )
 
         gemm2_ptr = make_ptr(cutlass_dtype, gemm2_output.data_ptr())

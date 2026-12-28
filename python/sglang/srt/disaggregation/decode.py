@@ -55,7 +55,11 @@ from sglang.srt.disaggregation.checksum import (
     page_indices_for_request,
     state_indices_for_request,
 )
-from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVReceiver
+from sglang.srt.disaggregation.common.conn import (
+    ROOM_TRACE,
+    CommonKVManager,
+    CommonKVReceiver,
+)
 from sglang.srt.disaggregation.decode_hicache_mixin import (
     DecodeHiCachePreallocMixin,
     DecodeHiCacheTransferMixin,
@@ -99,6 +103,7 @@ from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
 from sglang.srt.layers.dcp.layout import dsa_index_k_page_tokens
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import NextBatchPlan, ScheduleBatch
+from sglang.srt.managers.scheduler_components.exit_ledger import record_send
 from sglang.srt.managers.scheduler_components.pool_stats_observer import (
     kv_private_tokens,
     kv_private_window_tokens,
@@ -203,6 +208,17 @@ class _HostStagedAdmissionStats:
     max_window_req_tokens: Optional[Dict[str, int]] = None
     num_device_transfer_reqs: Optional[int] = None
     retracted_tokens: Optional[Tuple[int, Dict[str, int]]] = None
+
+
+def is_decode_local_prefill(req: Req) -> bool:
+    """A prefill-only request sent to a decode server with no prefill peer:
+    the decode server prefills it itself (SGLANG_DISAGG_DECODE_LOCAL_PREFILL)."""
+    return (
+        req.bootstrap_room is None
+        and req.bootstrap_host is None
+        and req.sampling_params.max_new_tokens == 1
+        and envs.SGLANG_DISAGG_DECODE_LOCAL_PREFILL.get()
+    )
 
 
 def _bootstrap_addr(req: Req) -> str:
@@ -435,6 +451,17 @@ class HybridMambaDecodeReqToTokenPool(HybridReqToTokenPool):
         self.state.slots.clear()
 
 
+# Local ballots for the endpoint-enabled TP poll. Native failure and in-progress
+# states sort below both. One cancelled member wins over a publishable group.
+_WINDOW_CANCELLED = KVPoll.Success + 1
+# Cancellation votes carry an HTTP status, with 600 reserved for an
+# unspecified status. An explicit status wins over an unspecified one.
+_WINDOW_RECEIVED = _WINDOW_CANCELLED + 601
+# An eager retry's vote that this rank's old writers drained. It sorts above
+# every other ballot, so the reduced poll carries it only if every rank cast it.
+_EAGER_RELEASE = _WINDOW_RECEIVED + 1
+
+
 @dataclass
 class DecodeRequest:
     req: Req
@@ -464,6 +491,34 @@ class DecodeRequest:
     hicache_load_consumer_index: int = -1
     hicache_restore_status: HiCacheRestoreResult = HiCacheRestoreResult.PENDING
 
+    def vote_window_receipt(self, polls, i, buffers, eager_aborts=()):
+        req = self.req
+        fake = _is_fake_transfer(req)
+        if not fake:
+            actual_room = buffers.bootstrap_room[self.metadata_buffer_index, 0].item()
+            if actual_room == 0:
+                polls[i] = KVPoll.Transferring
+                return
+            if actual_room != req.bootstrap_room:
+                polls[i] = KVPoll.Failed
+                return
+        if isinstance(req.finished_reason, FINISH_ABORT):
+            reason = req.finished_reason
+        elif eager_aborts and (pending := eager_aborts.get(id(req))) is not None:
+            detail = pending.finished_reason or {}
+            message = detail.get("message") or pending.abort_message or "Aborted by AbortReq."
+            status = detail.get("status_code", HTTPStatus.SERVICE_UNAVAILABLE if pending.abort_message else None)
+            reason = FINISH_ABORT(message, status, detail.get("err_type"))
+        else:
+            if not fake:
+                # A superseded eager receiver cannot relabel its successor's Req.
+                req.window_landing_key = getattr(self.kv_receiver, "window_landing_key", None)
+            polls[i] = _WINDOW_RECEIVED
+            return
+        self.window_abort_reason = reason
+        polls[i] = (_WINDOW_CANCELLED + reason.status_code
+                    if reason.status_code is not None else _WINDOW_RECEIVED - 1)
+
 
 class _PendingPublish(msgspec.Struct, frozen=True):
     allocated: torch.cuda.Event
@@ -491,6 +546,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     """
 
     _defer_publish: bool = False
+    # dp_decode_placement.DecodeRebind when the landing re-bind is on.
+    rebind = None
+    # dp_decode_placement.DecodeLanding when the controller binds at landing.
+    landing = None
 
     def __init__(
         self,
@@ -563,6 +622,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         )
         self.retracted_queue = IndexedReqList(
             ListKind.PD_RETRACTED, abort=self._abort_retracted
+        )
+        # Prefill-only requests prefilled here (`is_decode_local_prefill`).
+        self.local_prefill_queue = IndexedReqList(
+            ListKind.PD_LOCAL_PREFILL, abort=self._abort_local_prefill
         )
         # In-flight authoritative room -> DP-rank lookups, consumed below.
         self._prefill_dp_rank_queries: Dict[
@@ -933,6 +996,14 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             self.metadata_buffers.get_buf_infos()
         )
 
+        muse_kv_layout = (
+            getattr(
+                getattr(self.scheduler.model_config, "hf_text_config", None),
+                "model_type",
+                None,
+            )
+            == "muse_spark_text"
+        )
         setup_state_kv_args(
             kv_args,
             storage,
@@ -941,6 +1012,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             window_tails=storage.retained_window_lengths(),
             draft_kv_ring=self.draft_kv_ring,
             empty_draft_kv_ring=get_spec().speculative_dflash_draft_kv_ring,
+            label_swa_model_ids=muse_kv_layout,
         )
         if get_disagg().disaggregation_decode_host_receive_threshold < 1:
             pool = self.token_to_kv_pool
@@ -1104,7 +1176,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 "Transfer backend does not support decode host KV destinations"
             )
         # Staging buffer setup (only when heterogeneous TP staging is enabled)
-        if self.enable_staging and not self.is_mla_backend:
+        # Direct store needs the staging slot layout (buffers + slot ids) too,
+        # to tell prefill where each slot's pages live; no ring is allocated.
+        if (
+            self.enable_staging or envs.SGLANG_DISAGG_DIRECT_STORE.get()
+        ) and not self.is_mla_backend:
             kv_pool_for_heads = self.token_to_kv_pool.layer_router.view(
                 IdSpaceKind.FULL
             )
@@ -1121,6 +1197,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     num_draft_entries=num_draft_entries,
                     kv_pool=kv_pool,
                     draft_kv_pool=self.draft_token_to_kv_pool,
+                    num_hidden_layers=(
+                        self.scheduler.model_config.num_hidden_layers
+                        if muse_kv_layout
+                        else None
+                    ),
                 )
                 if staging_slots is not None:
                     k_buffers, v_buffers, slot_layer_ids = staging_slots
@@ -1229,21 +1310,62 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
         return None
 
+    def enable_window_landing(self) -> None:
+        from functools import partial
+        from atrium.adapters.sglang.landingnotice import receiver_factory
+        from sglang.srt.disaggregation.utils import _apply_endpoint_metadata_gate
+
+        if self.transfer_backend != TransferBackend.MOONCAKE or self.pp_size != 1 or not self.kv_manager.defer_decode_allocation:
+            raise RuntimeError("endpoint publication requires Mooncake prefill-complete with decode PP1")
+        q = self.transfer_queue
+        if not q.enable_deferred_kv_release or not self.kv_manager.enable_deferred_decode_kv_release:
+            raise RuntimeError("endpoint publication requires native abort acknowledgements")
+        # A failed writer can otherwise outlive a device destination's timeout
+        # and overwrite a later request's window in the shared allocator.
+        q.deferred_kv_release_timeout = float("inf")
+        factory = receiver_factory(get_kv_class, self.transfer_backend, KVClassType.RECEIVER)
+        self._create_receiver_and_enqueue = partial(self._create_receiver_and_enqueue, receiver_class=factory)
+        q._success_poll = _WINDOW_RECEIVED
+        gate = partial(_apply_endpoint_metadata_gate, transfer_queue=q)
+        q._poll_with_metadata_gate = partial(q._poll_with_metadata_gate, partial(poll_and_all_reduce, metadata_gate=gate))
+        q._poll_with_staging = partial(q._poll_with_staging, partial(poll_and_all_reduce_with_staging, metadata_gate=gate))
+
     def _create_receiver_and_enqueue(
         self,
         req: Req,
         is_rebootstrap: bool = False,
+        receiver_class=get_kv_class,
     ) -> DecodeRequest:
         backend = (
             TransferBackend.FAKE if _is_fake_transfer(req) else self.transfer_backend
         )
-        kv_receiver_class = get_kv_class(backend, KVClassType.RECEIVER)
+        kv_receiver_class = receiver_class(backend, KVClassType.RECEIVER)
 
         kv_receiver = kv_receiver_class(
             mgr=self.kv_manager,
             bootstrap_addr=_bootstrap_addr(req),
             bootstrap_room=req.bootstrap_room,
         )
+        if self.rebind is not None and req.disagg_rebound_from is not None:
+            # Its prefill completed while another rank held it, whose endpoint
+            # the prefill registered for the room.
+            kv_receiver.landed = True
+            if req.disagg_bootstrap is not None:
+                kv_receiver.bootstrapped_by = (req.disagg_bootstrap[0], 0.0)
+                req.disagg_bootstrap = None
+        elif self.landing is not None and req.disagg_bootstrap is not None:
+            if not is_rebootstrap:
+                # The DP controller bootstrapped the room (bind at landing).
+                endpoint, age_s, landed = req.disagg_bootstrap
+                kv_receiver.bootstrapped_by = (endpoint, age_s)
+                kv_receiver.landed = landed
+            req.disagg_bootstrap = None
+        if ROOM_TRACE:
+            logger.info(
+                "[room-trace] decode rid=%s room=%s rank=%s:%s bootstrapped_by=%s landed=%s",
+                req.rid, req.bootstrap_room, self.kv_manager.local_ip,
+                self.kv_manager.rank_port, kv_receiver.bootstrapped_by, kv_receiver.landed,
+            )
 
         decode_req = DecodeRequest(
             req=req, kv_receiver=kv_receiver, is_rebootstrap=is_rebootstrap
@@ -1321,6 +1443,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     def _abort_prealloc(self, recv_req: AbortReq) -> None:
         for decode_req in self.queue.items():
             if recv_req.matches(decode_req.req.rid):
+                if getattr(self.transfer_queue, "_eager_recompute_installed", False):
+                    self.transfer_queue._queue_eager_abort(decode_req, recv_req)
+                    continue
                 logger.debug(f"Abort prealloc queue request. {decode_req.req.rid=}")
                 decode_req.kv_receiver.abort()
                 if get_parallel().pp_size > 1:
@@ -1330,6 +1455,24 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         # Retracted requests hold a KV backup.
         for req in [r for r in self.retracted_queue if recv_req.matches(r.rid)]:
             self.scheduler.request_retirer.abort(req)
+
+    def _abort_local_prefill(self, recv_req: AbortReq) -> None:
+        # Not started: no KV yet (a started one is the scheduler's chunked_req).
+        for req in [r for r in self.local_prefill_queue if recv_req.matches(r.rid)]:
+            self.scheduler.request_retirer.abort(
+                req, finished_reason=recv_req.finished_reason
+            )
+
+    def _local_prefill_fits(self, full_tokens: int, window_tokens: int) -> bool:
+        """Whether the pools have ``full_tokens`` full-attention and
+        ``window_tokens`` window tokens free for a local prefill. Asked only
+        when the prefill pass admitted nothing; a cache plugin may free held
+        pages here."""
+        allocator = self.token_to_kv_pool_allocator
+        return allocator.owner_available_size() >= full_tokens and all(
+            allocator.window_available_size(name) >= window_tokens
+            for name in allocator.window_pool_names()
+        )
 
     def _abort_held(self, recv_req: AbortReq) -> None:
         # Held requests hold no KV.
@@ -1343,6 +1486,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             ListKind.PD_PREALLOC: self.queue,
             ListKind.PD_RETRACTED: self.retracted_queue,
             ListKind.PD_HELD: self.held_rebootstrap_reqs,
+            ListKind.PD_LOCAL_PREFILL: self.local_prefill_queue,
         }
 
     def release_memory_occupation(self):
@@ -1447,6 +1591,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     def _init_receiver(self, decode_req: DecodeRequest, prefill_dp_rank: int) -> None:
         decode_req.awaiting_prefill_dp_rank = False
         decode_req.kv_receiver.init(prefill_dp_rank)
+        if self.landing is not None:
+            self.landing.publish(decode_req.kv_receiver, prefill_dp_rank)
         if (
             get_disagg().disaggregation_decode_allocation_policy == "prefill_complete"
             and decode_req.kv_receiver.conclude_state != KVPoll.Failed
@@ -1495,12 +1641,16 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             if rids_to_check is not None and decode_req.req.rid not in rids_to_check:
                 continue
 
+            # Admission reads only this pass's reduced poll, so every TP rank
+            # admits the same requests (a retry reduces to Bootstrapping).
+            decode_req.waiting_for_input = poll == KVPoll.WaitingForInput
             if poll == KVPoll.Bootstrapping:
                 pass
             elif poll == KVPoll.WaitingForInput:
-                decode_req.waiting_for_input = True
                 decode_req.req.time_stats.set_bootstrap_done_time()
             elif poll == KVPoll.Failed:
+                if getattr(self.transfer_queue, "_eager_recompute_installed", False):
+                    self.transfer_queue._forget_eager_retry(decode_req)
                 error_message = f"Decode handshake failed for request rank={self.tp_rank} {decode_req.req.rid=} {decode_req.req.bootstrap_room=}"
                 is_propagated = False
                 try:
@@ -1743,6 +1893,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 decode_req.kv_receiver = None
                 failed_reqs.append(decode_req)
                 indices_to_remove.add(i)
+
+        if self.rebind is not None:
+            self._rebind_landing(queue, indices_to_remove)
 
         # HiSparse physical constraint: max requests by device buffer capacity.
         # Each admitted req needs a padded buffer plus its speculative scratch.
@@ -2061,6 +2214,47 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self.note_destinations_queued(len(preallocated_reqs))
 
         return preallocated_reqs, failed_reqs
+
+    def _rebind_landing(self, queue, indices_to_remove) -> None:
+        """Hand each request whose prefill completed to the DP controller while
+        the least loaded rank of the last MLP-sync gather, with the request,
+        carries no more than this rank (dp_decode_placement)."""
+        rebind = self.rebind
+        own = None
+        rebound = []
+        for i, decode_req in enumerate(queue):
+            req = decode_req.req
+            if (
+                i in indices_to_remove
+                or not decode_req.waiting_for_input
+                or req.disagg_rebound_from is not None
+            ):
+                continue
+            if own is None:
+                bounds = rebind.bounds(self.scheduler.dp_attn_adapter.load_rows)
+                if bounds is None:
+                    return
+                floor, own = bounds
+            cost = rebind.cost(req)
+            if floor + cost <= own:
+                rebound.append(decode_req)
+                indices_to_remove.add(i)
+            else:
+                own += cost
+        for decode_req in rebound:
+            req = decode_req.req
+            # No ABORT: the prefill keeps the room for the new rank's TransferInfo.
+            decode_req.kv_receiver.abort_notified = True
+            decode_req.kv_receiver.clear()
+            decode_req.kv_receiver = None
+            record_send(req, "rebind")
+            self.scheduler.request_retirer.release(req, checkpoint=False)
+            rebind.hand_off(
+                req.rebind_source,
+                req.disagg_prefill_dp_rank,
+                f"{self.kv_manager.local_ip}:{self.kv_manager.rank_port}",
+            )
+            req.rebind_source = None
 
     def publish_pending_destinations(self) -> None:
         """Send the destinations allocated by an earlier `move_preallocated`,
@@ -3331,6 +3525,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
     """
 
     enable_host_receive: bool = False
+    _success_poll = KVPoll.Success
 
     def __init__(
         self,
@@ -3395,6 +3590,9 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
     def _abort_receiving(self, recv_req: AbortReq) -> None:
         for decode_req in self.queue.items():
             if recv_req.matches(decode_req.req.rid):
+                if getattr(self, "_eager_recompute_installed", False):
+                    self._queue_eager_abort(decode_req, recv_req)
+                    continue
                 logger.debug(f"Abort transfer queue request. {decode_req.req.rid=}")
                 if decode_req.host_staged:
                     # Keep the host destination alive until prefill stops writing.
@@ -3404,6 +3602,379 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 # ABORT (see CommonKVReceiver._send_abort_notification), so
                 # an ack racing back is never dropped.
                 decode_req.kv_receiver.abort()
+
+    def install_eager_recompute(self) -> None:
+        """Register failure-only recovery; leave every native poll unchanged."""
+        import threading
+
+        prealloc = self.scheduler.disagg_decode_prealloc_queue
+        if (
+            get_memory().enable_unified_memory
+            or not isinstance(prealloc._storage(), StaticKVStorage)
+            or get_disagg().disaggregation_decode_enable_radix_cache
+            or self.scheduler.enable_decode_hicache
+            or self.scheduler.enable_hisparse
+            or self.enable_host_receive
+        ):
+            raise ValueError(
+                "eager recompute requires static private device destinations: "
+                "unified memory, decode radix, HiCache and HiSparse disabled, "
+                "host receive threshold 1"
+            )
+        manager = prealloc.kv_manager
+        if not all(callable(getattr(manager, name, None)) for name in (
+            "eager_recompute_pending_rooms", "enable_eager_recompute",
+        )):
+            raise ValueError("eager recompute requires the transport drain protocol")
+        if getattr(self, "_eager_recompute_installed", False):
+            return
+        self._eager_recompute_installed = True
+        self._eager_hook_lock = threading.Lock()
+        self._eager_hooks_active = False
+        self._eager_retries = {}
+        self._eager_aborts = {}
+        self._eager_originals = [
+            (self, "move_transferred_with_outcomes", self.move_transferred_with_outcomes),
+            (self, "publish_pending_metadata", self.publish_pending_metadata),
+            (prealloc, "_update_handshake_waiters", prealloc._update_handshake_waiters),
+            (prealloc, "publish_pending_destinations", prealloc.publish_pending_destinations),
+        ]
+        if prealloc.pp_size > 1:
+            self._eager_originals.extend([
+                (self.scheduler, name, getattr(self.scheduler, name))
+                for name in ("_pp_pd_get_prealloc_ids", "_pp_pd_get_decode_transferred_ids")
+            ])
+        self._eager_abort_originals = [(queue, queue._abort) for queue in (prealloc.queue, self.queue)]
+        self._eager_commit_original = self._commit_transfer_to_req
+        self._eager_poll_originals = [(name, getattr(self, name)) for name in (
+            "_poll_with_metadata_gate", "_poll_with_staging",
+        )]
+        manager.on_eager_recompute_request = self._activate_eager_recompute
+        manager.enable_eager_recompute()
+
+    def _activate_eager_recompute(self) -> None:
+        """Called by the transport worker only when a failed room appears."""
+        from functools import wraps
+
+        with self._eager_hook_lock:
+            if self._eager_hooks_active:
+                return
+            self._eager_hooks_active = True
+            for owner, name, original in self._eager_originals:
+                def make_advance(original):
+                    @wraps(original)
+                    def advance(*args, **kwargs):
+                        self._progress_eager_recompute()
+                        return original(*args, **kwargs)
+                    return advance
+                setattr(owner, name, make_advance(original))
+            for queue, original in self._eager_abort_originals:
+                queue._abort = lambda recv_req, original=original: self._defer_eager_abort(original, recv_req)
+            self._commit_transfer_to_req = self._commit_eager_recompute
+            for name, original in self._eager_poll_originals:
+                setattr(self, name, lambda original=original: self._poll_eager_recompute(original))
+
+    def _progress_eager_recompute(self) -> None:
+        prealloc = self.scheduler.disagg_decode_prealloc_queue
+        rooms = prealloc.kv_manager.eager_recompute_pending_rooms()
+        if not rooms and not self._eager_retries:
+            # A racing REQUEST activates under this same lock. The scheduler
+            # never waits for it: a later native poll can remove the wrappers.
+            if self._eager_hook_lock.acquire(blocking=False):
+                try:
+                    if not prealloc.kv_manager.eager_recompute_pending_rooms() and not self._eager_retries:
+                        for owner, name, original in self._eager_originals:
+                            setattr(owner, name, original)
+                        for queue, original in self._eager_abort_originals:
+                            queue._abort = original
+                        self._commit_transfer_to_req = self._eager_commit_original
+                        for name, original in self._eager_poll_originals:
+                            setattr(self, name, original)
+                        self._eager_hooks_active = False
+                finally:
+                    self._eager_hook_lock.release()
+            return
+        pending = set(rooms)
+        for source in (prealloc.queue, self.queue):
+            for decode_req in source.items():
+                if (decode_req.req.bootstrap_room in pending
+                        or getattr(decode_req, "_eager_recompute", None) is not None):
+                    self._advance_eager_recompute(decode_req)
+
+    def _defer_eager_abort(self, original, recv_req) -> None:
+        """A cancelled retry retains its rows until corrected transfer proof."""
+        self._progress_eager_recompute()
+        deferred = set()
+        for key, decode_req in self._eager_retries.items():
+            if recv_req.matches(decode_req.req.rid):
+                self._eager_aborts[key] = recv_req
+                deferred.add(decode_req.req.rid)
+        if not deferred:
+            original(recv_req)
+            return
+
+        class OtherRequests:
+            def matches(self, rid):
+                return rid not in deferred and recv_req.matches(rid)
+
+            def __getattr__(self, name):
+                return getattr(recv_req, name)
+
+        original(OtherRequests())
+
+    def _forget_eager_retry(self, decode_req) -> None:
+        """A poll that reduced to Failed takes the native release on every rank;
+        its deferred release waits for the writers' drain (or death) proof. Only
+        a room P asked to recompute is held, by its ranks' pinned votes; a rank
+        that already saw that REQUEST drops it here."""
+        key = id(decode_req.req)
+        self._eager_retries.pop(key, None)
+        self._eager_aborts.pop(key, None)
+        record = decode_req.kv_receiver.eager_recompute_pending()
+        if record is not None:
+            record.setdefault("error", "released natively")
+            record["finished"] = True
+
+    def _pin_eager_poll(self, receiver, pending, pending_poll) -> None:
+        """Hold a room P asked to recompute. A dead writer (the room's status
+        is Failed) or a failed retry step votes Failed: the native release."""
+        status, room = receiver.kv_mgr.request_status, receiver.bootstrap_room
+        receiver.poll = lambda: (
+            KVPoll.Failed if pending.get("error") or status.get(room) == KVPoll.Failed
+            else pending_poll)
+
+    def _queue_eager_abort(self, decode_req, recv_req) -> None:
+        """Cancel before token admission, retaining destinations until proof."""
+        key = id(decode_req.req)
+        if key in self._eager_aborts:
+            return
+        self._eager_retries[key] = decode_req
+        self._eager_aborts[key] = recv_req
+        receiver = decode_req.kv_receiver
+        native_poll = receiver.poll
+        pending_poll = (KVPoll.Bootstrapping if decode_req.metadata_buffer_index < 0
+                        else KVPoll.Transferring)
+        receiver.poll = lambda: pending_poll
+        # The scheduler does not take the activation lock. Until the worker
+        # installs the commit hook, this receiver cannot expose Success.
+        receiver.kv_mgr.submit_eager_recompute_work(
+            self._activate_eager_abort, decode_req, receiver, native_poll
+        )
+
+    def _activate_eager_abort(self, decode_req, receiver, native_poll) -> None:
+        self._activate_eager_recompute()
+        if (decode_req.kv_receiver is receiver
+                and receiver.eager_recompute_pending() is None
+                and getattr(decode_req, "_eager_recompute", None) is None):
+            receiver.poll = native_poll
+
+    def _poll_eager_recompute(self, original) -> list:
+        """A retry every rank proved drained leaves the queue in this pass."""
+        polls = original()
+        released = {index for index, poll in enumerate(polls) if poll == _EAGER_RELEASE}
+        if released:
+            queue = list(self.queue.items())
+            for index in sorted(released):
+                self._release_eager_destination(queue[index])
+            polls = [poll for index, poll in enumerate(polls) if index not in released]
+        return polls
+
+    def _release_eager_destination(self, decode_req) -> None:
+        """A voided request is not transferring, so it holds no pages. Every
+        rank frees its destination in the same pass and requeues it unallocated;
+        its fresh room's WaitingForInput admits it again (after P's READY)."""
+        req = decode_req.req
+        self._unregister_staging_room(req.bootstrap_room)
+        self.scheduler.request_retirer.retract(req, offload_kv=False)
+        req.kv.reset_for_retract()
+        self.metadata_buffers.clear_slot(decode_req.metadata_buffer_index)
+        self.req_to_metadata_buffer_idx_allocator.free(decode_req.metadata_buffer_index)
+        decode_req.metadata_buffer_index = -1
+        decode_req._eager_void_rows = False
+        self._pin_eager_poll(decode_req.kv_receiver, decode_req._eager_recompute, KVPoll.Bootstrapping)
+        move([decode_req], self.scheduler.disagg_decode_prealloc_queue.queue)
+
+    def eager_void_reserved_pages(self) -> int:
+        """Device pages this rank still holds from before a request's void
+        (released once every rank drained), for a stats line on any thread."""
+        page_size = self.scheduler.disagg_decode_prealloc_queue.token_to_kv_pool_allocator.page_size
+        return sum(
+            -(-decode_req.req.kv.kv_allocated_len // page_size)
+            for decode_req in list(getattr(self, "_eager_retries", {}).values())
+            if getattr(decode_req, "_eager_void_rows", False)
+        )
+
+    def _commit_eager_recompute(self, decode_req) -> None:
+        """Native Success proves all writers done before a deferred abort."""
+        key = id(decode_req.req)
+        if key in self._eager_aborts:
+            # This runs only after the ordinary all-rank, staging and metadata
+            # completion gates. No cancellation timeout can release these rows.
+            prepare_abort(decode_req.req, "Aborted by AbortReq.")
+            decode_req.kv_receiver.clear()
+            decode_req.kv_receiver = None
+            self._eager_aborts.pop(key)
+        else:
+            self._eager_commit_original(decode_req)
+        self._eager_retries.pop(key, None)
+
+    def _advance_eager_recompute(self, decode_req: DecodeRequest) -> bool:
+        """Poll one first-token retry; enqueue all binding work off-thread."""
+        receiver = decode_req.kv_receiver
+        pending = getattr(decode_req, "_eager_recompute", None)
+        if pending is None:
+            pending = receiver.eager_recompute_pending()
+            if pending is None:
+                return False
+            if decode_req.req.output_ids or decode_req.is_rebootstrap:
+                raise RuntimeError("eager recompute must precede the first committed token")
+            decode_req._eager_recompute = pending
+            self._eager_retries[id(decode_req.req)] = decode_req
+            decode_req._eager_void_rows = decode_req.metadata_buffer_index >= 0
+            # This scheduler boundary hands old scatter events to the drain
+            # worker. Both native scatter-poll paths now skip this receiver;
+            # fresh.init() independently selects the new room's staging mode.
+            receiver.require_staging = False
+            receiver.begin_eager_recompute()
+            # Preallocation's native poll accepts Bootstrapping, not
+            # Transferring. Neither is a terminal/error or decode retraction.
+            self._pin_eager_poll(receiver, pending, KVPoll.Bootstrapping
+                                 if decode_req.metadata_buffer_index < 0 else KVPoll.Transferring)
+        if pending.get("binding_queued") or pending.get("error"):
+            return False
+        if not receiver.eager_recompute_drained():
+            return False
+        prealloc = self.scheduler.disagg_decode_prealloc_queue
+        held = [e for e in prealloc._pending_publish if e.decode_req is decode_req]
+        if any(not entry.allocated.query() for entry in held):
+            return False
+        if decode_req.pending_metadata is not None and not decode_req.pending_metadata[0].query():
+            return False
+        fresh = receiver.prepare_eager_recompute_receiver()
+        # Every TP rank must keep the native publication vectors identical.
+        # Let old publication retire through its ordinary collective slots;
+        # revoked prefill rooms reject that metadata. Never remove a local
+        # entry just because this rank received its drain proof first.
+        if held or decode_req.pending_metadata is not None:
+            return False
+        if decode_req.metadata_buffer_index >= 0 and prealloc.pp_size == 1:
+            # Drained here: vote to free the destination (_poll_eager_recompute).
+            receiver.poll = lambda: _EAGER_RELEASE
+            return False
+        if fresh is None:
+            return False
+        # Static pools cannot move these retained rows while the worker reads
+        # their indices. Native publication has completed its own readback.
+        pending["binding_queued"] = True
+        receiver.kv_mgr.submit_eager_recompute_work(
+            self._bind_eager_recompute, decode_req, receiver, fresh, pending
+        )
+        return True
+
+    def _eager_destination_snapshot(self, decode_req: DecodeRequest) -> dict:
+        """Run native metadata construction only on the recovery worker.
+
+        A shallow queue copy captures the existing payload builder's result;
+        no shared method is replaced. Static request rows remain allocated.
+        """
+        import copy
+
+        prealloc = self.scheduler.disagg_decode_prealloc_queue
+        builder = copy.copy(prealloc)
+        snapshot = {}
+
+        def host(value):
+            if isinstance(value, torch.Tensor):
+                return value.cpu().numpy()
+            if isinstance(value, (tuple, list)):
+                return [host(item) for item in value]
+            return value
+
+        def capture(req, kv_indices, page_size, state_indices=None, *,
+                    metadata_buffer_preassigned=False, non_blocking=False,
+                    receive_rows=None, refresh=None, **kwargs):
+            snapshot.update(
+                pages=builder._transfer_page_indices(req, kv_indices, page_size),
+                page_size=page_size,
+                states=host(state_indices),
+                kwargs=kwargs,
+            )
+
+        builder._send_kv_metadata = capture
+        req = decode_req.req
+        fill_len = pre_alloc_fill_len(req)
+        builder._publish_destination(
+            decode_req=decode_req,
+            dst_kv_indices=builder.req_to_token_pool.req_to_token[
+                req.kv.req_pool_idx, :fill_len
+            ],
+            prefix_len=0,
+            total_prefix_len=0,
+            fill_len=fill_len,
+            metadata_buffer_preassigned=True,
+        )
+        return snapshot
+
+    def _bind_eager_recompute(self, decode_req, receiver, fresh, pending) -> None:
+        """Worker-only reset, metadata readback, publication and bind control.
+
+        No timeout releases these rows. Errors leave the logical request in
+        RETRY_PENDING with its destinations retained for diagnosis.
+        """
+        try:
+            req = decode_req.req
+            old_room, new_room = pending["old_room"], pending["new_room"]
+            if req.bootstrap_room != old_room or old_room == new_room:
+                raise RuntimeError("invalid eager recompute room transition")
+            prealloc = self.scheduler.disagg_decode_prealloc_queue
+            allocated = decode_req.metadata_buffer_index >= 0
+            # Receiver construction/init already ran on the recovery worker;
+            # keep the fresh receiver nonterminal until its destination is sent.
+            native_poll = fresh.poll
+            fresh.poll = lambda: (KVPoll.Transferring if allocated else KVPoll.Bootstrapping)
+            snapshot = None
+            if allocated:
+                # A private stream keeps this failure's reset/readback apart
+                # from peers' forwards. Only its own event is awaited here.
+                with torch.cuda.stream(torch.cuda.Stream()):
+                    idx = decode_req.metadata_buffer_index
+                    for buf in self.metadata_buffers.get_buf(idx):
+                        if buf is not None:
+                            buf.zero_()
+                    for name in ("output_customized_info", "output_customized_info_len", "kv_checksum"):
+                        buf = getattr(self.metadata_buffers, name, None)
+                        if buf is not None:
+                            buf[idx].zero_()
+                    snapshot = self._eager_destination_snapshot(decode_req)
+                    ready = torch.cuda.Event()
+                    ready.record()
+                ready.synchronize()
+            # Every old writer, including receiver-side staging, was proved
+            # drained before this worker ran. The old transfer records stay
+            # alive until normal Success releases this request's whole lifetime.
+            req.bootstrap_room = new_room
+            req.disagg_prefill_dp_rank = fresh.prefill_dp_rank
+            req.cached_tokens = req.already_computed = 0
+            req.output_topk_p = req.output_topk_index = None
+            req.hidden_states_tensor = req.output_dsa_topk_indices = None
+            decode_req.kv_receiver = fresh
+            if allocated:
+                prealloc._record_receive(decode_req, snapshot["pages"], snapshot["page_size"], snapshot["states"])
+                if self.enable_staging and fresh.require_staging:
+                    self.staging_handler.register_decode_req(new_room, decode_req)
+                fresh.send_metadata(
+                    snapshot["pages"], decode_req.metadata_buffer_index,
+                    snapshot["states"], **snapshot["kwargs"],
+                )
+                if fresh.conclude_state == KVPoll.Failed:
+                    raise RuntimeError("fresh eager destination could not be published")
+            receiver.finish_eager_recompute()
+            fresh.confirm_eager_recompute_bound(old_room)
+            fresh.poll = native_poll
+            del decode_req._eager_recompute
+        except Exception as error:
+            pending["error"] = str(error)
+            logger.exception("Eager recompute remains quarantined for room %s", pending["old_room"])
 
     def _kv_checksum_comparable(self, signature: int) -> bool:
         """Digests compare only when the prefill digested this decode's layout.
@@ -3593,16 +4164,16 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             return [HiCacheRestoreGatedKVReceiver(dr) for dr in self.queue.items()]
         return [dr.kv_receiver for dr in self.queue.items()]
 
-    def _poll_with_metadata_gate(self) -> List[int]:
-        return poll_and_all_reduce(
+    def _poll_with_metadata_gate(self, reduce_polls=poll_and_all_reduce) -> List[int]:
+        return reduce_polls(
             self._pollers(),
             self.gloo_group,
             decode_reqs=list(self.queue.items()),
             metadata_buffers=self.metadata_buffers,
         )
 
-    def _poll_with_staging(self) -> list:
-        return poll_and_all_reduce_with_staging(
+    def _poll_with_staging(self, reduce_polls=poll_and_all_reduce_with_staging) -> list:
+        return reduce_polls(
             list(self.queue.items()),
             self.staging_handler,
             self.gloo_group,
@@ -3715,6 +4286,8 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                     poll = KVPoll.Failed
 
             if poll == KVPoll.Failed:
+                if getattr(self, "_eager_recompute_installed", False):
+                    self._forget_eager_retry(decode_req)
                 outcomes[decode_req.req.rid] = True
                 self._abort_failed_transfer(decode_req)
                 error_message = (
@@ -3779,7 +4352,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 indices_to_remove.add(i)
                 self._record_transfer_failure(failure_reason)
                 continue
-            elif poll == KVPoll.Success:
+            elif poll == self._success_poll:
                 if self._is_host_destination(decode_req):
                     if isinstance(decode_req.req.finished_reason, FINISH_ABORT):
                         self.scheduler.output_streamer.stream_output(
@@ -3836,6 +4409,10 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 KVPoll.Transferring,
             ]:
                 pass
+            elif _WINDOW_CANCELLED <= poll < _WINDOW_RECEIVED:
+                self._retire_window_cancel(decode_req, poll)
+                indices_to_remove.add(i)
+                outcomes[decode_req.req.rid] = True
             else:
                 raise ValueError(f"Unexpected poll case: {poll}")
 
@@ -3896,6 +4473,26 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 )
         self.num_host_staged_landed = num_host_staged_landed
         return transferred_reqs, outcomes
+
+    def _retire_window_cancel(self, decode_req: DecodeRequest, poll: int) -> None:
+        # Every writer and staging scatter succeeded. Release the network
+        # ownership before retiring the request, without committing a token.
+        req = decode_req.req
+        if getattr(self, "_eager_recompute_installed", False):
+            self._eager_aborts.pop(id(req), None)
+            self._eager_retries.pop(id(req), None)
+        end_network_transfer(
+            kv_storage_of(self.tree_cache.req_to_token_pool, self.tree_cache.token_to_kv_pool_allocator),
+            req,
+        )
+        self._clean_hicache_prefetch_resources(decode_req)
+        decode_req.kv_receiver.clear()
+        decode_req.kv_receiver = None
+        reason = getattr(decode_req, "window_abort_reason", None)
+        if reason is None:
+            status = None if poll == _WINDOW_RECEIVED - 1 else poll - _WINDOW_CANCELLED
+            reason = FINISH_ABORT("Aborted by AbortReq.", status)
+        self.scheduler.request_retirer.abort(req, reason=reason, finished_reason=reason.to_json())
 
     def _defer_release(self, decode_req: DecodeRequest) -> None:
         # The timeout runs from the first sight of the failure, so a page move
@@ -4231,7 +4828,7 @@ class SchedulerDisaggregationDecodeMixin:
         # Process pending prebuilt batch: output processing + filter + merge
         new_prebuilt_batch = self.get_new_prebuilt_batch(running_batch)
         if new_prebuilt_batch:
-            assert self.chunked_req is None
+            # A local prefill's chunked_req is not in any decode batch.
             self.batch_result_processor.process_batch_result_prebuilt(
                 new_prebuilt_batch
             )
@@ -4244,8 +4841,13 @@ class SchedulerDisaggregationDecodeMixin:
                 else:
                     running_batch.merge_batch(new_prebuilt_batch)
 
+        local_plan = self.get_new_local_prefill_batch(running_batch)
+        if local_plan is not None:
+            running_batch = local_plan.running_batch
+        if local_plan is not None and local_plan.batch_to_run is not None:
+            ret = local_plan.batch_to_run
         # Schedule decode batch
-        if running_batch.is_empty():
+        elif running_batch.is_empty():
             ret = None
         else:
             running_batch = self.update_running_batch(running_batch)
@@ -4255,6 +4857,51 @@ class SchedulerDisaggregationDecodeMixin:
         if ret:
             set_schedule_time_batch(ret)
         return NextBatchPlan(batch_to_run=ret, running_batch=running_batch)
+
+    def get_new_local_prefill_batch(
+        self: Scheduler, running_batch: ScheduleBatch
+    ) -> Optional[NextBatchPlan]:
+        """The next chunk of the prefill-only requests this server prefills
+        itself, through the aggregated prefill path; None when there are none.
+        It takes turns with a non-empty decode batch."""
+        local_queue = self.disagg_decode_prealloc_queue.local_prefill_queue
+        if not local_queue and self.chunked_req is None:
+            return None
+        if (
+            not running_batch.is_empty()
+            and self.last_batch is not None
+            and self.last_batch.forward_mode.is_extend()
+        ):
+            return NextBatchPlan(batch_to_run=None, running_batch=running_batch)
+        self.process_pending_chunked_abort()
+        if self.chunked_req is not None:
+            # As get_next_batch_to_run: its KV so far joins its prefix.
+            if self.chunked_req.extend_end > self.chunked_req.prefix_len:
+                self.stash_chunked_request(self.chunked_req)
+        # The aggregated pass reads self.waiting_queue, which on a decode
+        # server holds landed requests: point it at the local queue for it,
+        # and bound its chunk by the local chunk size.
+        chunk = (
+            envs.SGLANG_DISAGG_DECODE_LOCAL_PREFILL_CHUNK.get()
+            or self.chunked_prefill_size
+        )
+        saved = self.waiting_queue, self.chunked_prefill_size, self.max_prefill_tokens
+        self.waiting_queue = local_queue
+        self.chunked_prefill_size = chunk
+        self.max_prefill_tokens = min(self.max_prefill_tokens, chunk)
+        try:
+            plan = self.get_new_batch_prefill(running_batch)
+        finally:
+            self.waiting_queue, self.chunked_prefill_size, self.max_prefill_tokens = (
+                saved
+            )
+        if plan.batch_to_run is None and self.chunked_req is None and local_queue:
+            req = local_queue[0]
+            full = len(req.origin_input_ids) + req.sampling_params.max_new_tokens
+            window = min(full, chunk)
+            # A plugin holding pages may free them here; the next pass admits.
+            self.disagg_decode_prealloc_queue._local_prefill_fits(full, window)
+        return plan
 
     def get_new_prebuilt_batch(
         self, running_batch: ScheduleBatch

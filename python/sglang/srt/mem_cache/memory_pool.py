@@ -127,6 +127,8 @@ _is_cpu = is_cpu()
 _is_xpu = is_xpu()
 _cpu_has_amx_support = cpu_has_amx_support()
 _is_hip = is_hip()
+# MSPARK_STEP_TAIL: on CUDA too, an unscaled prefix commit takes the fused FP8 kernel at scale 1.0.
+_STEP_TAIL = os.environ.get("MSPARK_STEP_TAIL", "0") == "1"
 _is_gfx95_supported = is_gfx95_supported()
 _is_fp8_fnuz = is_fp8_fnuz()
 # `SGLANG_AITER_KV_CACHE_LAYOUT` is only meaningful on the ROCm AITER backend
@@ -2127,6 +2129,11 @@ class KVCache(abc.ABC):
     # A draft pool whose rows are the target's sliding-window ids
     # (SGLANG_ROCM_ENABLE_DFLASH_SWA_DRAFT_KV), not its full-attention ids.
     follows_target_swa_ids: bool = False
+    # A DFLASH draft SWAKVPool holding every layer on its SWA side, on the
+    # target's full->SWA mapping (SGLANG_DFLASH_DRAFT_KV_IN_TARGET_SWA).
+    dflash_draft_window: bool = False
+    # The draft model's KV heads over all attention TP ranks, for PD head slicing.
+    dflash_draft_window_total_kv_heads: int = 0
 
     @abc.abstractmethod
     def __init__(
@@ -2371,7 +2378,7 @@ def _set_mha_kv_buffer_prefix_valid(
     # bit-exactly at scale 1.0 (one launch instead of five per layer).
     fused_k_scale = (
         1.0
-        if _is_hip and k_scale is None
+        if (_is_hip or _STEP_TAIL) and k_scale is None
         else _resolve_fused_scale(
             k_scale,
             getattr(layer, "k_scale", None),
@@ -2380,7 +2387,7 @@ def _set_mha_kv_buffer_prefix_valid(
     )
     fused_v_scale = (
         1.0
-        if _is_hip and v_scale is None
+        if (_is_hip or _STEP_TAIL) and v_scale is None
         else _resolve_fused_scale(
             v_scale,
             getattr(layer, "v_scale", None),

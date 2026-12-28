@@ -130,6 +130,9 @@ class InsertParams:
     # values belong to (stamped onto new tree nodes; None when sharding is
     # off). See UnifiedTreeNode.rotation_base.
     rotation_base: Optional[int] = None
+    # False for a chunked prefill's intermediate checkpoint: no request resumes
+    # there, so SGLANG_HICACHE_SWA_BACKUP_ENDPOINTS_ONLY skips its SWA host window.
+    swa_endpoint: bool = True
 
     def get_evicted_seqlen(self, component_type: ComponentType) -> int:
         return self.component_evicted_seqlens.get(component_type, 0)
@@ -932,6 +935,12 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         """The KV records sessions own, by session id. Pool accounting counts them
         as session-held, including while a request runs on one."""
         return {}
+
+    def failed_load_rows(self) -> dict:
+        """Rows a failed load's requeue detached while a read may still write
+        their pages (``requeue_failed_load``'s ``hold_kv``), by holder id, until
+        ``release_held_kv``. Pool accounting counts them as session rows."""
+        return self.__dict__.setdefault("_failed_load_rows", {})
 
     def supports_prefix_sharing(self) -> bool:
         """Whether a request's prefix stays in the cache for other requests to

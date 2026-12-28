@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING, Any, Callable, List, Optional
 
 import torch
 
+from sglang.srt.environ import envs
+
 from sglang.srt.managers.cache_controller import (
     CacheOperation,
 )
@@ -40,6 +42,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolTransferResult,
     count_pool_hits,
     merge_source_transfers,
+    sidecar_transfers_complete,
 )
 from sglang.srt.mem_cache.l2_transfer import L2Transfer
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
@@ -68,6 +71,9 @@ logger = logging.getLogger(__name__)
 # Pool boundaries are nonnegative; an omitted rank must dominate MIN so
 # a peer cannot establish presence of that rank's storage shard.
 _NO_POOL_VERDICT = -1
+# A pool this rank does not register: neutral in the MIN, so a pool only some
+# PP stages hold (the last stage's draft window) keeps its holders' hits.
+_POOL_NOT_HELD = torch.iinfo(torch.int32).max
 
 _HYBRID_HOST_SALT: Optional[int] = None
 
@@ -232,6 +238,8 @@ class PrefetchOperation(StorageOperation):
             pool_transfers=pool_transfers,
         )
         self.pool_transfers_done = not bool(pool_transfers)
+        # PrefetchAck.pool_transfers_complete once the sidecar ACK is reduced.
+        self.pool_transfers_complete: Optional[bool] = None
         # The hit query's verdict per pool, as the chain prefix length (in
         # pages) up to which the pool is present; rank-reduced with the
         # folded hit count. Empty until the query ran on this rank.
@@ -600,6 +608,9 @@ class HybridCacheController(BaseHiCacheController):
         hicache_storage_pass_prefix_keys = extra_config.pop(
             "hicache_storage_pass_prefix_keys", False
         )
+        if envs.SGLANG_HICACHE_L3_MANAGED_EVICTION.get():
+            # Managed L3 eviction refreshes each backup's whole prefix chain.
+            hicache_storage_pass_prefix_keys = True
 
         if not isinstance(prefetch_threshold, int):
             raise ValueError(
@@ -1728,6 +1739,29 @@ class HybridCacheController(BaseHiCacheController):
             if transfer.name in pool_hits:
                 operation.query_pool_hit_pages[transfer.name] = pool_hits[transfer.name]
 
+        # w19 Step 0 (SGLANG_W19_L3_PROBE=1): explain short L3 hits; reads only.
+        _w19p = getattr(self, "_w19_l3probe", None)
+        if _w19p is None:
+            try:
+                from sglang.srt.mem_cache import hicache_l3_probe as _w19hp
+
+                _w19p = (
+                    _w19hp.L3ShortHitProbe(
+                        self.storage_backend,
+                        int(getattr(self.storage_config, "pp_rank", 0) or 0),
+                    )
+                    if _w19hp.enabled()
+                    else False
+                )
+            except Exception:
+                logger.exception("[w19-l3probe] init failed")
+                _w19p = False
+            self._w19_l3probe = _w19p
+        if _w19p:
+            _w19h = getattr(operation, "handle", None)
+            _w19p.maybe_submit(
+                str(getattr(_w19h, "rid", _w19h)), hash_value, kv_hit_pages
+            )
         return (
             hash_value[:kv_hit_pages],
             kv_hit_pages * self.page_size,
@@ -1796,6 +1830,8 @@ class HybridCacheController(BaseHiCacheController):
             return storage_hit_count
         restorable = reduced[: len(hits)]
         agreed_pages = max(i for i, ok in enumerate(restorable) if ok)
+        # w20 hcap: every rank-agreed restore point, for a host-capped partial load.
+        operation.w20_agreed_restorable_pages = [i for i, ok in enumerate(restorable) if ok and i]
         self._lease_agreed_prefix(operation=operation, pages=agreed_pages)
         return agreed_pages * self.page_size
 
@@ -2313,10 +2349,18 @@ class HybridCacheController(BaseHiCacheController):
         # Handle other sidecar pools, e.g. SWA, Mamba.
         if ack.pool_hits is not None:
             # On prefetch failure, pool_hits may be an empty dict; a pool this
-            # rank does not hold contributes 0.
+            # rank holds but did not read contributes 0.
             names = self._host_pool_schema(self.prefetch_completion_sync_groups)
+            held = {str(name) for name in self.mem_pool_host.entry_map}
+            complete = sidecar_transfers_complete(
+                ack.operation.pool_transfers, ack.pool_hits
+            )
             packed = torch.tensor(
-                [ack.pool_hits.get(name, 0) for name in names],
+                [
+                    ack.pool_hits.get(name, 0) if name in held else _POOL_NOT_HELD
+                    for name in names
+                ]
+                + [int(complete)],
                 dtype=torch.int,
             )
             self._all_reduce(
@@ -2324,8 +2368,11 @@ class HybridCacheController(BaseHiCacheController):
                 torch.distributed.ReduceOp.MIN,
                 self.prefetch_completion_sync_groups,
             )
-            for i, name in enumerate(names):
-                ack.pool_hits[name] = packed[i].item()
+            reduced = packed.tolist()
+            for name, hits in zip(names, reduced):
+                if name in held:
+                    ack.pool_hits[name] = hits
+            ack.pool_transfers_complete = bool(reduced[-1])
 
     def _host_pool_schema(self, groups) -> List[str]:
         """The ordered host-pool names a collective over ``groups`` reduces, the
@@ -2366,6 +2413,7 @@ class HybridCacheController(BaseHiCacheController):
                     operation.pool_storage_result.update_extra_pool_hit_pages(
                         ack.pool_hits
                     )
+                    operation.pool_transfers_complete = ack.pool_transfers_complete
                     operation.pool_transfers_done = True
                 if not ack.completed_req:
                     continue

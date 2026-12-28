@@ -422,6 +422,12 @@ def handle_other_validations(server_args: Any):
                 optimistic_prefill_attempts=0,
             )
         elif cfg.enable_hierarchical_cache and not (
+            # A parked request stays unpublished under write-through
+            # (advance_unpublished_req) and never yields under prefill_complete.
+            envs.SGLANG_DISAGG_PREFILL_COMPLETE_HYBRID.get()
+            and cfg.disaggregation_decode_allocation_policy == "prefill_complete"
+            and cfg.hicache_write_policy in ("write_back", "write_through")
+        ) and not (
             (
                 cfg.hicache_storage_backend is None
                 and cfg.hicache_write_policy in ("write_back", "write_through")

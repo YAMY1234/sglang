@@ -144,6 +144,9 @@ class ReqKvInfo:
     # This request already inserted [0, here) into the tree; later inserts count
     # a hit only on the nodes past it, so a request counts each node once.
     cache_inserted_len: int = 0
+    # Inserts whose tree match reached past the protected prefix: each may
+    # have rebound row slots to tree pages and freed the request's own.
+    rebinds: int = 0
     kv_committed_len: int = 0  # KV content committed up to here, <= kv_allocated_len
     kv_allocated_len: int = 0
 
@@ -690,6 +693,8 @@ class Req(ReqDllmMixin):
         self.bootstrap_host: str = bootstrap_host
         self.bootstrap_port: Optional[int] = bootstrap_port
         self.bootstrap_room: Optional[int] = bootstrap_room
+        # PD decode: prefilled on this server, not received from a prefill peer.
+        self.disagg_local_prefill = False
         # Prefix excluded from linker offload, in raw tokens before bigram/page alignment.
         self.linker_offload_skip_prefix_len = 0
         # Override embeds give KV that the token ids alone do not determine.
@@ -704,6 +709,13 @@ class Req(ReqDllmMixin):
 
         self.routed_dp_rank: Optional[int] = routed_dp_rank
         self.disagg_prefill_dp_rank: Optional[int] = disagg_prefill_dp_rank
+        # Decode DP re-bind (dp_decode_placement): the rank that handed this request
+        # over as its KV was about to land, and the input a hand-over resends.
+        self.disagg_rebound_from: Optional[int] = None
+        self.rebind_source = None
+        # Decode bind at landing (dp_decode_placement): (the DP controller endpoint
+        # that bootstrapped its room, seconds since, whether its prefill completed).
+        self.disagg_bootstrap: Optional[Tuple[str, float, bool]] = None
         # Orchestrator KV hints, forwarded to the HiCache storage backends.
         self.kv_hints: Optional[KvHintsEnvelope] = kv_hints
 
@@ -733,6 +745,9 @@ class Req(ReqDllmMixin):
         # Its last KV send is with the KV manager, queued when decode's transfer
         # info arrives.
         self.kv_sent_on_transfer_info = False
+        # Pages and state rows of the last send, copied at the launch of the
+        # batch whose result is being processed (MSPARK_PP_RESULT_ON_ARRIVAL).
+        self.kv_launch_copy = None
         # Number of optimistic prefill forward passes started. preserved across retracts.
         self.prefill_attempt_count = 0
 

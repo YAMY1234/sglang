@@ -22,6 +22,12 @@ from sglang.kernels.ops.speculative.dspark.dspark_accept import (
     AcceptGreedy,
     accept_sampling,
 )
+from sglang.kernels.ops.speculative.step_tail import (
+    STEP_TAIL,
+    accept_sampling_sparse,
+    prepare_topk,
+    tail_transform,
+)
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.kimi_k31_dflash_binding import (
@@ -85,6 +91,11 @@ from sglang.srt.speculative.dflash_draft_ring import (
     DFlashDraftKVRing,
     draft_kv_ring_is_paged,
     draft_kv_ring_rows_per_req_from_config,
+)
+from sglang.srt.speculative.dflash_draft_window import (
+    check_draft_window_backend,
+    draft_window_reach,
+    is_draft_window_pool,
 )
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
@@ -573,6 +584,9 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._warned_sampling_fallback = False
         self._warned_lilicorr_eager = False
         self._draft_probs_buf = None
+        self._step_tail_raw = False
+        if STEP_TAIL:
+            prepare_topk(torch.device("cuda", gpu_id))
         self._full_embed_gpu: Optional[torch.Tensor] = None
         # Under dp attention, peer DP ranks run different (idle) paths, so
         # spec broadcasts must stay within the attn-TP group.
@@ -844,6 +858,23 @@ class DFlashWorkerV2(BaseSpecWorker):
             logger.info("DFLASH aux graph runs on a side stream beside the draft prep")
         self._init_verify_planner()
 
+    @property
+    def draft_window_reaches(self) -> dict[str, int]:
+        # A window-geometry draft pool reads its window back from the block's
+        # first query row. Every PP stage reports it, hosting the draft or not:
+        # the stages' SWA window tails must match the decode's.
+        num_draft_tokens = get_spec().speculative_num_draft_tokens
+        draft_model_config = self.model_runner.spec_aux_config.draft_model_config
+        if num_draft_tokens is None or draft_model_config is None:
+            return {}
+        reach = draft_window_reach(
+            draft_model_config.hf_config, block_size=int(num_draft_tokens)
+        )
+        router = self.model_runner.token_to_kv_pool.layer_router
+        if reach is None or not router.routes_to(IdSpaceKind.SLIDING_WINDOW):
+            return {}
+        return {router.storage_name(IdSpaceKind.SLIDING_WINDOW): reach}
+
     def _init_verify_planner(self) -> None:
         """Confidence-scheduled verify (SGLANG_RAGGED_VERIFY_MODE cap-accept or
         compact) on DSpark's verify planner and target-verify executor. DFLASH
@@ -954,6 +985,25 @@ class DFlashWorkerV2(BaseSpecWorker):
         processors[0].defer_verify_gather = True
         return processors[0]
 
+    def _step_tail_eligible(self, verify: VerifyStep, draft_input) -> bool:
+        """The selector's sampled accept reads the logits and nothing after it needs
+        the dense row (the simulated acceptance argmax keeps its order)."""
+        sampling_info = verify.batch.sampling_info
+        facts = sampling_info.facts
+        vocab = int(self._target_logits_processor.vocab_size)
+        return (
+            self._selector_sample is not None
+            and not self._block_verification
+            and not verify.batch.return_logprob
+            and not facts.edits_logits
+            and sampling_info.sampling_mask_batch_indices is None
+            and facts.need_top_k
+            and not facts.need_min_p
+            and not (facts.need_top_p and sampling_info.sampling_seeds is not None)
+            and draft_input.max_top_k is not None
+            and 0 < int(draft_input.max_top_k) < vocab
+        )
+
     def _can_skip_verify_logits(self, verify: VerifyStep) -> bool:
         """The accept reads only the target argmax: the vocab shards stay ungathered."""
         sampling_info = verify.batch.sampling_info
@@ -1054,6 +1104,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._draft_worker.init_attention_backends()
         if self.draft_kv_ring is not None:
             self.draft_model_runner.attn_backend.set_draft_kv_ring(self.draft_kv_ring)
+        if is_draft_window_pool(self.draft_model_runner.token_to_kv_pool):
+            check_draft_window_backend(self.draft_model_runner.attn_backend)
         self._need_mamba_verify_commit = mambaish_config(
             self.model_runner.model_config
         ) is not None and hasattr(
@@ -1977,6 +2029,24 @@ class DFlashWorkerV2(BaseSpecWorker):
         cutoff_verify_lens: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Scatter the selector's sparse q into a dense one for DSpark's kernel."""
+        if self._step_tail_raw:
+            target_lp = self._target_logits_processor
+            num_correct_drafts, bonus_tokens, cap_trim_lens = accept_sampling_sparse(
+                candidates=candidates,
+                raw_logits=next_token_logits,
+                candidate_ids=candidate_ids,
+                q_rows=q_rows,
+                sampling_info=sampling_info,
+                max_top_k=int(draft_input.max_top_k),
+                logit_scale=target_lp.logit_scale,
+                softcap=target_lp.final_logit_softcapping,
+                cutoff_verify_lens=cutoff_verify_lens,
+            )
+            return (
+                num_correct_drafts.to(torch.int32),
+                bonus_tokens.to(torch.int64),
+                cap_trim_lens,
+            )
         bs, block = candidates.shape
         gamma = block - 1
         vocab = int(next_token_logits.shape[-1])
@@ -3728,6 +3798,21 @@ class DFlashWorkerV2(BaseSpecWorker):
             if not (argmax_on_shard or sparse_on_shard):
                 logits_output.next_token_logits = target_lp.finish_deferred_gather(
                     logits_output.next_token_logits
+                )
+
+        self._step_tail_raw = False
+        if (
+            STEP_TAIL
+            and not target_lp.do_tensor_parallel_all_gather
+            and logits_output.next_token_logits.dtype == torch.float32
+        ):
+            # The target logits are the raw lm_head output (logits_processor).
+            self._step_tail_raw = self._step_tail_eligible(verify, draft_input)
+            if not self._step_tail_raw:
+                tail_transform(
+                    logits_output.next_token_logits,
+                    logit_scale=target_lp.logit_scale,
+                    softcap=target_lp.final_logit_softcapping,
                 )
 
         logits, info = verify.adjust(
