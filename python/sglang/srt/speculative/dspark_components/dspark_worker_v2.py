@@ -1124,6 +1124,41 @@ class DSparkWorkerV2(BaseSpecWorker):
             after=self._verify_inputs_ready,
         )
 
+    def _short_turn_window(self, batch, draft_input):
+        step = batch.short_turn
+        turn = step.turn
+        generations = self.model_runner.req_to_token_pool.req_generation
+        if (
+            turn.req.kv.req_pool_idx != turn.slot
+            or int(generations[turn.slot]) != turn.generation
+        ):
+            raise RuntimeError("Short prompt no longer owns its request slot")
+        view = step.target_view(batch)
+        bound = view.seq_lens_cpu
+        if bound is None and draft_input.nxt_kv_lens_cpu is not None:
+            live = draft_input.nxt_kv_lens_cpu
+            bound = torch.cat((live, live.new_full((step.k,), step.padded_end)))
+        window = alloc_verify_window(
+            batch=view,
+            bs=len(view.seq_lens),
+            device=self.device,
+            verify_num_draft_tokens=self.verify_num_draft_tokens,
+            block_pos_offsets=self._block_pos_offsets,
+            model_runner=self.model_runner,
+            seq_lens_cpu=bound,
+        )
+        return view, window
+
+    def _run_short_turn(self, view, window, draft_input):
+        result = self._verify_executor.run_non_compact(
+            batch=view,
+            draft_input=draft_input,
+            verify_ids_2d=view.input_ids,
+            verify_window=window,
+        )
+        view.short_turn.consume(self, view, window, result)
+        return result
+
     def _forward_decode(
         self,
         batch: ScheduleBatch,
@@ -1156,6 +1191,9 @@ class DSparkWorkerV2(BaseSpecWorker):
                 local_only=target_local_only or self.draft_parallel_layout.local_dp,
             )
 
+        step = batch.short_turn
+        if step is not None:
+            target_view, target_window = self._short_turn_window(batch, draft_input)
         if batch.forward_mode.is_idle():
             self._observers.note_idle_decode_step()
             if get_parallel().attn_dp_enabled:
@@ -1165,6 +1203,9 @@ class DSparkWorkerV2(BaseSpecWorker):
                     coordination_plan.apply(
                         batch, "target", rank, local_only=target_local_only
                     )
+            if step is not None:
+                self._run_short_turn(target_view, target_window, draft_input)
+            elif get_parallel().attn_dp_enabled:
                 self._verify_executor.run_idle_participation(
                     batch=batch, idle_layout=self._idle_verify_ragged_layout(batch)
                 )
@@ -1182,7 +1223,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         target_model = self.target_worker.model_runner.model
         anchor_ids = (
             self._proposer.draft_block_ids_view(bs=bs, device=prefix_lens.device)
-            if self._prepare_inputs_once
+            if self._prepare_inputs_once and step is None
             else None
         )
         window_seq_lens_cpu = (
@@ -1190,17 +1231,25 @@ class DSparkWorkerV2(BaseSpecWorker):
             if batch.seq_lens_cpu is not None
             else draft_input.nxt_kv_lens_cpu
         )
-        verify_window = alloc_verify_window(
-            batch=batch,
-            bs=bs,
-            device=device,
-            verify_num_draft_tokens=self.verify_num_draft_tokens,
-            block_pos_offsets=self._block_pos_offsets,
-            model_runner=self.model_runner,
-            seq_lens_cpu=window_seq_lens_cpu,
-            bonus=draft_input.bonus_tokens.view(-1) if anchor_ids is not None else None,
-            anchor_ids=anchor_ids,
-        )
+        if step is not None:
+            verify_window = target_window.draft_prefix(
+                batch, self.draft_model_runner.runner_ids
+            )
+            batch.out_cache_loc = verify_window.verify_cache_loc
+        else:
+            verify_window = alloc_verify_window(
+                batch=batch,
+                bs=bs,
+                device=device,
+                verify_num_draft_tokens=self.verify_num_draft_tokens,
+                block_pos_offsets=self._block_pos_offsets,
+                model_runner=self.model_runner,
+                seq_lens_cpu=window_seq_lens_cpu,
+                bonus=draft_input.bonus_tokens.view(-1)
+                if anchor_ids is not None
+                else None,
+                anchor_ids=anchor_ids,
+            )
         if self._verify_inputs_ready is not None:
             # The verify's inputs are final here; the early metadata waits for this.
             self._verify_inputs_ready.record()
@@ -1241,7 +1290,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 sampling_info=sampling_info,
                 anchor_prepared=anchor_ids is not None,
             )
-        if self._verify_inputs_ready is not None:
+        if self._verify_inputs_ready is not None and step is None:
             self._stage_target_verify_metadata(
                 batch=batch,
                 verify_window=verify_window,
@@ -1276,9 +1325,13 @@ class DSparkWorkerV2(BaseSpecWorker):
         verify_ids_2d = proposal.verify_ids
         if verify_ids_2d is None:
             verify_ids_2d = torch.cat(
-                [draft_block_ids[:, :1], draft_tokens], dim=1
+                [draft_block_ids[:, :1], draft_tokens],
+                dim=1,
+                out=target_view.input_ids[:bs] if step is not None else None,
             ).contiguous()
         else:
+            if step is not None:
+                target_view.input_ids[:bs].copy_(verify_ids_2d)
             self.num_folded_verify_ids_steps += 1
             if self.num_folded_verify_ids_steps == 1:
                 logger.info("Verify ids read from the draft graph output (first step).")
@@ -1319,7 +1372,12 @@ class DSparkWorkerV2(BaseSpecWorker):
                     ),
                 )
         with self._observers.segment(InfoSegment.TARGET_VERIFY):
-            if run_compact:
+            if step is not None:
+                target_verify = self._run_short_turn(
+                    target_view, target_window, draft_input
+                )
+                hidden_strided = None
+            elif run_compact:
                 target_verify, hidden_strided = self._verify_executor.run_compact(
                     batch=batch,
                     layout=layout,

@@ -898,6 +898,12 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 batch.draft_global_num_tokens_for_logprob
             )
 
+        target_counts = getattr(batch, "short_turn_target_counts", None)
+        if not is_draft_worker and target_counts is not None:
+            # Raw verify groups, including on idle peers. The spec input scales once.
+            global_num_tokens_source = target_counts
+            global_num_tokens_for_logprob_source = target_counts
+
         if global_num_tokens_source is None:
             return
 

@@ -112,6 +112,10 @@ class DFlashVerifyInput(SpecInput):
                 batch.max_seq_len_host = (
                     max((req.seqlen for req in reqs), default=0) + self.draft_token_num
                 )
+                if getattr(batch, "short_turn", None) is not None:
+                    batch.max_seq_len_host = max(
+                        batch.max_seq_len_host, batch.short_turn.padded_end
+                    )
         verify_forward_batch = ForwardBatch.init_new(
             batch,
             target_worker.model_runner,

@@ -41,7 +41,12 @@ class TestDPBalanceStats(CustomTestCase):
         get_idle_batch=None,
         sync_wait_carry=None,
         wait_seconds=None,
+        short_turn=None,
+        peer_vote=None,
+        dissent=None,
+        require_mlp_tp_gather=True,
     ):
+        tp_size = 4 if short_turn is not None else 1
         if reqs is None:
             # One-token rows, the shortest a decode row can be.
             reqs = [
@@ -69,7 +74,13 @@ class TestDPBalanceStats(CustomTestCase):
             peer[10] = (
                 peer_tokens if peer_attention_pairs is None else peer_attention_pairs
             )
-            output.copy_(torch.stack([local, peer]).flatten())
+            rows = output.view(2, tp_size, -1)
+            rows[0], rows[1] = local, peer
+            if short_turn is not None:
+                peer_vote_row = peer_vote or dp_attn.ShortTurnVote()
+                rows[1, :, 13:-1] = torch.tensor(peer_vote_row.columns())
+                if dissent is not None:
+                    rows[0, -1, 13:-1] = torch.tensor(dissent.columns())
 
         # all_gather reads the clock once before and once after the collective.
         clock = (
@@ -90,13 +101,14 @@ class TestDPBalanceStats(CustomTestCase):
                 "get_parallel",
                 return_value=SimpleNamespace(
                     num_dp_ranks=2,
-                    attn_tp_size=1,
+                    attn_dp_rank=0,
+                    attn_tp_size=tp_size,
                     attn_cp_size=1,
                     tp_group=SimpleNamespace(
                         device_group=object(),
                         device="cpu",
                         cpu_group=object(),
-                        active_ranks_cpu=torch.ones(2, dtype=torch.int64),
+                        active_ranks_cpu=torch.ones(2 * tp_size, dtype=torch.int64),
                     ),
                 ),
             ),
@@ -115,11 +127,94 @@ class TestDPBalanceStats(CustomTestCase):
                 get_idle_batch=get_idle_batch
                 or Mock(side_effect=AssertionError("local batch must not be replaced")),
                 disable_cuda_graph=False,
-                require_mlp_tp_gather=True,
+                require_mlp_tp_gather=require_mlp_tp_gather,
                 disable_overlap_schedule=True,
                 offload_tags=set(),
                 sync_wait_carry=sync_wait_carry,
+                short_turn=short_turn,
             )
+
+    def test_short_turn_keeps_draft_counts(self):
+        for gather in (True, False):
+            with self.subTest(gather=gather):
+                vote = dp_attn.ShortTurnVote(17, 48, 512, 1024)
+                result = self._prepare_dp2_batch(
+                    ForwardMode.DECODE,
+                    48,
+                    40,
+                    short_turn=vote,
+                    require_mlp_tp_gather=gather,
+                )
+                self.assertTrue(vote.accepted)
+                self.assertEqual(result.global_num_tokens, [48, 40] if gather else [48])
+                self.assertEqual(
+                    result.global_num_tokens_for_logprob, result.global_num_tokens
+                )
+                self.assertEqual(
+                    result.short_turn_target_counts, [96, 40] if gather else [96]
+                )
+
+    def test_short_turn_checks_every_tp_member(self):
+        Vote = dp_attn.ShortTurnVote
+        for veto in (
+            Vote(),
+            Vote(18, 48, 512, 1024),
+            Vote(17, 47, 512, 1024),
+            Vote(17, 48, 576, 1024),
+            Vote(17, 48, 512, 1025),
+        ):
+            with self.subTest(veto=veto):
+                vote = Vote(17, 48, 512, 1024)
+                result = self._prepare_dp2_batch(
+                    ForwardMode.DECODE,
+                    48,
+                    95,
+                    short_turn=vote,
+                    peer_vote=Vote(23, 1, 64, 576),
+                    dissent=veto,
+                )
+                self.assertFalse(vote.accepted)
+                self.assertEqual(result.short_turn_target_counts, [48, 96])
+        with self.assertRaisesRegex(RuntimeError, "diverged"):
+            self._prepare_dp2_batch(
+                ForwardMode.DECODE,
+                48,
+                95,
+                short_turn=Vote(17, 48, 896, 2048, active=True),
+                dissent=Vote(),
+            )
+
+    def test_short_turn_single_member_cancellation(self):
+        vote = dp_attn.ShortTurnVote(17, 48, 896, 2048, active=True)
+        result = self._prepare_dp2_batch(
+            ForwardMode.DECODE,
+            48,
+            40,
+            short_turn=vote,
+            dissent=dp_attn.ShortTurnVote(
+                17, 48, 896, 2048, active=True, cancelled=True
+            ),
+        )
+        self.assertTrue(vote.cancelled)
+        self.assertFalse(vote.accepted)
+        self.assertIsNone(result.short_turn_target_counts)
+
+    def test_short_turn_idle_peer_joins_after_decode_drains(self):
+        empty = dp_attn.ShortTurnVote()
+        active = dp_attn.ShortTurnVote(17, 17, 896, 1025, active=True)
+        for local, peer, counts in ((active, empty, [17, 0]), (empty, active, [0, 17])):
+            result = self._prepare_dp2_batch(
+                None,
+                0,
+                0,
+                get_idle_batch=SimpleNamespace,
+                short_turn=local,
+                peer_vote=peer,
+            )
+            self.assertEqual(result.global_num_tokens, [0, 0])
+            self.assertEqual(result.short_turn_target_counts, counts)
+            self.assertIsNone(result.dp_balance_stats)
+        self.assertIsNone(self._prepare_dp2_batch(None, 0, 0, short_turn=empty))
 
     def test_attached_to_batch_after_dp_gather(self):
         result = self._prepare_dp2_batch(

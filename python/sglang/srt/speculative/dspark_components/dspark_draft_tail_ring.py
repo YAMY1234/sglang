@@ -138,6 +138,10 @@ class DSparkDraftTailRing(DFlashDraftKVRing):
     def reset_floor(self, req_pool_idx: int, seq_len: int) -> None:
         self._set_floor(req_pool_idx, seq_len)
 
+    def start_local_prompt(self, slot: int, cached: int, req_generation: torch.Tensor):
+        self.reset_floor(slot, cached)
+        self._floor_generation[slot] = req_generation[slot]
+
     def record_floors(self, reqs, prefix_lens, req_generation: torch.Tensor) -> None:
         super().record_floors(reqs, prefix_lens, req_generation)
         self._floor_base[:, 0].copy_(self.min_pos)
