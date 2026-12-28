@@ -10,7 +10,10 @@ import torch
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.speculative import dflash_worker_v2 as dflash_mod
 from sglang.srt.speculative.dspark_components.dspark_verify import TargetVerifyExecutor
-from sglang.srt.speculative.spec_utils import simulated_acc_len_generator
+from sglang.srt.speculative.spec_utils import (
+    sample_simulated_acc_len,
+    simulated_acc_len_generator,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -68,7 +71,6 @@ def test_dflash_held_row_retries_the_same_block(monkeypatch, mean):
     worker._tp_sync = SimpleNamespace(sync=lambda site, tensor: None)
     worker._use_triton_accept_bonus = False
     worker._simulated_acc_len_rng = simulated_acc_len_generator(3)
-    worker._turns_draws = []
     worker.device = torch.device("cpu")
     worker.block_size = 4
     a = SimpleNamespace(turns_steps=2, turns_holds=0, turns_draft=None)
@@ -101,9 +103,20 @@ def test_dflash_held_row_retries_the_same_block(monkeypatch, mean):
         assert result.new_seq_lens[row] == 50
         assert result.bonus_tokens[row] == 10
     retry = run([a], [False], 98)
-    assert retry.accept_lens[0] == first.accept_lens[1] > 0
-    assert retry.bonus_tokens[0] == first.bonus_tokens[1]
-    assert torch.equal(retry.tokens[0], first.tokens[1])
+    assert retry.accept_lens[0] > 0
+    if mean:
+        # One forced length per step for the whole batch, held rows or not.
+        rng = simulated_acc_len_generator(3)
+        want = [
+            sample_simulated_acc_len(mean, "match-expected", 4, generator=rng)
+            for _ in range(3)
+        ]
+        got = [first.accept_lens[1], second.accept_lens[0], retry.accept_lens[0]]
+        assert [int(n) for n in got] == want
+    else:
+        assert retry.accept_lens[0] == first.accept_lens[1]
+        assert retry.bonus_tokens[0] == first.bonus_tokens[1]
+        assert torch.equal(retry.tokens[0], first.tokens[1])
 
 
 @pytest.mark.parametrize("make_draw", [_dspark_draw, _dflash_draw])

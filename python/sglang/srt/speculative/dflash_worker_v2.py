@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING, List, Optional, Tuple
 import torch
 
 from sglang.kernels.ops.memory.small_copy import try_small_copy
-from sglang.kernels.ops.sampling import argmax as sampling_argmax
 from sglang.kernels.ops.speculative.cache_locs import (
     assign_extend_cache_locs_func,
     rebuild_compact_draft_req_to_token_func,
@@ -173,7 +172,6 @@ from sglang.srt.speculative.spec_utils import (
     check_simulate_acc_token_mode,
     draft_pp_context,
     draft_tp_context,
-    sample_simulated_acc_len,
     simulated_acc_len_generator,
 )
 from sglang.srt.utils import (
@@ -601,7 +599,6 @@ class DFlashWorkerV2(BaseSpecWorker):
             if SIMULATE_ACC_LEN > 0
             else None
         )
-        self._turns_draws = []
 
         # DP drafts use per-DP attention TP, independent of idle peers. CP
         # drafts use full TP without CP, including their backend and KV pool.
@@ -2936,25 +2933,6 @@ class DFlashWorkerV2(BaseSpecWorker):
             elif held:
                 req.turns_draft = tuple(t[i].clone() for t in tensors)
 
-    def _turns_simulated_drafts(self, batch):
-        # The seeded stream is shared. Index it by each request's productive
-        # decode steps so a hold consumes no draw, even when other rows run.
-        steps = [r.turns_steps - r.turns_holds for r in batch.reqs]
-        draws = self._turns_draws
-        for _ in range(len(draws), max(steps)):
-            draws.append(
-                sample_simulated_acc_len(
-                    SIMULATE_ACC_LEN,
-                    SIMULATE_ACC_METHOD,
-                    self.block_size,
-                    generator=self._simulated_acc_len_rng,
-                )
-                - 1
-            )
-        return async_h2d(
-            [draws[s - 1] for s in steps], dtype=torch.int64, device=self.device
-        )
-
     def _accept_block(
         self,
         *,
@@ -3078,27 +3056,11 @@ class DFlashWorkerV2(BaseSpecWorker):
                         target_predict=target_predict,
                     )
                 )
-        turns_sim = turns_batch is not None and SIMULATE_ACC_LEN > 0
-        if turns_sim:
-            num_correct_drafts = self._turns_simulated_drafts(turns_batch)
-            if SIMULATE_ACC_TOKEN_MODE == "fixed":
-                bonus_tokens.fill_(100)
-            elif target_predict is None:
-                rows = torch.arange(bs, device=self.device) * self.block_size
-                bonus_tokens.copy_(
-                    sampling_argmax(next_token_logits[rows + num_correct_drafts])
-                )
-            else:
-                bonus_tokens.copy_(
-                    target_predict.gather(1, num_correct_drafts[:, None])[:, 0]
-                )
-            cap_trim_lens = None
-        if accept_tokens is None or turns_sim:
+        if accept_tokens is None:
             if self._use_triton_accept_bonus:
-                if accept_tokens is None:
-                    _, accept_lens, _, accept_tokens, new_seq_lens = (
-                        self._next_accept_bonus_buffers(bs)
-                    )
+                _, accept_lens, _, accept_tokens, new_seq_lens = (
+                    self._next_accept_bonus_buffers(bs)
+                )
                 dflash_commit_block(
                     candidates=candidates,
                     num_correct_drafts=num_correct_drafts,
@@ -3112,10 +3074,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 accept_tokens, accept_lens = block_accept_tokens(
                     candidates, num_correct_drafts, bonus_tokens
                 )
-        if turns_sim:
-            if SIMULATE_ACC_TOKEN_MODE == "fixed":
-                accept_tokens.fill_(100)
-        elif SIMULATE_ACC_LEN > 0:
+        if SIMULATE_ACC_LEN > 0:
             # new_seq_lens, if a Triton kernel wrote it, holds the real
             # accept; it comes back rewritten from the forced lengths, or None.
             new_seq_lens = apply_dflash_simulated_acceptance(
@@ -3136,6 +3095,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             cap_trim_lens = None
         if new_seq_lens is None:
             new_seq_lens = prefix_lens + accept_lens.to(prefix_lens.dtype)
+        # A held row drops this step's draw too: holds never look at it, so the
+        # mean forced length over the steps that count stays the configured one.
         if turns_batch is not None and any(turns_batch.turns_held_cpu):
             held = turns_batch.turns_held
             num_correct_drafts.masked_fill_(held, 0)
