@@ -2842,6 +2842,7 @@ class Envs:
     # unchanged.
     SGLANG_ERGO_PREFILL_SEQ_PARALLEL = EnvBool(False)
     SGLANG_ERGO_PREFILL_SEQ_PARALLEL_MIN_TOKENS = EnvInt(2048)
+    SGLANG_ERGO_P_LAST_LAYER_LAST_TOKEN = EnvBool(False)
     # The sequence-parallel extend above (same MIN_TOKENS) under
     # --moe-a2a-backend megamoe: each rank's MegaMoE launch takes and returns its
     # own rows, with no broadcast of the routed output to every rank. Without it,

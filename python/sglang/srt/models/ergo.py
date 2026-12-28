@@ -61,7 +61,11 @@ from sglang.srt.layers.linear import (
     QKVParallelLinear,
     RowParallelLinear,
 )
-from sglang.srt.layers.logits_processor import LogitsProcessor, LogitsProcessorOutput
+from sglang.srt.layers.logits_processor import (
+    LogitsProcessor,
+    LogitsProcessorOutput,
+    extend_reads_input_logprobs,
+)
 from sglang.srt.layers.moe.ergo_mega_moe import (
     allocate_ergo_mega_moe_buffer,
     check_ergo_mega_moe_parallelism,
@@ -116,11 +120,18 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph.context_manager import (
     is_in_tc_piecewise_cuda_graph,
 )
+from sglang.srt.model_executor.runner_utils.prefill_graph import is_in_prefill_graph_scope
 from sglang.srt.models.ergo_megamoe import (
     ergo_megamoe_token_cap,
     forward_ergo_megamoe,
 )
-from sglang.srt.runtime_context import get_memory, get_parallel
+from sglang.srt.runtime_context import (
+    get_exec,
+    get_memory,
+    get_model,
+    get_observability,
+    get_parallel,
+)
 
 
 def _ergo_static_expert_map(layer_id: int):
@@ -205,6 +216,8 @@ _PREFILL_SEQ_PARALLEL_MIN_TOKENS = max(
     1, envs.SGLANG_ERGO_PREFILL_SEQ_PARALLEL_MIN_TOKENS.get()
 )
 _prefill_seq_parallel_logged = False
+_LAST_LAYER_LAST_TOKEN = envs.SGLANG_ERGO_P_LAST_LAYER_LAST_TOKEN.get()
+_last_token_logged = False
 # SGLANG_ERGO_SP_GEMM_COMM: passes of at least MIN_TOKENS overlap the all-gather
 # with the column-parallel GEMM and fuse the wo reduce-scatter into its GEMM.
 _SP_GEMM_COMM = envs.SGLANG_ERGO_SP_GEMM_COMM.get()
@@ -480,6 +493,47 @@ def _projects_draft_hidden(projector, forward_mode, capture_hidden_mode) -> bool
     )
 
 
+def _last_token_rows(
+    batch: ForwardBatch,
+    logits_processor: Optional[LogitsProcessor],
+    captures: tuple[int, ...],
+    layer_id: int,
+) -> Optional[torch.Tensor]:
+    """Called only for a sharded EXTEND. FULL captures can read the draft rows
+    alone, or also keep every final hidden state for the caller."""
+    if (
+        logits_processor is None
+        or logits_processor.return_full_logits
+        or layer_id in captures
+        or batch._original_forward_mode == ForwardMode.IDLE
+        or (
+            batch.is_prefill_only
+            and (
+                batch.token_indices_to_pool is not None
+                or batch.multi_item_delimiter_indices is not None
+            )
+        )
+        or batch.return_pooled_hidden_states
+        or get_model().is_embedding
+        or extend_reads_input_logprobs(batch)
+        or (
+            batch.capture_hidden_mode.is_full()
+            and (not captures or logits_processor.keep_last_hidden_states)
+        )
+        or get_exec().features.enable_return_routed_experts
+        or get_observability().forward_hooks
+        or get_observability().debug_tensor_dump_output_folder is not None
+        or get_is_capture_mode()
+        or is_in_prefill_graph_scope()
+        or batch._attn_output is not None
+        or not _PREFILL_QK_ROPE_KV
+        or layer_id not in getattr(get_attn_backend(), "_q16b_layers", ())
+        or envs.SGLANG_SKIP_SOFTMAX_PREFILL_THRESHOLD_SCALE_FACTOR.get()
+    ):
+        return None
+    return torch.cumsum(batch.extend_seq_lens, dim=0) - 1
+
+
 def _sp_gemm_linear_ok(linear, x: torch.Tensor) -> bool:
     """A bias-free BF16 linear the f27 SP GEMM collectives take (N % 128, K % 8)."""
     weight = linear.weight
@@ -583,6 +637,7 @@ class _SeqShard:
         # slice the replicated path routes on this rank.
         self.num_real_rows = min(max(num_tokens - self.first_row, 0), self.rows)
         self.hidden_size = hidden_size
+        self.last_rows: Optional[torch.Tensor] = None
         # NVLS collectives on hidden-wide BF16 rows when the pass fits the
         # buffers; NCCL otherwise.
         self.multimem = (
@@ -785,16 +840,36 @@ class _SeqShard:
             self.pad(partial), group=self.group
         )
 
+    def last_residuals(self, local: torch.Tensor) -> torch.Tensor:
+        # Fixed-size selection even on ranks owning no last tokens.
+        offsets = self.last_rows - self.first_row
+        owned = (offsets >= 0) & (offsets < self.num_real_rows)
+        rows = local.index_select(0, offsets.clamp(0, self.rows - 1))
+        return self.group.all_reduce(rows.masked_fill_(~owned[:, None], 0))
+
+    def final_hidden(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if self.last_rows is None:
+            return layernorm_sp.all_gather_token_rows(
+                hidden_states, group=self.group
+            )[: self.num_tokens]
+        global _last_token_logged
+        if not _last_token_logged:
+            _last_token_logged = True
+            if self.group.rank_in_group == 0:
+                logger.info(
+                    "SGLANG_ERGO_P_LAST_LAYER_LAST_TOKEN: computed %d rows, skipped %d",
+                    self.last_rows.numel(),
+                    self.num_tokens - self.last_rows.numel(),
+                )
+        # LogitsProcessor indexes only the segment ends in the original layout.
+        out = hidden_states.new_empty((self.num_tokens, self.hidden_size))
+        return out.index_copy_(0, self.last_rows, hidden_states)
+
     def gather_outputs(
         self, hidden_states: torch.Tensor, aux_hidden_states: list[torch.Tensor]
     ) -> tuple[torch.Tensor, Optional[AuxHiddenStates]]:
-        """The model's outputs for every token in order: the LM head and the
-        draft model read all of them. The aux captures go in one gather,
-        packed as the logits processor would pack them. NCCL: the outputs
-        outlive the pass, so they cannot be views of the multimem buffers."""
-        hidden_states = layernorm_sp.all_gather_token_rows(
-            hidden_states, group=self.group
-        )[: self.num_tokens]
+        """Pack all draft rows in one gather. Outputs outlive the multimem buffers."""
+        hidden_states = self.final_hidden(hidden_states)
         if not aux_hidden_states:
             return hidden_states, None
         packed = layernorm_sp.all_gather_token_rows(
@@ -812,9 +887,7 @@ class _SeqShard:
         rows first: one hidden-wide gather instead of the K x hidden one, and the
         fc on this rank's rows instead of every token on every rank."""
         global _draft_fc_rows_logged
-        hidden_states = layernorm_sp.all_gather_token_rows(
-            hidden_states, group=self.group
-        )[: self.num_tokens]
+        hidden_states = self.final_hidden(hidden_states)
         projected = projector(pack_aux_hidden_states(aux_hidden_states))
         if not _draft_fc_rows_logged:
             _draft_fc_rows_logged = True
@@ -943,6 +1016,7 @@ class ErgoModel(nn.Module):
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
         input_embeds: Optional[torch.Tensor] = None,
+        logits_processor: Optional[LogitsProcessor] = None,
     ) -> tuple[torch.Tensor, Optional[AuxHiddenStates]]:
         if input_embeds is None:
             input_embeds = self.tok_embeddings(input_ids)
@@ -961,6 +1035,14 @@ class ErgoModel(nn.Module):
         next_linears = [layer.attention.wqkv for layer in self.layers[1:]] + [None]
         aux_hidden_states = []
         for layer_id, layer in enumerate(self.layers):
+            if (
+                _LAST_LAYER_LAST_TOKEN
+                and seq_shard is not None
+                and layer_id == len(self.layers) - 1
+            ):
+                seq_shard.last_rows = _last_token_rows(
+                    forward_batch, logits_processor, self.aux_capture_layer_ids, layer_id
+                )
             residual_stream, hidden_states = layer(
                 residual_stream,
                 hidden_states,
@@ -1014,8 +1096,6 @@ class ErgoForCausalLM(nn.Module):
     @classmethod
     def get_model_config_for_expert_location(cls, config):
         # Online placement permutes the router itself and needs no remap table.
-        from sglang.srt.runtime_context import get_exec
-
         moe = get_exec().moe
         if moe.init_expert_location == "trivial" or moe.enable_eplb:
             return None
@@ -1052,7 +1132,7 @@ class ErgoForCausalLM(nn.Module):
         input_embeds: Optional[torch.Tensor] = None,
     ) -> LogitsProcessorOutput:
         hidden_states, aux_hidden_states = self.model(
-            input_ids, positions, forward_batch, input_embeds
+            input_ids, positions, forward_batch, input_embeds, self.logits_processor
         )
         output = self.logits_processor(
             input_ids,
@@ -1367,6 +1447,9 @@ class ErgoBlock(nn.Module):
             forward_batch=forward_batch,
             seq_shard=seq_shard,
         )
+        if seq_shard is not None and seq_shard.last_rows is not None:
+            residual_stream = seq_shard.last_residuals(residual_stream)
+            seq_shard = None
         fuse_moe_out = (
             _FUSE_FFN_OUT_NORMS
             and (seq_shard is None or _P_DENSE_MXFP8_FUSED)
@@ -1539,6 +1622,20 @@ class ErgoAttention(nn.Module):
             and not is_in_breakable_cuda_graph()
         ):
             q = self._prefill_norm_rope_store_kv(qkv, positions, forward_batch)
+            if seq_shard is not None and seq_shard.last_rows is not None:
+                if q is not None:
+                    attention_output = self.attn(
+                        q.index_select(0, seq_shard.last_rows),
+                        None,
+                        None,
+                        forward_batch,
+                        save_kv_cache=False,
+                        ergo_last_token=True,
+                    )
+                    output, _ = self.wo(attention_output)
+                    return output
+                # No fused KV target (e.g. context parallelism). Keep the full block.
+                seq_shard.last_rows = None
             if q is not None:
                 attention_output = self.attn(
                     q, None, None, forward_batch, save_kv_cache=False

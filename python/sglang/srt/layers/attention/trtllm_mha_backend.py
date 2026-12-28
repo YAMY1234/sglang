@@ -2945,9 +2945,21 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     out = out.view_as(q)
                 prefix_reqs = self.forward_metadata.mixed_prefill_reqs
                 prefix_tokens = self.forward_metadata.mixed_prefill_tokens
+                if kwargs.get("ergo_last_token"):
+                    md = self.forward_metadata
+                    # Earlier layers can cache only the multi-token prefix's pages.
+                    if prefix_reqs >= 0:
+                        md.q16b_page_ids = None
+                    o = _trtllm_context_attn(
+                        q,
+                        torch.arange(q.shape[0] + 1, dtype=torch.int32, device=q.device),
+                        md.cache_seqlens_int32,
+                        1,
+                        cu_seqlens_kv=md.cu_seqlens_k,
+                    )
                 # FMHA-v2 platforms (SM90/SM120) never get here, so the FP8 tail
                 # runs on trtllm-gen only and never hands an FP8 Q to XQA.
-                if (
+                elif (
                     prefix_reqs >= 0
                     and self.layer_kv_dtype(layer)
                     in (torch.float16, torch.bfloat16, torch.float8_e4m3fn)
