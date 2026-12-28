@@ -54,7 +54,8 @@ SGL_DEVICE uint32_t pack(const float* x, float scale) {
 
 SGL_DEVICE float warp_max(float a) {
   float b;
-  asm("redux.sync.max.f32 %0, %1, 0xffffffff;" : "=f"(b) : "f"(a));
+  // volatile: every lane must run it, also where only lane 0 uses the result.
+  asm volatile("redux.sync.max.f32 %0, %1, 0xffffffff;" : "=f"(b) : "f"(a));
   return b;
 }
 
@@ -218,9 +219,11 @@ struct MuseSparkA2ASend {
     TensorMatcher({E.unwrap() + 1}).with_dtype<int>().with_device(dev).verify(scratch);
     TensorMatcher({N, 4096}).with_dtype<bf16_t>().with_device(dev).verify(x);
     TensorMatcher({4096}).with_dtype<bf16_t>().with_device(dev).verify(gamma);
-    TensorMatcher({N, 8}).with_dtype<int>().with_device(dev).verify(ids);
-    TensorMatcher({N, 8}).with_dtype<float>().with_device(dev).verify(weights);
+    TensorMatcher({N, 8}).with_strides({-1, 1}).with_dtype<int>().with_device(dev).verify(ids);
+    TensorMatcher({N, 8}).with_strides({-1, 1}).with_dtype<float>().with_device(dev).verify(weights);
     const int n = N.unwrap();
+    // Torch keeps any row stride on a tensor with fewer than two rows.
+    RuntimeCheck(n < 2 || (ids.stride(0) == 8 && weights.stride(0) == 8), "ids and weights must be packed");
     const device::a2a_send::Params p{
         static_cast<uint8_t*>(workspace.data_ptr()), static_cast<int*>(scratch.data_ptr()),
         static_cast<const uint4*>(x.data_ptr()), static_cast<const uint4*>(gamma.data_ptr()),
