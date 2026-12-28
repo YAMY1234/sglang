@@ -60,6 +60,25 @@ def test_qk_norm_matches_native(num_tokens, rope, cache_dtype):
             _assert_close(out, ref)
 
 
+def test_pp_last_rows_kv_bytes():
+    if torch.version.hip or torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("Muse Spark GB300 prefill")
+    torch.manual_seed(1)
+    # TP1 layer 61 has no RoPE. Keep the real GEMM widths and prefill store.
+    q, kv = 128 * 64, 16 * 64
+    x = torch.randn(8192, 8192, device="cuda", dtype=torch.bfloat16)
+    w = torch.randn(2 * (q + kv), 8192, device="cuda", dtype=x.dtype) * 0.01
+    slots = torch.randperm(len(x), device="cuda") + 1
+
+    def store(heads, weight):
+        cache = torch.empty(2, len(x) + 1, kv, device="cuda", dtype=torch.float8_e4m3fn)
+        norm = FusedQKNorm(head_dim=64, num_q_heads=heads, num_kv_heads=16, eps=1e-5)
+        norm(torch.nn.functional.linear(x, weight), kv_store=(*cache, slots))
+        return cache[:, 1:].view(torch.uint8)
+
+    assert torch.equal(store(128, w), store(0, w[q : q + 2 * kv]))
+
+
 def _assert_close(out, ref):
     # One e4m3 step is 2^-3 relative; Triton and torch may round a tie apart.
     tol = 0.125 if out.dtype == torch.float8_e4m3fn else 2e-2
