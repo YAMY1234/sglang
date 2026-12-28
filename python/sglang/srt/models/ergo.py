@@ -291,6 +291,10 @@ class _ErgoBf16FullKMethod(UnquantizedLinearMethod):
         super().__init__()
         self.full_weight = weight
 
+    def apply(self, layer, x, bias=None):
+        # Passes outside sequence parallelism: cuBLAS takes the strided shard as it is.
+        return torch.nn.functional.linear(x, layer.weight, bias)
+
 
 def _to_full_bf16(linear, group) -> None:
     w = linear.weight.data
