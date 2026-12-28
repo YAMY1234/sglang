@@ -32,6 +32,8 @@ _AG_TILES = (
     (64, 128, False, (1, 1)),
 )
 _RS_TILES = ((128, 256, False, (1, 1)), (64, 128, False, (1, 1)))
+# MXFP8 GEMM-RS: (mma_m, mma_n, cluster_mn); mma_m 256 is the 2-CTA instruction.
+_RS_MXFP8_TILE = (256, 256, (2, 1))
 _compiled = {}
 
 
@@ -330,6 +332,86 @@ def matmul_reduce_scatter(
     # The kernel's exit-flag offsets depend on M. Even after this rank exits,
     # a peer may still be resetting its previous exit slots. A changed M can
     # reuse those slots as producer flags, so fence ALL peers before reuse.
+    ws.handle.barrier(channel=0)
+    _compiled[key](**args)
+    return out[:rows]
+
+
+def matmul_reduce_scatter_mxfp8(
+    x,
+    weight,
+    weight_scale,
+    group,
+    *,
+    quantize: Callable,
+    workspace: Callable[..., SPCollectiveGemmWorkspace],
+    tile=_RS_MXFP8_TILE,
+):
+    """reduce_scatter(x @ W.T, SUM, dim=0) with x quantized to MXFP8 and W the
+    [N, K] E4M3 weight with its swizzled UE8M0 scales, one fused kernel; the BF16
+    partials and their FP32 multicast reduce are those of `matmul_reduce_scatter`.
+    `x` may come quantized, as `(q, scale)` over the shard-padded rows."""
+    import cuda.bindings.driver as cuda
+    import cutlass.cute as cute
+
+    from sglang.kernels.ops.communication.cutlass_mxfp8_gemm_reduce_scatter import (
+        Sm100Mxfp8GemmReduceScatterLDMCKernel,
+    )
+
+    mma_m, mma_n, cluster = tile
+    n, k = weight.shape
+    world, rank = dist.get_world_size(group), dist.get_rank(group)
+    if isinstance(x, tuple):
+        q, scale = x
+        rows = q.shape[0] // world
+    else:
+        if x.shape[0] % world:
+            raise ValueError("GEMM-RS input rows must be padded to the TP world size")
+        rows = x.shape[0] // world
+        q, scale = quantize(_pad_shards(x.contiguous(), world, mma_m))
+    m = q.shape[0]
+    if (
+        weight.dtype != torch.float8_e4m3fn
+        or q.dtype != torch.float8_e4m3fn
+        or n % mma_n
+        or k % 128
+        or (m // world) % mma_m
+        or world not in (2, 4, 8)
+    ):
+        raise ValueError(
+            "MXFP8 GEMM-RS requires E4M3 [M,K] x [N,K], K%128=0, N%mma_n=0 and "
+            "shard rows padded to mma_m"
+        )
+    cta_m = mma_m // (2 if mma_m == 256 else 1)
+    bf16 = torch.empty(0, dtype=torch.bfloat16, device=q.device)
+    ws = workspace("rs", group, m, n, bf16, cta_m, (cta_m, mma_n))
+    out = bf16.new_empty((m // world, n))
+    if weight_scale.ndim == 2:
+        weight_scale = weight_scale.t()
+    args = dict(
+        a=_tensor(q.view(torch.uint8)),
+        b=_tensor(weight.view(torch.uint8)),
+        sfa=_tensor(scale.contiguous().view(torch.uint8).view(-1)),
+        sfb=_tensor(weight_scale.contiguous().view(torch.uint8).view(-1)),
+        c=_tensor(ws.storage[:m]),
+        comm_in_multicast_tensor=_tensor(ws.multicast[:m]),
+        comm_out_unicast_tensor=_tensor(out),
+        barrier_flag_unicast=_tensor(ws.flags),
+        barrier_flag_multicast=_tensor(ws.flag_multicast),
+        barrier_flag_unicast_per_peer=tuple(_tensor(t) for t in ws.peer_flags),
+        stream=cuda.CUstream(torch.cuda.current_stream().cuda_stream),
+    )
+    key = ("rs-mxfp8", q.device, k, n, world, rank, tile)
+    if key not in _compiled:
+        gemm = Sm100Mxfp8GemmReduceScatterLDMCKernel(
+            (mma_m, mma_n), cluster, rank, world
+        )
+        _compiled[key] = cute.compile(
+            gemm,
+            **args,
+            max_active_clusters=ws.sms // (cluster[0] * cluster[1]),
+        )
+    # As in `matmul_reduce_scatter`: fence all peers before the flags are reused.
     ws.handle.barrier(channel=0)
     _compiled[key](**args)
     return out[:rows]

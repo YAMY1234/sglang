@@ -13,6 +13,7 @@ from sglang.srt.utils import is_hip
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.layers.quantization.base_config import QuantizationConfig
+    from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
 
 logger = logging.getLogger(__name__)
 
@@ -143,6 +144,32 @@ def configure_kv_cache_dtype(
         kv_cache_dtype_str = "auto"
 
     return kv_cache_dtype_str, kv_cache_dtype
+
+
+def resolve_swa_kv_cache_dtype(kvc: "KVCacheConfigurator") -> torch.dtype:
+    from sglang.srt.runtime_context import attention_backends, get_memory
+
+    memory = get_memory()
+    setting = memory.swa_kv_cache_dtype
+    if kvc.is_draft_worker or setting == "auto":
+        return kvc.kv_cache_dtype
+    if setting != "bf16":
+        raise ValueError(f"Unsupported --swa-kv-cache-dtype {setting}")
+    if (
+        not kvc.is_hybrid_swa
+        or kvc.use_mla_backend
+        or kvc.is_hybrid_swa_compress
+        or memory.enable_unified_memory
+        or kvc.kv_cache_dtype not in (torch.float8_e4m3fn, torch.bfloat16)
+        or kvc.kv_cache_dtype_str == "mxfp8"
+        or attention_backends() != ("trtllm_mha", "trtllm_mha")
+    ):
+        raise ValueError(
+            "--swa-kv-cache-dtype bf16 requires a hybrid MHA sliding-window "
+            "pool without unified memory, BF16 or fp8_e4m3 global KV, "
+            "and trtllm_mha for both prefill and decode."
+        )
+    return torch.bfloat16
 
 
 def draft_reads_packed_dsa_kv(
