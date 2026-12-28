@@ -2315,6 +2315,7 @@ class Envs:
     # query as FP8 into the attention's q (no BF16 copy); the backend RoPEs only q_rope and skips the dead FP8 K.
     # Autotuned and byte-checked against today's path at start-up; logs MLA_Q_FP8_GEMM ENGAGED / OFF.
     SGLANG_MLA_Q_FP8_GEMM = EnvBool(False)
+    SGLANG_GLM_P_FP8_DENSE = EnvStr("")
     # NVFP4 P prefill: convert each request's whole context into the FP8 scratch in logical order
     # (pick -> request offset + position) instead of the slot compaction, when the batch's context
     # (sum of seq_lens) is <= SGLANG_DSA_P_LOGICAL_GATHER_MAX_ROWS; above it, the compaction runs.
