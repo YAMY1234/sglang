@@ -228,6 +228,11 @@ _draft_fc_rows_logged = False
 # under SGLANG_ERGO_SP_GEMM_COMM: wo, sharded shared down) stay BF16. Prefill only.
 _P_DENSE_MXFP8 = os.environ.get("SGLANG_ERGO_P_DENSE_MXFP8", "0") == "1"
 _MXFP8_BACKEND = os.environ.get("SGLANG_ERGO_P_DENSE_MXFP8_BACKEND", "cutlass")
+# SGLANG_ERGO_P_DENSE_MXFP8_SHARED_ONLY: of the dense linears only the shared expert's;
+# QKV, O and the dense first-layer FFN keep the checkpoint's BF16 weights.
+_P_DENSE_MXFP8_SHARED_ONLY = (
+    os.environ.get("SGLANG_ERGO_P_DENSE_MXFP8_SHARED_ONLY", "0") == "1"
+)
 # SGLANG_ERGO_P_DENSE_MXFP8_FUSED: in sequence-parallel extends the norms and ReLU^2 before
 # the MXFP8 wqkv / shared up / shared down write MXFP8 rows themselves, and the MoE output
 # norm joins the post-FFN norm-blend-norm (with SGLANG_OPT_ERGO_FUSE_FFN_OUT_NORMS).
@@ -243,6 +248,12 @@ _wo_mxfp8_logged = False
 # GEMM on the full K instead of reduce-scattering full-width partials.
 _P_WO_A2A = (
     _P_WO_MXFP8 and _SP_GEMM_COMM and os.environ.get("SGLANG_ERGO_P_WO_A2A", "0") == "1"
+)
+# SGLANG_ERGO_P_WO_A2A_BF16: the same exchange for a BF16 wo.
+_P_WO_A2A_BF16 = (
+    _SP_GEMM_COMM
+    and not _P_WO_MXFP8
+    and os.environ.get("SGLANG_ERGO_P_WO_A2A_BF16", "0") == "1"
 )
 _wo_a2a_logged = False
 _mxfp8_ag_logged = False
@@ -270,6 +281,28 @@ class _ErgoMxfp8FullKMethod(_ErgoMxfp8LinearMethod):
     def __init__(self, weight: torch.Tensor, weight_scale: torch.Tensor) -> None:
         self.full_weight = weight
         self.full_weight_scale = weight_scale
+
+
+class _ErgoBf16FullKMethod(UnquantizedLinearMethod):
+    """SGLANG_ERGO_P_WO_A2A_BF16: a row-parallel linear that also holds the full
+    [N, world * K] BF16 weight; its shard (`layer.weight`) is a column view of it."""
+
+    def __init__(self, weight: torch.Tensor) -> None:
+        super().__init__()
+        self.full_weight = weight
+
+
+def _to_full_bf16(linear, group) -> None:
+    w = linear.weight.data
+    n, k = w.shape
+    world, rank = group.world_size, group.rank_in_group
+    shards = w.new_empty((world, n, k))
+    torch.distributed.all_gather_into_tensor(
+        shards, w.contiguous(), group=group.device_group
+    )
+    full = shards.permute(1, 0, 2).reshape(n, world * k)
+    linear.weight = nn.Parameter(full[:, rank * k : (rank + 1) * k], requires_grad=False)
+    linear.quant_method = _ErgoBf16FullKMethod(full)
 
 
 def _mxfp8_quant(x: torch.Tensor):
@@ -498,12 +531,14 @@ def _create_sp_gemm_workspaces(group, hidden_size: int, device, wo_k: int = 0) -
         cta_m,
         (cta_m, mma_n),
     )
-    if _P_WO_A2A:
+    if _P_WO_A2A or _P_WO_A2A_BF16:
         from sglang.kernels.ops.communication.sp_heads_to_tokens import (
             heads_to_tokens_workspace,
         )
 
-        heads_to_tokens_workspace(group.device_group, rows, wo_k, device)
+        heads_to_tokens_workspace(
+            group.device_group, rows, wo_k, device, bf16=_P_WO_A2A_BF16
+        )
 
 
 def _log_sp_gemm_comm(seq_shard) -> None:
@@ -657,6 +692,23 @@ class _SeqShard:
                 linear.quant_method.full_weight,
                 linear.quant_method.full_weight_scale,
                 self.group.device_group,
+            )
+        if isinstance(linear.quant_method, _ErgoBf16FullKMethod):
+            from sglang.kernels.ops.communication.sp_heads_to_tokens import (
+                heads_to_tokens_matmul,
+            )
+
+            if not _wo_a2a_logged:
+                _wo_a2a_logged = True
+                if self.group.rank_in_group == 0:
+                    logger.info(
+                        "SGLANG_ERGO_P_WO_A2A_BF16: heads-to-tokens BF16 %s (copy-engine "
+                        "pull + full-K GEMM); first pass %d tokens",
+                        tuple(linear.quant_method.full_weight.shape),
+                        self.num_tokens,
+                    )
+            return heads_to_tokens_matmul(
+                self.pad(x), linear.quant_method.full_weight, self.group.device_group
             )
         if (
             self.gemm_comm
@@ -1195,6 +1247,9 @@ class ErgoForCausalLM(nn.Module):
             )
         if _P_DENSE_MXFP8:
             self._dense_to_mxfp8()
+        if _P_WO_A2A_BF16:
+            for layer in self.model.layers:
+                _to_full_bf16(layer.attention.wo, get_parallel().attn_tp_group)
 
     def _dense_to_mxfp8(self) -> None:
         """SGLANG_ERGO_P_DENSE_MXFP8: quantize the dense linears once, then tune
@@ -1223,6 +1278,8 @@ class ErgoForCausalLM(nn.Module):
                 if ff.down.weight.shape[1] > rs_fused_max_k:
                     targets.append(("down", ff.down))
             for name, linear in targets:
+                if _P_DENSE_MXFP8_SHARED_ONLY and not name.startswith("shared_"):
+                    continue
                 if linear.bias is not None or linear.weight.dtype != torch.bfloat16:
                     continue
                 if name == "wo" and _P_WO_A2A:
