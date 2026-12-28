@@ -1052,11 +1052,11 @@ class ErgoForCausalLM(nn.Module):
         )
         self.logits_processor = LogitsProcessor(config)
         self.vr_gemm_table = _register_vr_gemm_table()
+        self.online_rebalance = None
 
     @classmethod
     def get_model_config_for_expert_location(cls, config):
-        # Static expert placement only: without --init-expert-location the model has no
-        # expert-location metadata, as in f27. Dynamic EPLB is not supported here.
+        # Online placement permutes the router itself and needs no remap table.
         from sglang.srt.runtime_context import get_exec
 
         moe = get_exec().moe
@@ -1069,6 +1069,14 @@ class ErgoForCausalLM(nn.Module):
         )
 
     def precompile_kernels_after_loading(self) -> None:
+        if envs.SGLANG_ERGO_ONLINE_EPLB.is_set():
+            from sglang.srt.layers.moe.ergo_expert_rebalance import (
+                make_ergo_online_rebalance,
+            )
+
+            self.online_rebalance = make_ergo_online_rebalance(
+                self, get_parallel().moe_ep_group.device_group
+            )
         if self.vr_gemm_table and precompile_splitk_tactics(
             keys={**_VR_SPLITK_CLUSTER, **_VR_SPLITK_WARP}
         ):
@@ -1089,13 +1097,16 @@ class ErgoForCausalLM(nn.Module):
         hidden_states, aux_hidden_states = self.model(
             input_ids, positions, forward_batch, input_embeds
         )
-        return self.logits_processor(
+        output = self.logits_processor(
             input_ids,
             hidden_states,
             self.output,
             forward_batch,
             aux_hidden_states=aux_hidden_states,
         )
+        if self.online_rebalance is not None:
+            self.online_rebalance.on_forward_pass_end()
+        return output
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
         expected_names = _checkpoint_weight_names(self)
@@ -1913,6 +1924,7 @@ class ErgoMoEFeedForward(nn.Module):
         # DeepGEMM MegaMoE runs dispatch, the experts, their norms and the combine
         # in one kernel (layers/moe/ergo_mega_moe.py).
         self.use_mega_moe = use_ergo_mega_moe()
+        self.online_stats = {}
         if self.use_mega_moe:
             check_ergo_mega_moe_parallelism()
         # Static placement (--init-expert-location): physical slots hold logical experts

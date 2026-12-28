@@ -20,11 +20,13 @@ logger = logging.getLogger(__name__)
 class PickStatistics:
     """Cumulative device counters. A window can span one placement change."""
 
-    def __init__(self, layers, local, group, device, check_ties=False):
+    def __init__(
+        self, layers, local, group, device, check_ties=False, dtype=torch.int64
+    ):
         self.group = group
         self.local = local
         self.counters = torch.zeros(
-            layers * (local + check_ties), dtype=torch.int64, device=device
+            layers * (local + check_ties), dtype=dtype, device=device
         )
         self.picks = self.counters[: layers * local].view(layers, local)
         self.ties = self.counters[layers * local :] if check_ties else None
@@ -216,7 +218,9 @@ def _now():
 class OnlineRebalance:
     """Only the target forward stream advances the clock and installs plans."""
 
-    def __init__(self, layers, group, schedule, top_k, check_ties=False):
+    def __init__(
+        self, layers, group, schedule, top_k, check_ties=False, dtype=torch.int64
+    ):
         if len(schedule) == 4:
             schedule = (*schedule, 0)
         self.next, self.period, self.limit, self.later, self.pairs = schedule
@@ -234,7 +238,7 @@ class OnlineRebalance:
         self.top_k = top_k
         local = self.exchange.local
         self.stats = PickStatistics(
-            len(layers), local, group, self.exchange.send.device, check_ties
+            len(layers), local, group, self.exchange.send.device, check_ties, dtype
         )
         self.previous = self.mapping = np.tile(
             np.arange(self.ep * local), (len(layers), 1)

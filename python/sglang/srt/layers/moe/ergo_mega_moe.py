@@ -175,6 +175,7 @@ def _launch(
                 post_expert_norm_weight=module.local_expert_norm_scale(),
                 post_expert_norm_eps=module.rms_norm_eps,
                 broadcast_y=broadcast_y,
+                **module.online_stats,
             )
         except (AssertionError, TypeError) as exc:
             raise RuntimeError(_DEEPGEMM_RELU2_ERR) from exc

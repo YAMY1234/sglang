@@ -2856,6 +2856,8 @@ class Envs:
     # "jit" (default; in-tree JIT kernel, models/ergo_megamoe.py) or
     # "deepgemm" (DeepGEMM MegaMoE via layers/moe/ergo_mega_moe.py).
     SGLANG_ERGO_MEGAMOE_IMPL = EnvStr("jit")
+    # Target forwards: first,period,swaps,later_swaps[,pairs].
+    SGLANG_ERGO_ONLINE_EPLB = EnvStr(None)
     # Bounded per-message token cache for Ergo chat rendering (0 disables).
     SGLANG_ERGO_TOKEN_CACHE_MAX_TOKENS = EnvInt(8_000_000)
     # Fuse Ergo Q/K RMSNorm directly on strided QKV output in one launch.
