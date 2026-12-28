@@ -429,12 +429,14 @@ def maybe_mla_q_fp8_gemm_autotune(model_runner: ModelRunner) -> None:
     try:
         from sglang.kernels.ops.attention import mla_q_fp8_gemm
 
-        if not any(
-            isinstance(getattr(m, "w_kc", None), torch.Tensor)
-            and mla_q_fp8_gemm.accepts_w_kc(m.w_kc)
+        w_kcs = [
+            m.w_kc
             for m in model_runner.model.modules()
-        ):
-            line = "MLA_Q_FP8_GEMM OFF no attention layer has w_kc as BF16 [64, 256, 512] K-major"
+            if isinstance(getattr(m, "w_kc", None), torch.Tensor)
+        ]
+        if not any(mla_q_fp8_gemm.accepts_w_kc(w) for w in w_kcs):
+            seen = {(str(w.dtype), tuple(w.shape), w.stride()) for w in w_kcs}
+            line = f"MLA_Q_FP8_GEMM OFF no attention layer has w_kc as BF16 [64, 192, 512] K-major; seen {seen}"
         else:
             num_tokens = max_prefill_buffer_tokens() or get_schedule().max_prefill_tokens
             line = mla_q_fp8_gemm.autotune(

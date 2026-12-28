@@ -37,9 +37,9 @@ q_out[t, h, :512] = fp8(bf16(q_nope[t, h, :] @ w_kc[h])) for all 64 heads in one
 bytes equal torch.bmm (BF16) followed by the Triton rope/quantize cast. q_out[..., 512:] (the RoPE part) is left
 to the backend's rope-only kernel.
 
-CuTe convention: A (M, K, L), B (N, K, L), C (M, N, L) with M = T tokens, K = 256, N = 512, L = 64 heads.
-  A = q_nope                       strides (H*320, 1, 320)   (q_nope is the [T, H, :256] split of q [T, H, 320])
-  B = w_kc                         strides (256, 1, 256*512) (w_kc is stored [H, N, K] contiguous, K-major)
+CuTe convention: A (M, K, L), B (N, K, L), C (M, N, L) with M = T tokens, K = 192, N = 512, L = 64 heads.
+  A = q_nope                       strides (H*256, 1, 256)   (q_nope is the [T, H, :192] split of q [T, H, 256])
+  B = w_kc                         strides (192, 1, 192*512) (w_kc is stored [H, N, K] contiguous, K-major)
   C = q_out[..., :512]             strides (H*576, 1, 576)   FP8; TMA clips at N = 512 and at T
 The strides are compiled in; T is a runtime argument, so one compile per process and tactic serves every batch.
 Warp roles (192 threads): warps 0-3 epilogue (TMEM -> BF16 -> FP8 -> SMEM -> TMA store), warp 4 MMA, warp 5 TMA
@@ -68,7 +68,7 @@ from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
 logger = logging.getLogger(__name__)
 
-M_HEADS, K_DIM, N_DIM, Q_HEAD_DIM, OUT_HEAD_DIM = 64, 256, 512, 320, 576
+M_HEADS, K_DIM, N_DIM, Q_HEAD_DIM, OUT_HEAD_DIM = 64, 192, 512, 256, 576
 # Smaller batches take today's bmm + cast: below this the GEMM's fixed launch / tail cost is not won back.
 MIN_ROWS = 1024
 CHECK_ROWS = (1, 257, 5003)
@@ -125,7 +125,7 @@ def accepts_w_kc(w_kc: torch.Tensor) -> bool:
 
 
 def accepts_q_nope(q_nope: torch.Tensor) -> bool:
-    """q_nope as _split_q_nope_pe leaves it: the [..., :256] split of q [T, H, 320]."""
+    """q_nope as _split_q_nope_pe leaves it: the [..., :192] split of q [T, H, 256]."""
     return (
         q_nope.dtype == torch.bfloat16
         and q_nope.shape[1:] == (M_HEADS, K_DIM)

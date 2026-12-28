@@ -58,7 +58,7 @@ def test_variable_rows_one_compile(monkeypatch):
 def test_fp8_q_rope_only_and_k():
     rows = 3001
     q, w_kc, k_nope, k_rope, cos_sin, pos = G._dummy_inputs(rows, DEVICE, seed=3)
-    q_nope, q_pe = q.split([256, 64], dim=-1)
+    q_nope, q_pe = q.split([G.K_DIM, 64], dim=-1)
     q_nope_out = torch.bmm(q_nope.transpose(0, 1), w_kc).transpose(0, 1)
     ref_q, ref_kn, ref_kr = mla_quantize_and_rope_for_fp8(
         q_nope_out, q_pe, k_nope, k_rope, pos, cos_sin, False, 512, 64
