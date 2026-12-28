@@ -358,6 +358,8 @@ class MuseSpark1xFp4Experts(nn.Module):
             num_tokens=dispatch_output.hidden_states.shape[0],
             post_expert_norm=post_expert_norm,
             out_dtype=torch.bfloat16,
+            out=dispatch_output.moe_output,
+            push=getattr(dispatch_output, "push", None),
         )
         return FlashinferCombineInput(combine_payload)
 
@@ -369,7 +371,13 @@ class MuseSpark1xFp4Experts(nn.Module):
         post_expert_norm: Optional[nn.Module],
         out_dtype: torch.dtype,
         ar_workspace: FinalizePushWorkspace | None = None,
+        out: Optional[torch.Tensor] = None,
+        push: Optional[tuple[int, int, int]] = None,
     ) -> torch.Tensor:
+        """`out`, when given, is the BF16 buffer the fused finalize writes into (the
+        all-to-all combine region); the unfused path returns its own tensor. `push`
+        (MSPARK_A2A_PUSH): the fused finalize writes each row into its origin rank's
+        region instead (see FusedPostExpertNormWeightedSumTRTLLM.forward_cute_dsl)."""
         use_fused = (
             self._post_expert_norm is not None
             and self._post_expert_norm is post_expert_norm
@@ -397,12 +405,14 @@ class MuseSpark1xFp4Experts(nn.Module):
                 torch.distributed.all_reduce(output, group=ar_workspace.group)
             return output
 
-        output = torch.empty(
-            num_tokens,
-            self.hidden_size,
-            dtype=torch.bfloat16,
-            device=deferred_output.gemm2_out.device,
-        )
+        output = out
+        if output is None:
+            output = torch.empty(
+                num_tokens,
+                self.hidden_size,
+                dtype=torch.bfloat16,
+                device=deferred_output.gemm2_out.device,
+            )
         self._fused_finalize_op(
             gemm2_output=deferred_output.gemm2_out,
             expert_weights=deferred_output.expert_weights,
@@ -410,6 +420,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             rms_norm_weight=self._post_expert_norm_weight,
             output=output,
             ar_workspace=ar_workspace,
+            **({} if push is None else {"push": push}),
         )
         return output.to(out_dtype)
 
