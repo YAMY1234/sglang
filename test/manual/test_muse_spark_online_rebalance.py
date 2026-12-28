@@ -280,6 +280,37 @@ def muse_spark(d):
     assert torch.equal(manager.stats.picks - before, counts)
     assert all(torch.isfinite(y).all() and y.any() for y in outputs)
 
+    # One whole layer per pass. The next gather follows the third move.
+    spread = load_model(d, {})
+    with patch.dict(os.environ, MSPARK_EPLB="1,131,8,2,1"):
+        manager = spread.init_online_rebalance()
+    graph, outputs = capture(lambda: forward(spread))
+    manager.start()
+    for _ in range(129):
+        graph.replay()
+        manager.on_forward_pass_end()
+
+    current = identity.copy()
+    total = 128 * logical
+    for i, row in enumerate(expected):
+        current[i] = row
+        np.testing.assert_array_equal(manager.mapping, current)
+        static = load_model(
+            d, {j: torch.tensor(r, device="cuda") for j, r in enumerate(current)}
+        )
+        same(list(tensors(spread)), list(tensors(static)))
+        graph.replay()
+        reference, counts = with_counts(static)
+        same(outputs, reference)
+        dist.all_gather(gathered, counts)
+        slots = torch.cat(gathered, 1).cpu().numpy()
+        total += np.take_along_axis(slots, current.argsort(1), axis=1)
+        manager.on_forward_pass_end()
+    actual, slots, _ = manager.stats.read(manager.previous, manager.mapping)
+    pre_steps = 128 + np.arange(len(expected))[:, None]
+    np.testing.assert_array_equal(slots[0], pre_steps * logical)
+    np.testing.assert_array_equal(actual, total)
+
     # Equal scores on every row. Padded rows must be excluded from the diagnostic.
     with patch.dict(os.environ, MSPARK_EPLB_CHECK_TIES="1"):
         check = static.init_online_rebalance()

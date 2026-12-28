@@ -39,10 +39,13 @@ class PickStatistics:
     def snapshot(self):
         self.base.copy_(self.counters)
 
-    def split(self):
-        # Picks since the last gather still belong to the pre-apply slots.
-        torch.sub(self.counters, self.base, out=self.window[0])
-        self.snapshot()
+    def split(self, first=0, stop=None):
+        # Only these layers switch maps now. Layer-wide tie totals can split
+        # with the last slice, which includes the tail of the counter buffer.
+        end = None if stop is None or stop == len(self.picks) else stop * self.local
+        rows = slice(first * self.local, end)
+        torch.sub(self.counters[rows], self.base[rows], out=self.window[0, rows])
+        self.base[rows].copy_(self.counters[rows])
 
     def gather(self):
         torch.sub(self.counters, self.base, out=self.window[1])
@@ -162,7 +165,7 @@ class ExpertExchange:
             yield chunks, used
 
     @torch.no_grad()
-    def apply(self, old, new, swaps):
+    def apply(self, old, new, swaps, first=0):
         received = np.zeros(self.ep, dtype=np.int64)
         for chunks, used in self._rounds(swaps):
             received += used
@@ -182,8 +185,18 @@ class ExpertExchange:
         perm = np.take_along_axis(old.argsort(1), new, axis=1)
         indices = torch.from_numpy(perm).to(self.send.device, non_blocking=True)
         for i in np.flatnonzero((old != new).any(1)):
-            self.layers[i].permute_router(indices[i])
+            self.layers[first + i].permute_router(indices[i])
         return received
+
+
+def _passes(per_layer, pairs):
+    first = offset = used = 0
+    for i, count in enumerate(per_layer):
+        if pairs and used and count and used + count > pairs:
+            yield first, i, slice(offset, offset + used)
+            first, offset, used = i, offset + used, 0
+        used += count
+    yield first, len(per_layer), slice(offset, offset + used)
 
 
 def _imbalance(slots, ep):
@@ -204,7 +217,14 @@ class OnlineRebalance:
     """Only the target forward stream advances the clock and installs plans."""
 
     def __init__(self, layers, group, schedule, top_k, check_ties=False):
-        self.next, self.period, self.limit, self.later = schedule
+        if len(schedule) == 4:
+            schedule = (*schedule, 0)
+        self.next, self.period, self.limit, self.later, self.pairs = schedule
+        if self.pairs and self.period < 128 + len(layers):
+            raise ValueError(
+                f"Require period >= {128 + len(layers)}: worst case is "
+                f"{len(layers)} layers at one layer per pass starting at offset 128"
+            )
         if self.next < 1 or self.period <= 128 or min(self.limit, self.later) < 0:
             raise ValueError(
                 "Require first >= 1, period > 128 and nonnegative swap limits"
@@ -264,25 +284,38 @@ class OnlineRebalance:
             self.stats.gather()
         elif offset == 8:
             self.future = self.worker.submit(self._plan)
-        elif offset == 128:
-            self._apply()
+        elif offset >= 128:
+            if offset == 128:
+                self.applying = self._apply()
+            next(self.applying, None)
 
     def _apply(self):
         new, swaps, metrics = self.future.result()
-        start, end = (
-            torch.cuda.Event(enable_timing=True),
-            torch.cuda.Event(enable_timing=True),
-        )
-        t = time.perf_counter()
-        start.record()
-        self.stats.split()
-        received = self.exchange.apply(self.mapping, new, swaps)
-        end.record()
-        host_ms = (time.perf_counter() - t) * 1000
-        self.previous, self.mapping = self.mapping, new
+        per_layer = np.bincount([s[0] for s in swaps], minlength=len(new))
+        self.previous = self.mapping
+        self.mapping = self.previous.copy()
+        received = np.zeros(self.ep, dtype=np.int64)
+        host_ms = 0.0
+        timings = []
+        for first, stop, batch in _passes(per_layer, self.pairs):
+            if first:
+                yield
+            start, end = (
+                torch.cuda.Event(enable_timing=True),
+                torch.cuda.Event(enable_timing=True),
+            )
+            t = time.perf_counter()
+            start.record()
+            self.stats.split(first, stop)
+            received += self.exchange.apply(
+                self.previous[first:stop], new[first:stop], swaps[batch], first
+            )
+            self.mapping[first:stop] = new[first:stop]
+            end.record()
+            host_ms += (time.perf_counter() - t) * 1000
+            timings.append((start, end))
         self.round += 1
         if self.exchange.rank == 0:
-            per_layer = np.bincount([s[0] for s in swaps], minlength=len(new))
             audit = (
                 f"online_eplb wall={_now()} round={self.round} start_order=checkpoint "
                 f"window={self.last + 1}@{self.start_time}..{self.next}@{self.end_time} "
@@ -291,11 +324,18 @@ class OnlineRebalance:
                 f"recv_MB_mean/max={received.mean() / 1e6:.3f}/{received.max() / 1e6:.3f} "
                 f"apply_host_ms={host_ms:.3f}"
             )
-            self.worker.submit(self._log, audit, start, end)
+            self.worker.submit(self._log, audit, timings)
         self.last, self.next = self.next, self.next + self.period
         self.limit = self.later
 
     @staticmethod
-    def _log(audit, start, end):
-        end.synchronize()
-        logger.info("%s apply_gpu_ms=%.3f", audit, start.elapsed_time(end))
+    def _log(audit, timings):
+        timings[-1][1].synchronize()
+        pauses = [start.elapsed_time(end) for start, end in timings]
+        logger.info(
+            "%s apply_gpu_ms=%.3f passes=%d pause_ms_max=%.3f",
+            audit,
+            sum(pauses),
+            len(pauses),
+            max(pauses),
+        )
