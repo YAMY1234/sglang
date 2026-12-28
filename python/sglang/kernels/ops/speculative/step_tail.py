@@ -9,6 +9,7 @@ of dense vocabulary-wide rows; the residual walk keeps the 4096-wide tiles of
 more than two support tokens.
 """
 
+import functools
 import os
 
 import torch
@@ -22,6 +23,75 @@ STEP_TAIL = os.environ.get("MSPARK_STEP_TAIL", "0") == "1"
 
 # reject_sampling.chain_speculative_sampling_triton's block_v
 _BLOCK_V = 4096
+
+# step_topk.cuh's limits; its vector loads are 32 B (sm_100 and newer).
+_TOPK_MAX_K = 64
+_TOPK_MAX_SPLIT = 16
+_TOPK_VEC_BYTES = 32
+_TOPK_MAX_ROWS = 1 << 16
+_topk_arrivals = {}
+
+
+@functools.cache
+def _jit_step_topk(dtype: torch.dtype, k: int):
+    from sglang.kernels.jit.utils import load_jit, make_cpp_args
+
+    args = make_cpp_args(dtype, k)
+    return load_jit(
+        "mspark_step_topk",
+        *args,
+        cuda_files=[os.path.join(os.path.dirname(__file__), "step_topk.cuh")],
+        cuda_wrappers=[("run", f"step_topk::StepTopK<{args}>::run")],
+    )
+
+
+def can_topk_once(scores: torch.Tensor, k: int) -> bool:
+    vec = _TOPK_VEC_BYTES // scores.element_size()
+    return (
+        scores.is_cuda
+        and scores.dtype in (torch.float32, torch.bfloat16)
+        and scores.ndim == 2
+        and 0 < k <= _TOPK_MAX_K
+        and scores.shape[0] <= _TOPK_MAX_ROWS
+        and scores.shape[1] >= k
+        and scores.shape[1] % vec == 0
+        and scores.stride(1) == 1
+        and scores.stride(0) % vec == 0
+        and scores.data_ptr() % _TOPK_VEC_BYTES == 0
+    )
+
+
+def topk_once(scores: torch.Tensor, k: int, num_split: int = 0):
+    """radix_topk(scores, k) (sorted, int64 ids) reading each row once. A tie at the k-th
+    place keeps the smaller id, and equal values inside the list are in ascending id
+    order; NaN ranks below -inf. The row count is part of the captured launch."""
+    rows, cols = scores.shape
+    if not num_split:
+        # About four CTAs per SM, each over at least 32k columns.
+        sms = torch.cuda.get_device_properties(scores.device).multi_processor_count
+        num_split = min(-(-4 * sms // max(rows, 1)), cols // 32768, _TOPK_MAX_SPLIT)
+    num_split = max(int(num_split), 1)
+    # One set of counters per stream: calls on one stream never overlap.
+    slot = (scores.device, torch.cuda.current_stream(scores.device).cuda_stream)
+    arrivals = _topk_arrivals.get(slot)
+    if arrivals is None:
+        # Zero once; the last CTA of each row puts its counter back to zero.
+        arrivals = torch.zeros(_TOPK_MAX_ROWS, dtype=torch.int32, device=scores.device)
+        _topk_arrivals[slot] = arrivals
+    values = torch.empty((rows, k), dtype=scores.dtype, device=scores.device)
+    ids = torch.empty((rows, k), dtype=torch.int64, device=scores.device)
+    keys = torch.empty(rows * num_split * k, dtype=torch.int64, device=scores.device)
+    _jit_step_topk(scores.dtype, int(k)).run(
+        scores, values, ids, keys, arrivals, num_split
+    )
+    return values, ids
+
+
+def select_topk(scores: torch.Tensor, k: int):
+    """topk_once where its kernel applies, else radix_topk."""
+    if can_topk_once(scores, k):
+        return topk_once(scores, k)
+    return radix_topk(scores, k)
 
 
 @triton.jit
@@ -201,7 +271,7 @@ def sparse_target_probs(
     from sglang.srt.speculative.dflash_utils import _dflash_top_p_renorm_prob
 
     rows, vocab = raw_logits.shape
-    raw_vals, ids = radix_topk(raw_logits, max_top_k)
+    raw_vals, ids = select_topk(raw_logits, max_top_k)
     raw_vals = raw_vals.contiguous()
     temps = sampling_info.temperatures.reshape(-1).to(torch.float32).contiguous()
     top_ks = sampling_info.top_ks.reshape(-1).to(torch.int64).clamp(1, vocab)

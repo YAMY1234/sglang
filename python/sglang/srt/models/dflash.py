@@ -19,6 +19,7 @@ from sglang.kernels.ops.speculative.dflash import (
     selector_walk_triton,
 )
 from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
+from sglang.kernels.ops.speculative.step_tail import STEP_TAIL, select_topk
 from sglang.srt.arg_groups.choices import DFLASH_MLA_ONLY_DRAFT_BACKENDS
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
@@ -302,7 +303,7 @@ def candidate_topk(
         vals, ids, lse = lilicorr_topk_lse(logits, k)
     else:
         # The selector's largest single cost: it reads the whole logits tensor.
-        vals, ids = radix_topk(logits, k)
+        vals, ids = select_topk(logits, k) if STEP_TAIL else radix_topk(logits, k)
     if tp:
         return ids.long(), vals, lse
     global_ids = ids.long() + int(lm_head.shard_indices.org_vocab_start_index)
