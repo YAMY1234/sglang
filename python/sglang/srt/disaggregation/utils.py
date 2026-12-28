@@ -1963,6 +1963,7 @@ def setup_state_kv_args(
     from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
     from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
+    from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 
     kv_args.state_types = []
     kv_args.dsa_index_k_token_bytes = None
@@ -1977,6 +1978,12 @@ def setup_state_kv_args(
     kv_args.state_conv_shard_groups = []
     kv_args.swa_kv_cache_layout = None
     owner_view = storage.view(storage.owner)
+    if isinstance(owner_view, SWAKVPool) and owner_view.swa_dtype != owner_view.dtype:
+        from sglang.srt.mem_cache.kv_cache_dtype import TORCH_DTYPE_TO_KV_CACHE_STR
+
+        # Older peers compare only this field and ignore new bootstrap fields.
+        swa_dtype = TORCH_DTYPE_TO_KV_CACHE_STR[owner_view.swa_dtype]
+        kv_args.kv_cache_dtype_str += f",swa={swa_dtype}"
     # V4's KVCache is organized by compression-ratio buckets rather than by layer.
     kv_args.mla_compression_ratios = (
         list(owner_view.compression_ratios)

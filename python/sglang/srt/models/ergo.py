@@ -121,7 +121,7 @@ from sglang.srt.models.ergo_megamoe import (
     ergo_megamoe_token_cap,
     forward_ergo_megamoe,
 )
-from sglang.srt.runtime_context import get_exec, get_parallel, get_spec
+from sglang.srt.runtime_context import get_exec, get_memory, get_parallel, get_spec
 
 
 def _ergo_static_expert_map(layer_id: int):
@@ -1539,13 +1539,11 @@ class ErgoBlock(nn.Module):
 # Normalize q and k heads straight from the strided QKV output in one launch
 # (replaces 2 `.contiguous()` copies and 2 norm launches per attention layer).
 _FUSE_QK_NORM = envs.SGLANG_ERGO_FUSE_QK_NORM.get()
-# Decode and target verify with an FP8 KV cache on trtllm_mha: the q/k norm also
-# applies RoPE (sliding-window layers), quantizes Q to FP8 and stores K/V into the
-# cache (replaces the norm, RoPE and fused FP8 store launches; bit-identical).
+# Decode and target verify on trtllm_mha fuse q/k norm, window RoPE and the
+# per-layer K/V store. The backend also selects whether to quantize Q.
 _FUSE_QK_NORM_ROPE_KV = envs.SGLANG_ERGO_FUSE_QK_NORM_ROPE_KV.get()
-# EXTEND passes with an FP8 KV cache on trtllm_mha: the same norm, RoPE, FP8 Q quant
-# and K/V store as one token-major launch (fused_qk_rope_kv_rows, ROWS tokens a
-# program; power-of-two q and KV heads a rank). Bit-identical.
+# EXTEND uses a token-major launch with ROWS tokens per program. It requires
+# power-of-two counts of Q and KV heads per rank.
 _PREFILL_QK_ROPE_KV = envs.SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV.get()
 if _PREFILL_QK_ROPE_KV not in (0, 5):
     raise ValueError(
@@ -1572,6 +1570,13 @@ class ErgoAttention(nn.Module):
             bias=False,
             prefix=add_prefix("wqkv", prefix),
             parallel_group="attn_tp",
+        )
+        # The token-major verify plan is tuned for one KV head per rank.
+        self._verify_rows = (
+            get_memory().swa_kv_cache_dtype == "bf16"
+            and self.head_dim == 128
+            and self.wqkv.num_kv_heads == 1
+            and self.wqkv.num_heads & (self.wqkv.num_heads - 1) == 0
         )
         self.wo = RowParallelLinear(
             config.num_attention_heads * config.head_dim,
@@ -1714,10 +1719,8 @@ class ErgoAttention(nn.Module):
     def _prefill_norm_rope_store_kv(
         self, qkv: torch.Tensor, positions: torch.Tensor, forward_batch: ForwardBatch
     ) -> Optional[torch.Tensor]:
-        """`_norm_rope_store_kv` for an EXTEND pass as one token-major launch
-        (SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV): Q (FP8 for trtllm-gen) with K/V
-        already in the cache, or None when the backend would not take its fused
-        FP8 store path."""
+        """Token-major `_norm_rope_store_kv` for EXTEND when the backend and
+        head layout support it."""
         target = self._fused_kv_write_target(forward_batch, extend=True)
         qs = self.wqkv.q_proj_shard_size
         kvs = self.wqkv.kv_proj_shard_size
@@ -1776,13 +1779,20 @@ class ErgoAttention(nn.Module):
     def _norm_rope_store_kv(
         self, qkv: torch.Tensor, positions: torch.Tensor, forward_batch: ForwardBatch
     ) -> Optional[torch.Tensor]:
-        """Q (FP8 for trtllm-gen) normed and rotated, with K/V already in the
-        cache; None when the backend would not store them on its fused FP8 path."""
+        """Return normed and rotated Q with K/V already in the layer's cache,
+        or None when the backend has no fused store target."""
         rope = self.rotary_emb
         target = self._fused_kv_write_target(forward_batch)
         if target is None:
             return None
-        return fused_qk_rmsnorm_rope_kv_from_qkv(
+        producer = fused_qk_rmsnorm_rope_kv_from_qkv
+        if self._verify_rows and qkv.shape[0] >= 128 and qkv.dtype == torch.bfloat16:
+            from sglang.kernels.ops.layernorm.fused_qk_rope_kv_rows import (
+                fused_qk_rope_kv_rows,
+            )
+
+            producer = fused_qk_rope_kv_rows
+        return producer(
             qkv,
             self.q_norm.weight,
             self.k_norm.weight,

@@ -75,11 +75,13 @@ class SWAKVPool(BaseSWAKVPool):
         full_kv_pool_kwargs: Optional[dict] = None,
         swa_kv_pool_kwargs: Optional[dict] = None,
         enable_memory_saver: bool = False,
+        swa_dtype: Optional[torch.dtype] = None,
         **kwargs,
     ):
         self.size = size
         self.size_swa = size_swa
         self.dtype = dtype
+        self.swa_dtype = swa_dtype or dtype
         self.head_num = head_num
         self.head_dim = head_dim
         self.device = device
@@ -136,7 +138,7 @@ class SWAKVPool(BaseSWAKVPool):
         )
         self.swa_kv_pool = swa_kv_pool_class(
             size=size_swa,
-            dtype=dtype,
+            dtype=self.swa_dtype,
             layer_num=self.swa_layer_nums,
             **swa_kv_pool_kwargs,
         )
@@ -253,6 +255,10 @@ class SWAKVPool(BaseSWAKVPool):
         )
 
         return swa_kv_data_ptrs, swa_kv_data_lens, swa_kv_item_lens
+
+    def layer_kv_dtype(self, layer_id: int) -> torch.dtype:
+        _, is_swa_layer = self.layers_mapping[layer_id]
+        return self.swa_dtype if is_swa_layer else self.dtype
 
     def get_key_buffer(self, layer_id: int):
         self._wait_for_layer(layer_id)

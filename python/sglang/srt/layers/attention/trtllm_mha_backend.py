@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 """
 Support attention backend for TRTLLM MHA kernels from flashinfer.
 
@@ -9,12 +7,15 @@ Prefill dispatch:
 
 Decode: uses XQA on SM90 and SM120, TRTLLM-GEN on SM100.
 
-Sliding window and attention sink features are supported.
+Mixed BF16 Q and FP8 KV use generation kernels or a BF16 context scratch cache.
 """
+
+from __future__ import annotations
 
 import contextlib
 import logging
 from dataclasses import dataclass
+from itertools import accumulate
 from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import torch
@@ -38,6 +39,7 @@ from sglang.srt.layers.attention.flashinfer_backend import (
     FlashInferAttnBackend,
     FlashInferMultiStepDraftBackend,
 )
+from sglang.srt.layers.attention.trtllm_ctx_kv_split import few_q_tiles
 from sglang.srt.layers.attention.trtllm_mha_decode_groups import (
     DecodeGroupPlans,
     run_planned_groups,
@@ -48,6 +50,7 @@ from sglang.srt.layers.attention.trtllm_mha_prims_ts import (
 from sglang.srt.layers.attention.trtllm_mha_prims_ts import (
     PrimsTSFamily,
     PrimsTSVerifyAttention,
+    bf16_swa_plan,
 )
 from sglang.srt.layers.attention.trtllm_mla_backend import (
     make_persistent_multi_ctas_kv_counter_buffer,
@@ -67,6 +70,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import (
     get_buffer,
     get_exec,
+    get_memory,
     get_parallel,
     get_platform,
     get_schedule,
@@ -96,6 +100,9 @@ DEFAULT_WORKSPACE_SIZE_MB = 512
 # flashinfer's XQA decode keeps its multi-block semaphores in the first 8 MiB
 # of the workspace and needs them zero at every launch.
 _XQA_SEMAPHORE_BYTES = 8 * 1024 * 1024
+_BF16Q_FP8KV_SCRATCH_TOKENS = 262144
+# SM103 global BF16-Q/FP8-KV generation, indexed by requests x KV heads.
+_FULL_ATTN_KV_SPLITS = {1: 64, 5: 48, 6: 25, 10: 24, 48: 12}
 
 # Reuse this workspace buffer across all TRTLLM MHA wrappers
 
@@ -133,12 +140,17 @@ def _full_attn_kv_split_sm_count(
     num_kv_heads: int,
     device_sm_count: int,
     max_split_ctas: int,
+    exact: bool = False,
 ) -> Optional[int]:
     """The SM count that makes trtllm-gen split each (request, KV head) into
     ``splits`` CTAs, capped at ``max_split_ctas`` CTAs in total; None where
     FlashInfer's own choice, max(1, sm_count // (batch * kv_heads)), is as high."""
     base_ctas = batch_size * num_kv_heads
     splits = min(splits, max_split_ctas // base_ctas)
+    if exact:
+        if splits < 1 or max(1, device_sm_count // base_ctas) == splits:
+            return None
+        return splits * base_ctas
     if splits < 2 or device_sm_count // base_ctas >= splits:
         return None
     return splits * base_ctas
@@ -179,9 +191,7 @@ def _trtllm_native_nvfp4_kv_buffer(token_to_kv_pool, layer_id: int):
 
 
 class FusedKVWriteTarget(NamedTuple):
-    """`TRTLLMHAAttnBackend.fused_kv_write_target`: FP8 [num_slots, kv_dim] K/V views,
-    the write ids, the float32 [1] scales K/V are divided by, and whether Q goes in
-    as FP8 (trtllm-gen) or in the model dtype (XQA)."""
+    """Token-major K/V views and write IDs. Only FP8 stores use the K/V scales."""
 
     k_cache: torch.Tensor
     v_cache: torch.Tensor
@@ -220,6 +230,7 @@ class TRTLLMMHAMetadata:
     # Prefix before trailing one-token requests; -1 means there is no decode tail.
     mixed_prefill_reqs: int = -1
     mixed_prefill_tokens: int = 0
+    ctx_use_gen_kernel: Optional[bool] = None
     # fmha_v2 prefill: the (row, column) of each page-table entry the batch
     # reads, in copy order, and the block table over that copy.
     fmha_v2_copy_rows: torch.Tensor = None
@@ -245,6 +256,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
     _ring_page_cols: Optional[torch.Tensor] = None
     # Set in __init__ when SGLANG_TRTLLM_MHA_PRIMS_TS_* moves verify calls to Prims-TS.
     _prims_ts: Optional[PrimsTSVerifyAttention] = None
+    _bqv: Optional[tuple] = None
+    _bf16_q = False
+    _full_attn_kv_split_table = None
 
     def shared_read_ends(self, fm: ForwardMode) -> SharedReadEnds:
         # Prefill metadata init snapshots all scheduler-shared inputs pre-replay.
@@ -410,6 +424,36 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         # SWA hybrid models split the KV cache into full and SWA pools with
         # separate index spaces; SWA layers need a translated page_table.
         self._swa_kv_pool = resolve_window_kv_pool(model_runner)
+        self._bf16_q = (
+            not self.is_draft_runner and get_memory().swa_kv_cache_dtype == "bf16"
+        )
+        if self._bf16_q:
+            if self.q_data_type != torch.bfloat16 or self.is_xqa_impl:
+                raise ValueError(
+                    "--swa-kv-cache-dtype bf16 requires BF16 Q and trtllm-gen"
+                )
+            if (
+                self._swa_kv_pool is None
+                or self._swa_kv_pool.swa_dtype != torch.bfloat16
+            ):
+                raise ValueError("Expected a BF16 sliding-window KV pool")
+            if (
+                self._swa_kv_pool.full_kv_pool.use_hnd
+                or self._swa_kv_pool.swa_kv_pool.use_hnd
+            ):
+                raise ValueError("Fused Ergo KV writes require token-major KV storage")
+            if self.data_type == torch.float8_e4m3fn:
+                from sglang.srt.layers.attention.trtllm_gen_konly_fix import (
+                    ensure_konly_fmha,
+                )
+
+                ensure_konly_fmha(torch.device(self.device))
+                if torch.cuda.get_device_capability(self.device) == (10, 3):
+                    self._full_attn_kv_split_table = _FULL_ATTN_KV_SPLITS
+                self._pf_sm_count = torch.cuda.get_device_properties(
+                    self.device
+                ).multi_processor_count
+
         # Raw full->swa index mapping tensor for the fused cuda-graph
         # metadata kernel (gather + // page_size happen on device). The unified
         # pool has no token-level mapping, so this is a static-pool mechanism.
@@ -437,7 +481,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         #   KV fp8: q_type = bf16, out_type=model_runner.dtype
         # TRTLLM-GEN:
         #   KV bf16: q_type = bf16, out_type=model_runner.dtype
-        #   KV fp8: q_type = fp8, out_type=model_runner.dtype
+        #   KV fp8: q_type = fp8 (BF16 with the SWA override), out_type=model_runner.dtype
         # fmha_v2 prefill kernel supports SM90 and SM120
         self.use_fmha_v2 = get_platform().is_sm90 or get_platform().is_sm120
         # trtllm-gen serves page_size >= 128 only through its dynamic
@@ -498,7 +542,11 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             if self.is_xqa_impl
             else envs.SGLANG_TRTLLM_MHA_ENCODER_VERIFY_KV_SPLITS.get()
         )
-        if self._full_attn_kv_splits > 1 or self._encoder_verify_kv_splits > 1:
+        if (
+            self._full_attn_kv_splits > 1
+            or self._encoder_verify_kv_splits > 1
+            or self._full_attn_kv_split_table
+        ):
             self._init_full_attn_kv_splits(v_head_dim=config.v_head_dim)
         self.decode_split_hoist = (
             self.decode_seq_len_splits > 1
@@ -521,6 +569,105 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 mask.unsqueeze(0).expand(max_bs, -1, -1).contiguous().to(self.device)
             )
         self._prims_ts = self._init_prims_ts(model_runner)
+        if self._bf16_q:
+            self._bqv = self._init_bqv(model_runner)
+            self._log_bf16_attention()
+
+    def layer_kv_dtype(self, layer: RadixAttention) -> torch.dtype:
+        if self._bf16_q:
+            return self._swa_kv_pool.layer_kv_dtype(layer.layer_id)
+        return self.data_type
+
+    def _kv_write_scales(self, layer: RadixAttention):
+        if self._bf16_q and self.layer_kv_dtype(layer) == torch.bfloat16:
+            return None, None
+        return super()._kv_write_scales(layer)
+
+    def _log_bf16_attention(self):
+        window_verify = "trtllm-gen"
+        if self._prims_ts is not None:
+            plan = self._prims_ts.families["swa"].batch_plan
+            window_verify = "Prims-TS"
+            if plan:
+                window_verify += f" through batch {plan[-1][0]}, then trtllm-gen"
+        fp8 = self.data_type == torch.float8_e4m3fn
+        generation = "trtllm-gen k_only" if fp8 else "trtllm-gen"
+        prefill = (
+            "gather + BF16 context or k_only for few Q tiles" if fp8 else "BF16 context"
+        )
+        verify = "bqv" if self._bqv else generation
+        print_info_once(
+            f"TRTLLM MHA rank {get_parallel().tp_rank} Q={self.q_data_type}, "
+            f"window KV={self._swa_kv_pool.swa_dtype} (prefill BF16 context, "
+            f"decode trtllm-gen, verify {window_verify}), "
+            f"global KV={self.data_type} (prefill {prefill}, decode {generation}, "
+            f"verify {verify}). Ragged/uncovered verify and mixed tails use decode."
+        )
+
+    def _init_bqv(self, model_runner: ModelRunner):
+        if (
+            not self.speculative_num_draft_tokens
+            or self.data_type != torch.float8_e4m3fn
+        ):
+            return None
+        config = model_runner.model_config
+        tp = get_parallel().attn_tp_size
+        kv_heads = config.get_num_kv_heads(tp)
+        if (
+            torch.cuda.get_device_capability(self.device)
+            not in _PRIMS_TS_COMPUTE_CAPABILITIES
+            or self.page_size != 64
+            or config.head_dim != 128
+            or kv_heads not in (1, 2)
+            or config.num_attention_heads // tp != 8 * kv_heads
+        ):
+            return None
+        from sglang.srt.layers.attention.bf16q_fp8kv_verify import verify_attention
+
+        return verify_attention, kv_heads
+
+    def _bqv_precompile(self, q_tokens: int) -> None:
+        """Compile the bqv variants a target-verify graph of width q_tokens can launch
+        (one work item, several, many) before CUDA graph capture."""
+        mod, kv_heads = self._bqv
+        if not 1 <= q_tokens <= mod.MAX_QT:
+            return
+        for reqs in sorted({1, 2, -(-mod.MERGE_ROWS_MIN_ITEMS // kv_heads)}):
+            mod.compile_verify(q_tokens, reqs, kv_heads)
+
+    def _run_bqv_verify(self, q, kv_cache, page_table, layer, bmm1_scale, bmm2_scale):
+        metadata = self.forward_metadata
+        if (
+            metadata.is_ragged_verify
+            or layer.attn_type != AttentionType.DECODER
+            or not isinstance(bmm1_scale, float)
+            or not isinstance(bmm2_scale, float)
+        ):
+            return None
+        mod, _ = self._bqv
+        seq_lens = metadata.cache_seqlens_int32
+        bs = seq_lens.shape[0]
+        q_len = metadata.max_seq_len_q
+        if q.shape[0] != bs * q_len or page_table.stride(-1) != 1:
+            return None
+        k4 = mod.paged_view(kv_cache[0], layer.tp_k_head_num)
+        v4 = mod.paged_view(kv_cache[1], layer.tp_v_head_num)
+        if mod.unsupported(k4, v4, q_len, layer.tp_q_head_num, bs):
+            return None
+        q2 = q.reshape(-1, layer.tp_q_head_num * layer.head_dim)
+        if not q2.is_contiguous() or q2.data_ptr() % 32:
+            q2 = q2.clone(memory_format=torch.contiguous_format)
+        return mod.vs_verify_attn(
+            q2,
+            k4,
+            v4,
+            page_table[:bs],
+            seq_lens,
+            torch.empty_like(q2),
+            bmm1_scale,
+            1.0,
+            bmm2_scale,
+        )
 
     def _init_prims_ts(self, model_runner: ModelRunner):
         """Prims-TS verify attention for the families the SGLANG_TRTLLM_MHA_PRIMS_TS_*
@@ -529,6 +676,10 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             "target": envs.SGLANG_TRTLLM_MHA_PRIMS_TS_TARGET.get(),
             "swa": envs.SGLANG_TRTLLM_MHA_PRIMS_TS_SWA.get(),
         }
+        if self._bf16_q:
+            wanted["target"] = False
+            if not envs.SGLANG_TRTLLM_MHA_PRIMS_TS_SWA.is_set():
+                wanted["swa"] = True
         if not any(wanted.values()) or not self.speculative_num_draft_tokens:
             return None
         reason = None
@@ -537,7 +688,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             not in _PRIMS_TS_COMPUTE_CAPABILITIES
         ):
             reason = "it needs an SM100-family GPU"
-        elif self.data_type != torch.float8_e4m3fn or self.is_nvfp4_kvcache:
+        elif not self._bf16_q and (
+            self.data_type != torch.float8_e4m3fn or self.is_nvfp4_kvcache
+        ):
             reason = "it needs an FP8 (e4m3) KV cache"
         elif self.decode_seq_len_splits != 1:
             reason = "SGLANG_TRTLLM_MHA_DECODE_SEQ_LEN_SPLITS is above 1"
@@ -559,7 +712,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
 
         splits = {
             "target": envs.SGLANG_TRTLLM_MHA_PRIMS_TS_TARGET_SPLITS.get(),
-            "swa": 0,  # Prims-TS does not split sliding-window calls
+            "swa": 0,  # BF16 window splits come from the batch plan.
         }
         split_ctas = {
             "target": envs.SGLANG_TRTLLM_MHA_PRIMS_TS_TARGET_SPLIT_CTAS.get(),
@@ -589,6 +742,14 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 head_dim=module.head_dim,
                 splits=max(0, splits[name]),
                 split_ctas=max(0, split_ctas[name]),
+                batch_plan=(
+                    bf16_swa_plan(
+                        torch.cuda.get_device_capability(self.device),
+                        module.tp_k_head_num,
+                    )
+                    if self._bf16_q
+                    else ()
+                ),
             )
         if not families:
             return None
@@ -598,8 +759,10 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 device=torch.device(self.device),
                 page_size=self.page_size,
                 max_kv_len=self.max_num_pages * self.page_size,
-                q_dtype=torch.float8_e4m3fn,
-                kv_dtype=self.data_type,
+                q_dtype=self.q_data_type if self._bf16_q else torch.float8_e4m3fn,
+                kv_dtype=self._swa_kv_pool.swa_dtype
+                if self._bf16_q
+                else self.data_type,
                 out_dtype=self.q_data_type,
             )
         except Exception as e:  # noqa: BLE001 - experimental FlashInfer API
@@ -660,11 +823,19 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         """The SM-count scope of one trtllm-gen decode call under
         SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS (or, with ``splits``/``min_bs``, another
         knob's split count); a no-op on sliding-window layers."""
+        exact = False
+        if splits is None and self._full_attn_kv_split_table and window_left < 0:
+            splits = self._full_attn_kv_split_table.get(
+                batch_size * kv_cache[0].shape[-3]
+            )
+            exact = splits is not None
         if splits is None:
             splits = self._full_attn_kv_splits
         if splits < 2 or window_left >= 0:
             return contextlib.nullcontext()
-        if min_bs is None:
+        if exact:
+            min_bs = 1
+        elif min_bs is None:
             min_bs = self._full_attn_kv_split_min_bs
         if batch_size < min_bs:
             return contextlib.nullcontext()
@@ -675,6 +846,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             num_kv_heads=k_cache.shape[-3],  # HND paged cache
             device_sm_count=self._device_sm_count,
             max_split_ctas=self._full_attn_kv_split_max_ctas,
+            exact=exact,
         )
         if sm_count is None:
             return contextlib.nullcontext()
@@ -957,7 +1129,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         need Q and K descales in BMM1 and V descale in BMM2. Non-FP8 KV cache
         entries are already in model dtype.
         """
-        if self.data_type != torch.float8_e4m3fn:
+        if self.layer_kv_dtype(layer) != torch.float8_e4m3fn:
             return layer.scaling, 1.0
 
         k_scale = self._get_scalar_scale(layer, "k_scale_float", "k_scale")
@@ -1069,6 +1241,12 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 ),
                 "swa_page_table": self._alloc_swa_page_table(max_bs, max_num_pages),
             }
+            if self._bqv is not None:
+                for width in {
+                    max_num_tokens // max_bs,
+                    self.speculative_num_draft_tokens,
+                }:
+                    self._bqv_precompile(width)
             if self._prims_ts is not None:
                 # One zeroed scratch for every per-batch plan (they run on one
                 # stream); an eager batch above max_bs plans its own. The graph
@@ -1360,14 +1538,18 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         return 1
 
     def _should_use_fused_fp8_path(
-        self, save_kv_cache: bool, k: torch.Tensor, forward_batch: ForwardBatch
+        self,
+        save_kv_cache: bool,
+        k: torch.Tensor,
+        forward_batch: ForwardBatch,
+        layer: RadixAttention,
     ) -> bool:
         """Check if we should use the fused FP8 KV cache write path."""
         return (
             not is_cp_active(forward_batch)
             and save_kv_cache
             and k is not None
-            and self.data_type == torch.float8_e4m3fn
+            and self.layer_kv_dtype(layer) == torch.float8_e4m3fn
         )
 
     def _fused_fp8_qkv_kv_cache(
@@ -1409,13 +1591,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         *,
         extend: bool = False,
     ) -> Optional[FusedKVWriteTarget]:
-        """Where and how decode / target verify would store ``layer``'s K/V on the
-        one-launch FP8 path (``_fused_fp8_qkv_kv_cache``), for a producer that fuses
-        that store into its own kernel and then calls the layer with
-        ``save_kv_cache=False`` and the Q it returns (FP8 when ``quantize_q``).
-        None when the forward would not take that path. With ``extend``, a plain
-        EXTEND pass on the trtllm-gen context kernel instead
-        (SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV)."""
+        """Fuse this layer's cache write into the Q producer. Its caller passes
+        save_kv_cache=False and uses the returned Q without a separate conversion."""
         mode = forward_batch.forward_mode
         if extend:
             if (
@@ -1426,21 +1603,25 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 return None
         elif not (mode.is_decode() or mode.is_target_verify()):
             return None
-        if is_cp_active(forward_batch) or self.data_type != torch.float8_e4m3fn:
+        if is_cp_active(forward_batch) or (
+            not self._bf16_q and self.data_type != torch.float8_e4m3fn
+        ):
             return None
         kv_dim = layer.tp_k_head_num * layer.head_dim
         if layer.tp_v_head_num * layer.v_head_dim != kv_dim:
             return None
         k_cache, v_cache = self.kv_layers.read(layer.layer_id).kv()
-        k_scale = layer.k_scale if layer.k_scale is not None else self._default_kv_scale
-        v_scale = layer.v_scale if layer.v_scale is not None else self._default_kv_scale
+        k_scale = v_scale = self._default_kv_scale
+        if not self._bf16_q or k_cache.dtype == torch.float8_e4m3fn:
+            k_scale = layer.k_scale if layer.k_scale is not None else k_scale
+            v_scale = layer.v_scale if layer.v_scale is not None else v_scale
         return FusedKVWriteTarget(
             k_cache=k_cache.view(-1, kv_dim),
             v_cache=v_cache.view(-1, kv_dim),
             cache_loc=self._get_layer_cache_loc(layer, forward_batch),
             k_scale=k_scale.to(torch.float32).reshape(1),
             v_scale=v_scale.to(torch.float32).reshape(1),
-            quantize_q=not self.is_xqa_impl,
+            quantize_q=not self.is_xqa_impl and not self._bf16_q,
         )
 
     def init_forward_metadata_out_graph(
@@ -1662,6 +1843,11 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 metadata.is_ragged_verify = True
             else:
                 tokens_per_req = forward_batch.input_ids.shape[0] // batch_size
+                if self._bf16_q and forward_batch.spec_info is not None:
+                    # Eager MLP padding can exceed the batch size at small batches.
+                    width = forward_batch.spec_info.num_tokens_per_req
+                    if 0 < width <= tokens_per_req:
+                        tokens_per_req = width
                 if self._prims_ts is not None:
                     self._prims_ts.prepare(batch_size, tokens_per_req)
                 metadata.cache_seqlens_int32 = (seqlens_in_batch + tokens_per_req).to(
@@ -1853,6 +2039,11 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         assert self.is_nvfp4_kvcache
         return self.kv_cache_quant_method.get_bmm_scales(layer.layer_id)
 
+    def _generation_kwargs(self, kv_cache):
+        if self._bf16_q and kv_cache[0].dtype == torch.float8_e4m3fn:
+            return {"bf16q_fp8kv_transform_mode": "k_only"}
+        return {}
+
     def _run_fixed_q_len_decode(
         self,
         query: torch.Tensor,
@@ -1879,7 +2070,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         )
 
         def run_group(group_query, group_block_tables, group_seq_lens, group_out=None):
-            kwargs = {}
+            kwargs = self._generation_kwargs(kv_cache)
             if q_len_per_req != 1:
                 kwargs["q_len_per_req"] = q_len_per_req
             if mask is not None:
@@ -1997,9 +2188,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         """Run forward for decode using TRTLLM MHA kernel."""
 
         use_fused_fp8_path = self._should_use_fused_fp8_path(
-            save_kv_cache, k, forward_batch
+            save_kv_cache, k, forward_batch, layer
         )
-        use_fused_qkv = use_fused_fp8_path and not self.is_xqa_impl
+        use_fused_qkv = use_fused_fp8_path and not self.is_xqa_impl and not self._bf16_q
 
         if use_fused_fp8_path:
             fused_q = self._fused_fp8_qkv_kv_cache(
@@ -2024,14 +2215,13 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     *self._kv_write_scales(layer),
                 )
 
-        # For XQA, q_dtype should be bf16. For trtllm-gen,
-        # q_dtype should be FP8 when KV is in FP8.
         q_scale = 1.0
         if self.decode_uses_native_fp4 and not self.is_xqa_impl:
             # SM100 TRT-LLM GenMHA requires FP8 Q for native NVFP4 KV.
             q = q.to(torch.float8_e4m3fn)
         elif (
-            self.data_type == torch.float8_e4m3fn
+            not self._bf16_q
+            and self.data_type == torch.float8_e4m3fn
             and not self.is_xqa_impl
             and not use_fused_qkv
         ):
@@ -2119,6 +2309,130 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             output_scale=bmm2_scale,
         )
 
+    def _bf16q_fp8kv_context(
+        self,
+        q: torch.Tensor,
+        kv_cache,
+        block_tables: torch.Tensor,
+        cache_seqlens: torch.Tensor,
+        cu_seqlens_q: torch.Tensor,
+        cu_seqlens_kv: torch.Tensor,
+        max_seqlen_q: int,
+        *,
+        bmm1_scale,
+        bmm2_scale,
+        window_left: int,
+        sinks,
+        out: Optional[torch.Tensor],
+        causal: bool,
+        forward_batch: Optional[ForwardBatch],
+    ) -> torch.Tensor:
+        """Widen FP8 pages in bounded groups of whole requests. K/V scales stay in BMM."""
+        from sglang.kernels.ops.attention.fp8_kv_page_dequant import (
+            gather_dequant_fp8_pages,
+        )
+
+        k_cache, v_cache = kv_cache
+        batch = cache_seqlens.shape[0]
+        if forward_batch is None:
+            # CP chunks have their own lengths, independent of the host batch.
+            seq_lens_cpu = cache_seqlens.tolist()
+        elif forward_batch.seq_lens_cpu is not None:
+            seq_lens_cpu = forward_batch.seq_lens_cpu[:batch].tolist()
+        else:
+            seq_lens_cpu = list(forward_batch.extend_seq_lens_cpu[:batch])
+            if forward_batch.extend_prefix_lens_cpu is not None:
+                for i, prefix in enumerate(
+                    forward_batch.extend_prefix_lens_cpu[:batch]
+                ):
+                    seq_lens_cpu[i] += prefix
+        if out is None:
+            out = torch.empty(q.shape, dtype=self.q_data_type, device=q.device)
+        budget = _BF16Q_FP8KV_SCRATCH_TOKENS
+        groups, start, tokens = [], 0, 0
+        for i, n in enumerate(seq_lens_cpu):
+            if i > start and tokens + n > budget:
+                groups.append((start, i))
+                start, tokens = i, 0
+            tokens += n
+        groups.append((start, batch))
+        cu_q_cpu = None
+        if len(groups) > 1:
+            cu_q_cpu = (
+                list(accumulate(forward_batch.extend_seq_lens_cpu, initial=0))
+                if forward_batch is not None
+                else cu_seqlens_q.tolist()
+            )
+        for r0, r1 in groups:
+            k_bf16, v_bf16, tables = gather_dequant_fp8_pages(
+                k_cache,
+                v_cache,
+                block_tables[r0:r1],
+                cache_seqlens[r0:r1],
+                seq_lens_cpu[r0:r1],
+            )
+            if cu_q_cpu is None:
+                q_g, out_g, cu_q, cu_kv = q, out, cu_seqlens_q, cu_seqlens_kv
+            else:
+                t0, t1 = cu_q_cpu[r0], cu_q_cpu[r1]
+                q_g, out_g = q[t0:t1], out[t0:t1]
+                cu_q = cu_seqlens_q[r0 : r1 + 1] - t0
+                cu_kv = cu_seqlens_kv[r0 : r1 + 1] - cu_seqlens_kv[r0]
+            flashinfer.prefill.trtllm_batch_context_with_kv_cache(
+                query=q_g,
+                kv_cache=(k_bf16, v_bf16),
+                workspace_buffer=self.workspace_buffer,
+                block_tables=tables,
+                seq_lens=cache_seqlens[r0:r1],
+                max_q_len=max_seqlen_q,
+                max_kv_len=self.max_kv_len,
+                bmm1_scale=bmm1_scale,
+                bmm2_scale=bmm2_scale,
+                batch_size=r1 - r0,
+                cum_seq_lens_q=cu_q,
+                cum_seq_lens_kv=cu_kv,
+                window_left=window_left,
+                sinks=sinks,
+                skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_PREFILL_THRESHOLD_SCALE_FACTOR.get(),
+                out=out_g,
+                out_dtype=self.q_data_type,
+                causal=causal,
+            )
+        return out
+
+    def _pf_ctx_use_gen_kernel(
+        self, forward_batch: ForwardBatch, num_q_heads: int, num_tokens: int
+    ) -> bool:
+        """Decide once per forward whether the global context layers run on the
+        generation kernels (few Q tiles over a long cached prefix)."""
+        md = self.forward_metadata
+        if md.ctx_use_gen_kernel is not None:
+            return md.ctx_use_gen_kernel
+        q_lens = forward_batch.extend_seq_lens_cpu
+        prefix_lens = forward_batch.extend_prefix_lens_cpu
+        use = bool(
+            forward_batch.forward_mode.is_extend()
+            and not forward_batch.forward_mode.is_draft_extend_v2()
+            and self._draft_kv_ring is None
+            and q_lens is not None
+            and prefix_lens is not None
+            and len(q_lens) == len(prefix_lens) == forward_batch.batch_size
+            and sum(q_lens) == num_tokens
+            and (
+                forward_batch.seq_lens_cpu is None
+                or [int(x) for x in forward_batch.seq_lens_cpu.tolist()]
+                == [int(p) + int(n) for p, n in zip(prefix_lens, q_lens)]
+            )
+            and few_q_tiles(
+                q_lens,
+                prefix_lens,
+                num_q_heads=num_q_heads,
+                sm_count=self._pf_sm_count,
+            )
+        )
+        md.ctx_use_gen_kernel = use
+        return use
+
     def forward_extend(
         self,
         q: torch.Tensor,
@@ -2139,9 +2453,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         # The fused path writes rank-local K/V directly to cache. CP needs
         # the strategy to gather K/V into full logical token order first.
         use_fused_fp8_path = self._should_use_fused_fp8_path(
-            save_kv_cache, k, forward_batch
+            save_kv_cache, k, forward_batch, layer
         )
-        use_fused_qkv = use_fused_fp8_path and not self.is_xqa_impl
+        use_fused_qkv = use_fused_fp8_path and not self.is_xqa_impl and not self._bf16_q
 
         if use_fused_fp8_path:
             fused_q = self._fused_fp8_qkv_kv_cache(
@@ -2188,7 +2502,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         if uses_native_fp4:
             q = q.to(torch.float8_e4m3fn)
         elif (
-            self.data_type == torch.float8_e4m3fn
+            not self._bf16_q
+            and self.data_type == torch.float8_e4m3fn
             and (not self.is_xqa_impl or not uses_decode_kernel)
             and not use_fused_qkv
         ):
@@ -2242,8 +2557,32 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         page_table = self._get_layer_page_table(layer, forward_batch)
         native_out = self._nvfp4_output_view(q) if uses_native_fp4 else None
 
+        # Fixed-width kernels derive the causal boundary from the real verify rows.
+        pad_rows = 0
+        if (
+            self._bf16_q
+            and forward_batch.forward_mode.is_target_verify()
+            and not self.forward_metadata.is_ragged_verify
+        ):
+            rows = (
+                self.forward_metadata.cache_seqlens_int32.shape[0]
+                * self.forward_metadata.max_seq_len_q
+            )
+            if q.shape[0] > rows:
+                pad_rows = q.shape[0] - rows
+                q = q[:rows]
+
         o = None
         if (
+            self._bqv is not None
+            and layer.sliding_window_size < 0
+            and forward_batch.forward_mode.is_target_verify()
+            and attention_sink is None
+        ):
+            o = self._run_bqv_verify(
+                q, kv_cache, page_table, layer, bmm1_scale, bmm2_scale
+            )
+        elif (
             uses_decode_kernel
             and self._prims_ts is not None
             and forward_batch.forward_mode.is_target_verify()
@@ -2255,7 +2594,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             )
 
         if o is not None:
-            pass  # Prims-TS served this verify call
+            pass  # bqv or Prims-TS served this verify call
         elif uses_decode_kernel:
             if (
                 forward_batch.forward_mode.is_target_verify()
@@ -2326,6 +2665,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                         kv_cache_sf=kv_cache_block_scales,
                         q_len_per_req=1,
                         multi_ctas_kv_counter_buffer=self._multi_ctas_kv_counter_buffer,
+                        **self._generation_kwargs(kv_cache),
                     )
                 if not self.expand_encoder_only_verify:
                     o = (
@@ -2353,6 +2693,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     max_q_len=self.forward_metadata.max_seq_len_q,
                     cum_seq_lens_q=self.forward_metadata.cu_seqlens_q,
                     multi_ctas_kv_counter_buffer=self._multi_ctas_kv_counter_buffer,
+                    **self._generation_kwargs(kv_cache),
                 )
             else:
                 mask = (
@@ -2408,6 +2749,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 or 0.0,
             )
         else:
+            bf16q_fp8kv = (
+                self._bf16_q and self.layer_kv_dtype(layer) == torch.float8_e4m3fn
+            )
 
             def _trtllm_context_attn(
                 q_chunk,
@@ -2429,6 +2773,24 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     if zigzag_swa_pt is not None:
                         if self._is_window_layer(layer):
                             block_tables = zigzag_swa_pt
+                if bf16q_fp8kv:
+                    # The context cubins require matching Q and KV dtypes.
+                    return self._bf16q_fp8kv_context(
+                        q_chunk,
+                        kv_cache,
+                        block_tables,
+                        cache_seqlens,
+                        cu_seqlens_q,
+                        cu_seqlens_kv,
+                        max_seqlen_q,
+                        bmm1_scale=bmm1_scale,
+                        bmm2_scale=bmm2_scale,
+                        window_left=layer.sliding_window_size,
+                        sinks=attention_sink,
+                        out=out,
+                        causal=layer.attn_type != AttentionType.ENCODER_ONLY,
+                        forward_batch=None if cp_active else forward_batch,
+                    )
                 return flashinfer.prefill.trtllm_batch_context_with_kv_cache(
                     query=q_chunk,
                     kv_cache=kv_cache,
@@ -2471,9 +2833,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 # runs on trtllm-gen only and never hands an FP8 Q to XQA.
                 if (
                     prefix_reqs >= 0
-                    and self.data_type
+                    and self.layer_kv_dtype(layer)
                     in (torch.float16, torch.bfloat16, torch.float8_e4m3fn)
-                    and q.dtype == self.data_type
+                    and (bf16q_fp8kv or q.dtype == self.layer_kv_dtype(layer))
                     and layer.attn_type == AttentionType.DECODER
                 ):
                     if out is None:
@@ -2507,6 +2869,33 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                         out=out[prefix_tokens:tail_end],
                     )
                     o = out
+                elif (
+                    bf16q_fp8kv
+                    and attention_sink is None
+                    and layer.attn_type == AttentionType.DECODER
+                    and self._pf_ctx_use_gen_kernel(
+                        forward_batch, layer.tp_q_head_num, q.shape[0]
+                    )
+                ):
+                    o = flashinfer.decode.trtllm_batch_decode_with_kv_cache(
+                        query=q,
+                        kv_cache=kv_cache,
+                        workspace_buffer=self.workspace_buffer,
+                        block_tables=page_table,
+                        seq_lens=self.forward_metadata.cache_seqlens_int32,
+                        max_seq_len=self.max_kv_len,
+                        bmm1_scale=bmm1_scale,
+                        bmm2_scale=bmm2_scale,
+                        window_left=-1,
+                        out=out,
+                        out_dtype=self.q_data_type,
+                        backend="trtllm-gen",
+                        q_len_per_req=None,
+                        max_q_len=self.forward_metadata.max_seq_len_q,
+                        cum_seq_lens_q=self.forward_metadata.cu_seqlens_q,
+                        multi_ctas_kv_counter_buffer=self._multi_ctas_kv_counter_buffer,
+                        bf16q_fp8kv_transform_mode="k_only",
+                    )
                 else:
                     o = _trtllm_context_attn(
                         q,
@@ -2519,7 +2908,10 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
 
         if uses_native_fp4:
             o = self._finalize_nvfp4_output(o, forward_batch)
-        return o.view(-1, layer.tp_q_head_num * layer.head_dim)
+        o = o.view(-1, layer.tp_q_head_num * layer.head_dim)
+        if pad_rows:
+            o = torch.nn.functional.pad(o, (0, 0, 0, pad_rows))
+        return o
 
 
 class TRTLLMHAAttnMultiStepDraftBackend(FlashInferMultiStepDraftBackend):

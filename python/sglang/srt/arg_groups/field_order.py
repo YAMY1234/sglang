@@ -601,5 +601,6 @@ POSITIONAL_FIELD_ORDER = (
     "_speculative_moe_runner_backend_explicitly_set",
     "speculative_dfly_block_size",
     "_moe_a2a_backend_explicitly_set",
+    "swa_kv_cache_dtype",
 )
 # fmt: on

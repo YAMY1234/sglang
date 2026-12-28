@@ -644,16 +644,10 @@ class Envs:
     # after the verify graph, overlapping the eager sampling/accept chain; the commit
     # then only stores. Same kernels, same inputs: bit-identical results.
     SGLANG_DSPARK_OVERLAP_COMMIT_PROJ = EnvBool(False)
-    # Ergo attention (decode and target verify) and its DSpark draft's attention
-    # with an FP8 KV cache on trtllm_mha: q/k RMSNorm, RoPE, the FP8 Q quant and the
-    # K/V cache store in one launch (norm, RoPE and the fused FP8 store otherwise).
-    # Bit-identical to the unfused path.
+    # Fuse q/k RMSNorm, RoPE, optional Q quantization and cache write on decode/verify.
     SGLANG_ERGO_FUSE_QK_NORM_ROPE_KV = EnvBool(False)
-    # Ergo EXTEND passes with an FP8 KV cache on trtllm_mha: the q/k RMSNorm, RoPE
-    # (sliding-window layers), the FP8 Q quant and the K/V cache store in one
-    # token-major launch instead of the norm, RoPE and fused FP8 store launches. 5 (the
-    # only build): tiles of tokens with the replaced norm's sum tree written out,
-    # bit-identical; 0 off.
+    # Ergo EXTEND on trtllm_mha. Mode 5 fuses q/k RMSNorm, RoPE, optional Q
+    # quantization and cache write in one token-major launch. Mode 0 disables it.
     SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV = EnvInt(0)
     # Tokens per program of that launch (1 is best on GB300 TP4).
     SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV_ROWS = EnvInt(1)
@@ -1576,7 +1570,8 @@ class Envs:
     # cannot serve, and any plan/validation failure, fall back to trtllm-gen).
     # TARGET: the target's full-attention verify layers (seq_len_q=L, causal).
     SGLANG_TRTLLM_MHA_PRIMS_TS_TARGET = EnvBool(False)
-    # SWA: the target's sliding-window verify layers (causal, no forced split).
+    # SWA: the target's sliding-window verify layers. The BF16 SWA override
+    # enables these by default and selects batch-specific plans.
     SGLANG_TRTLLM_MHA_PRIMS_TS_SWA = EnvBool(False)
     # Forced KV splits per (request, KV head) for the TARGET calls
     # (Prims-TS's own choice, SMs / batch, is as slow as trtllm-gen's default on

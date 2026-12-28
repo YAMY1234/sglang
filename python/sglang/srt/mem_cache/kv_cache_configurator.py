@@ -72,6 +72,7 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
 )
 from sglang.srt.mem_cache.draft_kv_budget import resolve_dflash_draft_cell_size
 from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseDSATokenToKVPool
+from sglang.srt.mem_cache.kv_cache_dtype import resolve_swa_kv_cache_dtype
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
     HybridLinearKVPool,
@@ -419,6 +420,7 @@ class KVCacheConfigurator:
     model_config: ModelConfig
     server_args: ServerArgs
     kv_cache_dtype: torch.dtype
+    swa_kv_cache_dtype: torch.dtype = field(init=False)
     model_dtype: torch.dtype
     page_size: int
     sliding_window_size: Optional[int]
@@ -471,6 +473,7 @@ class KVCacheConfigurator:
         return legacy_draft_attn_tp_size(self.spec_algorithm)
 
     def __post_init__(self) -> None:
+        self.swa_kv_cache_dtype = resolve_swa_kv_cache_dtype(self)
         aux = self.spec_aux_config
         if (
             not self.is_draft_worker
@@ -2786,6 +2789,7 @@ class KVCacheConfigurator:
             size_swa=size_swa,
             page_size=self.pool_page_size,
             dtype=self.kv_cache_dtype,
+            swa_dtype=self.swa_kv_cache_dtype,
             post_capture_active=self.post_capture_kv_active,
             head_num=self.model_config.get_num_kv_heads(
                 get_parallel().attn_tp_size, get_parallel().attn_dcp_size

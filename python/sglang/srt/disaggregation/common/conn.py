@@ -1690,14 +1690,13 @@ class CommonKVManager(BaseKVManager):
                 f"Both servers must use the same --page-size value."
             )
 
-        if (
-            info.kv_cache_dtype is not None
-            and info.kv_cache_dtype != self.kv_cache_dtype_str
+        if info.kv_cache_dtype != self.kv_cache_dtype_str and (
+            info.kv_cache_dtype is not None or ",swa=" in self.kv_cache_dtype_str
         ):
             raise RuntimeError(
                 f"KV cache dtype mismatch: prefill server has kv_cache_dtype={info.kv_cache_dtype}, "
                 f"but decode server has kv_cache_dtype={self.kv_cache_dtype_str}. "
-                f"Both servers must use the same --kv-cache-dtype value."
+                "Both servers must agree on --kv-cache-dtype and --swa-kv-cache-dtype."
             )
 
         minimax_state_types = set(getattr(self.kv_args, "state_types", ())) & {
@@ -3658,6 +3657,17 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         dsv41_spec_layout = data.get("dsv41_spec_layout")
         spec_kv_layout = data.get("spec_kv_layout")
 
+        if (
+            self._registered_count
+            and self.kv_cache_dtype != kv_cache_dtype
+            and (
+                ",swa=" in (self.kv_cache_dtype or "")
+                or ",swa=" in (kv_cache_dtype or "")
+            )
+        ):
+            return web.Response(
+                text="KV cache dtypes differ across prefill ranks", status=400
+            )
         if self._registered_count and self.dsv41_spec_layout != dsv41_spec_layout:
             return web.Response(
                 text="DeepSeek-V4.1 DSpark PD layout differs across prefill ranks",

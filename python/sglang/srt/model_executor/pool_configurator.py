@@ -919,7 +919,7 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
             self._swa_per_token = (
                 model_config.get_swa_num_kv_heads(tp_size)
                 * (model_config.swa_head_dim + model_config.swa_v_head_dim)
-                * kv_size
+                * torch._utils._element_size(kvc.swa_kv_cache_dtype)
             )
 
         if self.kv_cache_dtype_str == "mxfp8":
