@@ -1184,7 +1184,7 @@ if HAS_CUTEDSL:
                     # Only rows with a local expert: the origin's combine reads no other.
                     if row_live:
                         ep, rank, stride = self.push
-                        rows_per_rank = self.num_tokens // ep
+                        rows_per_rank = cute.size(mOut, mode=[0]) // ep
                         origin = token_idx // rows_per_rank
                         out = cute.make_rmem_tensor(reg_layout, cfg.dtype)
                         out.store(acc.load().to(cfg.dtype))
@@ -1325,7 +1325,7 @@ if HAS_CUTEDSL:
         if ar_world_size:
             if cluster_size > 1 and num_tokens * cluster_size > ar_controller_count:
                 raise ValueError("Persistent finalize AR requires cluster_size=1")
-        dynamic_m = ar_world_size == 0 and _FINALIZE_DYNAMIC_M and push is None
+        dynamic_m = ar_world_size == 0 and _FINALIZE_DYNAMIC_M
         if dynamic_m:
             num_tokens = -1  # key + ctor placeholder; launch uses the runtime count
         key = (
@@ -1380,6 +1380,7 @@ if HAS_CUTEDSL:
                 weight_first=weight_first,
                 cluster_size=cluster_size,
                 dynamic_m=True,
+                push=push,
             )
             compiled = cute.compile(
                 kernel_obj,

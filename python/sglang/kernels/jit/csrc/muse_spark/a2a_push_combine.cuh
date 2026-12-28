@@ -25,7 +25,7 @@
 namespace sglang {
 
 struct A2APushCombineParams {
-  uint8_t* __restrict__ workspace;
+  uint8_t* workspace;  // peers write it: no __restrict__
   bf16_t* __restrict__ output;
   int64_t stride;
   int64_t flag_val_offset;
