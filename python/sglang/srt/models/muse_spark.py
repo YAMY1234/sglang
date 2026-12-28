@@ -26,6 +26,12 @@ import triton.language as tl
 from torch import nn
 
 from sglang.kernels.ops.attention.muse_spark_qk_norm_rope_store import FusedQKNorm
+from sglang.kernels.ops.communication.muse_spark_a2a_route import (
+    MAX_ROWS_PER_PEER,
+    NUM_LOCAL_EXPERTS,
+    route_buffers,
+    route_received,
+)
 from sglang.kernels.ops.communication.muse_spark_all_gather import (
     gemm_ag_supported,
 )
@@ -168,6 +174,10 @@ _A2A_SENTINEL = os.environ.get("MSPARK_A2A_SENTINEL", "0") == "1"
 _A2A_SCALEBITS = os.environ.get("MSPARK_A2A_SCALEBITS", "0") == "1"
 _A2A_PUSH = os.environ.get("MSPARK_A2A_PUSH", "0") == "1"
 _A2A_DIRECT = os.environ.get("MSPARK_A2A_DIRECT", "0") == "1" or _A2A_PUSH
+# MSPARK_ROUTE_FUSED=1 (SCALEBITS fence steps): one kernel after the dispatch waits for the
+# peers' rows, masks empty slots, unpacks the per-token scales and writes the expert routing
+# metadata, replacing FlashInfer's id sanitize, the scale unpack and the MoE routing kernel.
+_ROUTE_FUSED = os.environ.get("MSPARK_ROUTE_FUSED", "0") == "1"
 
 # MSPARK_PP_FFN_NEXT=s[,s...]: each listed PP stage's last layer runs only its attention
 # half; its FFN half (norms, residual gate, experts) runs first on stage s + 1. The
@@ -605,9 +615,11 @@ def _ptfp4_output_cls():
     class PtFp4DispatchOutput(FlashinferDispatchOutput):
         """FlashinferDispatchOutput that also carries received per-token scales and,
         on MSPARK_A2A_PUSH steps, the finalize's push target (ep, rank, workspace
-        stride in elements)."""
+        stride in elements); on MSPARK_ROUTE_FUSED steps, the routed MoE arguments and
+        routing metadata slot (None: the MoE routes itself)."""
 
         push = None
+        routed = None
 
     return PtFp4DispatchOutput
 
@@ -678,7 +690,12 @@ def _log_dep_a2a(moe_layers) -> None:
     if moe_layers is None:
         unused = [
             name
-            for name in ("MSPARK_A2A_DIRECT", "MSPARK_A2A_PUSH", "MSPARK_A2A_SCALEBITS")
+            for name in (
+                "MSPARK_A2A_DIRECT",
+                "MSPARK_A2A_PUSH",
+                "MSPARK_A2A_SCALEBITS",
+                "MSPARK_ROUTE_FUSED",
+            )
             if os.environ.get(name, "0") == "1"
         ]
         if unused:
@@ -688,11 +705,12 @@ def _log_dep_a2a(moe_layers) -> None:
             )
         return
     logger.info(
-        "muse_spark: decode a2a direct=%d push=%d scalebits=%d",
+        "muse_spark: decode a2a direct=%d push=%d scalebits=%d route_fused=%d",
         *(
             any(getattr(m, attr) for m in moe_layers)
             for attr in ("_dp_a2a_direct", "_dp_a2a_push", "_dp_a2a_scalebits")
         ),
+        any(m._dp_route is not None for m in moe_layers),
     )
 
 
@@ -1246,6 +1264,15 @@ class MuseSpark1xMoE(nn.Module):
             if self._dp_a2a_direct
             else None
         )
+        # Routing metadata storage for up to the kernel's 1,024 rows per peer, shared by the layers.
+        self._dp_route = None
+        if self._dp_a2a_scalebits and _ROUTE_FUSED and self.num_local_experts == NUM_LOCAL_EXPERTS:
+            self._dp_route = route_buffers(
+                torch.cuda.current_device(),
+                dispatcher.ep_size * MAX_ROWS_PER_PEER,
+                self.top_k,
+                self.num_experts,
+            )
         self.dp_sentinel_a2a = None
 
     def set_finalize_ar_workspace(self, workspace) -> None:
@@ -1565,6 +1592,7 @@ class MuseSpark1xMoE(nn.Module):
             x_sf = expert_input.new_zeros(
                 (0, h // 16 + (0 if bits else 4)), dtype=torch.uint8
             )
+        route = self._dp_route if not sentinel and rows <= MAX_ROWS_PER_PEER else None
         d.quant_config = {}
         d._start_a2a(sp_prefill=False)
         if sentinel:
@@ -1576,12 +1604,32 @@ class MuseSpark1xMoE(nn.Module):
                 topk_scores,
                 hidden_states_scale=x_sf,
                 runtime_max_tokens_per_rank=rows,
+                **({} if route is None else {"sanitize_expert_ids": False}),
             )
         except Exception:
             d._clear_active_a2a()
             raise
         rsf = rec.hidden_states_scale
-        if bits:
+        routed = None
+        if route is not None:
+            # MSPARK_ROUTE_FUSED: the route kernel masks the ids, unpacks the scales and, with
+            # a tuned tile, writes the routing metadata the experts then run from.
+            pts = torch.empty(rsf.shape[0], dtype=torch.float32, device=rsf.device)
+            moe_kwargs, tile = self.experts.routed_moe_call(
+                rec.hidden_states, rsf, rec.topk_ids, rec.topk_weights, pts
+            )
+            slot = route_received(
+                d.active_moe_a2a,
+                route,
+                rec.topk_ids,
+                rsf,
+                pts,
+                rec.topk_weights,
+                self.experts.local_expert_offset,
+                tile or 8,
+            )
+            routed = (moe_kwargs, slot if tile else None)
+        elif bits:
             # In place: peers write this receive region only inside their dispatch.
             pts = torch.empty(rsf.shape[0], dtype=torch.float32, device=rsf.device)
             _ptfp4_scale_bits(rsf, pts, pack=False)
@@ -1604,6 +1652,7 @@ class MuseSpark1xMoE(nn.Module):
             torch.bfloat16,
         )
         out.per_token_scale = pts
+        out.routed = routed
         if self._dp_a2a_push and not sentinel:
             out.push = (a2a.ep_size, a2a.ep_rank, a2a.workspace.stride(0) // 2)
         return out
