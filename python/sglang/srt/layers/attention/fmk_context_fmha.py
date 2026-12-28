@@ -551,6 +551,8 @@ def _compiled_kernel(
     no_idle: bool = False,
     pcol: int = 0,
     trace_mma: bool = True,
+    pslot: bool = False,
+    turns: int = 0,
 ):
     """The compiled kernel of one build on one device (every size is a runtime argument)."""
     import cuda.bindings.driver as cuda
@@ -593,6 +595,8 @@ def _compiled_kernel(
         no_idle=no_idle,
         pcol=pcol,
         trace_mma=trace_mma,
+        pslot=pslot,
+        turns=turns,
     )
     gmem = cute.AddressSpace.gmem
     ptrs = [
@@ -774,6 +778,8 @@ def paged_context_fmha_fmk(
     no_idle: bool = False,
     pcol: int = 0,
     trace_mma: bool = True,
+    pslot: bool = False,
+    turns: int = 0,
 ) -> torch.Tensor:
     """Causal (bottom-right) attention of the packed new rows ``q`` over their paged contexts.
 
@@ -790,6 +796,8 @@ def paged_context_fmha_fmk(
     the build with the fp16 exponent (``EXP_F16X2`` when None; not with ``ablate_mufu``). No host
     synchronisation: every input is read on the device, in stream order. ``pcol`` (1 or 2, four
     instances, one S stage, P in TMEM) stores each instance's P in its partner's S columns.
+    ``pslot`` gives each P private columns and rotates three S buffers. With ``pslot`` or
+    ``pcol=1``, ``turns`` limits concurrent exponent groups to one or two (zero disables it).
     ``nhd_pool`` (SGLang port): ``kv_pool`` is any tensor at the pool base of a token-major buffer
     of rows ``num_kv_heads x 64`` E4M3; ``num_blocks`` 32-token blocks are addressable from it and
     ``table`` holds block indices from that base (K and V may be two halves of one allocation).
@@ -841,6 +849,8 @@ def paged_context_fmha_fmk(
         bool(no_idle),
         int(pcol),
         bool(trace_mma),
+        bool(pslot),
+        int(turns),
     )
     ws = workspace if workspace is not None else _WORKSPACE
     part_o, part_ml = ws.get(plan.num_slots, plan.num_inst, dev)
