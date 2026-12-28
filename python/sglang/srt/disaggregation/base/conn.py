@@ -156,6 +156,7 @@ class KVPoll:
     WaitingForInput = 2
     Transferring = 3
     Success = 4
+    Local = 5  # MIN across senders commits only after all have seen LOCAL.
 
 
 class BaseKVManager(ABC):

@@ -3,6 +3,7 @@
 import threading
 import time
 import unittest
+from array import array
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from types import MethodType, SimpleNamespace
@@ -113,6 +114,8 @@ class TestAllocationIntegration(CustomTestCase):
         mgr.local_ip, mgr.rank_port = ip, port
         mgr.kv_args = SimpleNamespace(aux_data_ptrs=[], aux_item_lens=[])
         mgr.request_status = {}
+        mgr.ready_attempts = {}
+        mgr.parked_sends = {}
         mgr.failure_lock = threading.Lock()
         mgr.failure_records = {}
         mgr.waiting_timeout = 5
@@ -146,12 +149,13 @@ class TestAllocationIntegration(CustomTestCase):
             if mgr.deferred_bootstrap is not None:
                 mgr._handle_bootstrap_message(msg)
                 continue
-            room, status, rank, reason = mgr.parse_kv_status_message(msg)
+            room, status, rank, reason, draft = mgr.parse_kv_status_message(msg)
             mgr.apply_prefill_status(
                 bootstrap_room=room,
                 status=status,
                 prefill_rank=rank,
                 failure_reason=reason,
+                draft_tail_payload=draft,
             )
 
     def pp_stages(self, pp_size):
@@ -224,6 +228,257 @@ class TestAllocationIntegration(CustomTestCase):
         sender.mark_prefill_complete()
         self.flush()
         self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
+
+    @patch("sglang.srt.disaggregation.common.conn._SHORT_TURN", False)
+    def test_local_disabled_preserves_registration(self):
+        with patch("sglang.srt.disaggregation.common.conn.os.urandom") as nonce:
+            sender = self.sender()
+            self.receiver()
+        nonce.assert_not_called()
+        self.assertEqual(
+            list(self.wire),
+            [("tcp://prefill:1", [b"BOOTSTRAP", b"1", b"decode", b"2", b"1"])],
+        )
+        self.flush()
+        sender.mark_prefill_complete()
+        self.assertEqual(list(self.wire), [("tcp://decode:2", [b"1", b"2", b"0"])])
+
+    @patch("sglang.srt.disaggregation.common.conn._SHORT_TURN", True)
+    def test_local_before_open_and_replayed_after_close(self):
+        stale = []
+        for _ in range(3):
+            receiver = self.receiver()
+            for frame in stale:
+                self.prefill._handle_bootstrap_message(frame)
+            bootstrap = self.wire.popleft()[1]
+            self.prefill._handle_bootstrap_message(bootstrap)
+            for frame in stale:
+                self.prefill._handle_bootstrap_message(frame)
+            self.assertFalse(self.prefill.deferred_bootstrap.rooms[1].local)
+            self.assertTrue(receiver.send_local())
+            local = self.wire.popleft()[1]
+            self.assertEqual(local, [b"LOCAL", *bootstrap[1:4], bootstrap[5]])
+            stale.extend(
+                [
+                    bootstrap,
+                    local,
+                    [b"ABORT", *bootstrap[1:4], b"ATTEMPT", bootstrap[5]],
+                ]
+            )
+            self.prefill._handle_bootstrap_message(local)
+            self.prefill._handle_bootstrap_message(local)
+            sender = self.sender()
+            self.assertEqual(sender.poll(), KVPoll.Local)
+            sender.mark_prefill_complete()
+            sender.clear()
+            self.assertFalse(self.wire)
+            self.assertFalse(self.prefill.deferred_bootstrap.rooms)
+            self.assertFalse(self.decode.request_status)
+            self.assertFalse(self.decode.ready_attempts)
+
+    @patch("sglang.srt.disaggregation.common.conn._SHORT_TURN", True)
+    def test_local_rebootstrap_before_prior_release(self):
+        first = self.sender()
+        self.assertTrue(self.receiver().send_local())
+        self.flush()
+        self.assertEqual(first.poll(), KVPoll.Local)
+        self.assertTrue(self.receiver().send_local())
+        self.flush()
+        first.clear()
+        second = self.sender()
+        self.assertEqual(second.poll(), KVPoll.Local)
+        second.clear()
+        self.assertFalse(self.prefill.deferred_bootstrap.rooms)
+        self.assertFalse(self.wire)
+
+    def local_scheduler(self, sender):
+        req = FakeReq(
+            rid="parked",
+            bootstrap_room=1,
+            disagg_kv_sender=sender,
+            pending_bootstrap=False,
+            metadata_buffer_index=5,
+            cache_request_handle=Mock(),
+            output_ids=array("q", [42]),
+            finish_outside_step=Mock(),
+            time_stats=Mock(),
+        )
+        scheduler = self.inflight_scheduler([req])
+        scheduler.chunked_req = None
+        scheduler.request_retirer = leaving_retirer()
+        scheduler._release_mm_inputs = Mock()
+        free, controls = [], []
+        scheduler.req_to_metadata_buffer_idx_allocator = SimpleNamespace(
+            free=free.append
+        )
+        scheduler.ipc_channels = SimpleNamespace(
+            send_to_tokenizer=SimpleNamespace(
+                send_output=lambda msg, req: controls.append(msg)
+            )
+        )
+        return scheduler, req, free, controls
+
+    @patch("sglang.srt.disaggregation.common.conn._SHORT_TURN", True)
+    def test_local_drops_waiter_before_pick(self):
+        sender, receiver = self.sender(), self.receiver()
+        self.assertTrue(receiver.send_local())
+        self.flush()
+        scheduler, req, free, controls = self.local_scheduler(sender)
+        req.to_finish = req.finished_reason = None
+        req.pending_bootstrap = True
+        scheduler.waiting_queue = IndexedReqList(ListKind.WAITING)
+        move([req], scheduler.waiting_queue)
+        with patch.dict("sys.modules", {"atrium.adapters.sglang.readhooks": Mock()}):
+            scheduler.resolve_waiting_queue_bootstrap()
+        self.assertFalse(scheduler.waiting_queue)
+        self.assertFalse(self.prefill.deferred_bootstrap.rooms)
+        self.assertEqual(free, [5])
+        self.assertEqual(len(controls), 1)
+        self.assertFalse(self.wire)
+
+    @patch("sglang.srt.disaggregation.common.conn._SHORT_TURN", True)
+    def test_local_stops_chunking_and_drains_launched_steps(self):
+        sender, receiver = self.sender(), self.receiver()
+        self.assertTrue(receiver.send_local())
+        self.flush()
+        scheduler, req, free, controls = self.local_scheduler(sender)
+        req.pending_bootstrap = True
+        req.inflight_steps = 2
+        req.return_logprob = False
+        req.to_finish = req.finished_reason = None
+        scheduler.chunked_req = req
+        scheduler.prefill_launched_reqs = KeyedReqList(ListKind.PREFILL_LAUNCHED)
+        scheduler.enable_overlap = True
+        scheduler.enable_unified_cache_external_linker = False
+        scheduler.spec_algorithm = SimpleNamespace(is_eagle=lambda: False)
+        scheduler.batch_result_processor = Mock()
+        scheduler.metrics_reporter = Mock()
+        scheduler.maybe_send_health_check_signal = Mock()
+        batch = Mock(reqs=[req], chunked_req=req, spec_info=None)
+        result = Mock(
+            logits_output=None,
+            next_draft_input=None,
+            auxiliary_host_output=None,
+            kv_weight_version_record=None,
+        )
+        result.next_token_ids.tolist.return_value = [42]
+        with patch.dict("sys.modules", {"atrium.adapters.sglang.readhooks": Mock()}):
+            self.assertFalse(scheduler.handle_pending_bootstrap(req, sender.poll()))
+            self.assertIn(req, scheduler.prefill_launched_reqs)
+            scheduler.chunked_req = None
+            scheduler.process_batch_result_disagg_prefill(batch, result)
+            self.assertFalse(free or controls)
+            req.inflight_steps -= 1
+            scheduler.process_batch_result_disagg_prefill(batch, result)
+        self.assertFalse(scheduler.prefill_launched_reqs)
+        self.assertFalse(self.prefill.deferred_bootstrap.rooms)
+        self.assertEqual(free, [5])
+        self.assertEqual(len(controls), 1)
+        self.assertFalse(self.wire)
+
+    @patch("sglang.srt.disaggregation.common.conn._SHORT_TURN", True)
+    def test_local_after_optimistic_prefill_returns_parked_send(self):
+        sender, receiver = self.sender(), self.receiver()
+        self.flush()
+        sender.mark_prefill_complete(b"old draft")
+        ready = self.wire.popleft()[1]
+        self.prefill.note_send_enqueued(1)
+        record = self.prefill.send_record(1)
+        sender.hold_sends()
+        sender._held_sends.append(((), {"send_record": record}))
+        sender.park_held_sends(0)
+        self.assertTrue(receiver.send_local())
+        self.flush()
+        scheduler, req, free, controls = self.local_scheduler(sender)
+        with patch.dict("sys.modules", {"atrium.adapters.sglang.readhooks": Mock()}):
+            scheduler.process_disagg_prefill_transfer_queue()
+            scheduler.process_disagg_prefill_transfer_queue()
+        self.assertEqual(record.finished, record.queued)
+        self.assertFalse(self.prefill.parked_sends)
+        self.assertFalse(self.prefill.deferred_bootstrap.rooms)
+        self.assertFalse(scheduler.disagg_prefill_transfer_queue)
+        self.assertFalse(req.output_ids)
+        self.assertEqual(free, [5])
+        self.assertEqual([(m.rid, m.bootstrap_room) for m in controls], [("parked", 1)])
+        self.assertFalse(self.wire)
+
+        # The first sender's ready notice can arrive after rebootstrap.
+        second = self.receiver()
+        room, status, rank, reason, draft = self.decode.parse_kv_status_message(ready)
+        self.decode.draft_tail_payloads = {}
+        self.decode.apply_prefill_status(
+            bootstrap_room=room,
+            status=status,
+            prefill_rank=rank,
+            failure_reason=reason,
+            draft_tail_payload=draft,
+        )
+        self.assertEqual(second.poll(), KVPoll.Bootstrapping)
+        self.assertFalse(self.decode.draft_tail_payloads)
+
+    @patch("sglang.srt.disaggregation.common.conn._SHORT_TURN", True)
+    def test_local_send_error_aborts_without_arming_transfer_ack(self):
+        import zmq
+
+        self.decode.enable_deferred_decode_kv_release = True
+        sender, receiver = self.sender(), self.receiver()
+        self.flush()
+        sender.mark_prefill_complete()
+        self.flush()
+        self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
+        sock = receiver._connect_to_bootstrap_server(receiver.bootstrap_infos[0])
+        receiver._connect_to_bootstrap_server.side_effect = [zmq.Again(), sock]
+        self.assertFalse(receiver.send_local())
+        self.assertEqual(
+            self.wire[0][1],
+            [b"ABORT", b"1", b"decode", b"2", b"ATTEMPT", receiver._local_attempt],
+        )
+        self.flush()
+        self.assertEqual(sender.poll(), KVPoll.Failed)
+        sender.clear()
+        self.assertFalse(self.decode.request_status)
+        self.assertFalse(self.decode.failure_records)
+        self.assertFalse(self.decode.ready_attempts)
+        self.assertIsNone(self.prefill.deferred_bootstrap.rooms[1].owner)
+
+    @patch("sglang.srt.disaggregation.common.conn._SHORT_TURN", True)
+    def test_local_waits_for_distinct_registered_endpoints(self):
+        table = self.prefill.deferred_bootstrap
+        owner = object()
+        room = table.open(1, owner)
+        for p in (2, 3):
+            table.register(1, ("decode", p), fan_in=2, attempt=bytes([p]))
+        table.local(1, ("decode", 2), bytes([2]))
+        table.local(1, ("decode", 2), bytes([2]))
+        table.local(1, ("decode", 3), bytes([2]))
+        self.assertFalse(room.local)
+        table.local(1, ("decode", 3), bytes([3]))
+        self.assertTrue(room.local)
+        table.register(1, DECODE, attempt=b"rebootstrap")
+        table.close(1, owner)
+        new = table.open(1, object())
+        self.assertFalse(new.local)
+        self.assertEqual(new.attempts, {DECODE: b"rebootstrap"})
+
+    @patch("sglang.srt.disaggregation.common.conn._SHORT_TURN", True)
+    def test_local_cannot_revive_disconnected_halves(self):
+        for room in (1, 2):
+            sender, receiver = self.sender(room), self.receiver(room)
+            self.flush()
+            if room == 1:
+                sender.abort()
+            else:
+                receiver.abort()
+                self.flush()
+            self.prefill._handle_bootstrap_message(
+                [b"LOCAL", str(room).encode(), b"decode", b"2", receiver._local_attempt]
+            )
+            self.assertEqual(sender.poll(), KVPoll.Failed)
+            sender.clear()
+            receiver.clear()
+            self.wire.clear()
+            self.assertIsNone(self.prefill.deferred_bootstrap.rooms[room].owner)
+            self.assertFalse(self.decode.ready_attempts)
 
     def test_decode_ranks_pulling_one_prefill_rank_all_admit(self):
         """Decode DCP ranks sharing a prefill rank all hear the room's readiness."""

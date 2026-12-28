@@ -4,6 +4,7 @@ import asyncio
 import concurrent.futures
 import dataclasses
 import logging
+import os
 import threading
 import time
 from collections import defaultdict
@@ -80,6 +81,7 @@ logger = logging.getLogger(__name__)
 
 ABORT_TAG = b"ABORT"
 ABORT_ACK_TAG = b"ABORT_ACK"
+_SHORT_TURN = envs.SGLANG_ERGO_D_SHORT_TURN.get()
 
 
 # Reuse a keep-alive session per bootstrap_addr for decode-side bootstrap queries
@@ -492,6 +494,8 @@ class CommonKVManager(BaseKVManager):
         logger.debug(f"kv manager bind to {self.local_ip}:{self.rank_port}")
 
         self.request_status: Union[Dict[int, KVPoll], PPConsensusStore] = {}
+        if _SHORT_TURN:
+            self.ready_attempts: Dict[int, str] = {}
         self._status_lock = threading.Lock()
         self._socket_cache: Dict[str, zmq.Socket] = {}
         self._monitor_cache: Dict[str, zmq.Socket] = {}
@@ -1001,6 +1005,19 @@ class CommonKVManager(BaseKVManager):
     def _notify_bootstrap(self, room: int, notification: BootstrapNotification) -> None:
         if notification is None:
             return
+        if _SHORT_TURN and len(notification) == 4:
+            # Readiness has no failure reason. Use that frame for the attempt
+            # so an optimistic result cannot admit a rebootstrap of this room.
+            endpoints, _, draft_tail_payload, attempts = notification
+            for target in endpoints:
+                self.send_kv_status_message(
+                    targets=[target],
+                    bootstrap_room=room,
+                    status=KVPoll.WaitingForInput,
+                    failure_reason=attempts[target].hex(),
+                    draft_tail_payload=draft_tail_payload,
+                )
+            return
         endpoints, failed, draft_tail_payload = notification
         # Use the normal status channel; readiness does not authorize writes.
         # No room-table lock is held while sending to a potentially dead peer.
@@ -1015,7 +1032,7 @@ class CommonKVManager(BaseKVManager):
     def _handle_bootstrap_message(self, msg: List[bytes]) -> bool:
         if self.deferred_bootstrap is None or not msg:
             return False
-        if msg[0] not in (b"BOOTSTRAP", b"ABORT"):
+        if msg[0] not in (b"BOOTSTRAP", b"ABORT", b"LOCAL"):
             return False
         try:
             room = int(msg[1])
@@ -1024,17 +1041,34 @@ class CommonKVManager(BaseKVManager):
         except (IndexError, ValueError, UnicodeDecodeError):
             logger.warning("Dropping malformed bootstrap control message")
             return True
+        if msg[0] == b"LOCAL":
+            if _SHORT_TURN and len(msg) == 5:
+                self.deferred_bootstrap.local(room, endpoint, msg[4])
+            return True
         if msg[0] == b"BOOTSTRAP":
+            if _SHORT_TURN and len(msg) == 6:
+                self._notify_bootstrap(
+                    room,
+                    self.deferred_bootstrap.register(
+                        room, endpoint, fan_in=fan_in, attempt=msg[5]
+                    ),
+                )
+                return True
             self._notify_bootstrap(
                 room, self.deferred_bootstrap.register(room, endpoint, fan_in=fan_in)
             )
             return True
         # Retain cancellation even if it beats source creation. Let the backend
         # process ABORT normally as well, including ACK/draining after allocation.
-        self.deferred_bootstrap.cancel(room)
+        stamped = _SHORT_TURN and len(msg) == 6 and msg[4] == b"ATTEMPT"
+        if stamped:
+            if not self.deferred_bootstrap.cancel(room, endpoint, msg[5]):
+                return True
+        else:
+            self.deferred_bootstrap.cancel(room)
         if room in self.request_status and self.request_status[room] != KVPoll.Success:
             self.update_status(room, KVPoll.Failed)
-        return False
+        return stamped  # A pre-destination abort has no backend writes to drain.
 
     def record_failure(self, bootstrap_room: int, failure_reason: str):
         with self.failure_lock:
@@ -1070,7 +1104,11 @@ class CommonKVManager(BaseKVManager):
             str(int(status)).encode("ascii"),
             str(self._prefill_unique_rank()).encode("ascii"),
         ]
-        if self.kv_status_msg_carries_reason or draft_tail_payload is not None:
+        if (
+            self.kv_status_msg_carries_reason
+            or draft_tail_payload is not None
+            or (_SHORT_TURN and status == KVPoll.WaitingForInput)
+        ):
             parts.append((failure_reason or "").encode("utf-8"))
         if draft_tail_payload is not None:
             # Last, after a reason frame (empty where the layout has none).
@@ -1271,6 +1309,22 @@ class CommonKVManager(BaseKVManager):
             logger.debug("Dropping late status for cleared room %s", bootstrap_room)
             return
         if status == KVPoll.WaitingForInput and self.defer_decode_allocation:
+            if _SHORT_TURN:
+                with self._status_lock:
+                    if (
+                        self.ready_attempts.get(bootstrap_room) == failure_reason
+                        and self.request_status.get(bootstrap_room)
+                        == KVPoll.Bootstrapping
+                    ):
+                        if (
+                            draft_tail_payload is not None
+                            and self.draft_tail_payloads is not None
+                        ):
+                            self.draft_tail_payloads[bootstrap_room] = (
+                                draft_tail_payload
+                            )
+                        self.request_status[bootstrap_room] = KVPoll.WaitingForInput
+                return
             # Any prefill rank's readiness admits the room: each PP stage sends
             # its readiness before its own Success on the same socket.
             # Do not mix this notification into the transfer-success counter.
@@ -2513,6 +2567,7 @@ class CommonKVManager(BaseKVManager):
 
 class CommonKVSender(BaseKVSender):
     _transfer_ring_bytes = 0
+    _local_room = None
 
     def __init__(
         self,
@@ -2553,6 +2608,8 @@ class CommonKVSender(BaseKVSender):
         self._owns_bootstrap_room = True
         if mgr.deferred_bootstrap is not None:
             room_state = mgr.deferred_bootstrap.open(bootstrap_room, self)
+            if _SHORT_TURN:
+                self._local_room = room_state
             self._owns_bootstrap_room = room_state is not None
             mgr.update_status(bootstrap_room, KVPoll.Bootstrapping)
             if room_state is None or room_state.failed:
@@ -2840,6 +2897,8 @@ class CommonKVSender(BaseKVSender):
         ):
             return KVPoll.Transferring
         if status == KVPoll.Bootstrapping:
+            if self._local_room is not None and self._local_room.local:
+                return KVPoll.Local
             timeout_status = self._check_bootstrap_timeout()
             if timeout_status is not None:
                 status = timeout_status
@@ -2903,6 +2962,8 @@ class CommonKVSender(BaseKVSender):
                 success=self.kv_mgr.request_status.get(self.bootstrap_room)
                 == KVPoll.Success,
             )
+            if _SHORT_TURN:
+                self._local_room = None
             self._owns_bootstrap_room = False
         if self.conclude_state is None:
             status = self.kv_mgr.request_status.get(self.bootstrap_room)
@@ -2985,6 +3046,7 @@ class CommonKVSender(BaseKVSender):
 
 
 class CommonKVReceiver(BaseKVReceiver):
+    _local_attempt: bytes | None = None
     _prefill_wait_start: Optional[float] = None
     _owns_bootstrap_room: bool = True
     _lifecycle_lock = nullcontext()
@@ -3092,21 +3154,57 @@ class CommonKVReceiver(BaseKVReceiver):
             self.kv_mgr.update_status(self.bootstrap_room, KVPoll.WaitingForInput)
             return
         self._prefill_wait_start = time.time()
+        if _SHORT_TURN:
+            self._local_attempt = os.urandom(16)
+            self.kv_mgr.ready_attempts[self.bootstrap_room] = self._local_attempt.hex()
         try:
             for info in self.bootstrap_infos:
                 sock, lock = self._connect_to_bootstrap_server(info)
                 with lock:
-                    sock.send_multipart(
-                        [
-                            b"BOOTSTRAP",
-                            str(self.bootstrap_room).encode("ascii"),
-                            self.kv_mgr.local_ip.encode("ascii"),
-                            str(self.kv_mgr.rank_port).encode("ascii"),
-                            str(self.required_dst_info_num).encode("ascii"),
-                        ]
-                    )
+                    message = [
+                        b"BOOTSTRAP",
+                        str(self.bootstrap_room).encode("ascii"),
+                        self.kv_mgr.local_ip.encode("ascii"),
+                        str(self.kv_mgr.rank_port).encode("ascii"),
+                        str(self.required_dst_info_num).encode("ascii"),
+                    ]
+                    if _SHORT_TURN:
+                        message.append(self._local_attempt)
+                    sock.send_multipart(message)
         except zmq.ZMQError:
             self.abort()
+
+    def send_local(self) -> bool:
+        """Conclude a resolved receiver without ever advertising destinations."""
+        if not self._owns_bootstrap_room:
+            return self.conclude_state == KVPoll.Local
+        message = [
+            b"LOCAL",
+            str(self.bootstrap_room).encode("ascii"),
+            self.kv_mgr.local_ip.encode("ascii"),
+            str(self.kv_mgr.rank_port).encode("ascii"),
+            self._local_attempt,
+        ]
+        sent = self.kv_mgr.request_status.get(
+            self.bootstrap_room
+        ) != KVPoll.Failed and all(
+            self._send_bootstrap_message(
+                bootstrap_info=info, message=message, operation="send_local"
+            )
+            for info in self.bootstrap_infos
+        )
+        if sent:
+            self.conclude_state = KVPoll.Local
+        else:
+            # A ready poll can start the clock, but no destination was sent.
+            # clear() sends ABORT without arming deferred write acknowledgments.
+            self.init_time = None
+        self.clear()
+        if not sent:
+            with self.kv_mgr.failure_lock:
+                reason = self.kv_mgr.failure_records.pop(self.bootstrap_room, None)
+            logger.error("LOCAL failed for room %s: %s", self.bootstrap_room, reason)
+        return sent
 
     def poll(self) -> KVPoll:
         with self._lifecycle_lock:
@@ -3345,7 +3443,7 @@ class CommonKVReceiver(BaseKVReceiver):
         *,
         bootstrap_info: dict,
         message: List[bytes],
-        operation: Literal["_register_kv_args", "send_metadata"],
+        operation: Literal["_register_kv_args", "send_metadata", "send_local"],
     ) -> bool:
         try:
             sock, lock = self._connect_to_bootstrap_server(bootstrap_info)
@@ -3446,6 +3544,7 @@ class CommonKVReceiver(BaseKVReceiver):
         if (
             self.kv_mgr.defer_decode_allocation
             and self.kv_mgr.request_status.get(self.bootstrap_room) != KVPoll.Success
+            and self.conclude_state != KVPoll.Local
             and not self.abort_notified
             and getattr(self, "bootstrap_infos", None) is not None
         ):
@@ -3459,6 +3558,8 @@ class CommonKVReceiver(BaseKVReceiver):
             )
         with self.kv_mgr._status_lock:
             self.kv_mgr.request_status.pop(self.bootstrap_room, None)
+            if _SHORT_TURN:
+                self.kv_mgr.ready_attempts.pop(self.bootstrap_room, None)
             if self.kv_mgr.draft_tail_payloads is not None:
                 self.kv_mgr.draft_tail_payloads.pop(self.bootstrap_room, None)
         self.kv_mgr.required_prefill_response_num_table.pop(self.bootstrap_room, None)
@@ -3522,14 +3623,20 @@ class CommonKVReceiver(BaseKVReceiver):
             try:
                 sock, lock = self._connect_to_bootstrap_server(bootstrap_info)
                 with lock:
-                    sock.send_multipart(
-                        AbortNotification(
-                            room=self.bootstrap_room,
-                            decode_ip=self.kv_mgr.local_ip,
-                            decode_port=self.kv_mgr.rank_port,
-                            generation=self._abort_generation,
-                        ).to_zmq()
-                    )
+                    frames = AbortNotification(
+                        room=self.bootstrap_room,
+                        decode_ip=self.kv_mgr.local_ip,
+                        decode_port=self.kv_mgr.rank_port,
+                        generation=self._abort_generation,
+                    ).to_zmq()
+                    if (
+                        _SHORT_TURN
+                        and self._local_attempt
+                        and self.init_time is None
+                        and not force_arm
+                    ):
+                        frames.extend((b"ATTEMPT", self._local_attempt))
+                    sock.send_multipart(frames)
                 logger.debug(
                     f"Sent abort notification for room {self.bootstrap_room} "
                     f"to {bootstrap_info.get('rank_ip', 'unknown')}:{bootstrap_info.get('rank_port', 'unknown')}"
