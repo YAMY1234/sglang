@@ -268,7 +268,12 @@ __global__ void __launch_bounds__(device::a2a_route::kThreads)
       const int x = e[k] - lo;
       out[k] = -1;
       if (r < count && x >= 0 && x < kLocalExperts) {
-        out[k] = expert_base[x] + static_cast<int>(lane16(prefix[i], x));
+        // A row may name one expert twice (counted twice above): later slots go after earlier ones.
+        int dup = 0;
+#pragma unroll
+        for (int j = 0; j < k; ++j)
+          dup += e[j] == e[k];
+        out[k] = expert_base[x] + static_cast<int>(lane16(prefix[i], x)) + dup;
         p.permuted_to_token[out[k]] = static_cast<int>(row);
       }
     }
