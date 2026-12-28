@@ -161,10 +161,13 @@ _D_EMBED_HOST = os.environ.get("MSPARK_D_EMBED_HOST", "0") == "1"
 # MSPARK_A2A_DIRECT=1: one global-scale tensor per device, finalize writes into the
 # combine region. MSPARK_A2A_SENTINEL=1: steps that fit take the NVFP4 sentinel.
 # MSPARK_A2A_SCALEBITS=1: the fence step also carries the per-token scale in the
-# block scales' sign bits (no cat, no receive-side copies).
-_A2A_DIRECT = os.environ.get("MSPARK_A2A_DIRECT", "0") == "1"
+# block scales' sign bits (no cat, no receive-side copies). MSPARK_A2A_PUSH=1
+# (implies DIRECT, fence steps only): finalize writes each row into its origin
+# rank's combine region and combine sums local rows.
 _A2A_SENTINEL = os.environ.get("MSPARK_A2A_SENTINEL", "0") == "1"
 _A2A_SCALEBITS = os.environ.get("MSPARK_A2A_SCALEBITS", "0") == "1"
+_A2A_PUSH = os.environ.get("MSPARK_A2A_PUSH", "0") == "1"
+_A2A_DIRECT = os.environ.get("MSPARK_A2A_DIRECT", "0") == "1" or _A2A_PUSH
 
 
 class _HostTable:
@@ -593,9 +596,28 @@ def _ptfp4_output_cls():
     )
 
     class PtFp4DispatchOutput(FlashinferDispatchOutput):
-        """FlashinferDispatchOutput that also carries received per-token scales."""
+        """FlashinferDispatchOutput that also carries received per-token scales and,
+        on MSPARK_A2A_PUSH steps, the finalize's push target (ep, rank, workspace
+        stride in elements)."""
+
+        push = None
 
     return PtFp4DispatchOutput
+
+
+def _ptfp4_combine(dispatcher, dispatch_output, combine_input):
+    """Combine of a per-token-scale FP4 step: a push step's rows already sit in
+    this rank's combine region, so only the flags and a local sum remain."""
+    if dispatch_output.push is None:
+        return dispatcher.combine(combine_input)
+    from sglang.kernels.ops.communication.muse_spark_a2a_push_combine import (
+        push_combine,
+    )
+
+    try:
+        return push_combine(dispatcher.active_moe_a2a)
+    finally:
+        dispatcher._clear_active_a2a()
 
 
 def _ptfp4_global_scale() -> float:
@@ -1453,7 +1475,11 @@ class MuseSpark1xMoE(nn.Module):
         combine_input = self.experts.forward_dispatched(
             dispatch_output, self.experts.post_expert_norm
         )
-        output = dispatcher.combine(combine_input)
+        output = (
+            _ptfp4_combine(dispatcher, dispatch_output, combine_input)
+            if self._dp_ptfp4
+            else dispatcher.combine(combine_input)
+        )
         if self.post_expert_proj is None:
             return output
         if num_tokens == 0:
@@ -1530,8 +1556,9 @@ class MuseSpark1xMoE(nn.Module):
             pts = pts.contiguous().view(torch.float32).reshape(-1)
         # MSPARK_A2A_DIRECT=1: the experts' finalize writes into the fence combine
         # region, so combine finds its payload in place and skips the staging copy.
+        a2a = d.active_moe_a2a
         moe_output = (
-            d.active_moe_a2a.get_combine_input_buffer(torch.bfloat16)
+            a2a.get_combine_input_buffer(torch.bfloat16)
             if _A2A_DIRECT and not sentinel
             else None
         )
@@ -1543,6 +1570,8 @@ class MuseSpark1xMoE(nn.Module):
             torch.bfloat16,
         )
         out.per_token_scale = pts
+        if _A2A_PUSH and not sentinel:
+            out.push = (a2a.ep_size, a2a.ep_rank, a2a.workspace.stride(0) // 2)
         return out
 
     def _check_dp_a2a(
