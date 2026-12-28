@@ -160,8 +160,11 @@ _D_EMBED_HOST = os.environ.get("MSPARK_D_EMBED_HOST", "0") == "1"
 # Per-token-scale FP4 DEP decode all-to-all (SGLANG_MUSE_DEP_A2A_PTFP4=1).
 # MSPARK_A2A_DIRECT=1: one global-scale tensor per device, finalize writes into the
 # combine region. MSPARK_A2A_SENTINEL=1: steps that fit take the NVFP4 sentinel.
+# MSPARK_A2A_SCALEBITS=1: the fence step also carries the per-token scale in the
+# block scales' sign bits (no cat, no receive-side copies).
 _A2A_DIRECT = os.environ.get("MSPARK_A2A_DIRECT", "0") == "1"
 _A2A_SENTINEL = os.environ.get("MSPARK_A2A_SENTINEL", "0") == "1"
+_A2A_SCALEBITS = os.environ.get("MSPARK_A2A_SCALEBITS", "0") == "1"
 
 
 class _HostTable:
@@ -1470,9 +1473,11 @@ class MuseSpark1xMoE(nn.Module):
             get_dp_global_num_tokens(), get_parallel().attn_tp_size
         )
         # The sentinel step carries the per-token scale in the block scales' sign bits
-        # (rows of exactly the NVFP4 format), the fence step as 4 bytes after them.
+        # (rows of exactly the NVFP4 format), the fence step as 4 bytes after them
+        # unless MSPARK_A2A_SCALEBITS=1.
         sentinel_a2a = self.dp_sentinel_a2a
         sentinel = sentinel_a2a is not None and rows <= sentinel_a2a.sentinel_max_tokens
+        bits = sentinel or _A2A_SCALEBITS
         if n:
             inv = self._dp_ptfp4_inv
             if inv is None:
@@ -1491,14 +1496,14 @@ class MuseSpark1xMoE(nn.Module):
             )
             x = fp4.view(torch.uint8).reshape(n, h // 2)
             x_sf = sf.view(torch.uint8).reshape(n, h // 16)
-            if sentinel:
+            if bits:
                 _ptfp4_scale_bits(x_sf, pts, pack=True)
             else:
                 x_sf = torch.cat([x_sf, pts.reshape(n, 1).view(torch.uint8)], dim=1)
         else:
             x = expert_input.new_zeros((0, h // 2), dtype=torch.uint8)
             x_sf = expert_input.new_zeros(
-                (0, h // 16 + (0 if sentinel else 4)), dtype=torch.uint8
+                (0, h // 16 + (0 if bits else 4)), dtype=torch.uint8
             )
         d.quant_config = {}
         d._start_a2a(sp_prefill=False)
@@ -1516,7 +1521,8 @@ class MuseSpark1xMoE(nn.Module):
             d._clear_active_a2a()
             raise
         rsf = rec.hidden_states_scale
-        if sentinel:
+        if bits:
+            # In place: peers write this receive region only inside their dispatch.
             pts = torch.empty(rsf.shape[0], dtype=torch.float32, device=rsf.device)
             _ptfp4_scale_bits(rsf, pts, pack=False)
         else:
