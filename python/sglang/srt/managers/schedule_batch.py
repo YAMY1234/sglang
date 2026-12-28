@@ -529,6 +529,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
     # For DP attention
     is_extend_in_batch: bool = False
+    turns_held: Optional[torch.Tensor] = None
+    turns_held_cpu: Optional[List[bool]] = None
     can_run_decode_cuda_graph: bool = False
     # Rank-consistent EAGLE draft replay gate. Keep it separate so missing
     # draft-only state does not disable target verification or draft extend.

@@ -407,6 +407,9 @@ class Req(ReqDllmMixin):
         # The index of the extend / decode batch
         self.extend_batch_idx = 0
         self.decode_batch_idx = 0
+        self.turns_steps = self.turns_holds = 0
+        self.turns_last_hold = None
+        self.turns_draft = None
 
         # For multi-http worker
         self.http_worker_ipc = http_worker_ipc
@@ -1478,6 +1481,9 @@ class Req(ReqDllmMixin):
         self.prefill_weight_versions = None
         self.extend_batch_idx = 0
         self.decode_batch_idx = 0
+        self.turns_steps = self.turns_holds = 0
+        self.turns_last_hold = None
+        self.turns_draft = None
 
         # When using input_embeds, we cannot easily mix the original input embeddings
         # with the newly generated output token IDs during re-prefill of retracted request.

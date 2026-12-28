@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, List, Optional, Tuple
 import torch
 
 from sglang.kernels.ops.memory.small_copy import try_small_copy
+from sglang.kernels.ops.sampling import argmax as sampling_argmax
 from sglang.kernels.ops.speculative.cache_locs import (
     assign_extend_cache_locs_func,
     rebuild_compact_draft_req_to_token_func,
@@ -172,6 +173,7 @@ from sglang.srt.speculative.spec_utils import (
     check_simulate_acc_token_mode,
     draft_pp_context,
     draft_tp_context,
+    sample_simulated_acc_len,
     simulated_acc_len_generator,
 )
 from sglang.srt.utils import (
@@ -599,6 +601,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             if SIMULATE_ACC_LEN > 0
             else None
         )
+        self._turns_draws = []
 
         # DP drafts use per-DP attention TP, independent of idle peers. CP
         # drafts use full TP without CP, including their backend and KV pool.
@@ -2920,6 +2923,38 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._new_seq_lens_bufs[slot][:bs],
         )
 
+    def _turns_candidates(self, batch, draft_tokens):
+        # Graph outputs are overwritten on every replay, and a retry may have
+        # moved to a different row. Keep the original proposal with its request.
+        tensors = (draft_tokens, *(self._selector_sample or ()))
+        for i, (req, held) in enumerate(zip(batch.reqs, batch.turns_held_cpu)):
+            if req.turns_draft is not None:
+                for dst, saved in zip(tensors, req.turns_draft):
+                    dst[i].copy_(saved)
+                if not held:
+                    req.turns_draft = None
+            elif held:
+                req.turns_draft = tuple(t[i].clone() for t in tensors)
+
+    def _turns_simulated_drafts(self, batch):
+        # The seeded stream is shared. Index it by each request's productive
+        # decode steps so a hold consumes no draw, even when other rows run.
+        steps = [r.turns_steps - r.turns_holds for r in batch.reqs]
+        draws = self._turns_draws
+        for _ in range(len(draws), max(steps)):
+            draws.append(
+                sample_simulated_acc_len(
+                    SIMULATE_ACC_LEN,
+                    SIMULATE_ACC_METHOD,
+                    self.block_size,
+                    generator=self._simulated_acc_len_rng,
+                )
+                - 1
+            )
+        return async_h2d(
+            [draws[s - 1] for s in steps], dtype=torch.int64, device=self.device
+        )
+
     def _accept_block(
         self,
         *,
@@ -2932,6 +2967,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         target_predict: Optional[torch.Tensor] = None,
         cutoff_verify_lens: Optional[torch.Tensor] = None,
         sparse_support: Optional[SparseSupport] = None,
+        turns_batch: Optional[ScheduleBatch] = None,
     ) -> BlockAccept:
         """With cutoff_verify_lens, request i accepts at most
         cutoff_verify_lens[i] - 1 drafts and takes its bonus from the last row
@@ -3042,11 +3078,27 @@ class DFlashWorkerV2(BaseSpecWorker):
                         target_predict=target_predict,
                     )
                 )
-        if accept_tokens is None:
-            if self._use_triton_accept_bonus:
-                _, accept_lens, _, accept_tokens, new_seq_lens = (
-                    self._next_accept_bonus_buffers(bs)
+        turns_sim = turns_batch is not None and SIMULATE_ACC_LEN > 0
+        if turns_sim:
+            num_correct_drafts = self._turns_simulated_drafts(turns_batch)
+            if SIMULATE_ACC_TOKEN_MODE == "fixed":
+                bonus_tokens.fill_(100)
+            elif target_predict is None:
+                rows = torch.arange(bs, device=self.device) * self.block_size
+                bonus_tokens.copy_(
+                    sampling_argmax(next_token_logits[rows + num_correct_drafts])
                 )
+            else:
+                bonus_tokens.copy_(
+                    target_predict.gather(1, num_correct_drafts[:, None])[:, 0]
+                )
+            cap_trim_lens = None
+        if accept_tokens is None or turns_sim:
+            if self._use_triton_accept_bonus:
+                if accept_tokens is None:
+                    _, accept_lens, _, accept_tokens, new_seq_lens = (
+                        self._next_accept_bonus_buffers(bs)
+                    )
                 dflash_commit_block(
                     candidates=candidates,
                     num_correct_drafts=num_correct_drafts,
@@ -3060,7 +3112,10 @@ class DFlashWorkerV2(BaseSpecWorker):
                 accept_tokens, accept_lens = block_accept_tokens(
                     candidates, num_correct_drafts, bonus_tokens
                 )
-        if SIMULATE_ACC_LEN > 0:
+        if turns_sim:
+            if SIMULATE_ACC_TOKEN_MODE == "fixed":
+                accept_tokens.fill_(100)
+        elif SIMULATE_ACC_LEN > 0:
             # new_seq_lens, if a Triton kernel wrote it, holds the real
             # accept; it comes back rewritten from the forced lengths, or None.
             new_seq_lens = apply_dflash_simulated_acceptance(
@@ -3081,6 +3136,12 @@ class DFlashWorkerV2(BaseSpecWorker):
             cap_trim_lens = None
         if new_seq_lens is None:
             new_seq_lens = prefix_lens + accept_lens.to(prefix_lens.dtype)
+        if turns_batch is not None and any(turns_batch.turns_held_cpu):
+            held = turns_batch.turns_held
+            num_correct_drafts.masked_fill_(held, 0)
+            accept_lens.masked_fill_(held, 0)
+            bonus_tokens = torch.where(held, candidates[:, 0], bonus_tokens)
+            new_seq_lens = torch.where(held, prefix_lens, new_seq_lens)
 
         return BlockAccept(
             num_correct_drafts=num_correct_drafts,
@@ -3686,6 +3747,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             draft_tokens[:, 0].copy_(block_ids[:, 0])
             draft_tokens[:, 1:].copy_(draft_next)
 
+        if batch.turns_held_cpu is not None:
+            self._turns_candidates(batch, draft_tokens)
+
         verify = self.target_worker.model_runner.sampling_pipeline.bind_verify(
             batch, VerifyRows.block(draft_tokens)
         )
@@ -3753,6 +3817,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 self.target_worker,
                 defer_metadata_init=get_parallel().attn_dp_enabled,
             )
+            verify_forward_batch.turns_held = batch.turns_held
             batch.seq_lens_cpu = seq_lens_cpu_backup
             batch.seq_lens_sum = seq_lens_sum_backup
 
@@ -3845,6 +3910,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             target_predict=target_predict,
             cutoff_verify_lens=None if layout is None else layout.verify_lens,
             sparse_support=sparse_support,
+            turns_batch=batch if batch.turns_held_cpu is not None else None,
         )
         accept = verify.commit(accept, logits_output=logits_output)
         if argmax_on_shard or sparse_on_shard:
@@ -3944,6 +4010,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             logits_output=logits_output,
             next_token_ids=accept.tokens.reshape(-1),
             accept_lens=accept.accept_lens,
+            num_held=sum(batch.turns_held_cpu) if batch.turns_held_cpu else 0,
             can_run_cuda_graph=can_run_cuda_graph,
             next_draft_input=next_draft_input,
             side_stream_done=self._aux_done if self._aux_pending else None,

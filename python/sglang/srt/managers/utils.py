@@ -155,6 +155,7 @@ class GenerationBatchResult:
     # Valid output tokens that are not accepted draft proposals. Existing
     # algorithms have one bonus token; UNO also emits its clean root.
     num_non_draft_tokens_per_req: int = 1
+    num_held: int = 0
 
     # Per batch row, set together by SchedulerBatchResultProcessor.resolve_output_ids:
     # what this result adds to req.output_ids, grammar rejection, spec accept lens.
@@ -231,7 +232,10 @@ class GenerationBatchResult:
         return isinstance(self.next_token_ids, torch.Tensor)
 
     def get_num_generated_tokens(self, batch_size: int) -> int:
-        return self.num_correct_drafts + batch_size * self.num_non_draft_tokens_per_req
+        return (
+            self.num_correct_drafts
+            + (batch_size - self.num_held) * self.num_non_draft_tokens_per_req
+        )
 
     @torch.profiler.record_function("copy_result_to_cpu")
     def copy_to_cpu(self, return_logprob: bool, return_hidden_states: bool = True):

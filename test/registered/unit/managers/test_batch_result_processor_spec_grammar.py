@@ -7,7 +7,7 @@ token, so the over-drafted suffix is never committed to KV nor emitted.
 import unittest
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import torch
 
@@ -182,6 +182,51 @@ def _commit_disagg_handoff(
 
 
 class TestSpecV2GrammarTruncation(CustomTestCase):
+    def test_held_row_does_not_commit_finish_stream_or_count(self):
+        held, live = _make_req(4), _make_req(4)
+        held.request_finish(object())
+        batch = _FakeBatch([held, live])
+        batch.batch_size = lambda: 2
+        metrics = MagicMock(num_generated_tokens=0, forward_ct_decode=0)
+        proc = replace(
+            _make_processor(),
+            metrics_reporter=metrics,
+            model_worker=MagicMock(),
+            output_streamer=MagicMock(),
+            token_to_kv_pool_allocator=MagicMock(),
+        )
+        result = _make_result(3, [0, 2], [99, 98, 97, 11, 12, 0])
+        result.num_held = 1
+        result.block_accept_lens = torch.tensor([1, 2])
+        result.cap_lens = torch.tensor([3, 3])
+        with (
+            patch.object(
+                SchedulerBatchResultProcessor, "_handle_finish_state_updated_req"
+            ),
+            patch(
+                "sglang.srt.managers.scheduler_components.batch_result_processor.get_observability",
+                return_value=SimpleNamespace(enable_metrics=False),
+            ),
+        ):
+            proc.process_batch_result_decode(batch, result)
+
+        self.assertEqual((list(held.output_ids), held.grammar.accepted), ([], []))
+        self.assertFalse(held.finished())
+        self.assertIsNotNone(held.to_finish)
+        self.assertEqual(held.kv.kv_committed_len, 0)
+        self.assertEqual(held.spec_verify_ct, 0)
+        self.assertEqual(held.spec_correct_drafts_histogram, [])
+        self.assertEqual(list(live.output_ids), [11, 12])
+        self.assertEqual(live.kv.kv_committed_len, 2)
+        self.assertEqual(metrics.num_generated_tokens, 2)
+        self.assertEqual(result.num_block_accept_tokens, 2)
+        self.assertEqual(result.num_cap_tokens, 3)
+        self.assertEqual(metrics.update_spec_metrics.call_args.args, (1, 1))
+        proc.model_worker.on_verify_complete_cpu.assert_called_once_with(
+            [1], batch_size=1
+        )
+        proc.output_streamer.stream_output.assert_called_once_with([live], False)
+
     def test_grammar_commit_does_not_relabel_forward_recorded_kv(self) -> None:
         """Grammar commitment leaves forward-recorded provenance unchanged."""
         pool = SimpleNamespace(req_to_token=torch.tensor([[1, 2, 3, 7, 5, 6]]))

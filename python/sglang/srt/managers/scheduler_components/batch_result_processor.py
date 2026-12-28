@@ -980,25 +980,35 @@ class SchedulerBatchResultProcessor:
         result.num_correct_drafts_per_req_cpu = [
             length - num_non_draft for length in accept_lens
         ]
-        result.num_correct_drafts = sum(result.num_correct_drafts_per_req_cpu)
-
         block_accept_lens = (
             result.block_accept_lens.tolist()
             if result.block_accept_lens is not None
             else None
         )
+        cap_lens = result.cap_lens.tolist() if result.cap_lens is not None else None
+        drafts = result.num_correct_drafts_per_req_cpu
+        if result.num_held:
+            # Keep row offsets for settlement, omit held rows from every sample.
+            for i, length in enumerate(accept_lens):
+                if not length:
+                    still_in_batch_rows[i] = False
+                    drafts[i] = 0
+                    if block_accept_lens is not None:
+                        block_accept_lens[i] = 0
+                    if cap_lens is not None:
+                        cap_lens[i] = 0
+            drafts = [d for d, n in zip(drafts, accept_lens) if n]
+        result.num_correct_drafts = sum(drafts)
         result.num_block_accept_tokens = (
             sum(block_accept_lens) if block_accept_lens else 0
         )
-        cap_lens = result.cap_lens.tolist() if result.cap_lens is not None else None
         result.num_cap_tokens = sum(cap_lens) if cap_lens else 0
 
         # Feed the adaptive controller now that accept_lens is on CPU,
         # instead of doing a synchronous GPU→CPU copy in the worker hot path.
         # BaseSpecWorker provides a no-op default for non-adaptive workers.
-        self.model_worker.on_verify_complete_cpu(
-            result.num_correct_drafts_per_req_cpu, batch_size=len(batch.reqs)
-        )
+        if drafts:
+            self.model_worker.on_verify_complete_cpu(drafts, batch_size=len(drafts))
 
         for i, req in enumerate(batch.reqs):
             if not still_in_batch_rows[i]:
@@ -1087,6 +1097,7 @@ class SchedulerBatchResultProcessor:
                 # The beam coordinator commits a beam row's tokens.
                 if (
                     req.grammar is not None
+                    and run
                     and still_in_batch_rows[i]
                     and req.beam_group is None
                 ):
@@ -1154,9 +1165,9 @@ class SchedulerBatchResultProcessor:
 
         batch_size = batch.batch_size()
         num_generated_tokens = result.get_num_generated_tokens(batch_size)
-        if not batch.spec_algorithm.is_none():
+        if not batch.spec_algorithm.is_none() and batch_size > result.num_held:
             self.metrics_reporter.update_spec_metrics(
-                batch_size,
+                batch_size - result.num_held,
                 result.num_correct_drafts,
                 num_accept_tokens=num_generated_tokens,
                 num_block_accept_tokens=result.num_block_accept_tokens,
@@ -1278,7 +1289,8 @@ class SchedulerBatchResultProcessor:
                 auxiliary_output_starts,
             )
 
-        self.output_streamer.stream_output(reqs_still_in_batch, batch.return_logprob)
+        if reqs_still_in_batch:
+            self.output_streamer.stream_output(reqs_still_in_batch, batch.return_logprob)
         self._run_pending_releases(pending_releases)
         self.token_to_kv_pool_allocator.free_group_end()
 
