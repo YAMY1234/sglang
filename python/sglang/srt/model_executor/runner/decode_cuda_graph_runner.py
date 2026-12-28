@@ -627,6 +627,21 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             num_dp_ranks=self.num_dp_ranks,
             source=self.buffers,
         )
+        if (
+            envs.MSPARK_TURNS.get() is not None
+            and self.num_dp_ranks > 1
+            and model_runner.spec_algorithm.is_dflash()
+            and not model_runner.is_draft_worker
+        ):
+            self.buffer_registry.register_slot(
+                GraphSlot(
+                    "turns_held",
+                    lambda bs, tokens: (bs,),
+                    torch.bool,
+                    axis="bs",
+                    padding_policy=PaddingPolicy.ZERO,
+                )
+            )
         if self.dllm_input_preparation is not None:
             width = self.buffers.input_embeds.shape[-1]
             self.buffer_registry.register_slot(
@@ -1290,6 +1305,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             input_ids=input_ids,
             req_pool_indices=req_pool_indices,
             seq_lens=seq_lens,
+            turns_held=_slot("turns_held") if registry.has_slot("turns_held") else None,
             seq_lens_cpu=seq_lens_cpu,
             next_token_logits_buffer=next_token_logits_buffer,
             aux_hidden_states_buffer=aux_hidden_states_buffer,

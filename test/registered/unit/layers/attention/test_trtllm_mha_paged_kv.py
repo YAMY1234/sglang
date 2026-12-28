@@ -283,11 +283,24 @@ class TestTRTLLMHAFullAttnKVSplit(CustomTestCase):
 
     def _backend(self, *, min_bs=12, max_split_ctas=1 << 20):
         backend = TRTLLMHAAttnBackend.__new__(TRTLLMHAAttnBackend)
+        backend._skdec_runner = backend._swak_runner = None
+        backend._full_attn_kv_split_table = []
         backend._full_attn_kv_splits = self.SPLITS
         backend._full_attn_kv_split_min_bs = min_bs
         backend._device_sm_count = self.SMS
         backend._full_attn_kv_split_max_ctas = max_split_ctas
         return backend
+
+    def test_held_verify_keeps_a_causal_key_and_the_real_window(self):
+        metadata = TRTLLMMHAMetadata(
+            cache_seqlens_int32=torch.tensor([600008, 512], dtype=torch.int32),
+            max_seq_len_q=8,
+        )
+        metadata.prepare_full_verify_lens(torch.tensor([True, False]))
+        self.assertEqual(metadata.verify_lens(-1).tolist(), [8, 512])
+        self.assertEqual(metadata.verify_lens(127).tolist(), [600008, 512])
+        metadata.prepare_full_verify_lens(torch.tensor([False, True]))
+        self.assertEqual(metadata.verify_lens(-1).tolist(), [600008, 8])
 
     def _flashinfer(self, decode):
         return patch.object(

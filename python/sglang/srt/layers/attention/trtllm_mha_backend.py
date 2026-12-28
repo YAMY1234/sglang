@@ -254,6 +254,7 @@ def _trtllm_native_nvfp4_kv_buffer(token_to_kv_pool, layer_id: int):
 class TRTLLMMHAMetadata:
     # Sequence lengths for the forward batch
     cache_seqlens_int32: torch.Tensor = None
+    full_verify_lens: torch.Tensor = None
     # Maximum sequence length for query
     max_seq_len_q: int = 1
     # Cumulative sequence lengths for `query
@@ -286,6 +287,18 @@ class TRTLLMMHAMetadata:
     fmha_v2_block_table: torch.Tensor = None
     # Per-forward memoization of pre-expanded [B, 2, M] fmha_v2 block tables
     fmha_v2_block_tables: Optional[dict] = None
+
+    def prepare_full_verify_lens(self, held: torch.Tensor):
+        # Causal verify needs at least one key for query 0. Keep the first
+        # query-width keys in full attention only; SWA's first page can be gone.
+        self.full_verify_lens = self.cache_seqlens_int32.masked_fill(
+            held, self.max_seq_len_q
+        )
+
+    def verify_lens(self, window_left: int) -> torch.Tensor:
+        if window_left < 0 and self.full_verify_lens is not None:
+            return self.full_verify_lens
+        return self.cache_seqlens_int32
 
 
 class TRTLLMHAAttnBackend(FlashInferAttnBackend):
@@ -1516,6 +1529,11 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             out_cache_loc=forward_batch.out_cache_loc,
             ragged_verify_layout=forward_batch.ragged_verify_layout,
         )
+        if (
+            forward_batch.forward_mode.is_target_verify()
+            and forward_batch.turns_held is not None
+        ):
+            self.forward_metadata.prepare_full_verify_lens(forward_batch.turns_held)
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Initialize the metadata for a forward pass."""
@@ -1581,6 +1599,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     torch.int32
                 )
                 metadata.max_seq_len_q = tokens_per_req
+                if forward_batch.turns_held is not None:
+                    metadata.prepare_full_verify_lens(forward_batch.turns_held)
                 metadata.cu_seqlens_q = torch.arange(
                     0,
                     batch_size * tokens_per_req + 1,
@@ -2372,7 +2392,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     q,
                     kv_cache,
                     page_table,
-                    self.forward_metadata.cache_seqlens_int32,
+                    self.forward_metadata.verify_lens(layer.sliding_window_size),
                     bmm1_scale=bmm1_scale,
                     bmm2_scale=bmm2_scale,
                     window_left=layer.sliding_window_size,

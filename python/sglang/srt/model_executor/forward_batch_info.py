@@ -559,6 +559,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
     # For DP attention
     is_extend_in_batch: bool = False
+    turns_held: Optional[torch.Tensor] = None
     dp_spec_prefill_coordination_applied: bool = False
     can_run_decode_cuda_graph: bool = False
     # Draft-only companion to the generic DP decode graph vote.
@@ -2130,6 +2131,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         self.seq_lens = self._pad_tensor_to_size(
             self.seq_lens, bs, value=seq_len_fill_value
         )
+        if self.turns_held is not None:
+            self.turns_held = self._pad_tensor_to_size(self.turns_held, bs)
         if self.seq_lens_cpu is not None:
             self.seq_lens_cpu = self._pad_tensor_to_size(
                 self.seq_lens_cpu, bs, value=seq_len_fill_value
