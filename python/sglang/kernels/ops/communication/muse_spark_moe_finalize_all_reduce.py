@@ -156,6 +156,7 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
         output: torch.Tensor,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        live_row_sources: int = 0,
     ) -> None:
         """Pure PyTorch fallback for fused finalize + RMSNorm.
 
@@ -218,6 +219,7 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
         output: torch.Tensor,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        live_row_sources: int = 0,
     ) -> None:
         """CuTeDSL kernel: vectorized unpermute + RMSNorm + weighted accumulate.
 
@@ -229,6 +231,9 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
             rms_norm_weight: RMSNorm weight [hidden_dim] with 1.0 pre-added.
             output: Output tensor [num_tokens, hidden_dim].
             ar_workspace: Optional workspace for all-reduced output.
+            live_row_sources: Nonzero when only rows with a local expert are read afterwards
+                (the A2A combine): the rows come in this many equal source blocks, and with
+                MSPARK_FIN_LIVE_ROWS=1 rows without a local expert are left unwritten.
         """
         if ar_workspace is not None and gemm2_output.shape[1] % 8:
             if not ar_workspace.fallback_logged:
@@ -310,6 +315,23 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
         torch_stream = torch.cuda.current_stream()
         stream = cuda.CUstream(torch_stream.cuda_stream)
 
+        # Decode A2A rows: one resident wave strides over the rows, so PDL stays safe.
+        live_grid = 0
+        if (
+            kernel_module._FIN_LIVE_ROWS
+            and live_row_sources
+            and ar_workspace is None
+            and cluster_size == 1
+            and not getattr(get_forward(), "sp_active", False)
+        ):
+            live_grid = min(
+                num_tokens,
+                kernel_module.LIVE_ROWS_CTAS_PER_SM
+                * kernel_module._get_sm_count(output.device),
+            )
+            if num_tokens % live_row_sources:
+                live_row_sources = 1
+
         compiled_kernel = kernel_module._get_compiled_kernel(
             cutlass_dtype,
             num_tokens,
@@ -318,7 +340,7 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
             hidden_dim_padded,
             stream,
             threads_per_row=threads_per_row,
-            use_pdl=_should_use_pdl(num_tokens * cluster_size),
+            use_pdl=_should_use_pdl(live_grid or num_tokens * cluster_size),
             eps=self.eps,
             weight_first=self.weight_first,
             expert_weights_dtype=expert_weights_dtype,
@@ -330,6 +352,8 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
             ar_controller_count=ar_workspace.controller_count
             if ar_workspace is not None
             else 0,
+            live_grid=live_grid,
+            live_sources=live_row_sources if live_grid else 1,
         )
 
         gemm2_ptr = make_ptr(cutlass_dtype, gemm2_output.data_ptr())
@@ -358,6 +382,7 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
         output: torch.Tensor,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        live_row_sources: int = 0,
     ) -> bool:
         from sglang.kernels.jit.utils.helion_runtime import helion_supported
 
@@ -387,6 +412,7 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
         output: torch.Tensor,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        live_row_sources: int = 0,
     ) -> None:
         """Run Helion finalize, then a separate AR when delegated by the model."""
 

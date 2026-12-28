@@ -758,12 +758,18 @@ if HAS_CUTEDSL:
             ar_multicast: bool = False,
             ar_two_shot: bool = False,
             dynamic_m: bool = False,
+            live_grid: int = 0,
+            live_sources: int = 1,
         ):
             # w12: standalone only; grid/extents come from the runtime num_tokens.
             self.dynamic_m = bool(dynamic_m) and ar_world_size == 0
             self.cfg = MOEFinalizeRMSNormConfig(
                 dtype, hidden_dim, hidden_dim_padded, threads_per_row, cluster_size
             )
+            # Live rows (decode, A2A combine): live_grid CTAs stride over the rows, which come in
+            # live_sources equal blocks, and leave rows without a local expert unwritten.
+            self.live_grid = live_grid
+            self.live_sources = live_sources
             self.ar_controller_count = ar_controller_count
             self.cluster_size = cluster_size
             self.topk = topk
@@ -867,6 +873,8 @@ if HAS_CUTEDSL:
                 num_blocks = num_tokens * self.cluster_size
             if cutlass.const_expr(self.is_persistent):
                 num_blocks = min(self.ar_controller_count, num_blocks)
+            if cutlass.const_expr(self.live_grid > 0):
+                num_blocks = self.live_grid
             self.kernel(mGemm2, mOut, mW, mExpW, mIdx, ar).launch(
                 grid=[num_blocks, 1, 1],
                 block=[cfg.num_threads * self.rows, 1, 1],
@@ -876,6 +884,8 @@ if HAS_CUTEDSL:
                 ),
                 stream=stream,
                 use_pdl=self.use_pdl,
+                # The live grid is sized as this many CTAs per SM: keep them co-resident.
+                min_blocks_per_mp=LIVE_ROWS_CTAS_PER_SM if self.live_grid > 0 else 0,
             )
 
         @cute.kernel
@@ -953,6 +963,11 @@ if HAS_CUTEDSL:
                 token_iterations = Int32(1)
                 if token_start >= self.num_tokens:
                     token_iterations = Int32(0)
+            elif cutlass.const_expr(self.live_grid > 0):
+                token_stride = self.live_grid
+                token_iterations = (
+                    self.num_tokens - token_start + token_stride - 1
+                ) // token_stride
             # Preserve the host-validated alignment for vectorized copies.
             offset = cute.assume(
                 (cta_rank * threads_per_row + rtid) * cfg.vec_size, divby=cfg.vec_size
@@ -979,6 +994,13 @@ if HAS_CUTEDSL:
                 epoch = phase_word[1] & cutlass.Uint32(1)
             for token_iteration in cutlass.range(token_iterations):
                 token_idx = token_start + token_iteration * token_stride
+                if cutlass.const_expr(self.live_grid > 0):
+                    # Live rows are a prefix of each source block: take row j of every
+                    # block before row j + 1 of any, so the live rows spread over all CTAs.
+                    block_rows = self.num_tokens // self.live_sources
+                    token_idx = (
+                        token_idx % self.live_sources
+                    ) * block_rows + token_idx // self.live_sources
                 # ---- PDL: wait for prior kernel to complete ----
                 if cutlass.const_expr(self.use_pdl and self.ar_world_size == 0):
                     cute.arch.griddepcontrol_wait()
@@ -1010,6 +1032,7 @@ if HAS_CUTEDSL:
                         lane_row = mIdx[token_idx * topk + lane]
                         lane_weight = Float32(mExpW[token_idx * topk + lane])
                     remaining = cute.arch.vote_ballot_sync(lane_row >= 0)
+                row_live = remaining != 0
                 next_expert = Int32(0)
                 # Iterate over all group of topK
                 for group in cutlass.range_constexpr(self.topk_groups):
@@ -1181,11 +1204,19 @@ if HAS_CUTEDSL:
                         Int64(token_idx) * hidden_dim + Int64(offset),
                         divby=cfg.vec_size,
                     )
-                    cute.copy(
-                        atom,
-                        out,
-                        cute.make_tensor(mOut.iterator + output_offset, layout),
-                    )
+                    if cutlass.const_expr(self.live_grid > 0):
+                        if row_live:
+                            cute.copy(
+                                atom,
+                                out,
+                                cute.make_tensor(mOut.iterator + output_offset, layout),
+                            )
+                    else:
+                        cute.copy(
+                            atom,
+                            out,
+                            cute.make_tensor(mOut.iterator + output_offset, layout),
+                        )
 
             # ---- PDL: Trigger next kernel here to increase overlap
             if cutlass.const_expr(self.use_pdl):
@@ -1272,6 +1303,16 @@ if HAS_CUTEDSL:
     _compile_cache: dict = {}
     # w12: SGLANG_FINALIZE_DYNAMIC_M=1 -> one standalone compile per launch config, not per M.
     _FINALIZE_DYNAMIC_M = os.environ.get("SGLANG_FINALIZE_DYNAMIC_M", "0") == "1"
+    # MSPARK_FIN_LIVE_ROWS=1 -> the decode A2A finalize runs on one resident wave and skips
+    # rows without a local expert (the combine never reads them).
+    _FIN_LIVE_ROWS = os.environ.get("MSPARK_FIN_LIVE_ROWS", "0") == "1"
+    # The decode finalize needs 128 registers per thread, so 4 CTAs of 128 threads fill an SM
+    # (more spill); one such wave is under the 1024-block PDL limit.
+    LIVE_ROWS_CTAS_PER_SM = 4
+
+    @functools.lru_cache(maxsize=16)
+    def _get_sm_count(device) -> int:
+        return torch.cuda.get_device_properties(device).multi_processor_count
 
     def _get_compiled_kernel(
         dtype: type,
@@ -1290,13 +1331,15 @@ if HAS_CUTEDSL:
         ar_controller_count: int = 0,
         ar_multicast: bool = False,
         ar_two_shot: bool = False,
+        live_grid: int = 0,
+        live_sources: int = 1,
     ):
         if num_tokens <= 0:
             raise ValueError("Finalize requires a positive token count")
         if ar_world_size:
             if cluster_size > 1 and num_tokens * cluster_size > ar_controller_count:
                 raise ValueError("Persistent finalize AR requires cluster_size=1")
-        dynamic_m = ar_world_size == 0 and _FINALIZE_DYNAMIC_M
+        dynamic_m = ar_world_size == 0 and _FINALIZE_DYNAMIC_M and not live_grid
         if dynamic_m:
             num_tokens = -1  # key + ctor placeholder; launch uses the runtime count
         key = (
@@ -1315,6 +1358,8 @@ if HAS_CUTEDSL:
             num_tokens,
             ar_multicast,
             ar_two_shot,
+            live_grid,
+            live_sources,
         )
         if key not in _compile_cache:
             _t0 = time.perf_counter()
@@ -1338,6 +1383,8 @@ if HAS_CUTEDSL:
                 ar_multicast=ar_multicast,
                 ar_two_shot=ar_two_shot,
                 dynamic_m=dynamic_m,
+                live_grid=live_grid,
+                live_sources=live_sources,
             ) if not dynamic_m else MOEFinalizeRMSNormKernel(
                 dtype,
                 1,
@@ -1375,8 +1422,8 @@ if HAS_CUTEDSL:
             )
             _compile_cache[key] = compiled
             logging.getLogger(__name__).warning(
-                "[w12-fin] finalize compile #%d M=%s cluster=%s pdl=%s %.3fs",
-                len(_compile_cache), num_tokens, cluster_size, use_pdl,
+                "[w12-fin] finalize compile #%d M=%s cluster=%s pdl=%s live=%s %.3fs",
+                len(_compile_cache), num_tokens, cluster_size, use_pdl, live_grid,
                 time.perf_counter() - _t0,
             )
         return _compile_cache[key]

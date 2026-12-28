@@ -359,6 +359,8 @@ class MuseSpark1xFp4Experts(nn.Module):
             post_expert_norm=post_expert_norm,
             out_dtype=torch.bfloat16,
             out=dispatch_output.moe_output,
+            # The combine reads only rows dispatched to a local expert; one block per EP rank.
+            live_row_sources=self.global_num_experts // self.num_local_experts,
         )
         return FlashinferCombineInput(combine_payload)
 
@@ -371,6 +373,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         out_dtype: torch.dtype,
         ar_workspace: FinalizePushWorkspace | None = None,
         out: Optional[torch.Tensor] = None,
+        live_row_sources: int = 0,
     ) -> torch.Tensor:
         """`out`, when given, is the BF16 buffer the fused finalize writes into (the
         all-to-all combine region); the unfused path returns its own tensor."""
@@ -416,6 +419,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             rms_norm_weight=self._post_expert_norm_weight,
             output=output,
             ar_workspace=ar_workspace,
+            live_row_sources=live_row_sources,
         )
         return output.to(out_dtype)
 
