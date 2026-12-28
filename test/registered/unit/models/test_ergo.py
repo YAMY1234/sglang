@@ -144,6 +144,38 @@ class TestErgoPrefill(CustomTestCase):
             self.assertIsNone(aux)
             torch.testing.assert_close(restored[expected], full[expected])
 
+    def test_owned_embeddings(self):
+        table = torch.tensor([[-0.0, 1.0001], [2.2, -3.3], [4.4, 5.5], [6.6, -7.7]])
+        ids = torch.tensor([3, 0, 1, 2, 0, 3, 1, 2, 0], dtype=torch.int32)
+        for rank in range(4):
+            group = NS(world_size=4, rank_in_group=rank)
+            group.all_gather_into_tensor = lambda out, local: out.copy_(table)
+            model = NS(tok_embeddings=NS(weight=table[rank : rank + 1].clone()))
+            with (
+                ergo.envs.SGLANG_ERGO_P_EMBED_OWN_ROWS.override(True),
+                patch.multiple(
+                    ergo,
+                    _PREFILL_SEQ_PARALLEL=True,
+                    _P_DENSE_MXFP8=False,
+                    _P_WO_A2A_BF16=False,
+                    is_dp_attention_enabled=lambda: False,
+                    get_parallel=lambda group=group: NS(tp_group=group, attn_tp_size=4),
+                ),
+            ):
+                ergo.ErgoForCausalLM.post_load_weights(
+                    NS(model=model, modules=lambda: ())
+                )
+            self.assertEqual(
+                model.tok_embeddings.weight.data_ptr(),
+                model.prefill_embeddings[rank].data_ptr(),
+            )
+            shard = ergo._SeqShard(len(ids), group, hidden_size=2)
+            actual = shard.embed_rows(ids, model.prefill_embeddings)
+            expected = shard.shard(table[ids] + 0.0)
+            self.assertTrue(
+                torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+            )
+
     def test_mixed_tail_context(self):
         # Simulate the prefix-only page list cached by an earlier global layer.
         md = mha.TRTLLMMHAMetadata(

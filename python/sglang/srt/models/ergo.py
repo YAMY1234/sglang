@@ -218,6 +218,7 @@ _PREFILL_SEQ_PARALLEL_MIN_TOKENS = max(
 _prefill_seq_parallel_logged = False
 _LAST_LAYER_LAST_TOKEN = envs.SGLANG_ERGO_P_LAST_LAYER_LAST_TOKEN.get()
 _last_token_logged = False
+_embed_own_rows_logged = False
 # SGLANG_ERGO_SP_GEMM_COMM: passes of at least MIN_TOKENS overlap the all-gather
 # with the column-parallel GEMM and fuse the wo reduce-scatter into its GEMM.
 _SP_GEMM_COMM = envs.SGLANG_ERGO_SP_GEMM_COMM.get()
@@ -651,6 +652,20 @@ class _SeqShard:
         """This rank's rows of [num_tokens, ...] that every rank holds whole."""
         return self.pad_rows(full[self.first_row : self.first_row + self.num_real_rows])
 
+    def embed_rows(self, input_ids: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        global _embed_own_rows_logged
+        ids = input_ids[self.first_row : self.first_row + self.num_real_rows]
+        local = weight.index_select(0, ids)
+        if not _embed_own_rows_logged:
+            _embed_own_rows_logged = True
+            if self.group.rank_in_group == 0:
+                logger.info(
+                    "SGLANG_ERGO_P_EMBED_OWN_ROWS: rank 0 embedded %d rows, skipped %d",
+                    self.num_real_rows,
+                    self.num_tokens - self.num_real_rows,
+                )
+        return self.pad_rows(local)
+
     def pad_rows(self, local: torch.Tensor) -> torch.Tensor:
         """This rank's [num_real_rows, ...] zero-padded to [rows, ...]."""
         if local.shape[0] == self.rows:
@@ -972,6 +987,7 @@ class ErgoModel(nn.Module):
                 if _keeps_experts_in_host_memory(config, layer_id):
                     _validate_host_backed_experts(quant_config, layer_id=layer_id)
                     break
+        self.prefill_embeddings: Optional[torch.Tensor] = None
         self.tok_embeddings = VocabParallelEmbedding(
             config.vocab_size,
             config.hidden_size,
@@ -1018,14 +1034,20 @@ class ErgoModel(nn.Module):
         input_embeds: Optional[torch.Tensor] = None,
         logits_processor: Optional[LogitsProcessor] = None,
     ) -> tuple[torch.Tensor, Optional[AuxHiddenStates]]:
-        if input_embeds is None:
-            input_embeds = self.tok_embeddings(input_ids)
-        residual_stream = input_embeds.float()
-        seq_shard = _prefill_seq_shard(
-            forward_batch, residual_stream.shape[0], residual_stream.shape[1]
-        )
-        if seq_shard is not None:
-            residual_stream = seq_shard.shard(residual_stream)
+        num_tokens = (input_ids if input_embeds is None else input_embeds).shape[0]
+        seq_shard = _prefill_seq_shard(forward_batch, num_tokens, self.config.hidden_size)
+        if (
+            input_embeds is None
+            and seq_shard is not None
+            and self.prefill_embeddings is not None
+        ):
+            residual_stream = seq_shard.embed_rows(input_ids, self.prefill_embeddings)
+        else:
+            if input_embeds is None:
+                input_embeds = self.tok_embeddings(input_ids)
+            residual_stream = input_embeds.float()
+            if seq_shard is not None:
+                residual_stream = seq_shard.shard(residual_stream)
         # A blend into the residual stream also norms it for the next sublayer,
         # so a block takes its attention input and the norm of what follows it.
         hidden_states = (
@@ -1235,6 +1257,19 @@ class ErgoForCausalLM(nn.Module):
         if _P_WO_A2A_BF16:
             for layer in self.model.layers:
                 _to_full_bf16(layer.attention.wo, get_parallel().attn_tp_group)
+        if (
+            envs.SGLANG_ERGO_P_EMBED_OWN_ROWS.get()
+            and (_PREFILL_SEQ_PARALLEL or _MEGA_MOE_SEQ_PARALLEL)
+            and not is_dp_attention_enabled()
+            and get_parallel().attn_tp_size > 1
+        ):
+            # Keep the FP32 TP parameter as a view for the draft and replicated passes.
+            group = get_parallel().tp_group
+            weight = self.model.tok_embeddings.weight
+            full = layernorm_sp.all_gather_token_rows(weight.data, group=group)
+            full.add_(0.0)  # Match the all-reduce of a negative zero with other ranks' +0.
+            weight.data = full.chunk(group.world_size)[group.rank_in_group]
+            self.model.prefill_embeddings = full
 
     def _dense_to_mxfp8(self) -> None:
         """SGLANG_ERGO_P_DENSE_MXFP8: quantize the dense linears once, then tune
