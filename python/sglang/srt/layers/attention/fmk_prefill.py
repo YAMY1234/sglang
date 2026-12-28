@@ -30,6 +30,8 @@ Knobs (read once at import):
 - ``SGLANG_PREFILL_FMK_DYNAMIC`` (default 0): dynamic unit fetch (see above).
 - ``SGLANG_PREFILL_FMK_SWA`` (default 0): sliding-window layers too, on a non-decode server, for
   calls of at least ``SWA_MIN_TOKENS`` new tokens (PSWA3, below).
+- ``SGLANG_PREFILL_FMK_PCOL`` (default 0): full-attention layers keep P in the partner instance's S
+  columns (bitwise = off; needs early QK off).
 Defaults reproduce the 74957 prefill config.
 
 PSWA3 (atrium-mspark-v5 12-19): the sliding-window layers' prefill runs the FMK window build PSWA2
@@ -70,6 +72,7 @@ EARLY_QK = _env_bool("SGLANG_PREFILL_FMK_EARLY_QK", True)
 EXP_F16X2 = _env_bool("SGLANG_PREFILL_FMK_EXP_F16X2", True)
 DYNAMIC = _env_bool("SGLANG_PREFILL_FMK_DYNAMIC", False)
 SWA = _env_bool("SGLANG_PREFILL_FMK_SWA", False)
+PCOL = _env_bool("SGLANG_PREFILL_FMK_PCOL", False)
 SWA_MIN_TOKENS = 4096
 SWA_BUILD = dict(
     p_smem=False, exp_f16x2=True, lazy_tau=4.0, p_prescale=4.8, mask_or=True, mask_fast=True,
@@ -149,6 +152,7 @@ class FmkPrefill:
         exp_f16x2: bool = EXP_F16X2,
         dynamic: bool = DYNAMIC,
         swa: bool = SWA,
+        pcol: bool = PCOL,
     ):
         from sglang.srt.layers.attention import fmk_context_fmha as F
         from sglang.srt.layers.attention import fmk_context_fmha_kernel as fk
@@ -162,6 +166,7 @@ class FmkPrefill:
         self.early_qk = bool(early_qk)
         self.exp_f16x2 = bool(exp_f16x2)
         self.dynamic = bool(dynamic)
+        self.pcol = int(pcol)
         if swa:
             from sglang.srt.runtime_context import get_disagg
 
@@ -211,11 +216,12 @@ class FmkPrefill:
             install_bf16_moe_tile_pin()
         logger.info(
             "SGLANG_PREFILL_FMK on: FMK context FMHA for full-attention FP8 prefill "
-            "(%s, early QK %s, fp16 exponent %s, dynamic fetch %s, %d CTAs, sliding window %s)",
+            "(%s, early QK %s, fp16 exponent %s, dynamic fetch %s, P in partner's S %s, %d CTAs, sliding window %s)",
             fk.PagedContextFmhaFmk.arch_str,
             "on" if self.early_qk else "off",
             "on" if self.exp_f16x2 else "off",
             "on" if self.dynamic else "off",
+            "on" if self.pcol else "off",
             self.num_ctas,
             "on (>= %d tokens)" % SWA_MIN_TOKENS if self.swa else "off",
         )
@@ -428,7 +434,8 @@ class FmkPrefill:
                 self._plan_window = window_left
             plan, build = self._window_plan(st, window_left), SWA_BUILD
         else:
-            plan, build = st["plan"], dict(p_smem=self.early_qk, exp_f16x2=self.exp_f16x2)
+            plan = st["plan"]
+            build = dict(p_smem=self.early_qk, exp_f16x2=self.exp_f16x2, pcol=self.pcol)
         base_t, koff, voff, nblk = pool
         table = self._table(st, page_table, koff, voff)
         if out is None:
