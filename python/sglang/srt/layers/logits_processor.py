@@ -39,6 +39,7 @@ from sglang.kernels.ops.sampling.softcap_row_argmax import (
     merge_row_argmax_shards,
     softcap_row_argmax,
 )
+from sglang.kernels.ops.speculative.step_tail import STEP_TAIL
 from sglang.srt.beam_search.logits_capture import BeamLogitsCapture
 from sglang.srt.distributed.device_communicators import triton_symm_mem_ag
 from sglang.srt.distributed.device_communicators.vocab_gather import make_vocab_gather
@@ -1273,7 +1274,16 @@ class LogitsProcessor(nn.Module):
             torch.cuda.synchronize()
             _trace_e2e_logits("post_lm_head_sync_returned")
 
-        apply_logit_scale(logits, self.logit_scale)
+        # The verify accept scales and softcaps what it reads (step_tail), or the
+        # whole block if its batch needs the dense row.
+        raw_verify = (
+            STEP_TAIL
+            and logits_metadata.forward_mode.is_target_verify()
+            and not self.do_tensor_parallel_all_gather
+            and logits.dtype == torch.float32
+        )
+        if not raw_verify:
+            apply_logit_scale(logits, self.logit_scale)
 
         if self._can_gather_softcap_fused(
             logits, local_hidden_states, lm_head, logits_metadata
@@ -1336,7 +1346,7 @@ class LogitsProcessor(nn.Module):
             softcap=self.final_logit_softcapping if fuse_cast_softcap else None,
         )
 
-        if self.final_logit_softcapping and not fuse_cast_softcap:
+        if self.final_logit_softcapping and not fuse_cast_softcap and not raw_verify:
             if not (_is_npu or _is_cpu):
                 fused_softcap(logits, self.final_logit_softcapping)
             else:
