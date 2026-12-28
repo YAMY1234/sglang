@@ -2311,6 +2311,10 @@ class Envs:
     # q and k, writes FP8 q and the 352 B records, replacing rotary_emb + q RoPE/quant + write_records. GPT-J RoPE only.
     # 4 heads/warp variant; server A/B pending. Micro (Rhea, 4864 tokens): 43 us vs 59 us for the RB kernel list.
     SGLANG_DSA_P_RECORDS_FUSED_Q = EnvBool(False)
+    # DSA trtllm prefill with the NVFP4 cache and SGLANG_NVFP4_FUSED_Q_ROPE: a CuTe DSL GEMM writes the absorbed
+    # query as FP8 into the attention's q (no BF16 copy); the backend RoPEs only q_rope and skips the dead FP8 K.
+    # Autotuned and byte-checked against today's path at start-up; logs MLA_Q_FP8_GEMM ENGAGED / OFF.
+    SGLANG_MLA_Q_FP8_GEMM = EnvBool(False)
     # NVFP4 P prefill: convert each request's whole context into the FP8 scratch in logical order
     # (pick -> request offset + position) instead of the slot compaction, when the batch's context
     # (sum of seq_lens) is <= SGLANG_DSA_P_LOGICAL_GATHER_MAX_ROWS; above it, the compaction runs.

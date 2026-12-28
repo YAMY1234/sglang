@@ -51,6 +51,38 @@ def _rope_quant_triton(q_nope, q_rope, k_nope, k_rope, cache, pos, q_out, k_nope
         k_nope.stride(0), 0, k_rope.stride(0), 0, k_nope_out.stride(0), 0, k_rope_out.stride(0), 0, 1, 1.0,
         HB=1, NOPE=512, ROPE=64, num_warps=1)
 
+@triton.jit
+def _mla_rope_q_kernel(rope, cache, pos, o_rope, s_r_t, s_r_h, s_or_t, s_or_h, H, scale,
+        HB: tl.constexpr, ROPE: tl.constexpr):
+    # The rope half of _mla_rq_kernel: same expressions in the same order, so the FP8 bytes match.
+    t = tl.program_id(0).to(tl.int64)
+    h = tl.program_id(1) * HB + tl.arange(0, HB)
+    hm = h < H
+    p = tl.arange(0, ROPE // 2)
+    j = tl.arange(0, 2)
+    x = tl.load(rope + t * s_r_t + h[:, None, None] * s_r_h + p[None, :, None] * 2 + j[None, None, :], mask=hm[:, None, None], other=0.0).to(tl.float32)
+    x0, x1 = tl.split(x)
+    pp = tl.load(pos + t).to(tl.int64)
+    c = tl.load(cache + pp * ROPE + p)[None, :]
+    s = tl.load(cache + pp * ROPE + ROPE // 2 + p)[None, :]
+    o0 = tl.fma(x0, c, (-x1) * s); o1 = tl.fma(x1, c, x0 * s)
+    o = tl.reshape(tl.join(o0 * scale, o1 * scale), [HB, ROPE])
+    r = tl.arange(0, ROPE)
+    tl.store(o_rope + t * s_or_t + h[:, None] * s_or_h + r[None, :], o.to(tl.float8e4nv), mask=hm[:, None])
+
+def _rope_q_triton(q_rope, cache, pos, q_out, HB=32, nw=4):
+    """q_out[..., 512:] only: q_out[..., :512] was written by the absorbed-q GEMM (SGLANG_MLA_Q_FP8_GEMM)."""
+    T, H = q_rope.shape[0], q_rope.shape[1]
+    qr_o = q_out[..., 512:]
+    _mla_rope_q_kernel[(T, triton.cdiv(H, HB))](q_rope, cache, pos, qr_o,
+        q_rope.stride(0), q_rope.stride(1), qr_o.stride(0), qr_o.stride(1), H, 1.0,
+        HB=HB, ROPE=64, num_warps=nw)
+
+def _rope_quant_k_triton(k_nope, k_rope, cache, pos, k_nope_out, k_rope_out):
+    _mla_rq_kernel[(k_nope.shape[0], 1)](k_nope, k_rope, cache, pos, k_nope_out, k_rope_out,
+        k_nope.stride(0), 0, k_rope.stride(0), 0, k_nope_out.stride(0), 0, k_rope_out.stride(0), 0, 1, 1.0,
+        HB=1, NOPE=512, ROPE=64, num_warps=1)
+
 
 
 
@@ -90,6 +122,7 @@ def mla_quantize_and_rope_for_fp8(
     is_neox: bool,
     kv_lora_rank: int,
     qk_rope_head_dim: int,
+    need_k: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     import flashinfer.rope
 
@@ -115,6 +148,10 @@ def mla_quantize_and_rope_for_fp8(
             is_neox: Whether to use NeoX-style RoPE (interleaved) or GPT-style (half rotation)
             kv_lora_rank: Dimension of the no-position-encoding component
             qk_rope_head_dim: Dimension of the RoPE component
+            need_k: With an FP8 q_nope only: False skips the K outputs (returned as None)
+
+        An FP8 q_nope (SGLANG_MLA_Q_FP8_GEMM) is the caller's [seq_len, num_heads, kv_lora_rank + qk_rope_head_dim]
+        query whose nope part the absorbed-q GEMM already wrote: only q_rope is RoPE'd and quantized into it.
 
         Returns:
             tuple: (merged_q_out, k_nope_out, k_rope_out) quantized to FP8
@@ -124,6 +161,17 @@ def mla_quantize_and_rope_for_fp8(
         """
     attn_dtype = torch.float8_e4m3fn
     q_len, num_heads = q_rope.shape[0], q_rope.shape[1]
+
+    if q_nope.dtype == attn_dtype:
+        # Engaged only with SGLANG_ROPEQUANT_IMPL=triton; the kernel hard-codes GPT-J RoPE over [512:576].
+        assert not is_neox and q_nope.shape[-1] == kv_lora_rank + qk_rope_head_dim == 576
+        _rope_q_triton(q_rope, cos_sin_cache, pos_ids, q_nope)
+        if not need_k:
+            return q_nope, None, None
+        k_rope_out = k_rope.new_empty(k_rope.shape, dtype=attn_dtype)
+        k_nope_out = k_nope.new_empty(k_nope.shape, dtype=attn_dtype)
+        _rope_quant_k_triton(k_nope, k_rope, cos_sin_cache, pos_ids, k_nope_out, k_rope_out)
+        return q_nope, k_nope_out, k_rope_out
 
     # Allocate output tensors with FP8 dtype
     # Query output will contain merged nope + rope components
