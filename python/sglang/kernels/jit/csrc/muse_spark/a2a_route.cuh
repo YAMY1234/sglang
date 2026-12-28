@@ -141,6 +141,7 @@ __global__ void __launch_bounds__(device::a2a_route::kThreads)
   __shared__ int expert_base[kLocalExperts];
   __shared__ int expert_count[kLocalExperts];
   __shared__ int expert_cta[kLocalExperts + 1];
+  __shared__ uint32_t prefix_s[kRowsPerThread * kThreads][kWords];  // per row: earlier rows of the peer, per expert
 
   const int peer = blockIdx.x;
   const int T = p.tokens_per_rank;
@@ -161,9 +162,7 @@ __global__ void __launch_bounds__(device::a2a_route::kThreads)
   const int count = count_s;
   const int lo = p.expert_offset;
 
-  // Sanitize, unpack, and this row's local-expert bitmask; then rank each row within the peer.
-  int4 ids[kRowsPerThread][2];
-  uint32_t prefix[kRowsPerThread][kWords];
+  // Sanitize, unpack, and this row's local-expert counts; then rank each row within the peer.
   uint32_t carry[kWords] = {};
 #pragma unroll
   for (int i = 0; i < kRowsPerThread; ++i) {
@@ -186,18 +185,15 @@ __global__ void __launch_bounds__(device::a2a_route::kThreads)
       p.pts[row] = __uint_as_float(bits);
       auto id_row = reinterpret_cast<int4*>(p.ids + row * kTopK);
       if (r < count) {
-        ids[i][0] = id_row[0];
-        ids[i][1] = id_row[1];
-        const int e[8] = {ids[i][0].x, ids[i][0].y, ids[i][0].z, ids[i][0].w,
-                          ids[i][1].x, ids[i][1].y, ids[i][1].z, ids[i][1].w};
+        const int4 a = id_row[0], b = id_row[1];
+        const int e[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
 #pragma unroll
         for (int k = 0; k < kTopK; ++k) {
           const int x = e[k] - lo;
           if (x >= 0 && x < kLocalExperts) add16(v, x);
         }
       } else {
-        ids[i][0] = ids[i][1] = make_int4(p.invalid_id, p.invalid_id, p.invalid_id, p.invalid_id);
-        id_row[0] = id_row[1] = ids[i][0];
+        id_row[0] = id_row[1] = make_int4(p.invalid_id, p.invalid_id, p.invalid_id, p.invalid_id);
       }
     }
     if (i * kThreads < T) {
@@ -205,7 +201,7 @@ __global__ void __launch_bounds__(device::a2a_route::kThreads)
       block_scan(v, total, warp_sums);
 #pragma unroll
       for (int j = 0; j < kWords; ++j) {
-        prefix[i][j] = carry[j] + v[j];
+        prefix_s[r][j] = carry[j] + v[j];
         carry[j] += total[j];
       }
     }
@@ -269,28 +265,32 @@ __global__ void __launch_bounds__(device::a2a_route::kThreads)
 #pragma unroll
   for (int i = 0; i < kRowsPerThread; ++i) {
     const int r = threadIdx.x + i * kThreads;
-    if (r >= T) break;
-    const int64_t row = static_cast<int64_t>(peer) * T + r;
-    const int e[8] = {ids[i][0].x, ids[i][0].y, ids[i][0].z, ids[i][0].w,
-                      ids[i][1].x, ids[i][1].y, ids[i][1].z, ids[i][1].w};
-    int out[8];
+    if (r < T) {
+      const int64_t row = static_cast<int64_t>(peer) * T + r;
+      // Rows past the count were just set invalid by this thread; the others are re-read (L1).
+      const auto id_row = reinterpret_cast<const int4*>(p.ids + row * kTopK);
+      const int4 a = r < count ? id_row[0] : make_int4(-1, -1, -1, -1);
+      const int4 b = r < count ? id_row[1] : make_int4(-1, -1, -1, -1);
+      const int e[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+      int out[8];
 #pragma unroll
-    for (int k = 0; k < kTopK; ++k) {
-      const int x = e[k] - lo;
-      out[k] = -1;
-      if (r < count && x >= 0 && x < kLocalExperts) {
-        // A row may name one expert twice (counted twice above): later slots go after earlier ones.
-        int dup = 0;
+      for (int k = 0; k < kTopK; ++k) {
+        const int x = e[k] - lo;
+        out[k] = -1;
+        if (r < count && x >= 0 && x < kLocalExperts) {
+          // A row may name one expert twice (counted twice above): later slots go after earlier ones.
+          int dup = 0;
 #pragma unroll
-        for (int j = 0; j < k; ++j)
-          dup += e[j] == e[k];
-        out[k] = expert_base[x] + static_cast<int>(lane16(prefix[i], x)) + dup;
-        p.permuted_to_token[out[k]] = static_cast<int>(row);
+          for (int j = 0; j < k; ++j)
+            dup += e[j] == e[k];
+          out[k] = expert_base[x] + static_cast<int>((prefix_s[r][x >> 1] >> ((x & 1) * 16)) & 0xFFFFu) + dup;
+          p.permuted_to_token[out[k]] = static_cast<int>(row);
+        }
       }
+      auto dst = reinterpret_cast<int4*>(p.expanded_to_permuted + row * kTopK);
+      dst[0] = make_int4(out[0], out[1], out[2], out[3]);
+      dst[1] = make_int4(out[4], out[5], out[6], out[7]);
     }
-    auto dst = reinterpret_cast<int4*>(p.expanded_to_permuted + row * kTopK);
-    dst[0] = make_int4(out[0], out[1], out[2], out[3]);
-    dst[1] = make_int4(out[4], out[5], out[6], out[7]);
   }
 
   // Dispatch (the primary) finishes once its last CTA sees the flags we saw; waiting here keeps
