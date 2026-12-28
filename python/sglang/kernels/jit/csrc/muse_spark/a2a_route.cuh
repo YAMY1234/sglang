@@ -22,6 +22,7 @@
 #include <sgl_kernel/utils.cuh>
 
 #include <tvm/ffi/container/tensor.h>
+#include <tvm/ffi/optional.h>
 
 #include <cooperative_groups.h>
 #include <cstdint>
@@ -54,6 +55,7 @@ struct A2ARouteParams {
   int num_experts;
   int tile;
   int invalid_id;
+  int64_t* __restrict__ picks;
 };
 
 namespace device::a2a_route {
@@ -126,7 +128,7 @@ SGL_DEVICE void block_scan(uint32_t (&v)[kWords], uint32_t (&total)[kWords], uin
 }  // namespace device::a2a_route
 
 // One CTA per peer in one cluster of ep CTAs.
-template <int kTopK, bool kUsePDL>
+template <int kTopK, bool kUsePDL, bool kCountPicks>
 __global__ void __launch_bounds__(device::a2a_route::kThreads)
     muse_spark_a2a_route_kernel(const __grid_constant__ A2ARouteParams p) {
   using namespace device;
@@ -241,6 +243,9 @@ __global__ void __launch_bounds__(device::a2a_route::kThreads)
 
   // Sizes, per-expert counts, CTA maps and tile padding, as routingPermutation writes them.
   if (peer == 0) {
+    if constexpr (kCountPicks) {
+      if (threadIdx.x < kLocalExperts) p.picks[threadIdx.x] += expert_count[threadIdx.x];
+    }
     for (int e = threadIdx.x; e < p.num_experts; e += kThreads) {
       const int x = e - lo;
       p.tokens_per_expert[e] = x >= 0 && x < kLocalExperts ? expert_count[x] : 0;
@@ -323,7 +328,8 @@ struct MuseSparkA2ARoute {
       int64_t expert_offset,
       int64_t tile,
       int64_t invalid_id,
-      int64_t timeout_cycles) {
+      int64_t timeout_cycles,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> picks) {
     using namespace host;
     using namespace device::a2a_route;
 
@@ -336,6 +342,9 @@ struct MuseSparkA2ARoute {
     TensorMatcher({N, kTopK}).with_dtype<int32_t>().with_device(device_).verify(ids);
     TensorMatcher({N, S}).with_dtype<uint8_t>().with_device(device_).verify(sf);
     TensorMatcher({N}).with_dtype<float>().with_device(device_).verify(pts);
+    if (picks.has_value()) {
+      TensorMatcher({kLocalExperts}).with_dtype<int64_t>().with_device(device_).verify(picks.value());
+    }
     const auto ep_size = static_cast<int>(E.unwrap());
     const auto T = static_cast<int>(tokens_per_rank);
     RuntimeCheck(N.unwrap() == static_cast<int64_t>(ep_size) * T, "ids rows must be ep_size * tokens_per_rank");
@@ -371,15 +380,23 @@ struct MuseSparkA2ARoute {
         .num_experts = static_cast<int>(tokens_per_expert.size(0)),
         .tile = static_cast<int>(tile),
         .invalid_id = static_cast<int>(invalid_id),
+        .picks = picks.has_value() ? static_cast<int64_t*>(picks.value().data_ptr()) : nullptr,
     };
-    const auto kernel = muse_spark_a2a_route_kernel<kTopK, kUsePDL>;
-    static const bool non_portable = [&] {
-      CHECK_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
-      return true;
-    }();
-    (void)non_portable;
-    LaunchKernel(ep_size, kThreads, device_.unwrap())
-        .config({.use_pdl = kUsePDL, .cluster_dim = dim3(ep_size)})(kernel, params);
+    const auto launch = [&]<bool kCountPicks>() {
+      const auto kernel = muse_spark_a2a_route_kernel<kTopK, kUsePDL, kCountPicks>;
+      static const bool non_portable = [&] {
+        CHECK_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
+        return true;
+      }();
+      (void)non_portable;
+      LaunchKernel(ep_size, kThreads, device_.unwrap())
+          .config({.use_pdl = kUsePDL, .cluster_dim = dim3(ep_size)})(kernel, params);
+    };
+    if (picks.has_value()) {
+      launch.template operator()<true>();
+    } else {
+      launch.template operator()<false>();
+    }
   }
 };
 

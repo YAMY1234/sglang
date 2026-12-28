@@ -88,6 +88,7 @@ def route_received(
     topk_weights: torch.Tensor,
     expert_offset: int,
     tile: int,
+    picks: torch.Tensor | None = None,
 ):
     """Run the route kernel on the open fence round of `a2a` (ids [ep*T, top_k] int32 and
     sf [ep*T, H/16] uint8 are its receive views; pts [ep*T] fp32 gets the per-token scales)
@@ -118,6 +119,7 @@ def route_received(
         tile,
         a2a.params.invalid_expert_id,
         a2a.config.timeout_sec * _ASSUMED_CLOCK_HZ,
+        picks,
     )
     max_ctas = _max_ctas(rows, b.top_k, b.num_experts, tile)
     return TrtllmMoERoutingMetadataSlot(
