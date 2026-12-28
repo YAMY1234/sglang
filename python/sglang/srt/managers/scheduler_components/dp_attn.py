@@ -40,6 +40,9 @@ from sglang.srt.model_executor.cuda_graph_config import (
 from sglang.srt.model_executor.encoder_swa_replay import folded_replay_rows
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner import PrefillCudaGraphRunner
+from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
+    MSPARK_OWN_BATCH_FILE,
+)
 from sglang.srt.observability.metrics_collector import (
     DPBalanceStats,
     DPCooperationInfo,
@@ -65,6 +68,14 @@ MLP_SYNC_CARRIES_DRAIN_STATE = True
 # The drain-state value of a gathered row with no listener behind it: an
 # inactive slot, or a rank that hosts no listener.
 DRAIN_STATE_NO_LISTENER = 8
+
+
+def _own_batch_vote() -> int:
+    # The A/B client changes the file mid-decode. Only rank zero reads it.
+    if get_parallel().tp_rank != 0:
+        return 0
+    with open(MSPARK_OWN_BATCH_FILE) as f:
+        return int(f.read())
 
 
 def exchange_sync_rows(
@@ -209,6 +220,7 @@ class MLPSyncBatchInfo:
                 self.attention_pairs,
                 int(self.is_shutting_down),
                 self.drain_state,
+                *([_own_batch_vote()] if MSPARK_OWN_BATCH_FILE else []),
                 # Read as the last column; new fields go before it.
                 int(departure_pending()),
             ],
@@ -232,6 +244,7 @@ class MLPSyncBatchInfo:
                 0,  # attention_pairs
                 0,  # is_shutting_down
                 DRAIN_STATE_NO_LISTENER,  # drain_state
+                *([0] if MSPARK_OWN_BATCH_FILE else []),
                 0,  # departure_pending: an absent slot cannot post an mlp_sync.
             ],
             device=device,
@@ -782,6 +795,10 @@ def prepare_mlp_sync_batch_raw(
         )
 
     metadata_ready = mlp_sync_info.tp0_info_cpu is not None
+    if MSPARK_OWN_BATCH_FILE and metadata_ready:
+        model_runner.decode_cuda_graph_runner.set_own_batch(
+            bool(mlp_sync_info.tp0_info_cpu[0, -2])
+        )
     if shutdown_vote is not None and metadata_ready:
         shutdown_vote.any = mlp_sync_info.any_shutting_down
     if drain_column is not None and metadata_ready:

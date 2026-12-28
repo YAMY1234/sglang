@@ -3040,6 +3040,13 @@ class MuseSparkTextForCausalLM(nn.Module):
         self.nvfp4_checkpoint = quant_name == "modelopt_fp4"
         self.int4_checkpoint = int4_checkpoint
         self.model = MuseSparkModel(config, quant_config, add_prefix("model", prefix))
+        if os.environ.get("MSPARK_OWN_BATCH") == "1":
+            lm = self.model.language_model
+            self.muse_own_batch = (
+                lm._dp_moe_dispatcher is not None
+                and get_parallel().enable_dp_lm_head
+                and all(layer.is_moe_layer for layer in lm.layers)
+            )
         self.lm_head = ParallelLMHead(
             config.vocab_size,
             config.hidden_size,

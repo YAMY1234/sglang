@@ -172,6 +172,58 @@ class TestMlpSyncPadUnpad(CustomTestCase):
         with self.assertRaisesRegex(RuntimeError, "raw per-rank request counts"):
             DecodeCudaGraphRunner._max_dp_batch_size(fb)
 
+    def test_own_batch_replay_and_exchange_stride(self):
+        runner = object.__new__(DecodeCudaGraphRunner)
+        runner.require_mlp_tp_gather = True
+        runner.record_nolora_graph = False
+        runner.max_num_token = 48 * 8
+        counts = [13, 1, 6, 0]
+        fb = SimpleNamespace(original_global_num_tokens_cpu=counts)
+
+        def choices():
+            sizes, strides = [], []
+            for fb.batch_size in counts:
+                size = runner._pad_to_bucket(
+                    runner._replay_batch_size(fb), [1, 4, 8, 16, 48]
+                )
+                sizes.append(size)
+                label = runner._resolve_lora_variant(fb)
+                strides.append(runner._exchange_rows([size * 8] * 4, label))
+            return sizes, strides
+
+        common = ([16] * 4, [[128] * 4] * 4)
+        local = ([16, 1, 8, 1], [[384] * 4] * 4)
+        self.assertEqual(choices(), common)
+        runner._own_batch = True
+        self.assertEqual(choices(), local)
+        runner._own_batch_ab = True
+        for active in (False, True, False):
+            runner.set_own_batch(active)
+            self.assertEqual(choices(), local if active else common)
+
+    def test_own_batch_oversized_peer_forces_eager(self):
+        runner = object.__new__(DecodeCudaGraphRunner)
+        runner.require_mlp_tp_gather = runner.require_mlp_sync = True
+        runner._own_batch = True
+        runner.max_bs = 48
+        runner.disable_padding = runner.ragged_verify_mode = False
+        runner.record_nolora_graph = runner.is_encoder_decoder = False
+        runner.enable_two_batch_overlap = False
+        runner.model_runner = SimpleNamespace(
+            model=None, spec_algorithm=SimpleNamespace(is_ngram=lambda: False)
+        )
+        fb = SimpleNamespace(
+            batch_size=1,
+            original_global_num_tokens_cpu=[1, 48],
+            can_run_decode_cuda_graph=True,
+            replace_embeds=None,
+            spec_info=None,
+            beam=None,
+        )
+        self.assertTrue(runner.can_run_graph(fb))
+        fb.original_global_num_tokens_cpu[1] = 49
+        self.assertFalse(runner.can_run_graph(fb))
+
     def test_decode_post_forward_unpads_per_request_tensors(self):
         fb = ForwardBatch(
             forward_mode=ForwardMode.DECODE,

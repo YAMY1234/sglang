@@ -1,5 +1,6 @@
 import datetime
 import socket
+import tempfile
 import time
 import unittest
 from types import SimpleNamespace
@@ -47,6 +48,7 @@ class TestDPBalanceStats(CustomTestCase):
         wait_seconds=None,
         runs_ahead_of_forwards=False,
         disable_overlap_schedule=True,
+        decode_runner=None,
     ):
         if reqs is None:
             # One-token rows, the shortest a decode row can be.
@@ -96,6 +98,7 @@ class TestDPBalanceStats(CustomTestCase):
                 "get_parallel",
                 return_value=SimpleNamespace(
                     num_dp_ranks=2,
+                    tp_rank=0,
                     attn_tp_size=1,
                     attn_cp_size=1,
                     tp_group=SimpleNamespace(
@@ -122,6 +125,7 @@ class TestDPBalanceStats(CustomTestCase):
             return dp_attn.prepare_mlp_sync_batch_raw(
                 batch if forward_mode is not None else None,
                 model_runner=SimpleNamespace(
+                    decode_cuda_graph_runner=decode_runner,
                     prefill_cuda_graph_runner=None,
                     spec_algorithm=SpeculativeAlgorithm.NONE,
                     model_config=object(),
@@ -133,6 +137,22 @@ class TestDPBalanceStats(CustomTestCase):
                 offload_tags=set(),
                 sync_wait_carry=sync_wait_carry,
             )
+
+    def test_own_batch_switch_uses_existing_gather(self):
+        states = []
+        runner = SimpleNamespace(set_own_batch=states.append)
+        with tempfile.NamedTemporaryFile() as control, patch.object(
+            dp_attn, "MSPARK_OWN_BATCH_FILE", control.name
+        ):
+            for value in (b"0", b"1", b"0"):
+                control.seek(0)
+                control.write(value)
+                control.flush()
+                batch = self._prepare_dp2_batch(
+                    ForwardMode.DECODE, 1, 13, decode_runner=runner
+                )
+                self.assertEqual(batch.global_num_tokens, [1, 13])
+        self.assertEqual(states, [False, True, False])
 
     def test_attached_to_batch_after_dp_gather(self):
         result = self._prepare_dp2_batch(

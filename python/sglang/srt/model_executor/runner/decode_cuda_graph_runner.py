@@ -30,6 +30,7 @@ import dataclasses
 import functools
 import inspect
 import logging
+import os
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Callable, Optional, Union, cast
 
@@ -151,6 +152,12 @@ except ImportError:
     KTRANSFORMERS_AVAILABLE = False
 
 logger = logging.getLogger(__name__)
+
+MSPARK_OWN_BATCH_FILE = (
+    os.environ.get("MSPARK_OWN_BATCH_FILE")
+    if os.environ.get("MSPARK_OWN_BATCH") == "1"
+    else None
+)
 
 
 @contextlib.contextmanager
@@ -316,6 +323,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     _skip_glued_replay_view = False
     # Set in __init__ under a MAX_LEN DP gather (see _set_dp_real_rows).
     dp_real_rows: Optional[torch.Tensor] = None
+    _own_batch = False
+    _own_batch_ab = False
 
     def __init__(
         self,
@@ -503,6 +512,23 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             if self.capture_num_tokens is not None
             else self.max_bs * self.captured_req_width
         )
+        if (
+            self.require_mlp_tp_gather
+            and not self.disable_padding
+            and not self.ragged_verify_mode
+            and not model_runner.is_draft_worker
+            and not self.record_nolora_graph
+            and model_runner.spec_algorithm.is_dflash()
+            and getattr(model_runner.model, "muse_own_batch", False) is True
+        ):
+            self._own_batch_ab = bool(MSPARK_OWN_BATCH_FILE)
+            self._own_batch = not self._own_batch_ab
+            logger.info(
+                "MSPARK_OWN_BATCH stride=%d active=%d dual=%d",
+                self.max_num_token,
+                self._own_batch,
+                self._own_batch_ab,
+            )
         self.attn_backend.init_cuda_graph_state(self.max_bs, self.max_num_token)
 
         self.seq_len_fill_value = (
@@ -875,6 +901,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         )
 
     def _resolve_lora_variant(self, forward_batch: ForwardBatch):
+        if self._own_batch_ab and self._own_batch:
+            return "own_batch"
         if not self.record_nolora_graph:
             return None
         if forward_batch.lora_ids is not None and any(
@@ -978,6 +1006,23 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 "DP CUDA graph replay requires raw per-rank request counts"
             )
         return max(request_counts)
+
+    def _replay_batch_size(self, forward_batch: ForwardBatch) -> int:
+        # Admission stays global: an oversized peer forces the entire step eager.
+        if self.require_mlp_tp_gather and not self._own_batch:
+            return self._max_dp_batch_size(forward_batch)
+        return forward_batch.batch_size
+
+    def _exchange_rows(self, counts, variant_label):
+        # Only the one-sided windows need a common stride. Keep attention and
+        # the GPU metadata at the local graph size.
+        fixed = variant_label == "own_batch" if self._own_batch_ab else self._own_batch
+        return [self.max_num_token] * len(counts) if fixed else counts
+
+    def set_own_batch(self, active: bool) -> None:
+        if self._own_batch_ab and active != self._own_batch:
+            self._own_batch = active
+            logger.info("MSPARK_OWN_BATCH active=%d", active)
 
     def maybe_init_uocr_graph_io(self, model_runner: ModelRunner) -> None:
         """Relay Unlimited-OCR v2 decode tokens through the captured graphs."""
@@ -1494,6 +1539,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                                     variant_label,
                                     attention_variant,
                                 )
+                                if self._own_batch_ab:
+                                    self.capture_one_shape(
+                                        bs, forward, "own_batch", attention_variant
+                                    )
         _set_capture_attention_variant(None)
 
     def capture_one_shape(
@@ -1552,7 +1601,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                         forward_batch.global_dp_buffer_len,
                         num_tokens,
                         forward_batch.dp_padding_mode.is_max_len(),
-                        forward_batch.global_num_tokens_cpu,
+                        self._exchange_rows(
+                            forward_batch.global_num_tokens_cpu, variant_label
+                        ),
                     )
                     set_is_extend_in_batch(False)
 
@@ -1771,11 +1822,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             self._stage_ragged_verify_layout(ragged_layout, graph_size_key)
         else:
             raw_num_token = raw_bs * self.captured_req_width
-            if self.require_mlp_tp_gather:
-                max_batch_size = self._max_dp_batch_size(forward_batch)
-                bs = self._pad_to_bucket(max_batch_size, self.capture_bs)
-            else:
-                bs = self._pad_to_bucket(raw_bs, self.capture_bs)
+            bs = self._pad_to_bucket(
+                self._replay_batch_size(forward_batch), self.capture_bs
+            )
             padded_num_tokens = bs * self.captured_req_width
             graph_size_key = self._capture_graph_size(
                 bs=bs, num_tokens=padded_num_tokens
