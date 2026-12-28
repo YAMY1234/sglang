@@ -549,6 +549,8 @@ def _compiled_kernel(
     ksplit: bool = False,
     ks_piece: int = 32,
     no_idle: bool = False,
+    pcol: int = 0,
+    trace_mma: bool = True,
 ):
     """The compiled kernel of one build on one device (every size is a runtime argument)."""
     import cuda.bindings.driver as cuda
@@ -589,6 +591,8 @@ def _compiled_kernel(
         ksplit=ksplit,
         ks_piece=ks_piece,
         no_idle=no_idle,
+        pcol=pcol,
+        trace_mma=trace_mma,
     )
     gmem = cute.AddressSpace.gmem
     ptrs = [
@@ -768,6 +772,8 @@ def paged_context_fmha_fmk(
     ksplit: bool = False,
     ks_piece: int = 32,
     no_idle: bool = False,
+    pcol: int = 0,
+    trace_mma: bool = True,
 ) -> torch.Tensor:
     """Causal (bottom-right) attention of the packed new rows ``q`` over their paged contexts.
 
@@ -782,7 +788,8 @@ def paged_context_fmha_fmk(
     ``s_stages`` 2 (with ``plan.tile_n`` 32) double-buffers S per instance. ``p_smem`` selects the
     kernel's build with P in shared memory (``EARLY_QK`` when None; one S stage only), ``exp_f16x2``
     the build with the fp16 exponent (``EXP_F16X2`` when None; not with ``ablate_mufu``). No host
-    synchronisation: every input is read on the device, in stream order.
+    synchronisation: every input is read on the device, in stream order. ``pcol`` (1 or 2, four
+    instances, one S stage, P in TMEM) stores each instance's P in its partner's S columns.
     ``nhd_pool`` (SGLang port): ``kv_pool`` is any tensor at the pool base of a token-major buffer
     of rows ``num_kv_heads x 64`` E4M3; ``num_blocks`` 32-token blocks are addressable from it and
     ``table`` holds block indices from that base (K and V may be two halves of one allocation).
@@ -832,6 +839,8 @@ def paged_context_fmha_fmk(
         bool(ksplit),
         int(ks_piece),
         bool(no_idle),
+        int(pcol),
+        bool(trace_mma),
     )
     ws = workspace if workspace is not None else _WORKSPACE
     part_o, part_ml = ws.get(plan.num_slots, plan.num_inst, dev)

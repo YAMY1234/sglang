@@ -146,6 +146,34 @@ role walks the same unit list in the same order with the same per-unit counts):
   wait it already makes before rescaling O_j), and a unit's first P_j only after the previous
   unit's drain, so no P.V reads a buffer being rewritten. Same MMAs on the same operand values
   in the same order as the TMEM build.
+* P in the partner's S columns (``pcol`` build, four instances, one S stage). Instance ``j``'s
+  partner is ``p = (j + 2) % 4``; instances 0 and 1 lead, 2 and 3 lag. P_j(n) is stored over
+  the first ``tile_n / 4`` columns of S_p, so QK_j(n + 1) no longer waits for P.V_j(n):
+  lead ``b`` stores P_b(n) once ``s_empty[a]`` says its lag ``a`` has loaded S_a(n); lag ``a``
+  stores P_a(n) once ``s_empty[b]`` says ``b`` has loaded S_b(n + 1) (S_b(n) at a unit's last
+  step, since the next unit's QK_b follows this unit's last P.V_a). The MMA warp issues, per key
+  tile t, the deferred P.V_a(t - 1) of each lag (not at a unit's first step) and, after each of
+  them, QK_b(t + 1) of its lead; then P.V_b(t) of each lead and after each QK_a(t + 1) of its
+  lag; after a unit's last tile the deferred P.V_a(t1 - 1) (the drain); V(t - 1) is released
+  after the deferred P.Vs. So QK_b(n + 1) follows P.V_a(n - 1) (the last read of P_a(n - 1) in
+  S_b) and precedes P.V_a(n) (which waits for P_a(n), stored after S_b(n + 1) was loaded);
+  QK_a(n + 1) follows P.V_b(n) and the load of S_a(n). One warp issues every MMA, and a
+  tcgen05.mma's A reads precede a later tcgen05.mma's D writes from the same warp (PTX ISA 9.5,
+  9.7.18.6.2), so no QK overwrites a P its partner's P.V has not read. The partner's TMEM load
+  and the P store are ordered by ``tcgen05.wait::ld``, ``tcgen05.fence::before_thread_sync``,
+  the ``s_empty`` arrival / wait and ``tcgen05.fence::after_thread_sync`` (9.7.18.6.4.4); warp
+  ``i`` of both warpgroups holds lanes ``32 i ..`` (9.7.18.8.1). A parity wait only tells the
+  current phase from the one before (9.7.15.16.19): the partner cannot load two tiles past the
+  one waited for (its next QK follows the waiter's P), and the waiter's previous wait covered
+  the tile before, except at a lag's first tile of a unit (it waits S_b(t0 + 1) after
+  S_b(t0 - 1)), so the unit's prologue issues the lags' QK(t0) only once the leads have loaded
+  S(t0). Every wait of the MMA warp is for a P whose S, own ``p_empty`` and partner load follow
+  only MMAs issued before it, so the fixed order cannot deadlock (unit starts: the prologue's
+  QKs follow the previous drain; one-tile units: the lead waits S_a(t0), the lag S_b(t0)). ``pcol`` 2 issues the same MMAs in a ring order
+  instead: P.V_3(t - 1), QK_0(t + 1), P.V_0(t), QK_1(t + 1), P.V_1(t), QK_2(t + 1), P.V_2(t),
+  QK_3(t + 1) (only lag 3 is deferred), so S_{i + 1}(t + 1) also follows P_i(t) and the four
+  instances keep apart in phase. Same MMAs on the same operand values; O_j accumulates in the
+  same order, so the output is bitwise the build without ``pcol``.
 * Programmatic dependent launch. Every warp executes ``griddepcontrol.wait`` before it reads any
   input; the MMA warp issues ``griddepcontrol.launch_dependents`` after its unit loop (a dependent
   grid's own wait returns only after this grid completed and its memory is visible).
@@ -338,6 +366,21 @@ def _atom_add_u32(addr, val, *, loc=None, ip=None) -> Int32:
     )
 
 
+@dsl_user_op
+def _tcgen05_fence(kind: str, *, loc=None, ip=None) -> None:
+    """``tcgen05.fence::before_thread_sync`` / ``::after_thread_sync`` (``kind`` "before" / "after")."""
+    llvm.inline_asm(
+        None,
+        [],
+        "tcgen05.fence::%s_thread_sync;" % kind,
+        "~{memory}",
+        has_side_effects=True,
+        asm_dialect=0,
+        loc=loc,
+        ip=ip,
+    )
+
+
 def _hadd2_tree(words):
     """The fp16x2 sum of ``words`` (a power-of-two count) as a pairwise tree of ``_hadd2``.
 
@@ -413,6 +456,14 @@ class PagedContextFmhaFmk:
         in list order; ``cta_off`` is unused. The counter (``counter_addr``) counts across calls:
         a call takes exactly ``num_units + num_ctas`` values (each CTA's last fetch is past the
         end) starting at ``fetch_base``. Not with ``trace``.
+    :param pcol: P_j in the S columns of instance ``(j + 2) % 4`` (see the module docstring),
+        so the next QK of an instance waits for its partner's P.V, not its own. 1: the MMA warp
+        issues the lags' deferred P.Vs each followed by its lead's QK, then the leads' P.Vs each
+        followed by its lag's QK; 2: the same MMAs in a ring order. Four instances, one S stage,
+        P in TMEM. Bitwise the same output as without it. In the trace build, g 7 is softmax
+        ``j`` done waiting for its partner's S load.
+    :param trace_mma: the trace build also stamps the MMA warp's per-step events (g 2, 3, 6, 8 and
+        the ``p_smem`` g 7); off, only the softmax and unit stamps (less work on the MMA warp).
     """
 
     arch_str = "sm_107"
@@ -450,9 +501,18 @@ class PagedContextFmhaFmk:
         ksplit: bool = False,
         ks_piece: int = 32,
         no_idle: bool = False,
+        pcol: int = 0,
+        trace_mma: bool = True,
     ):
         assert num_heads % num_kv_heads == 0
         assert ctas_per_sm in (1, 2)
+        assert pcol in (0, 1, 2)
+        assert not pcol or (
+            num_inst == 4 and s_stages == 1 and not p_smem and not ksplit and ctas_per_sm == 1
+            and kv_stage >= 4  # V(t - 1) is held while V(t) and K(t + 1) are waited for
+        ), "pcol: four instances, one S stage, P in TMEM"
+        self.pcol = pcol
+        self.trace_mma = trace_mma
         assert not ksplit or (
             exp_f16x2 and tile_n == 64 and s_stages == 1 and not p_smem and window_left < 0
             and not reverse and sum_quant == 0 and not skip_zero and not write_stats
@@ -1065,6 +1125,11 @@ class PagedContextFmhaFmk:
                 k_slot = kv_idx
                 kv_idx, kv_ph = self.ring_advance(kv_idx, kv_ph, self.kv_stage)
                 for j in cutlass.range_constexpr(ni):
+                    if cutlass.const_expr(self.pcol and j == ni // 2):
+                        # A lag's first P waits for its lead's load of S(t0 + 1) by parity: the
+                        # lead's S(t0) load comes first, so that wait cannot alias S(t0 - 1).
+                        for i in cutlass.range_constexpr(ni // 2):
+                            cute.arch.mbarrier_wait(s_empty + i, n0 & 1)
                     self.issue_qk(qk_tiled_mma, tStS[j], tSrQ[None, None, None, q_base + j],
                                   tSrK[None, None, None, k_slot], s_full, s_empty, j, n0)  # fmt: skip
                 self.commit(kv_empty + k_slot)
@@ -1086,6 +1151,17 @@ class PagedContextFmhaFmk:
                         kv_idx, kv_ph = self.ring_advance(kv_idx, kv_ph, self.kv_stage)
                         if has_next:
                             kv_idx, kv_ph = self.ring_advance(kv_idx, kv_ph, self.kv_stage)
+                        p_ph ^= 1
+                    elif cutlass.const_expr(self.pcol):
+                        x = t
+                        if cutlass.const_expr(self.reverse):
+                            x = t1 - 1 - (t - t0)
+                        kv_idx, kv_ph = self.mma_step_pcol(
+                            (qk_tiled_mma, pv_tiled_mma, tStS, tOtO, tSrQ, tSrK, tOrV, tOrP),
+                            (kv_full, kv_empty, s_full, s_empty, p_full, p_empty),
+                            (t, t0, n, has_next, x, last_tile, kv_len, q_base, kv_idx, kv_ph, p_ph),
+                            ring_words, lane, (trace, step_base, rec),
+                        )  # fmt: skip
                         p_ph ^= 1
                     else:
                         if cutlass.const_expr(self.s_stages == 2):
@@ -1123,7 +1199,7 @@ class PagedContextFmhaFmk:
                                                   tSrK[None, None, None, k_slot],
                                                   s_full, s_empty, j, n + 1)  # fmt: skip
                             cute.arch.mbarrier_wait(p_full + j, p_ph)
-                            if cutlass.const_expr(self.trace):
+                            if cutlass.const_expr(self.trace and self.trace_mma):
                                 if rec & (lane == 0) & (t - t0 < TRACE_STEPS):
                                     trace[step_base + (8 + j) * TRACE_STEPS + t - t0] = (
                                         cute.arch.clock64()
@@ -1131,7 +1207,7 @@ class PagedContextFmhaFmk:
                             self.issue_pv(pv_tiled_mma, tOtO[j], tOrP[j],
                                           tOrV[None, None, None, v_slot], t > t0, n)  # fmt: skip
                             self.commit(p_empty + j)
-                            if cutlass.const_expr(self.trace):
+                            if cutlass.const_expr(self.trace and self.trace_mma):
                                 if rec & (lane == 0) & (t - t0 < TRACE_STEPS):
                                     trace[step_base + (24 + j) * TRACE_STEPS + t - t0] = (
                                         cute.arch.clock64()
@@ -1142,7 +1218,7 @@ class PagedContextFmhaFmk:
                                                   tSrQ[None, None, None, q_base + j],
                                                   tSrK[None, None, None, k_slot],
                                                   s_full, s_empty, j, n + 1)  # fmt: skip
-                            if cutlass.const_expr(self.trace):
+                            if cutlass.const_expr(self.trace and self.trace_mma):
                                 if rec & (lane == 0) & (t - t0 < TRACE_STEPS):
                                     trace[step_base + (12 + j) * TRACE_STEPS + t - t0] = (
                                         cute.arch.clock64()
@@ -1151,6 +1227,17 @@ class PagedContextFmhaFmk:
                         self.commit(kv_empty + v_slot)
                         if has_next:
                             self.commit(kv_empty + k_slot)
+                if cutlass.const_expr(self.pcol):
+                    # Drain: the lags' deferred P.V of the unit's last tile, then V(t1 - 1).
+                    v_last = (kv_idx + self.kv_stage - 1) % self.kv_stage
+                    for e in cutlass.range_constexpr(self.ni):
+                        pj, dfr, _ = self.pcol_order()[e]
+                        if cutlass.const_expr(dfr):
+                            cute.arch.mbarrier_wait(p_full + pj, p_ph ^ 1)
+                            self.issue_pv(pv_tiled_mma, tOtO[pj], tOrP[pj],
+                                          tOrV[None, None, None, v_last], t1 - 1 > t0, n0)  # fmt: skip
+                            self.commit(p_empty + pj)
+                    self.commit(kv_empty + v_last)
                 n0 += t1 - t0
                 if cutlass.const_expr(self.trace):
                     if lane == 0:
@@ -1336,7 +1423,7 @@ class PagedContextFmhaFmk:
         kv_full, kv_empty, s_full, s_empty, p_full, p_empty = bars
         t, t0, n, has_next, last_tile, kv_len, q_base, kv_idx, kv_ph, p_ph = step
         trace, step_base, rec = tr
-        if cutlass.const_expr(self.trace):
+        if cutlass.const_expr(self.trace and self.trace_mma):
             if rec & (lane == 0) & (t - t0 < TRACE_STEPS):
                 trace[step_base + 32 * TRACE_STEPS + t - t0] = cute.arch.clock64()
         v_slot = kv_idx
@@ -1344,7 +1431,7 @@ class PagedContextFmhaFmk:
         k_slot, k_ph = self.ring_advance(kv_idx, kv_ph, self.kv_stage)
         if has_next:
             cute.arch.mbarrier_wait(kv_full + k_slot, k_ph)
-        if cutlass.const_expr(self.trace):
+        if cutlass.const_expr(self.trace and self.trace_mma):
             if rec & (lane == 0) & (t - t0 < TRACE_STEPS):
                 trace[step_base + 33 * TRACE_STEPS + t - t0] = cute.arch.clock64()
         if t == last_tile:
@@ -1359,30 +1446,118 @@ class PagedContextFmhaFmk:
                 cute.arch.sync_warp()
         if has_next:
             for j in cutlass.range_constexpr(self.ni):
-                if cutlass.const_expr(self.trace):
+                if cutlass.const_expr(self.trace and self.trace_mma):
                     if rec & (lane == 0) & (t - t0 < TRACE_STEPS):
                         trace[step_base + (28 + j) * TRACE_STEPS + t - t0] = cute.arch.clock64()
                 self.issue_qk(qk_tiled_mma, tStS[j], tSrQ[None, None, None, q_base + j],
                               tSrK[None, None, None, k_slot], s_full, s_empty, j, n + 1,
                               not self.ablate_qk)  # fmt: skip
-                if cutlass.const_expr(self.trace):
+                if cutlass.const_expr(self.trace and self.trace_mma):
                     if rec & (lane == 0) & (t - t0 < TRACE_STEPS):
                         trace[step_base + (12 + j) * TRACE_STEPS + t - t0] = cute.arch.clock64()
         for j in cutlass.range_constexpr(self.ni):
             cute.arch.mbarrier_wait(p_full + j, p_ph)
-            if cutlass.const_expr(self.trace):
+            if cutlass.const_expr(self.trace and self.trace_mma):
                 if rec & (lane == 0) & (t - t0 < TRACE_STEPS):
                     trace[step_base + (8 + j) * TRACE_STEPS + t - t0] = cute.arch.clock64()
             if cutlass.const_expr(not self.ablate_pv):
                 self.gemm_pv(pv_tiled_mma, tOtO[j], tOrPs[None, None, None, j],
                              tOrV[None, None, None, v_slot], t > t0)  # fmt: skip
             self.commit(p_empty + j)
-            if cutlass.const_expr(self.trace):
+            if cutlass.const_expr(self.trace and self.trace_mma):
                 if rec & (lane == 0) & (t - t0 < TRACE_STEPS):
                     trace[step_base + (24 + j) * TRACE_STEPS + t - t0] = cute.arch.clock64()
         self.commit(kv_empty + v_slot)
         if has_next:
             self.commit(kv_empty + k_slot)
+
+    def pcol_order(self):
+        """``pcol``: the MMA warp's issue order per key tile t as (P.V instance, deferred, QK
+        instance): a deferred entry is P.V(t - 1), the others P.V(t); each is followed by
+        QK(t + 1) of the third field."""
+        if self.pcol == 1:
+            return ((2, True, 0), (3, True, 1), (0, False, 2), (1, False, 3))
+        return ((3, True, 0), (0, False, 1), (1, False, 2), (2, False, 3))
+
+    def pcol_deferred(self):
+        """``pcol``: the number of deferred entries, first in ``pcol_order``."""
+        return sum(1 for e in self.pcol_order() if e[1])
+
+    @cute.jit
+    def mma_step_pcol(self, mmas, bars, step, ring_words, lane, tr):
+        """One key tile ``t`` of the MMA warp in the ``pcol`` build: wait V(t) and K(t + 1), then
+        in ``pcol_order`` each P.V (the deferred ones with V(t - 1), not at the unit's first
+        tile) followed by a QK(t + 1); V(t - 1) is released after the last deferred P.V, K(t + 1)
+        at the end, V(t) by the next tile or the drain. Returns the ring position after V(t) and
+        K(t + 1)."""
+        qk_tiled_mma, pv_tiled_mma, tStS, tOtO, tSrQ, tSrK, tOrV, tOrP = mmas
+        kv_full, kv_empty, s_full, s_empty, p_full, p_empty = bars
+        t, t0, n, has_next, x, last_tile, kv_len, q_base, kv_idx, kv_ph, p_ph = step
+        trace, step_base, rec = tr
+        k = t - t0
+        if cutlass.const_expr(self.trace and self.trace_mma):
+            if rec & (lane == 0) & (k < TRACE_STEPS):
+                trace[step_base + 32 * TRACE_STEPS + k] = cute.arch.clock64()
+        v_slot = kv_idx
+        cute.arch.mbarrier_wait(kv_full + kv_idx, kv_ph)
+        kv_idx, kv_ph = self.ring_advance(kv_idx, kv_ph, self.kv_stage)
+        k_slot = kv_idx
+        if has_next:
+            cute.arch.mbarrier_wait(kv_full + kv_idx, kv_ph)
+            kv_idx, kv_ph = self.ring_advance(kv_idx, kv_ph, self.kv_stage)
+        if cutlass.const_expr(self.trace and self.trace_mma):
+            if rec & (lane == 0) & (k < TRACE_STEPS):
+                trace[step_base + 33 * TRACE_STEPS + k] = cute.arch.clock64()
+        if x == last_tile:
+            # Zero the V rows past the request's last key (any bytes, see the record).
+            rows_valid = kv_len - x * self.tile_n
+            if rows_valid < self.tile_n:
+                n_words = (self.tile_n - rows_valid) * self.row_words
+                base = v_slot * self.slot_words + rows_valid * self.row_words
+                for w in cutlass.range(lane, n_words, 32, unroll=1):
+                    ring_words[base + w] = Int32(0)
+                cute.arch.fence_proxy("async.shared", space="cta")
+                cute.arch.sync_warp()
+        # V(t - 1): two slots before V(t) in the ring (K(t) between them).
+        v_prev = (v_slot + self.kv_stage - 2) % self.kv_stage
+        order = self.pcol_order()
+        n_def = self.pcol_deferred()
+        for e in cutlass.range_constexpr(self.ni):
+            pj, dfr, qj = order[e]
+            if cutlass.const_expr(dfr):
+                if t > t0:
+                    cute.arch.mbarrier_wait(p_full + pj, p_ph ^ 1)
+                    if cutlass.const_expr(self.trace and self.trace_mma):
+                        if rec & (lane == 0) & (k - 1 < TRACE_STEPS):
+                            trace[step_base + (8 + pj) * TRACE_STEPS + k - 1] = cute.arch.clock64()
+                    self.issue_pv(pv_tiled_mma, tOtO[pj], tOrP[pj],
+                                  tOrV[None, None, None, v_prev], t > t0 + 1, n - 1)  # fmt: skip
+                    self.commit(p_empty + pj)
+                    if cutlass.const_expr(self.trace and self.trace_mma):
+                        if rec & (lane == 0) & (k - 1 < TRACE_STEPS):
+                            trace[step_base + (24 + pj) * TRACE_STEPS + k - 1] = cute.arch.clock64()
+                    if cutlass.const_expr(e == n_def - 1):
+                        self.commit(kv_empty + v_prev)
+            else:
+                cute.arch.mbarrier_wait(p_full + pj, p_ph)
+                if cutlass.const_expr(self.trace and self.trace_mma):
+                    if rec & (lane == 0) & (k < TRACE_STEPS):
+                        trace[step_base + (8 + pj) * TRACE_STEPS + k] = cute.arch.clock64()
+                self.issue_pv(pv_tiled_mma, tOtO[pj], tOrP[pj],
+                              tOrV[None, None, None, v_slot], t > t0, n)  # fmt: skip
+                self.commit(p_empty + pj)
+                if cutlass.const_expr(self.trace and self.trace_mma):
+                    if rec & (lane == 0) & (k < TRACE_STEPS):
+                        trace[step_base + (24 + pj) * TRACE_STEPS + k] = cute.arch.clock64()
+            if has_next:
+                self.issue_qk(qk_tiled_mma, tStS[qj], tSrQ[None, None, None, q_base + qj],
+                              tSrK[None, None, None, k_slot], s_full, s_empty, qj, n + 1)  # fmt: skip
+                if cutlass.const_expr(self.trace and self.trace_mma):
+                    if rec & (lane == 0) & (k < TRACE_STEPS):
+                        trace[step_base + (12 + qj) * TRACE_STEPS + k] = cute.arch.clock64()
+        if has_next:
+            self.commit(kv_empty + k_slot)
+        return kv_idx, kv_ph
 
     @cute.jit
     def store_p_smem(self, sP, rP, inst, row):
@@ -1408,10 +1583,14 @@ class PagedContextFmhaFmk:
             vid = table[b * stride_b + stride_kv + page]
         return kid, vid
 
+    def partner(self, j):
+        """``pcol``: the instance whose S columns hold P_j (and P_partner sits in S_j)."""
+        return (j + self.ni // 2) % self.ni
+
     def make_tmem_tensors(self, qk_thr_mma, pv_thr_mma, p_tmem_layout_staged, tmem_ptr):
         """Per instance: S buffer 0 (fp32, tile_n columns; buffer 1 follows it), O (fp32, 64
-        columns, after the S buffers), P per S buffer (E4M3 over its start; none in the
-        ``p_smem`` build, whose P is in shared memory)."""
+        columns, after the S buffers), P per S buffer (E4M3 over its start, ``pcol``: over the
+        start of the partner's S; none in the ``p_smem`` build, whose P is in shared memory)."""
         tStS_fake = qk_thr_mma.make_fragment_C(
             qk_thr_mma.partition_shape_C((self.qk_mma_tiler[0], self.qk_mma_tiler[1]))
         )
@@ -1443,10 +1622,13 @@ class PagedContextFmhaFmk:
                     ]
                 )
                 continue
+            p_base = base
+            if self.pcol:
+                p_base = self.partner(j) * self.inst_cols
             tOrP.append(
                 [
                     cute.make_tensor(
-                        cute.recast_ptr(tmem_ptr + base + sb * self.tile_n, dtype=tOrP_fake.dtype),
+                        cute.recast_ptr(tmem_ptr + p_base + sb * self.tile_n, dtype=tOrP_fake.dtype),
                         tOrP_fake.layout,
                     )
                     for sb in range(self.s_stages)
@@ -1526,10 +1708,16 @@ class PagedContextFmhaFmk:
         cS = cute.make_identity_tensor((self.qk_mma_tiler[0], self.qk_mma_tiler[1]))
         tScS = qk_thr_mma.partition_C(cS)
         tTMEM_LOADcS = thr_tmem_load.partition_D(tScS)
-        # P (E4M3, tile_n / 4 columns) over the start of S.
+        # P (E4M3, tile_n / 4 columns) over the start of S (``pcol``: of the partner's S).
         p_cols = n // 4
+        p_iter = tStS.iterator
+        pc = ()
+        if cutlass.const_expr(self.pcol):
+            p_inst = (inst + self.ni // 2) % self.ni
+            p_iter = tmem_ptr + p_inst * self.inst_cols
+            pc = (s_empty + p_inst, inst < self.ni // 2)
         tStS_P = cute.make_tensor(
-            tStS.iterator, cute.composition(tStS.layout, cute.make_layout((M_TILE, p_cols)))
+            p_iter, cute.composition(tStS.layout, cute.make_layout((M_TILE, p_cols)))
         )
         tmem_store_atom = cute.make_copy_atom(
             tcgen05.copy.St32x32bOp(tcgen05.copy.Repetition(p_cols)), Float32
@@ -1585,12 +1773,15 @@ class PagedContextFmhaFmk:
                 lo_last = off + m * M_TILE + (M_TILE - 1) - self.window_left
                 t_lo = cutlass.max(t0, cutlass.min(t_mid, (lo_last + n - 1) // n))
             t_end = t1
+            bars_j = (s_full_j, s_empty_j, p_full_j, p_empty_j)
+            if cutlass.const_expr(self.pcol):
+                bars_j = (s_full_j, s_empty_j, p_full_j, p_empty_j, pc[0], pc[1], n0 + t1 - t0 - 1)
             if cutlass.const_expr(self.reverse):
                 # Processed step k is tile t1 - 1 - k: diagonal tiles, unmasked tiles, left-edge tiles.
                 for k in cutlass.range(0, t1 - t_mid, 1, unroll=1):
                     row_max, row_sum, pe_ph = self.softmax_step(
                         True, k == 0, t1 - 1 - k, key_limit, row_max, row_sum, n0 + k, pe_ph, scale,
-                        (s_full_j, s_empty_j, p_full_j, p_empty_j),
+                        bars_j,
                         (tiled_tmem_load, tTMEM_LOADtS, tTMEM_LOADcS, tiled_tmem_store,
                          tTMEM_STOREtP, tTMEM_STOREcP, n_chunks, tOtO, pv_thr_mma, row, sP),
                         (trace, step_base, rec, k, inst), key_lo, 2 if self.one_sided else 0,
@@ -1598,7 +1789,7 @@ class PagedContextFmhaFmk:
                 for k in cutlass.range(t1 - t_mid, t1 - t_lo, 1, unroll=1):
                     row_max, row_sum, pe_ph = self.softmax_step(
                         False, k == 0, t1 - 1 - k, key_limit, row_max, row_sum, n0 + k, pe_ph, scale,
-                        (s_full_j, s_empty_j, p_full_j, p_empty_j),
+                        bars_j,
                         (tiled_tmem_load, tTMEM_LOADtS, tTMEM_LOADcS, tiled_tmem_store,
                          tTMEM_STOREtP, tTMEM_STOREcP, n_chunks, tOtO, pv_thr_mma, row, sP),
                         (trace, step_base, rec, k, inst),
@@ -1606,7 +1797,7 @@ class PagedContextFmhaFmk:
                 for k in cutlass.range(t1 - t_lo, t1 - t0, 1, unroll=1):
                     row_max, row_sum, pe_ph = self.softmax_step(
                         True, k == 0, t1 - 1 - k, key_limit, row_max, row_sum, n0 + k, pe_ph, scale,
-                        (s_full_j, s_empty_j, p_full_j, p_empty_j),
+                        bars_j,
                         (tiled_tmem_load, tTMEM_LOADtS, tTMEM_LOADcS, tiled_tmem_store,
                          tTMEM_STOREtP, tTMEM_STOREcP, n_chunks, tOtO, pv_thr_mma, row, sP),
                         (trace, step_base, rec, k, inst), key_lo, 1 if self.one_sided else 0,
@@ -1618,7 +1809,7 @@ class PagedContextFmhaFmk:
                 for t in cutlass.range(t0, t_lo, 1, unroll=1):
                     row_max, row_sum, pe_ph = self.softmax_step(
                         True, t == t0, t, key_limit, row_max, row_sum, n0 + t - t0, pe_ph, scale,
-                        (s_full_j, s_empty_j, p_full_j, p_empty_j),
+                        bars_j,
                         (tiled_tmem_load, tTMEM_LOADtS, tTMEM_LOADcS, tiled_tmem_store,
                          tTMEM_STOREtP, tTMEM_STOREcP, n_chunks, tOtO, pv_thr_mma, row, sP),
                         (trace, step_base, rec, t - t0, inst), key_lo, 1 if self.one_sided else 0,
@@ -1626,7 +1817,7 @@ class PagedContextFmhaFmk:
             for t in cutlass.range(t_lo, t_mid, 1, unroll=1):
                 row_max, row_sum, pe_ph = self.softmax_step(
                     False, t == t0, t, key_limit, row_max, row_sum, n0 + t - t0, pe_ph, scale,
-                    (s_full_j, s_empty_j, p_full_j, p_empty_j),
+                    bars_j,
                     (tiled_tmem_load, tTMEM_LOADtS, tTMEM_LOADcS, tiled_tmem_store,
                      tTMEM_STOREtP, tTMEM_STOREcP, n_chunks, tOtO, pv_thr_mma, row, sP),
                     (trace, step_base, rec, t - t0, inst),
@@ -1637,7 +1828,7 @@ class PagedContextFmhaFmk:
             for t in cutlass.range(t_mid, t_end, 1, unroll=1):
                 row_max, row_sum, pe_ph = self.softmax_step(
                     True, t == t0, t, key_limit, row_max, row_sum, n0 + t - t0, pe_ph, scale,
-                    (s_full_j, s_empty_j, p_full_j, p_empty_j),
+                    bars_j,
                     (tiled_tmem_load, tTMEM_LOADtS, tTMEM_LOADcS, tiled_tmem_store,
                      tTMEM_STOREtP, tTMEM_STOREcP, n_chunks, tOtO, pv_thr_mma, row, sP),
                     (trace, step_base, rec, t - t0, inst), key_lo, 2 if self.one_sided else 0,
@@ -1699,7 +1890,7 @@ class PagedContextFmhaFmk:
         key_lo=None,
         side: cutlass.Constexpr = 0,
     ):
-        s_full_j, s_empty_j, p_full_j, p_empty_j = bars
+        s_full_j, s_empty_j, p_full_j, p_empty_j = bars[:4]
         trace, step_base, rec, step, inst = tr
         (tiled_tmem_load, tTMEM_LOADtS, tTMEM_LOADcS, tiled_tmem_store, tTMEM_STOREtP,
          tTMEM_STOREcP, n_chunks, tOtO, pv_thr_mma, row, sP) = atoms  # fmt: skip
@@ -1720,6 +1911,9 @@ class PagedContextFmhaFmk:
         if cutlass.const_expr(self.trace):
             if rec & (step < TRACE_STEPS):
                 trace[step_base + (36 + inst) * TRACE_STEPS + step] = cute.arch.clock64()
+        if cutlass.const_expr(self.pcol):
+            # The partner's P store into these columns follows this load (PTX ISA 9.7.18.6.4.4).
+            _tcgen05_fence("before")
         cute.arch.mbarrier_arrive(s_empty_j + sb)
         tile_max = -Float32.inf
         zero_tile = Int32(0)
@@ -1879,6 +2073,18 @@ class PagedContextFmhaFmk:
         if cutlass.const_expr(self.p_smem):
             self.store_p_smem(sP, rP, inst, row)
         else:
+            if cutlass.const_expr(self.pcol):
+                # P goes over the partner's S: wait until the partner has loaded the S tile it
+                # overwrites (lead: S(n); lag: S(n + 1), S(n) at the unit's last tile).
+                s_empty_p, lead, n_last = bars[4:]
+                m_p = n_step + 1
+                if lead | (n_step == n_last):
+                    m_p = n_step
+                cute.arch.mbarrier_wait(s_empty_p, m_p & 1)
+                _tcgen05_fence("after")
+                if cutlass.const_expr(self.trace):
+                    if rec & (step < TRACE_STEPS):
+                        trace[step_base + (28 + inst) * TRACE_STEPS + step] = cute.arch.clock64()
             tP = cute.make_tensor(tTMEM_STOREtP.iterator + sb * n, tTMEM_STOREtP.layout)
             cute.copy(tiled_tmem_store, rP, tP)
             cute.arch.fence_view_async_tmem_store()
