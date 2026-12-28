@@ -672,6 +672,30 @@ def _ptfp4_scale_bits(sf: torch.Tensor, pts: torch.Tensor, pack: bool) -> None:
         )
 
 
+def _log_dep_a2a(moe_layers) -> None:
+    """Start-up line: which decode a2a switches the built MoE layers run with
+    (`moe_layers` None: no DEP decode a2a was built)."""
+    if moe_layers is None:
+        unused = [
+            name
+            for name in ("MSPARK_A2A_DIRECT", "MSPARK_A2A_PUSH", "MSPARK_A2A_SCALEBITS")
+            if os.environ.get(name, "0") == "1"
+        ]
+        if unused:
+            logger.warning(
+                "muse_spark: %s set but no DEP decode a2a is built; ignored",
+                ", ".join(unused),
+            )
+        return
+    logger.info(
+        "muse_spark: decode a2a direct=%d push=%d scalebits=%d",
+        *(
+            any(getattr(m, attr) for m in moe_layers)
+            for attr in ("_dp_a2a_direct", "_dp_a2a_push", "_dp_a2a_scalebits")
+        ),
+    )
+
+
 def _ptfp4_sentinel_a2a(dispatcher, group, max_tokens: int):
     """MSPARK_A2A_SENTINEL=1: an NVFP4-format all-to-all beside the dispatcher's own;
     steps of up to `max_tokens` rows per rank take its sentinel protocol."""
@@ -1214,9 +1238,12 @@ class MuseSpark1xMoE(nn.Module):
             and not getattr(self.experts, "use_marlin", False)
             and self.experts.quant_config.use_per_token_activation
         )
+        self._dp_a2a_direct = self._dp_ptfp4 and _A2A_DIRECT
+        self._dp_a2a_push = self._dp_ptfp4 and _A2A_PUSH
+        self._dp_a2a_scalebits = self._dp_ptfp4 and _A2A_SCALEBITS
         self._dp_ptfp4_inv = (
             _ptfp4_global_inv(torch.cuda.current_device(), _ptfp4_global_scale())
-            if self._dp_ptfp4 and _A2A_DIRECT
+            if self._dp_a2a_direct
             else None
         )
         self.dp_sentinel_a2a = None
@@ -1510,7 +1537,7 @@ class MuseSpark1xMoE(nn.Module):
         # unless MSPARK_A2A_SCALEBITS=1.
         sentinel_a2a = self.dp_sentinel_a2a
         sentinel = sentinel_a2a is not None and rows <= sentinel_a2a.sentinel_max_tokens
-        bits = sentinel or _A2A_SCALEBITS
+        bits = sentinel or self._dp_a2a_scalebits
         if n:
             inv = self._dp_ptfp4_inv
             if inv is None:
@@ -1566,7 +1593,7 @@ class MuseSpark1xMoE(nn.Module):
         a2a = d.active_moe_a2a
         moe_output = (
             a2a.get_combine_input_buffer(torch.bfloat16)
-            if _A2A_DIRECT and not sentinel
+            if self._dp_a2a_direct and not sentinel
             else None
         )
         out = _ptfp4_output_cls()(
@@ -1577,7 +1604,7 @@ class MuseSpark1xMoE(nn.Module):
             torch.bfloat16,
         )
         out.per_token_scale = pts
-        if _A2A_PUSH and not sentinel:
+        if self._dp_a2a_push and not sentinel:
             out.push = (a2a.ep_size, a2a.ep_rank, a2a.workspace.stride(0) // 2)
         return out
 
@@ -2499,6 +2526,7 @@ class MuseSpark1xModel(nn.Module):
                 self._dp_moe_dispatcher.max_num_tokens,
                 stats_dir,
             )
+        _log_dep_a2a(moe_layers if self._dp_moe_dispatcher is not None else None)
         self.norm = MuseSpark1xRMSNorm(
             config.hidden_size,
             eps=config.rms_norm_eps,
