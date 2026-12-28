@@ -75,10 +75,10 @@ def _quant_place(x_shard, q, ldq, s, g4, goff, rows):
 
 
 class HeadsToTokensWorkspace:
-    """Symmetric MXFP8 source buffers (2), per-peer flags, the local GEMM input and
-    one copy stream per peer, for passes of up to `rows_cap` rows per rank."""
+    """Symmetric source buffers (2, MXFP8 or BF16), per-peer flags, the local GEMM input
+    and one copy stream per peer, for passes of up to `rows_cap` rows per rank."""
 
-    def __init__(self, group, rows_cap: int, k: int, device):
+    def __init__(self, group, rows_cap: int, k: int, device, bf16: bool = False):
         import torch.distributed._symmetric_memory as symm_mem
 
         self.world = dist.get_world_size(group)
@@ -86,8 +86,8 @@ class HeadsToTokensWorkspace:
         self.k = k
         self.rows_cap = -(-rows_cap // 128) * 128
         src_rows = self.world * self.rows_cap
-        self.q_bytes = src_rows * k
-        self.slot = self.q_bytes + src_rows * k // 32
+        self.q_bytes = src_rows * k * (2 if bf16 else 1)
+        self.slot = self.q_bytes + (0 if bf16 else src_rows * k // 32)
         self.src = symm_mem.empty((2 * self.slot,), dtype=torch.uint8, device=device)
         self.handle = symm_mem.rendezvous(self.src, group)
         self.flags = symm_mem.empty((2, self.world), dtype=torch.int32, device=device)
@@ -96,19 +96,25 @@ class HeadsToTokensWorkspace:
         self.src_ptrs = list(self.handle.buffer_ptrs)
         self.flag_ptrs = list(self.flag_handle.buffer_ptrs)
         self.dst_q = torch.empty(
-            (self.rows_cap, self.world * k), dtype=torch.float8_e4m3fn, device=device
+            (self.rows_cap, self.world * k),
+            dtype=torch.bfloat16 if bf16 else torch.float8_e4m3fn,
+            device=device,
         )
-        self.dst_s = torch.empty(
-            (self.rows_cap * self.world * k // 32,), dtype=torch.uint8, device=device
-        )
+        self.dst_s = None
+        if not bf16:
+            self.dst_s = torch.empty(
+                (self.rows_cap * self.world * k // 32,),
+                dtype=torch.uint8,
+                device=device,
+            )
         self.streams = [torch.cuda.Stream(device=device) for _ in range(self.world - 1)]
         self.calls = 0
         self.flag_handle.barrier(channel=0)
 
 
-def heads_to_tokens_workspace(group, rows: int, k: int, device):
+def heads_to_tokens_workspace(group, rows: int, k: int, device, bf16: bool = False):
     """The cached workspace; a collective when it is made or grows (boot time)."""
-    key = (group, k, device)
+    key = (group, k, device, bf16)
     ws = _workspaces.get(key)
     if ws is None or rows > ws.rows_cap:
         if torch.cuda.is_current_stream_capturing():
@@ -116,7 +122,7 @@ def heads_to_tokens_workspace(group, rows: int, k: int, device):
         if ws is not None:
             ws.flag_handle.barrier(channel=0)
             torch.cuda.current_stream().synchronize()
-        ws = HeadsToTokensWorkspace(group, rows, k, device)
+        ws = HeadsToTokensWorkspace(group, rows, k, device, bf16)
         _workspaces[key] = ws
     return ws
 
@@ -267,3 +273,64 @@ def heads_to_tokens_matmul_mxfp8(
             backend="cutlass",
         )
     return out
+
+
+def heads_to_tokens_matmul(x, weight, group):
+    """`heads_to_tokens_matmul_mxfp8` on BF16: the peers pull BF16 rows and one GEMM on
+    the full K sums every K block in FP32 before it rounds. `weight` is [N, world * K]."""
+    import cuda.bindings.driver as cuda
+
+    t, k = x.shape
+    world = dist.get_world_size(group)
+    rank = dist.get_rank(group)
+    if t % world or weight.shape[1] != world * k:
+        raise ValueError("heads-to-tokens: x must be [world * rows, K]")
+    rows = t // world
+    ws = heads_to_tokens_workspace(group, rows, k, x.device, bf16=True)
+    parity = ws.calls & 1
+    ws.calls += 1
+    slot = parity * ws.slot
+    flag = 4 * parity * world
+    main = torch.cuda.current_stream()
+    start = torch.cuda.Event()
+    start.record(main)
+    src = ws.src[slot : slot + ws.slot].view(torch.bfloat16)
+    main_h = cuda.CUstream(main.cuda_stream)
+    for step in range(1, world + 1):
+        shard = (rank + step) % world
+        xs = x[shard * rows : (shard + 1) * rows]
+        if shard == rank:
+            ws.dst_q[:rows, rank * k : (rank + 1) * k].copy_(xs)
+            continue
+        src[shard * rows * k : (shard + 1) * rows * k].view(rows, k).copy_(xs)
+        (status,) = cuda.cuStreamWriteValue32(
+            main_h, cuda.CUdeviceptr(ws.flag_ptrs[shard] + flag + 4 * rank), 1, 0
+        )
+        _check(status, "flag write")
+    done = []
+    for step in range(1, world):
+        peer = (rank + step) % world
+        stream = ws.streams[step - 1]
+        stream.wait_event(start)
+        h = cuda.CUstream(stream.cuda_stream)
+        mine = cuda.CUdeviceptr(ws.flags.data_ptr() + flag + 4 * peer)
+        (status,) = cuda.cuStreamWaitValue32(
+            h, mine, 1, cuda.CUstreamWaitValue_flags.CU_STREAM_WAIT_VALUE_EQ
+        )
+        _check(status, "flag wait")
+        (status,) = cuda.cuStreamWriteValue32(h, mine, 0, 0)
+        _check(status, "flag clear")
+        _copy2d(
+            cuda,
+            h,
+            ws.src_ptrs[peer] + slot + rank * rows * k * 2,
+            k * 2,
+            ws.dst_q.data_ptr() + peer * k * 2,
+            world * k * 2,
+            k * 2,
+            rows,
+        )
+        done.append(stream.record_event())
+    for ev in done:
+        main.wait_event(ev)
+    return torch.nn.functional.linear(ws.dst_q[:rows], weight)
