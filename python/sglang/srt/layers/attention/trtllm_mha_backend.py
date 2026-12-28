@@ -32,6 +32,7 @@ from sglang.kernels.ops.attention.trtllm_mha_page_table import (
 )
 from sglang.kernels.ops.attention.utils import canonicalize_stride
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention import ergo_fmha49
 from sglang.srt.layers.attention.base_attn_backend import (
     SharedReadEnds,
     resolve_window_kv_pool,
