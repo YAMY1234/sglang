@@ -186,6 +186,7 @@ _SEND_FUSED = os.environ.get("MSPARK_SEND_FUSED", "0") == "1"
 _PP_FFN_NEXT = frozenset(
     int(s) for s in os.environ.get("MSPARK_PP_FFN_NEXT", "").split(",") if s.strip()
 )
+_PP_LAST_ROWS = os.environ.get("MSPARK_PP_LAST_ROWS", "0") == "1"
 
 
 class _HostTable:
@@ -988,6 +989,25 @@ class MuseSpark1xAttention(nn.Module):
             if self.use_qk_norm
             else None
         )
+        self._pp_last_rows = (
+            _PP_LAST_ROWS
+            and parallel.pp_size > 1
+            and layer_idx == config.num_hidden_layers - 1
+        )
+        if self._pp_last_rows:
+            self._logged_last_rows = False
+            self._kv_norm = FusedQKNorm(
+                head_dim=self.head_dim,
+                num_q_heads=0,
+                num_kv_heads=self.num_kv_heads,
+                eps=self.norm_eps,
+            )
+            self._q_norm = FusedQKNorm(
+                head_dim=self.head_dim,
+                num_q_heads=self.num_heads,
+                num_kv_heads=0,
+                eps=self.norm_eps,
+            )
         glue.prepare_attention(self)
 
     def _fused_kv_store(
@@ -1041,6 +1061,20 @@ class MuseSpark1xAttention(nn.Module):
     ) -> torch.Tensor:
         if hidden_states.shape[0] == 0:
             return hidden_states
+        if rows is not None and self._pp_last_rows:
+            kv_store = self._fused_kv_store(forward_batch)
+            if kv_store is not None:
+                if not self._logged_last_rows and len(rows) < len(hidden_states):
+                    logger.info(
+                        "muse_spark: PP layer %d runs %d queries for %d KV rows",
+                        self.layer_idx,
+                        len(rows),
+                        len(hidden_states),
+                    )
+                    self._logged_last_rows = True
+                return self._forward_last_rows(
+                    positions, hidden_states, forward_batch, rows, kv_store
+                )
         qkv, _ = self.qkv_proj(hidden_states)
         if rows is not None:
             get_forward().set("sp_active", False)
@@ -1076,6 +1110,27 @@ class MuseSpark1xAttention(nn.Module):
         output = self._fused_o_norm_gate(output, o_gate)
         output, _ = self.o_proj(output)
         return output
+
+    def _forward_last_rows(
+        self, positions, hidden_states, forward_batch, rows, kv_store
+    ):
+        wq, wkv, wg = self.qkv_proj.weight.split(
+            (self.q_size, 2 * self.kv_size, self.q_size)
+        )
+        rope = self.rotary_emb.cos_sin_cache if self.use_rope else None
+        kv = F.linear(hidden_states, wkv)
+        self._kv_norm(kv, positions if self.use_rope else None, rope, kv_store)
+
+        kept = hidden_states[rows]
+        q, _ = self._q_norm(
+            F.linear(kept, wq), positions[rows] if self.use_rope else None, rope
+        )
+        # One query at each request's end. The prefill page table and lengths
+        # already include the whole chunk just stored on this stream.
+        output = get_attn_backend().forward_decode(
+            q, None, None, self.attn, forward_batch, save_kv_cache=False
+        )
+        return self.o_proj(self._fused_o_norm_gate(output, F.linear(kept, wg)))[0]
 
 
 class MuseSpark1xMLP(nn.Module):
@@ -2924,9 +2979,12 @@ class MuseSpark1xModel(nn.Module):
             stream, attn_input = pp_entry_norm(
                 head, tail, input_norm._get_effective_weight(), input_norm.eps
             )
+            rows = None
             for layer_idx in range(self.pp_first_layer, self.end_layer):
+                if _PP_LAST_ROWS and layer_idx == len(self.layers) - 1:
+                    rows = self._logits_rows(forward_batch)
                 stream, attn_input = self.layers[layer_idx](
-                    positions, stream, attn_input, forward_batch
+                    positions, stream, attn_input, forward_batch, rows
                 )
                 if layer_idx in self.layers_to_capture:
                     # Draft context projection reads operator dtype, not residual_dtype.
@@ -2938,6 +2996,8 @@ class MuseSpark1xModel(nn.Module):
                     proxy["dspark_hidden_states"] = torch.cat(aux_hidden_states, dim=-1)
                 return PPProxyTensors(proxy)
             hidden_states = attn_input  # final norm applied by the last layer
+            if _PP_LAST_ROWS:
+                self.rows_out = None if rows is None else (rows, hidden_states)
         if aux_hidden_states:
             if _pack_taps_supported(aux_hidden_states, self.operator_dtype):
                 return hidden_states, _pack_taps(aux_hidden_states)
