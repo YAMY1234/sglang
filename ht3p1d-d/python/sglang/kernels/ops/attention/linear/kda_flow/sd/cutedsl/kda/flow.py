@@ -3128,14 +3128,16 @@ class KdaFlow(KdaWS):
 
     @cute.jit
     def release_slot(self, args, c, j, count, pages, table, state_full, stored):
-        """Item j's slot is free once its checkpoint store has read it: thread 0
-        refills it with item j + self.slots's page."""
-        if c == 0:
+        """Item j's slot is free once its checkpoint store has read it: each warp
+        refills its own quarter with item j + self.slots's page, as a real item does.
+        With all four arrivals from thread 0, item j + 2 * self.slots's page could flip
+        this barrier back before another warp had seen item j's phase: its wait never ends."""
+        if c % 32 == 0:
             if stored:
                 wait_bulk_reads()
             if j + self.slots < count:
-                self.load_page(args, pages, j % self.slots, table, j + self.slots,
-                               state_full, 1)  # fmt: skip
+                self.load_quarter(args, pages, j % self.slots, table, j + self.slots,
+                                  state_full, c // 32)  # fmt: skip
         cute.arch.sync_warp()
 
     # ------------------------------------------------------------------- scan
