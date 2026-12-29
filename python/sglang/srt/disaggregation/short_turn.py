@@ -238,16 +238,20 @@ def install(scheduler, keeper):
     q = scheduler.disagg_decode_prealloc_queue
     _admission = Admission(q, keeper)
     q.local_prompts = _admission.pending
-    if keeper.leader:
-        keeper.refresh_hint = _admission.refresh_hint
-        keeper.rank.hints = HintWriter(*scheduler.short_turn_hints)
+
+
+def enable_hints(scheduler):
+    a = _admission
+    if a is not None and a.keeper.leader:
+        a.keeper.refresh_hint = a.refresh_hint
+        a.keeper.rank.hints = HintWriter(*scheduler.short_turn_hints)
 
 
 def active():
     return _admission.loan
 
 
-def poll(queue):
+def poll(queue, *, eligible=True):
     """Replace the receiver poll in _update_handshake_waiters, before the ready gate."""
     from sglang.srt.disaggregation.base.conn import KVPoll
     from sglang.srt.disaggregation.utils import (
@@ -260,21 +264,20 @@ def poll(queue):
     a = _admission
     items = list(queue.queue.items())
     polls = _poll_with_failure_injection([dr.kv_receiver for dr in items])
-    if a is None:
-        return _all_reduce_polls(polls, queue.gloo_group)
     choice = None
-    for i, (dr, status) in enumerate(zip(items, polls)):
-        if (
-            dr.req not in a.checked
-            and not dr.awaiting_prefill_dp_rank
-            and status in (KVPoll.Bootstrapping, KVPoll.WaitingForInput)
-            and not _is_fake_transfer(dr.req)
-        ):
-            a.checked.add(dr.req)
-            if choice is None:
-                e = a.candidate(dr)
-                if e is not None:
-                    choice = i, e
+    if eligible and a is not None:
+        for i, (dr, status) in enumerate(zip(items, polls)):
+            if (
+                dr.req not in a.checked
+                and not dr.awaiting_prefill_dp_rank
+                and status in (KVPoll.Bootstrapping, KVPoll.WaitingForInput)
+                and not _is_fake_transfer(dr.req)
+            ):
+                a.checked.add(dr.req)
+                if choice is None:
+                    e = a.candidate(dr)
+                    if e is not None:
+                        choice = i, e
 
     # MIN(x) == -MIN(-x) proves agreement. Split the unsigned room for int32 Gloo.
     vote = (0,) * 8

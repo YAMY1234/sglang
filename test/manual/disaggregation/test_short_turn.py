@@ -270,6 +270,38 @@ def rig(monkeypatch):
     return Rig(monkeypatch)
 
 
+def test_no_keeper_vote_vetoes_admission(rig, monkeypatch):
+    """An unavailable member must participate with the same width as its peers."""
+    rig.vote = lambda values: [values[0], 0, *values[2:]]
+    assert rig.admit(1536) is None
+    (proposal,) = rig.polls
+    assert proposal[1] > 0
+    veto = [1] + [0] * (len(proposal) - 1)
+    rig.vote = lambda values: values
+    assert rig.api.poll(rig.q, eligible=False) == [1]
+    assert rig.polls[-1] == veto
+    monkeypatch.setattr(rig.api, "_admission", None)
+    assert rig.api.poll(rig.q) == [1]
+    assert rig.polls[-1] == veto
+    rig.free_all()
+
+
+def test_no_capacity_hint_before_engine_gates(rig):
+    """A keeper round must work without a draft ring when initialization is skipped."""
+    events = []
+    ring = rig.q.draft_kv_ring
+    rig.q.draft_kv_ring = None
+    rig.rank.hints = lambda *event: events.append(event)
+    rig.point()
+    assert not events
+    rig.q.draft_kv_ring = ring
+    rig.api.enable_hints(NS(short_turn_hints=("unused", 0)))
+    rig.rank.hints = lambda *event: events.append(event)
+    rig.point()
+    assert events == [("busy", False)]
+    rig.free_all()
+
+
 @pytest.mark.parametrize("new", [511, 512, 513, 2048, 2049])
 def test_bounds_and_disconnect(rig, new):
     loan = rig.admit(1024 + new)

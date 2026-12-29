@@ -1544,6 +1544,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             from sglang.srt.disaggregation import short_turn
 
             self.short_turn_api = short_turn
+            short_turn.enable_hints(s)
 
     def _start_short_turn(self, loan) -> None:
         turn = self.short_turn = ShortTurn(loan.req, loan)
@@ -1643,21 +1644,24 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 pp_good_rids,
                 pp_bad_rids,
             )
-        elif (
-            self.short_turn_api is not None
-            and self.local_prompts is not None
-            and self.short_turn_ready is None
-            and not self.scheduler.running_batch.is_empty()
-            and self.scheduler.running_batch.batch_size()
-            < min(
-                MAX_GROUPS,
-                self.req_to_token_pool.size,
-                self.scheduler.max_running_requests,
+        elif _SHORT_TURN:
+            from sglang.srt.disaggregation import short_turn
+
+            eligible = (
+                self.short_turn_api is not None
+                and self.local_prompts is not None
+                and self.short_turn_ready is None
+                and not self.scheduler.running_batch.is_empty()
+                and self.scheduler.running_batch.batch_size()
+                < min(
+                    MAX_GROUPS,
+                    self.req_to_token_pool.size,
+                    self.scheduler.max_running_requests,
+                )
             )
-        ):
-            polls = self.short_turn_api.poll(self)
-            if self.short_turn is None and self.local_prompts:
-                self._start_short_turn(self.short_turn_api.active())
+            polls = short_turn.poll(self, eligible=eligible)
+            if eligible and self.short_turn is None and self.local_prompts:
+                self._start_short_turn(short_turn.active())
         else:
             polls = poll_and_all_reduce(
                 [decode_req.kv_receiver for decode_req in self.queue.items()],
