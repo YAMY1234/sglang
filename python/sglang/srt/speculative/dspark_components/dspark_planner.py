@@ -65,6 +65,19 @@ class VerifyWindow(msgspec.Struct, frozen=True):
     # and the target-hidden KV writes all take their ids from it.
     iteration_ids: IterationIds
 
+    def draft_prefix(self, batch, runner_ids) -> VerifyWindow:
+        # The draft's private ring replaces these virtual writes at bind time.
+        bs = len(batch.seq_lens)
+        writes = self.verify_cache_loc_2d[:bs]
+        plan = runner_ids.plan(
+            req_pool_indices=batch.req_pool_indices,
+            seq_lens=batch.seq_lens,
+            seq_lens_cpu=batch.seq_lens_cpu,
+            write_virtual=writes.reshape(-1),
+            read_extent=writes.shape[1],
+        )
+        return VerifyWindow(self.positions_2d[:bs], plan.write_virtual, writes, plan)
+
 
 class VerifyTierResolution(msgspec.Struct, frozen=True):
     tier_num_reqs: int

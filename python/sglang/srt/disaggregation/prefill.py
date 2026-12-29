@@ -739,6 +739,8 @@ class PrefillBootstrapQueue:
         for req, poll in zip(queue, polls):
             if poll == KVPoll.Failed:
                 self.scheduler.handle_bootstrap_failure(req)
+            elif poll == KVPoll.Local:
+                self.scheduler.finish_local_prefill(req)
             elif poll == KVPoll.Bootstrapping:
                 if not req.is_retracted and self.can_prefill_before_bootstrap(req):
                     if not self.ensure_metadata_buffer(req):
@@ -835,6 +837,36 @@ class SchedulerDisaggregationPrefillMixin:
         maybe_release_metadata_buffer(req, self.req_to_metadata_buffer_idx_allocator)
         req.pending_bootstrap = False
 
+    def finish_local_prefill(self: Scheduler, req: Req) -> None:
+        """Finish only P's half. LOCAL never supplied a KV destination."""
+        from atrium.adapters.sglang.readhooks import local_retire
+
+        from sglang.srt.managers.io_struct import LocalPrefillOutput
+        from sglang.srt.managers.scheduler_components.exit_ledger import record_send
+
+        sender = req.disagg_kv_sender
+        sender.conclude_state = KVPoll.Local
+        if req is self.chunked_req and req.inflight_steps:
+            # Stop scheduling chunks. The last launched result returns its KV.
+            move([req], self.prefill_launched_reqs)
+            return
+        sender.drop_parked_sends()
+        sender.clear()
+        sender.trace_ctx.trace_req_finish()
+        self.release_prefill_sender(req, abort_sender=False)
+        del req.output_ids[:]
+        req.finish_outside_step(FINISH_LENGTH(length=0))
+        req.time_stats.set_completion_time()
+        self.tree_cache.finish(req.cache_request_handle, CacheRequestOutcome.ABORT)
+        local_retire(req)
+        self.request_retirer.release(req, checkpoint=False)
+        self._release_mm_inputs(req)
+        self.output_streamer.release_detokenize_state(req)
+        record_send(req, "local_prefill")
+        self.ipc_channels.send_to_tokenizer.send_output(
+            LocalPrefillOutput(rid=req.rid, bootstrap_room=req.bootstrap_room), req
+        )
+
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_QUEUE)
     def resolve_waiting_queue_bootstrap(self: Scheduler) -> None:
         """Resolve bootstrap status for waiting prefill requests before admission.
@@ -855,6 +887,8 @@ class SchedulerDisaggregationPrefillMixin:
         for req, poll in zip(candidates, polls):
             if poll == KVPoll.Failed:
                 self.handle_bootstrap_failure(req)
+            elif poll == KVPoll.Local:
+                self.finish_local_prefill(req)
             elif (
                 poll == KVPoll.WaitingForInput
                 and req.pending_bootstrap
@@ -1504,7 +1538,10 @@ class SchedulerDisaggregationPrefillMixin:
                 # Only a yield leaves the chunked slot before the final chunk; the
                 # yield is not undone by a bootstrap that completes meanwhile.
                 if not still_chunking:
-                    self.optimistic_release_and_requeue(req)
+                    if req.disagg_kv_sender.conclude_state == KVPoll.Local:
+                        self.finish_local_prefill(req)
+                    else:
+                        self.optimistic_release_and_requeue(req)
                     advance_logprob_pt(i, req)
                     req.time_stats.set_last_chunked_prefill_finish_time()
                     continue
@@ -1616,6 +1653,9 @@ class SchedulerDisaggregationPrefillMixin:
 
         # Check .poll() for the reqs in disagg_prefill_transfer_queue. If Success, respond to the client and remove it from the queue
         for req, poll in zip(transfer_queue, polls):
+            if poll == KVPoll.Local:
+                self.finish_local_prefill(req)
+                continue
             if req.pending_bootstrap:
                 # Parked: prefill finished before bootstrap completed.
                 if self.handle_pending_bootstrap(req, poll):
@@ -1825,7 +1865,10 @@ class SchedulerDisaggregationPrefillMixin:
 
     def handle_pending_bootstrap(self: Scheduler, req: Req, poll: KVPoll) -> bool:
         """Return True when bootstrap is finalized and KV transfer can proceed."""
-        if poll == KVPoll.Failed:
+        if poll == KVPoll.Local:
+            self.finish_local_prefill(req)
+            return False
+        elif poll == KVPoll.Failed:
             self.handle_bootstrap_failure(req)
             return False
         elif poll == KVPoll.Bootstrapping:

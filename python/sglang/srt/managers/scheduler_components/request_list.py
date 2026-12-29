@@ -43,6 +43,7 @@ class ListKind(enum.Enum):
     UOCR_PARKED = enum.auto()
     UOCR_RELEASED = enum.auto()
     DEFERRED = enum.auto()
+    PD_LOCAL = enum.auto()
 
 
 PD_KINDS = frozenset(
@@ -51,6 +52,7 @@ PD_KINDS = frozenset(
         ListKind.PD_ROOM_WAITERS,
         ListKind.PD_SENDING,
         ListKind.PD_PREALLOC,
+        ListKind.PD_LOCAL,
         ListKind.PD_RETRACTED,
         ListKind.PD_HELD,
         ListKind.PD_RECEIVING,

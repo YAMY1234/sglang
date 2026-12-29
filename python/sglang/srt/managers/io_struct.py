@@ -2554,6 +2554,16 @@ class PdRoleSwitchReqOutput(BaseReq, kw_only=True):
     safe_to_restore: bool = False
 
 
+class LocalPrefillDone(Exception):
+    """Finish the prefill HTTP half before producing any output or usage."""
+
+
+class LocalPrefillOutput(BaseReq, kw_only=True):
+    """The decode rank owns the response. Close the matching HTTP half."""
+
+    bootstrap_room: int
+
+
 class AbortReq(BaseReq, kw_only=True):
     # Whether to abort all requests
     abort_all: bool = False
