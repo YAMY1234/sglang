@@ -208,6 +208,10 @@ class UnifiedCacheLinker(ABC):
     # scheduler never calls finish_layer_wise_loading; at a batch's result it
     # asks load_failed per request instead.
     finishes_itself = False
+    recomputes_failed_loads = False
+    hold_kv: Optional[Callable[[Req], None]] = None
+    local_tier_claimer: Optional[object] = None
+
     # Optional failure-only handoff. True keeps the request in its pipeline
     # schedule while the backend coordinates a miss/recompute on every stage.
     # The backend must withhold sends and eventually requeue the request.
@@ -280,6 +284,9 @@ class UnifiedCacheLinker(ABC):
     @abstractmethod
     def cancel_queued_load(self, rid: str) -> bool:
         """Cancel a load that has not started yet."""
+
+    def load_requeued(self, rid: str) -> None:
+        """Forget the old attempt on every stage, including successful readers."""
 
     def load_failed(self, rid: str) -> bool:
         """With ``finishes_itself``: at the result of a batch ``rid`` ran in,
@@ -391,6 +398,13 @@ class UnifiedCacheLinkerWrapper:
             for component in cache._components_tuple
             if not any(component is window for window in self._skipped_windows)
         )
+        self.local_handover = None
+        if cache_linker.local_tier_claimer is not None:
+            from sglang.srt.mem_cache.unified_cache.unified_cache_handover import (
+                LocalHandover,
+            )
+
+            self.local_handover = LocalHandover(self, cache_linker.local_tier_claimer)
         # rid -> what match found, consumed by the next init_load_back.
         self.hit_markers: dict[str, ExternalCacheHitMarker] = {}
         self.prefetches: dict[CacheRequestHandle, _ExternalCachePrefetch] = {}
@@ -803,8 +817,17 @@ class UnifiedCacheLinkerWrapper:
         # Build per-component linker transfers.
         component_transfers: list[tuple[TreeComponent, PoolTransfer]] = []
         rotation_base = None
+        receipt = None
+        if self.local_handover is not None:
+            first = device_hit_len // cache.page_size
+            receipt = self.local_handover.claim_local(
+                req.rid, first, first + len(tail_hashes)
+            )
         for component in self._components:
-            if self.kv_sharded and component.component_type == ComponentType.FULL:
+            if receipt is not None and receipt.accepted:
+                transfer = self.local_handover.full_transfer(receipt, tail_hashes, first)
+                receipt = None
+            elif self.kv_sharded and component.component_type == ComponentType.FULL:
                 rotation_base, transfer = self._take_sharded_load_slots(req, hit)
             else:
                 transfer = component.build_external_linker_transfer(

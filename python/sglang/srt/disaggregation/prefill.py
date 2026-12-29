@@ -53,9 +53,11 @@ from sglang.srt.disaggregation.utils import (
     NetworkTransferWaiter,
     ReqToMetadataIdxAllocator,
     TransferBackend,
+    VoidRoom,
     answered_by_prefill,
     build_kv_layer_ids,
     build_staging_slot_metadata,
+    fresh_room,
     get_dsa_tail_state_indices,
     get_kv_class,
     get_kv_transfer_buf_infos,
@@ -403,6 +405,12 @@ class PrefillBootstrapQueue:
                     "supported by Mooncake."
                 )
         self.kv_manager = self._init_kv_manager()
+        if scheduler.enable_unified_cache_external_linker:
+            linker = scheduler.tree_cache.linker.cache_linker
+            if linker.recomputes_failed_loads:
+                linker.handle_failed_load = void_failed_load
+                if self.pp_size > 1:
+                    self.kv_manager.enable_eager_recompute()
         kv_storage_of(
             self.scheduler.req_to_token_pool, self.scheduler.token_to_kv_pool_allocator
         ).set_network_waiter(_send_waiter(self.scheduler))
@@ -851,10 +859,21 @@ class PrefillBootstrapQueue:
             self.kv_manager.register_buffer_to_engine()
 
 
+_VOID_LOAD = FINISH_ABORT("Retry failed external KV load")
+
+
+def void_failed_load(req: Req) -> bool:
+    if req.discard_output_reason is None and not is_aborted(req):
+        req.request_discard(_VOID_LOAD)
+    return True
+
+
 class SchedulerDisaggregationPrefillMixin:
     """
     Mixin for Scheduler to handle disaggregation prefill
     """
+
+    disagg_void_rids = ()
 
     # SGLANG_DISAGG_PREFILL_RETRY_KEEPS_PLACE: the requests requeued after a failed
     # KV load, in requeue order, until admitted. Every PP stage runs the same requeues
@@ -1436,9 +1455,22 @@ class SchedulerDisaggregationPrefillMixin:
             if req is not batch.chunked_req:
                 req.time_stats.set_prefill_finished_time()
 
-                # Its KV never landed: abort instead of sending it to decode.
+                # Its KV never landed. Withhold both the send and completion.
                 if req.discard_output_reason is not None:
-                    req.request_finish(req.discard_output_reason)
+                    if req.discard_output_reason is not _VOID_LOAD:
+                        req.request_finish(req.discard_output_reason)
+                    elif not is_aborted(req):
+                        if get_parallel().pp_size == 1:
+                            self._requeue_voided(
+                                req, self.prefill_launched_reqs, rebind=False
+                            )
+                        else:
+                            sender = req.disagg_kv_sender
+                            sender.kv_mgr.void_prefill_load(req.bootstrap_room)
+                            move([req], self.disagg_prefill_transfer_queue)
+                            req.time_stats.set_prefill_transfer_queue_entry_time()
+                        advance_logprob_pt(i, req)
+                        continue
                 if is_aborted(req):
                     if self._retire_aborted_prefill_result(req):
                         req.time_stats.set_completion_time()
@@ -1756,6 +1788,10 @@ class SchedulerDisaggregationPrefillMixin:
                     req, requested_abort=i in requested_aborts
                 )
                 done_reqs.append(req)
+            elif isinstance(poll, VoidRoom):
+                self.disagg_void_rids = (req.rid,)
+                self._pp_sync_voided_loads()
+                self._retry_void_room(req, poll)
             else:
                 raise RuntimeError(
                     f"Unexpected poll state {poll} for req {req.rid} in transfer queue"
@@ -1880,6 +1916,14 @@ class SchedulerDisaggregationPrefillMixin:
     def handle_pending_bootstrap(self: Scheduler, req: Req, poll: KVPoll) -> bool:
         """Return True when bootstrap is finalized and KV transfer can proceed."""
         if poll == KVPoll.Failed:
+            if (
+                req.discard_output_reason is _VOID_LOAD
+                and self._can_send_kv_on_transfer_info()
+            ):
+                # An abort beat VOID. Match peers that queued a held send and
+                # will retire the failure together on the transfer poll.
+                self.finish_bootstrap_after_send(req)
+                return False
             self.handle_bootstrap_failure(req)
             return False
         elif poll == KVPoll.Bootstrapping:
@@ -1893,6 +1937,9 @@ class SchedulerDisaggregationPrefillMixin:
             assert finalized
             self.checkpoint_disagg_prefill(req)
             return True
+        elif isinstance(poll, VoidRoom):
+            self._retry_void_room(req, poll)
+            return False
         else:
             # As in move_bootstrapped: fail the request, not the scheduler.
             logger.warning(
@@ -2015,7 +2062,10 @@ class SchedulerDisaggregationPrefillMixin:
                 # send): only the bookkeeping is left, and the transfer queue
                 # handles it from here, a failure included.
                 if poll != KVPoll.Bootstrapping:
-                    self.finish_bootstrap_after_send(req)
+                    if isinstance(poll, VoidRoom):
+                        self._retry_void_room(req, poll)
+                    else:
+                        self.finish_bootstrap_after_send(req)
                 continue
             if self.handle_pending_bootstrap(req, poll):
                 self.send_kv(req)
@@ -2556,11 +2606,8 @@ class SchedulerDisaggregationPrefillMixin:
         kv_mgr = old.kv_mgr
         kv_mgr.quarantine_eager_recompute_sender(old, req)
         if new_room is None:
-            import uuid
-
-            new_room = uuid.uuid4().int & ((1 << 63) - 1)
-            while new_room == req.bootstrap_room:
-                new_room = uuid.uuid4().int & ((1 << 63) - 1)
+            new_room = fresh_room(req.bootstrap_room)
+        if get_parallel().pp_rank == 0:
             kv_mgr.request_eager_recompute(req.bootstrap_room, new_room)
         # Open the fresh room before this stage's DRAINED lets decode publish to it.
         kv_mgr.install_eager_recompute_sender(
@@ -2596,6 +2643,22 @@ class SchedulerDisaggregationPrefillMixin:
             return req._compute_max_prefix_len(input_len)
 
         req._compute_max_prefix_len = max_prefix_len
+
+    def _retry_void_room(self: Scheduler, req: Req, poll: VoidRoom) -> None:
+        req.disagg_kv_sender.retry_room = poll.new_room
+        self._requeue_voided(req, self.disagg_prefill_transfer_queue)
+
+    def _requeue_voided(
+        self: Scheduler, req: Req, src: ReqList, rebind: bool = True
+    ) -> None:
+        linker = self.tree_cache.linker.cache_linker
+        linker.load_requeued(req.rid)
+        new_room = None
+        if rebind:
+            sender = req.disagg_kv_sender
+            sender.kv_mgr.clear_void_prefill_load(req.bootstrap_room)
+            new_room = self.begin_eager_recompute(req, new_room=sender.retry_room)
+        self.requeue_failed_load(req, src, new_room=new_room, hold_kv=linker.hold_kv)
 
     def requeue_failed_load(
         self: Scheduler, req: Req, src=None, *, kept_at_decode: bool = False,

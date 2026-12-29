@@ -55,6 +55,7 @@ from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.utils import (
     ABORT_REASON_DECODE,
     ABORT_REASON_REQUEST,
+    RELEASE_VOID,
     MetadataBuffers,
     build_transfer_entry_pairs,
     check_stage_state_wires,
@@ -857,6 +858,21 @@ class CommonKVManager(BaseKVManager):
         # fan-out) polls as Failed instead of raising KeyError.
         return self.request_status.get(bootstrap_room, KVPoll.Failed)
 
+    def void_prefill_load(self, room: int) -> None:
+        # Publish before Failed on the same ordered channel. Do not fail the
+        # decode handshake: eager recompute revokes the old destination.
+        with self._status_lock:
+            if self.request_status.get(room, KVPoll.Failed) != KVPoll.Failed:
+                key = _pp_abort_key(room)
+                if key not in self.request_status:
+                    self.request_status[key] = RELEASE_VOID
+                    self.request_status[room] = KVPoll.Failed
+
+    def clear_void_prefill_load(self, room: int) -> None:
+        # Revoked senders keep the room tombstone and bypass normal clear().
+        with self._status_lock:
+            self.request_status.pop(_pp_abort_key(room), None)
+
     def check_status_pp_consensus(self, bootstrap_room: int) -> KVPoll:
         statuses = self.request_status.collect(bootstrap_room)
         if any(status is None for status in statuses):
@@ -871,7 +887,18 @@ class CommonKVManager(BaseKVManager):
         statuses = self.request_status.collect(bootstrap_room)
         if any(status is None for status in statuses):
             return KVPoll.Bootstrapping
-        pending = [s for s in statuses if s not in (KVPoll.Success, KVPoll.Failed)]
+        # A void stage never announces completion. Decode may never allocate,
+        # so its Failed status must beat any send still waiting for allocation.
+        pending = [
+            s
+            for s in statuses
+            if s != KVPoll.Success
+            and (
+                s != KVPoll.Failed
+                or RELEASE_VOID
+                in self.request_status.collect(_pp_abort_key(bootstrap_room))
+            )
+        ]
         if pending:
             return min(pending)
         # prefill_complete sends each stage one last chunk, so a stage's held key
@@ -896,15 +923,17 @@ class CommonKVManager(BaseKVManager):
             self.defer_decode_allocation and bootstrap_room in self._staging_outstanding
         )
 
-    def _failed_by_requested_abort_pp(self, bootstrap_room: int) -> bool:
-        """PP0 only: whether every PP stage that failed the room recorded an abort."""
-        # The flag precedes the Failed status on the same ordered channel,
-        # so a Failed stage without a flag failed for another reason.
+    def pp_failure_reason(self, bootstrap_room: int) -> int:
+        # MIN gives a real error priority over an abort, and either over VOID.
         statuses = self.request_status.collect(bootstrap_room)
-        aborts = self.request_status.collect(_pp_abort_key(bootstrap_room))
-        return all(
-            status != KVPoll.Failed or aborted == 1
-            for status, aborted in zip(statuses, aborts)
+        flags = self.request_status.collect(_pp_abort_key(bootstrap_room))
+        return min(
+            (
+                flag or 0
+                for status, flag in zip(statuses, flags)
+                if status == KVPoll.Failed
+            ),
+            default=0,
         )
 
     def _mark_aborted_by_decode(self, bootstrap_room: int) -> None:
@@ -3168,9 +3197,12 @@ class CommonKVSender(BaseKVSender):
         worker report finds no record and is dropped."""
         self.kv_mgr._forget_sends(self.bootstrap_room)
 
+    def pp_failure_reason(self) -> int:
+        return self.kv_mgr.pp_failure_reason(self.bootstrap_room)
+
     def failed_by_requested_abort(self) -> bool:
         if isinstance(self.kv_mgr.request_status, PPConsensusStore):
-            return self.kv_mgr._failed_by_requested_abort_pp(self.bootstrap_room)
+            return self.pp_failure_reason() == 1
         with self.kv_mgr.failure_lock:
             reason = self.kv_mgr.failure_records.get(self.bootstrap_room)
         return is_abort_failure_reason(reason)
