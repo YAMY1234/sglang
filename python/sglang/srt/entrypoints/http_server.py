@@ -159,6 +159,7 @@ from sglang.srt.managers.io_struct import (
     InitWeightsUpdateGroupReqInput,
     LoadLoRAAdapterFromTensorsReqInput,
     LoadLoRAAdapterReqInput,
+    LocalPrefillDone,
     OpenSessionReqInput,
     ParseFunctionCallReq,
     PauseGenerationReqInput,
@@ -991,6 +992,8 @@ async def serve_generate_request(obj: GenerateReqInput, request: Request):
                         event += b"data: [DONE]\n\n"
                         done_sent = True
                     yield event
+            except LocalPrefillDone:
+                return
             except ValueError as e:
                 # A client disconnect also surfaces here. It's a client-side
                 # cancellation, not a server error or bad input -- log it and
@@ -1024,6 +1027,8 @@ async def serve_generate_request(obj: GenerateReqInput, request: Request):
                 obj, request
             ).__anext__()
             return orjson_response(ret)
+        except LocalPrefillDone:
+            return Response(status_code=200)
         except ValueError as e:
             logger.error(f"[http_server] Error: {e}")
             return _create_error_response(e)

@@ -172,6 +172,12 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_spec,
 )
+from sglang.srt.speculative.dspark_short_turn import (
+    MAX_GROUPS,
+    WIDTH,
+    ShortTurn,
+    short_turn_enabled,
+)
 from sglang.srt.utils import ceil_align, is_npu, rank_consensus_checker
 from sglang.srt.utils.device import async_h2d
 from sglang.srt.utils.network import NetworkAddress
@@ -189,6 +195,7 @@ if TYPE_CHECKING:
     from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
 
 CLIP_MAX_NEW_TOKEN = envs.SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION.get()
+_SHORT_TURN = short_turn_enabled()
 
 
 @dataclass
@@ -523,6 +530,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     """
 
     _defer_publish: bool = False
+    local_prompts: ReqList | None = None
+    short_turn: ShortTurn | None = None
+    short_turn_ready: Req | None = None
+    short_turn_api = None
     # SGLANG_DSPARK_DRAFT_TAIL_EXTERNAL: set by an external cache at startup.
     # start(req, payload, floor=, first_page=, seq_len=) begins reading the draft
     # window into the request's ring pages; None or a handle with done() and
@@ -1378,11 +1389,14 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             )
 
     def request_lists(self) -> Dict[ListKind, ReqList]:
-        return {
+        lists = {
             ListKind.PD_PREALLOC: self.queue,
             ListKind.PD_RETRACTED: self.retracted_queue,
             ListKind.PD_HELD: self.held_rebootstrap_reqs,
         }
+        if self.local_prompts is not None:
+            lists[self.local_prompts.kind] = self.local_prompts
+        return lists
 
     def release_memory_occupation(self):
         self._cancel_prefill_dp_rank_queries()
@@ -1496,6 +1510,113 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             if decode_req.is_rebootstrap:
                 self._submit_prefill_recompute(decode_req)
 
+    def init_short_turn(self) -> None:
+        from sglang.srt.speculative.dspark_components.dspark_draft_tail_ring import (
+            DSparkDraftTailRing,
+        )
+
+        s = self.scheduler
+        worker = s.draft_worker
+        if (
+            s.spec_algorithm.is_dspark()
+            and self.pp_size == 1
+            and s.dp_attn_adapter.short_turn_supported()
+            and worker.verify_num_draft_tokens == WIDTH
+            and worker._verify_planner.mode_value == "static"
+            and worker._verify_epilogue is None
+            and isinstance(self.draft_kv_ring, DSparkDraftTailRing)
+            and not self.draft_kv_ring.context_cap
+            and self.draft_kv_ring.window_left + 1 >= 2048
+            and s.model_config.context_len % WIDTH == 0
+            and self.req_to_token_pool.row_width >= s.model_config.context_len
+            and get_disagg().disaggregation_decode_allocation_policy
+            == "prefill_complete"
+            and self.token_to_kv_pool_allocator.page_size == 64
+            and self._uses_swa_tail_prealloc()
+            and not is_swa_req_ring(self.token_to_kv_pool_allocator)
+            and not s.enable_unified_memory
+            and not s.enable_hisparse
+            and not s.enable_lora
+            and s.kv_checksum_computer is None
+            and not get_disagg().disaggregation_decode_enable_radix_cache
+            and get_disagg().disaggregation_decode_host_receive_threshold == 1
+        ):
+            from sglang.srt.disaggregation import short_turn
+
+            self.short_turn_api = short_turn
+
+    def _start_short_turn(self, loan) -> None:
+        turn = self.short_turn = ShortTurn(loan.req, loan)
+        turn.retire_step = self.retire_short_turn
+        # There is no transfer. The request waits for admission to running decode.
+        now = time.perf_counter()
+        loan.req.time_stats.set_decode_transfer_queue_entry_time(now)
+        loan.req.time_stats.set_wait_queue_entry_time(now)
+        end = ceil_align(turn.length, WIDTH)
+        if end > turn.length:
+            # The final page belongs to this request, but the ordinary allocator
+            # wrote only its real token ids and their full-to-window translations.
+            pool = self.req_to_token_pool
+            allocator = self.token_to_kv_pool_allocator
+            last = pool.req_to_token[loan.slot, turn.length - 1 : turn.length].long()
+            offsets = torch.arange(1, end - turn.length + 1, device=pool.device)
+            full = last + offsets
+            window = allocator.translate_loc_from_full_to_swa(last) + offsets
+            pool.write((loan.slot, slice(turn.length, end)), full)
+            allocator.set_full_to_swa_mapping(full, window)
+
+    def schedule_short_turn(self, batch: ScheduleBatch | None) -> ScheduleBatch | None:
+        from sglang.srt.managers.scheduler_components.dp_attn import ShortTurnVote
+
+        bs = batch.batch_size() if batch is not None else 0
+        turn = self.short_turn
+        if turn is None:
+            vote = ShortTurnVote()
+        else:
+            # PD rooms are uint64, the scheduler's metadata tensor is int64.
+            room = turn.req.bootstrap_room
+            vote = ShortTurnVote(
+                ordinal=room if room < 1 << 63 else room - (1 << 64),
+                groups=turn.groups(bs),
+                cursor=turn.submitted,
+                end=turn.length,
+                active=True,
+                cancelled=turn.loan.cancelled,
+            )
+        batch = self.scheduler.dp_attn_adapter.maybe_prepare_mlp_sync_batch(
+            batch, short_turn=vote
+        )
+        if vote.accepted and turn.submitted == turn.loan.cached:
+            # Admission may have allocated the row before the last WAR barrier.
+            self.scheduler.sampling_params_pool.admit([turn.req])
+        if batch is not None:
+            batch.short_turn = turn.submit(bs) if vote.accepted else None
+        if vote.cancelled:
+            turn.aborted = True
+            if turn.submitted == turn.retired:
+                self._abort_short_turn()
+        return batch
+
+    def _abort_short_turn(self) -> None:
+        self.short_turn_api.abort(self.short_turn.loan)
+        self.short_turn = None
+
+    def retire_short_turn(self, step) -> None:
+        turn = step.turn
+        assert self.short_turn is turn
+        token = step.retire()
+        if turn.aborted or turn.loan.cancelled:
+            if turn.submitted == turn.retired:
+                self._abort_short_turn()
+            return
+        self.short_turn_api.rows_retired(turn.loan, step.end)
+        if step.final:
+            self.short_turn_api.prompt_done(turn.loan, token)
+            req = turn.req
+            self.short_turn = None
+            self.short_turn_ready = req
+            move([req], self.scheduler.waiting_queue)
+
     def _submit_prefill_recompute(self, decode_req: DecodeRequest) -> None:
         # A fake transfer has no prefill; its receiver completes once metadata is sent.
         if _is_fake_transfer(decode_req.req):
@@ -1522,6 +1643,21 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 pp_good_rids,
                 pp_bad_rids,
             )
+        elif (
+            self.short_turn_api is not None
+            and self.local_prompts is not None
+            and self.short_turn_ready is None
+            and not self.scheduler.running_batch.is_empty()
+            and self.scheduler.running_batch.batch_size()
+            < min(
+                MAX_GROUPS,
+                self.req_to_token_pool.size,
+                self.scheduler.max_running_requests,
+            )
+        ):
+            polls = self.short_turn_api.poll(self)
+            if self.short_turn is None and self.local_prompts:
+                self._start_short_turn(self.short_turn_api.active())
         else:
             polls = poll_and_all_reduce(
                 [decode_req.kv_receiver for decode_req in self.queue.items()],
@@ -2822,6 +2958,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         return max_req_tokens - retractable_tokens
 
     def _active_req_count(self, extra_reserved_reqs: int = 0) -> int:
+        if self.short_turn is not None:
+            extra_reserved_reqs += 1
         stats = self._host_staged_admission_stats
         if stats is None or stats.num_device_transfer_reqs is None:
             num_device_transfer_reqs = sum(
@@ -4254,6 +4392,8 @@ class SchedulerDisaggregationDecodeMixin:
     def event_loop_overlap_disagg_decode(self: Scheduler):
         self.result_queue = deque()
         self.last_batch: Optional[ScheduleBatch] = None
+        if _SHORT_TURN:
+            self.disagg_decode_prealloc_queue.init_short_turn()
         defer_prealloc = (
             envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
             and envs.SGLANG_ENABLE_NV_MEGA_PDDEC_RUNTIME_OPTIMIZATION.get()
@@ -4377,7 +4517,10 @@ class SchedulerDisaggregationDecodeMixin:
             running_batch = self.update_running_batch(running_batch)
             ret = running_batch if not running_batch.is_empty() else None
 
-        ret = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(ret)
+        if _SHORT_TURN and self.disagg_decode_prealloc_queue.short_turn_api is not None:
+            ret = self.disagg_decode_prealloc_queue.schedule_short_turn(ret)
+        else:
+            ret = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(ret)
         if ret:
             set_schedule_time_batch(ret)
         return NextBatchPlan(batch_to_run=ret, running_batch=running_batch)
@@ -4388,7 +4531,13 @@ class SchedulerDisaggregationDecodeMixin:
         batch = self._get_new_prebuilt_batch(running_batch)
         if batch is None:
             return None
-        nonblocking = self._nonblocking_admit_in_scope(batch)
+        local = (
+            _SHORT_TURN
+            and batch.reqs[0] is self.disagg_decode_prealloc_queue.short_turn_ready
+        )
+        if local:
+            self.disagg_decode_prealloc_queue.short_turn_ready = None
+        nonblocking = local or self._nonblocking_admit_in_scope(batch)
         if self.enable_overlap and not nonblocking:
             # A finished request can still have a redundant forward writing a
             # row the admitted request will seed.
@@ -4535,6 +4684,12 @@ class SchedulerDisaggregationDecodeMixin:
             for req in ready_grammar_requests:
                 self._add_request_to_queue(req)
 
+        ready = None
+        if _SHORT_TURN:
+            queue = self.disagg_decode_prealloc_queue
+            ready = queue.short_turn_ready
+            if ready is not None and ready.owner_list is not self.waiting_queue:
+                queue.short_turn_ready = ready = None
         if len(self.waiting_queue) == 0:
             return None
 
@@ -4552,11 +4707,20 @@ class SchedulerDisaggregationDecodeMixin:
         curr_batch_size = running_batch.batch_size()
 
         batch_size = min(self.req_to_token_pool.size, self.max_running_requests)
+        if _SHORT_TURN and queue.short_turn is not None:
+            batch_size = min(batch_size, MAX_GROUPS) - 1
 
         num_not_used_batch = batch_size - curr_batch_size
 
         # pop req from waiting queue
         can_run_list: List[Req] = []
+        if ready is not None:
+            # This request already reserved its place. A second prefix match
+            # would discard the keeper's protection of its borrowed pages.
+            ready.init_next_round_input(None)
+            ready.prefix_len = ready.extend_end = ready.kv.kv_committed_len
+            move([ready], self.running_reqs)
+            num_not_used_batch -= 1
 
         for req in self.waiting_queue:
             # we can only add at least `num_not_used_batch` new batch to the running queue;
@@ -4584,11 +4748,13 @@ class SchedulerDisaggregationDecodeMixin:
                 if req.kv.kv_committed_len is not None:
                     req.extend_end = req.kv.kv_committed_len
 
-        if len(can_run_list) == 0:
+        if len(can_run_list) == 0 and ready is None:
             return None
         # They run from here on; one the checksum or the prebuilt result ends
         # leaves again before the merge.
         move(can_run_list, self.running_reqs)
+        if ready is not None:
+            can_run_list.insert(0, ready)
 
         set_time_batch(can_run_list, "set_forward_entry_time")
 
@@ -4606,7 +4772,12 @@ class SchedulerDisaggregationDecodeMixin:
         # construct fake completed prefill
         new_batch.prepare_for_prebuilt()
         # Replays the prefill node's output token into the penalty history.
-        self.sampling_params_pool.admit(new_batch.reqs)
+        if ready is None:
+            self.sampling_params_pool.admit(new_batch.reqs)
+        else:
+            self.sampling_params_pool.penalty_status_pool.reset_history([ready])
+            if len(new_batch.reqs) > 1:
+                self.sampling_params_pool.admit(new_batch.reqs[1:])
         return new_batch
 
     def _start_host_restores(self: Scheduler) -> None:

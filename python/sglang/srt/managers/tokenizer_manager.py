@@ -112,6 +112,8 @@ from sglang.srt.managers.io_struct import (
     GenerateReqInput,
     HealthCheckOutput,
     LoadLoRAAdapterReqInput,
+    LocalPrefillDone,
+    LocalPrefillOutput,
     OpenSessionReqOutput,
     PauseContinueBroadcastReq,
     PauseGenerationReqInput,
@@ -1077,6 +1079,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self._result_dispatcher = TypeBasedDispatcher(
             [
                 (AbortReq, self._handle_abort_req),
+                (LocalPrefillOutput, self._handle_local_prefill),
                 (OpenSessionReqOutput, self._handle_open_session_req_output),
                 (
                     UpdateWeightFromDiskReqOutput,
@@ -2628,6 +2631,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 out = build_beam_search_out(out)
 
             if finished:
+                if "local_prefill" in out:
+                    raise LocalPrefillDone
                 # Record response sent time right before we log finished results and metrics.
                 if not state.time_stats.response_sent_to_client_time:
                     state.time_stats.set_response_sent_to_client_time()
@@ -4223,6 +4228,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     def force_exit_handler(self):
         """Put some custom force exit logic here."""
         pass
+
+    def _handle_local_prefill(self, recv_obj: LocalPrefillOutput):
+        state = self.rid_to_state.get(recv_obj.rid)
+        if state is None or state.obj.bootstrap_room != recv_obj.bootstrap_room:
+            return
+        del self.rid_to_state[recv_obj.rid]
+        self._release_lora_once(state)
+        state.finished = True
+        state.time_stats.set_finished_time()
+        state.out_list.append({"local_prefill": True})
+        state.event.set()
 
     def _handle_abort_req(self, recv_obj: AbortReq):
         if is_health_check_generate_req(recv_obj):

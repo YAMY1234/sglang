@@ -154,6 +154,51 @@ def _resolve_elastic_world_num_dp_ranks(
     return live_num_dp_ranks
 
 
+@dataclass(slots=True)
+class ShortTurnVote:
+    """One vote per TP member. Zero groups veto a new local prompt."""
+
+    ordinal: int = 0
+    groups: int = 0
+    cursor: int = 0
+    end: int = 0
+    active: bool = False
+    cancelled: bool = False
+    accepted: bool = False
+    target_counts: list[int] | None = None
+
+    def columns(self):
+        return (
+            self.ordinal,
+            self.groups,
+            self.cursor,
+            self.end,
+            int(self.active),
+            int(self.cancelled),
+        )
+
+    def resolve(self, info_cpu: torch.Tensor, local_rank: int) -> None:
+        counts = []
+        any_groups = False
+        for rank, members in enumerate(info_cpu.tolist()):
+            running = members[0][0]
+            # LOCAL can fail on one member. Stop submitting on all members.
+            cancelled = any(row[-2] for row in members)
+            vote = members[0][13:-2]
+            groups = 0 if cancelled else vote[1]
+            if any(row[0] != running or row[13:-2] != vote for row in members):
+                # An admitted request no longer has a prefill peer to fall back to.
+                if any(row[-3] for row in members):
+                    raise RuntimeError(f"Active short turn diverged on DP rank {rank}")
+                groups = 0
+            if rank == local_rank:
+                self.cancelled = cancelled
+                self.accepted = groups > 0
+            counts.append(running + groups)
+            any_groups |= groups > 0
+        self.target_counts = counts if any_groups else None
+
+
 @dataclass
 class MLPSyncBatchInfo:
     num_dp_ranks: int
@@ -177,6 +222,7 @@ class MLPSyncBatchInfo:
     is_shutting_down: bool = False
     # This rank's listener drain state (see DPDrainColumn).
     drain_state: int = 0
+    short_turn: ShortTurnVote | None = None
 
     # some gathered elements
     tp0_info_cpu: torch.Tensor = None
@@ -208,6 +254,7 @@ class MLPSyncBatchInfo:
                 self.attention_pairs,
                 int(self.is_shutting_down),
                 self.drain_state,
+                *(self.short_turn.columns() if self.short_turn is not None else ()),
                 # Read as the last column; new fields go before it.
                 int(departure_pending()),
             ],
@@ -231,6 +278,7 @@ class MLPSyncBatchInfo:
                 0,  # attention_pairs
                 0,  # is_shutting_down
                 DRAIN_STATE_NO_LISTENER,  # drain_state
+                *((0, 0, 0, 0, 0, 0) if self.short_turn is not None else ()),
                 0,  # departure_pending: an absent slot cannot post an mlp_sync.
             ],
             device=device,
@@ -318,7 +366,10 @@ class MLPSyncBatchInfo:
         # tensor is its own stream sync. Copy the whole tensor, not the
         # `[:, 0, :]` slice -- that slice is non-contiguous once
         # attn_tp * attn_cp > 1, adding a gather kernel inside the wait.
-        tp0_info_cpu = global_info_tensor.cpu()[:, 0, :]
+        info_cpu = global_info_tensor.cpu()
+        if self.short_turn is not None:
+            self.short_turn.resolve(info_cpu, get_parallel().attn_dp_rank)
+        tp0_info_cpu = info_cpu[:, 0, :]
         self.tp0_info_cpu = tp0_info_cpu
         # Post-normalisation, so a stale retired row cannot hold the cohort in DRAIN.
         departure_observe(int(tp0_info_cpu[:, -1].sum()) == 0)
@@ -632,6 +683,7 @@ def prepare_mlp_sync_batch_raw(
     sync_wait_carry: Optional[DPSyncWaitCarry] = None,
     shutdown_vote: Optional[DPShutdownVote] = None,
     drain_column: Optional[DPDrainColumn] = None,
+    short_turn: ShortTurnVote | None = None,
 ):
     parallel = get_parallel()
     num_dp_ranks = parallel.num_dp_ranks
@@ -749,6 +801,7 @@ def prepare_mlp_sync_batch_raw(
         attention_pairs=_local_attention_pairs(local_batch),
         is_shutting_down=shutdown_vote is not None and shutdown_vote.local,
         drain_state=drain_column.local if drain_column is not None else 0,
+        short_turn=short_turn,
     )
 
     if num_dp_ranks == 1:
@@ -781,7 +834,8 @@ def prepare_mlp_sync_batch_raw(
         need_idle_batch = max(mlp_sync_info.global_num_tokens) > 0
 
     batch_to_gather = local_batch
-    if need_idle_batch:
+    # A target-only step still needs every rank, even after all decodes drain.
+    if need_idle_batch or (short_turn is not None and short_turn.target_counts):
         if local_batch is None:
             batch_to_gather = local_batch = get_idle_batch()
         elif local_batch.forward_mode.is_prebuilt():
@@ -789,6 +843,11 @@ def prepare_mlp_sync_batch_raw(
             batch_to_gather = local_batch.inner_idle_batch = get_idle_batch()
 
     if batch_to_gather is not None:
+        if short_turn is not None:
+            target_counts = short_turn.target_counts
+            if target_counts is not None and not require_mlp_tp_gather:
+                target_counts = [target_counts[parallel.attn_dp_rank]]
+            batch_to_gather.short_turn_target_counts = target_counts
         _update_gather_batch(
             batch_to_gather,
             mlp_sync_info,
@@ -876,7 +935,22 @@ class SchedulerDPAttnAdapter:
         """The iteration produced no batch, so its gather waits have no step to land on."""
         self.sync_wait_carry.seconds = 0.0
 
-    def prepare_mlp_sync_batch(self, local_batch: ScheduleBatch):
+    def short_turn_supported(self) -> bool:
+        parallel = get_parallel()
+        return (
+            parallel.attn_tp_size == 4
+            and parallel.attn_cp_size == 1
+            and parallel.num_dp_ranks > 1
+            and parallel.enable_dp_lm_head
+            and require_mlp_tp_gather()
+            and self.get_require_mlp_sync()
+            and not world_dp_gather_enabled()
+            and not should_skip_scheduler_all_gather(parallel.num_dp_ranks)
+        )
+
+    def prepare_mlp_sync_batch(
+        self, local_batch: ScheduleBatch, short_turn: ShortTurnVote | None = None
+    ):
         draft_require_mlp_tp_gather = None
         if self.spec_algorithm.is_eagle() or self.spec_algorithm.is_standalone():
             draft_moe_a2a_backend = get_spec().speculative_moe_a2a_backend
@@ -901,6 +975,7 @@ class SchedulerDPAttnAdapter:
             sync_wait_carry=self.sync_wait_carry,
             shutdown_vote=shutdown_vote,
             drain_column=drain_column,
+            short_turn=short_turn,
         )
         if drain_column.rows is not None and self.on_drain_rows is not None:
             self.on_drain_rows(drain_column.rows)
@@ -918,6 +993,7 @@ class SchedulerDPAttnAdapter:
         self,
         batch: Optional[ScheduleBatch],
         need_sync: Optional[bool] = None,
+        short_turn: ShortTurnVote | None = None,
     ) -> Optional[ScheduleBatch]:
         """
         Helper to prepare MLP sync batch for DP attention.
@@ -928,7 +1004,7 @@ class SchedulerDPAttnAdapter:
             need_sync: If specified, overrides self.get_require_mlp_sync() for prepare_mlp_sync_batch decision
         """
         if need_sync if need_sync is not None else self.get_require_mlp_sync():
-            batch = self.prepare_mlp_sync_batch(batch)
+            batch = self.prepare_mlp_sync_batch(batch, short_turn=short_turn)
         return batch
 
     def maybe_convert_decode_to_extend(

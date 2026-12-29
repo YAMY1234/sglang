@@ -104,6 +104,7 @@ if TYPE_CHECKING:
     from sglang.srt.managers.scheduler_components.request_retirer import (
         RequestRetirer,
     )
+    from sglang.srt.speculative.dspark_short_turn import ShortTurnStep
     from sglang.srt.speculative.spec_info import SpecInput, SpeculativeAlgorithm
 
 logger = logging.getLogger(__name__)
@@ -586,6 +587,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     extend_logprob_start_lens: List[int] = None
 
     # For DP attention
+    short_turn: ShortTurnStep | None = None
+    short_turn_target_counts: list[int] | None = None
     global_num_tokens: Optional[List[int]] = None
     global_num_tokens_for_logprob: Optional[List[int]] = None
     # The draft model can use a different MoE A2A backend than the target.
@@ -671,6 +674,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     def drop_inflight_step(self) -> None:
         for req in self.launched_reqs:
             req.inflight_steps -= 1
+        if self.short_turn is not None:
+            self.short_turn.turn.retire_step(self.short_turn)
 
     def is_dllm(self):
         return self.dllm_config is not None
@@ -1947,6 +1952,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         return ScheduleBatch(
             reqs=self.reqs[:],
             launched_reqs=self.launched_reqs,
+            short_turn=self.short_turn,
             external_load_token=self.external_load_token,
             chunked_req=self.chunked_req,
             extend_lens=self.extend_lens,

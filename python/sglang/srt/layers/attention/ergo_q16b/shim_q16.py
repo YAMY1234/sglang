@@ -4,6 +4,8 @@ import math
 
 import torch
 
+from sglang.srt.environ import envs
+
 from .tiles import D, N, PAGE
 
 SO = "startup JIT (Q16)"
@@ -89,6 +91,9 @@ def compile_variant(letter, *args):
         rescale_threshold=2.0 ** -8, use_tma_store=False, page_size=PAGE,
         merge_softmax_warp_groups=False,
     )
+    if letter == "b" and envs.SGLANG_ERGO_P_FMHA_SKIP_PADDING.get():
+        op.skip_empty_half = op.skip_padded_warps = op.share_rescale = True
+        print("SGLANG_ERGO_P_FMHA_SKIP_PADDING: on", flush=True)
     kernel = cute.compile(op, *_args(letter, *args), options="--opt-level 2")
     return _Compiled(letter, kernel)
 

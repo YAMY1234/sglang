@@ -2831,6 +2831,7 @@ class Envs:
     # ===================================================================
     # Ergo
     # ===================================================================
+    SGLANG_ERGO_D_SHORT_TURN = EnvBool(False)
     # Sequence-parallel extend under attention TP: the fp32 residual stream and
     # its norms stay on each rank's ceil(T / tp) token rows, the attention and
     # shared-expert row-parallel outputs are reduce-scattered onto them instead
@@ -2843,6 +2844,8 @@ class Envs:
     SGLANG_ERGO_PREFILL_SEQ_PARALLEL = EnvBool(False)
     SGLANG_ERGO_PREFILL_SEQ_PARALLEL_MIN_TOKENS = EnvInt(2048)
     SGLANG_ERGO_P_LAST_LAYER_LAST_TOKEN = EnvBool(False)
+    # Prefill global attention: no work for padding rows or an empty second query tile.
+    SGLANG_ERGO_P_FMHA_SKIP_PADDING = EnvBool(False)
     SGLANG_ERGO_P_EMBED_OWN_ROWS = EnvBool(False)
     # The sequence-parallel extend above (same MIN_TOKENS) under
     # --moe-a2a-backend megamoe: each rank's MegaMoE launch takes and returns its

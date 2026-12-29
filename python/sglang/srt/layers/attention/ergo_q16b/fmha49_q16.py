@@ -607,6 +607,9 @@ class BlackwellFusedMultiHeadAttentionForward:
         self.dynamic_work_stage = 1
         self.enable_ex2_emulation = enable_ex2_emulation
         self.abl = 0
+        self.skip_empty_half = False
+        self.skip_padded_warps = False
+        self.share_rescale = False
         self.rowsum_late = False  # accumulate the row sum after the P store (bitwise same order)
         # For most cases, seq barrier is needed to help keep the pipeline stable
         # But sometimes, compiler will schedule the barrier at an unexpected place
@@ -822,9 +825,10 @@ class BlackwellFusedMultiHeadAttentionForward:
         arch_state,
         q_slot,
         q_index,
+        issue=True,
     ):
         """One QK GEMM step; overrides may substitute arch-specific operands."""
-        return self.mma_qk(tiled_mma, tensor_args, pipeline_args)
+        return self.mma_qk(tiled_mma, tensor_args, pipeline_args, issue=issue)
 
     @cute.jit
     def _mma_pv_step(
@@ -836,10 +840,11 @@ class BlackwellFusedMultiHeadAttentionForward:
         skip_pv_args,
         arch_state,
         o_slot,
+        issue=True,
     ):
         """One PV GEMM step; overrides may issue extra arch-specific MMAs."""
         return self.mma_pv(
-            tiled_mma, whether_acc, tensor_args, pipeline_args, skip_pv_args
+            tiled_mma, whether_acc, tensor_args, pipeline_args, skip_pv_args, issue=issue
         )
 
     @cute.jit
@@ -1177,6 +1182,8 @@ class BlackwellFusedMultiHeadAttentionForward:
         if cutlass.const_expr(self.v_major_mode != OperandMajorMode.MN):
             raise RuntimeError("The layout of v is not supported")
 
+        # The b shim requests neither LSE nor sinks, so only the final sum is needed.
+        self.stats_cols = 1 if self.share_rescale else 2
         self.convert_k = self.q_dtype != self.k_dtype
         if cutlass.const_expr(self.convert_k):
             if cutlass.const_expr(
@@ -2885,6 +2892,11 @@ class BlackwellFusedMultiHeadAttentionForward:
                         seqlen_k = cum_seqlen_k[batch_coord + 1] - cuseqlen_k
                     continue_cond = seqlen_k <= 0
                 if not continue_cond:
+                    issue_q1 = True
+                    if cutlass.const_expr(self.skip_empty_half):
+                        issue_q1 = (
+                            curr_block_coord[0] * self.cta_tiler[0] + self.qk_mma_tiler[0]
+                        ) < seqlen_q
                     # Wait for Q0
                     q0_handle = load_q_consumer.wait_and_advance()
                     tSrQ0 = tSrQ[None, None, None, q0_handle.index]
@@ -2916,6 +2928,7 @@ class BlackwellFusedMultiHeadAttentionForward:
                         mma_arch_state,
                         1,
                         q1_handle.index,
+                        issue=issue_q1,
                     )
                     # Release K0
                     k_handle.release()
@@ -2974,6 +2987,7 @@ class BlackwellFusedMultiHeadAttentionForward:
                             mma_arch_state,
                             1,
                             q1_handle.index,
+                            issue=issue_q1,
                         )
                         # Release Ki
                         k_handle.release()
@@ -2991,6 +3005,7 @@ class BlackwellFusedMultiHeadAttentionForward:
                             ),
                             mma_arch_state,
                             1,
+                            issue=issue_q1,
                         )
                         pv_whether_acc = True
                         # Release Vi-1
@@ -3031,6 +3046,7 @@ class BlackwellFusedMultiHeadAttentionForward:
                         ),
                         mma_arch_state,
                         1,
+                        issue=issue_q1,
                     )
                     # Release Vi_end
                     v_handle.release()
@@ -3291,7 +3307,7 @@ class BlackwellFusedMultiHeadAttentionForward:
             cS = cute.make_identity_tensor((self.qk_mma_tiler[0], self.qk_mma_tiler[1]))
             tScS = qk_thr_mma.partition_C(cS)
 
-            tStS_vec_layout = cute.composition(tStS.layout, cute.make_layout((128, 2)))
+            tStS_vec_layout = cute.composition(tStS.layout, cute.make_layout((128, self.stats_cols)))
 
             tStS_vec0 = cute.make_tensor(
                 tStS.iterator + self.tmem_vec0_offset, tStS_vec_layout
@@ -3300,10 +3316,10 @@ class BlackwellFusedMultiHeadAttentionForward:
                 tStS.iterator + self.tmem_vec1_offset, tStS_vec_layout
             )
 
-            tScS_vec_layout = cute.composition(tScS.layout, cute.make_layout((128, 2)))
+            tScS_vec_layout = cute.composition(tScS.layout, cute.make_layout((128, self.stats_cols)))
             tScS_vec = cute.make_tensor(tScS.iterator, tScS_vec_layout)
             tmem_load_v_atom = cute.make_copy_atom(
-                tcgen05.copy.Ld32x32bOp(tcgen05.copy.Repetition(2)),
+                tcgen05.copy.Ld32x32bOp(tcgen05.copy.Repetition(self.stats_cols)),
                 self.qk_acc_dtype,
             )
             tiled_tmem_load_vec = tcgen05.make_tmem_copy(tmem_load_v_atom, tStS_vec0)
@@ -3502,24 +3518,34 @@ class BlackwellFusedMultiHeadAttentionForward:
                             0,
                         )
                         row_idx += self.qk_mma_tiler[0]
-                        # Normalize O1 and st.global to global memory
-                        s1_corr_consumer, mma_corr_consumer = self.correction_epilog(
-                            pv_thr_mma,
-                            tiled_tmem_load_vec,
-                            (
-                                tOtO1,
-                                tTMEM_LOAD_VECtS1,
-                                tTMEM_LOAD_VECcS,
-                                gO1,
-                                mLSE,
-                                mSink,
-                                mO_sf,
-                            ),
-                            (s1_corr_consumer, mma_corr_consumer),
-                            (row_idx, *value_args),
-                            corr_arch_state,
-                            1,
-                        )
+                        empty_half = False
+                        if cutlass.const_expr(self.skip_empty_half):
+                            empty_half = (
+                                curr_block_coord[0] * self.cta_tiler[0] + self.qk_mma_tiler[0]
+                            ) >= seqlen_q
+                        if empty_half:
+                            # No PV1 wrote O1. Retire both final tokens without reading it.
+                            s1_corr_consumer.wait_and_advance().release()
+                            mma_corr_consumer.wait_and_advance().release()
+                        else:
+                            # Normalize O1 and st.global to global memory
+                            s1_corr_consumer, mma_corr_consumer = self.correction_epilog(
+                                pv_thr_mma,
+                                tiled_tmem_load_vec,
+                                (
+                                    tOtO1,
+                                    tTMEM_LOAD_VECtS1,
+                                    tTMEM_LOAD_VECcS,
+                                    gO1,
+                                    mLSE,
+                                    mSink,
+                                    mO_sf,
+                                ),
+                                (s1_corr_consumer, mma_corr_consumer),
+                                (row_idx, *value_args),
+                                corr_arch_state,
+                                1,
+                            )
                 # End of if not continue_cond
                 # Advance to next tile
                 if cutlass.const_expr(self.use_dynamic_work_scheduler):
@@ -3562,6 +3588,7 @@ class BlackwellFusedMultiHeadAttentionForward:
         tensor_args: Tuple,
         pipeline_args: Tuple,
         pipeline_tokens: Tuple = (None, None),
+        issue=True,
     ) -> Tuple[pipeline.PipelineProducer, pipeline.PipelineProducer]:
         """Perform a single step of the QK GEMM computation on a block of attention scores.
 
@@ -3589,17 +3616,18 @@ class BlackwellFusedMultiHeadAttentionForward:
         veci_handle.commit()
         # 3. gemm
         num_kphases = cute.size(tSrQi, mode=[2])
-        for kphase_idx in cutlass.range(num_kphases, unroll_full=True):
-            kphase_coord = (None, None, kphase_idx)
-            tiled_mma.set(tcgen05.Field.ACCUMULATE, kphase_idx != 0)
-            if cutlass.const_expr(not (self.abl & 32)):
-                cute.gemm(
-                    tiled_mma,
-                    tStSi,
-                    tSrQi[kphase_coord],
-                    tSrK[kphase_coord],
-                    tStSi,
-                )
+        if issue:
+            for kphase_idx in cutlass.range(num_kphases, unroll_full=True):
+                kphase_coord = (None, None, kphase_idx)
+                tiled_mma.set(tcgen05.Field.ACCUMULATE, kphase_idx != 0)
+                if cutlass.const_expr(not (self.abl & 32)):
+                    cute.gemm(
+                        tiled_mma,
+                        tStSi,
+                        tSrQi[kphase_coord],
+                        tSrK[kphase_coord],
+                        tStSi,
+                    )
         # 4. release S0
         si_handle.commit()
         return mma_si_producer, si_corr_producer
@@ -3612,6 +3640,7 @@ class BlackwellFusedMultiHeadAttentionForward:
         tensor_args: Tuple,
         pipeline_args: Tuple,
         skip_pv_args: Tuple,
+        issue=True,
     ) -> Tuple[
         pipeline.PipelineProducer,
         pipeline.PipelineConsumer,
@@ -3660,7 +3689,7 @@ class BlackwellFusedMultiHeadAttentionForward:
                         tOrVi[kphase_coord],
                         tOtOi,
                     )
-        else:
+        elif issue:
             for kphase_idx in cutlass.range(num_kphases, unroll_full=True):
                 kphase_coord = (None, None, kphase_idx)
                 tiled_mma.set(tcgen05.Field.ACCUMULATE, whether_acc or kphase_idx != 0)
@@ -4057,7 +4086,7 @@ class BlackwellFusedMultiHeadAttentionForward:
         tilePlikeFP32 = self.qk_mma_tiler[1] // Float32.width * self.v_dtype.width
         tScS = qk_thr_mma.partition_C(cS)
         enable_skip_softmax = skip_softmax_threshold_log2 is not None
-        tScS_vec_layout = cute.composition(tScS.layout, cute.make_layout((128, 2)))
+        tScS_vec_layout = cute.composition(tScS.layout, cute.make_layout((128, self.stats_cols)))
         tScS_vec = cute.make_tensor(tScS.iterator, tScS_vec_layout)
         tScS_P_layout = cute.composition(
             tScS.layout, cute.make_layout((128, tilePlikeFP32))
@@ -4280,7 +4309,14 @@ class BlackwellFusedMultiHeadAttentionForward:
         row_max_safe = row_max
         if row_max == -cutlass.Float32.inf:
             row_max_safe = 0.0
-        if cutlass.const_expr(self.rescale_threshold > 0.0):
+        if cutlass.const_expr(self.share_rescale):
+            # Negating the rounded delta gives the same exp2 input as old - new.
+            delta = (row_max_safe - old_row_max) * scale_softmax_log2
+            if delta <= self.rescale_threshold:
+                row_max_safe = old_row_max
+                delta = Float32(0.0)
+            factor = cute.math.exp2(-delta, fastmath=True)
+        elif cutlass.const_expr(self.rescale_threshold > 0.0):
             if (
                 row_max_safe - old_row_max
             ) * scale_softmax_log2 <= self.rescale_threshold:
@@ -4288,8 +4324,11 @@ class BlackwellFusedMultiHeadAttentionForward:
         tTMEM_STORE_VECrS = cute.make_rmem_tensor(
             tTMEM_STORE_VECcS.shape, self.qk_acc_dtype
         )
-        tTMEM_STORE_VECrS[0] = old_row_max
-        tTMEM_STORE_VECrS[1] = row_max_safe
+        if cutlass.const_expr(self.share_rescale):
+            tTMEM_STORE_VECrS[0] = factor
+        else:
+            tTMEM_STORE_VECrS[0] = old_row_max
+            tTMEM_STORE_VECrS[1] = row_max_safe
         vec_i_peek_status = si_corr_producer.try_acquire()
         tTMEM_STORErS_x4 = cute.make_rmem_tensor(tTMEM_STOREcS.shape, self.qk_acc_dtype)
         tTMEM_STORErS_x4_e = cute.make_tensor(
@@ -4356,8 +4395,11 @@ class BlackwellFusedMultiHeadAttentionForward:
         if cutlass.const_expr(not self.enable_mma_rowsum):
             # With the MMA row sum the correction warp rescales the TMEM
             # accumulator instead; the softmax warp carries no online sum.
-            acc_scale_ = scale * (old_row_max - row_max_safe)
-            acc_scale = cute.math.exp2(acc_scale_, fastmath=True) * 0.5
+            if cutlass.const_expr(self.share_rescale):
+                acc_scale = factor * 0.5
+            else:
+                acc_scale_ = scale * (old_row_max - row_max_safe)
+                acc_scale = cute.math.exp2(acc_scale_, fastmath=True) * 0.5
         if cutlass.const_expr(self.enable_sequence_barrier):
             self._sequence_barrier(stage).arrive_and_wait()
         if cutlass.const_expr(self.enable_fp16_mixed_softmax):
@@ -4656,7 +4698,7 @@ class BlackwellFusedMultiHeadAttentionForward:
         )
         tilePlikeFP32 = self.qk_mma_tiler[1] // 32 * self.v_dtype.width
         tScS = qk_thr_mma.partition_C(cS_base)
-        tStS_vec_layout = cute.composition(tStS.layout, cute.make_layout((128, 2)))
+        tStS_vec_layout = cute.composition(tStS.layout, cute.make_layout((128, self.stats_cols)))
         tmem_vec_offset = self.tmem_vec0_offset + stage * (
             self.tmem_vec1_offset - self.tmem_vec0_offset
         )
@@ -4667,7 +4709,7 @@ class BlackwellFusedMultiHeadAttentionForward:
         tStS_skip_softmax = cute.make_tensor(
             tStS.iterator + tmem_skip_softmax_offset, tStS_vec_layout
         )
-        tScS_vec_layout = cute.composition(tScS.layout, cute.make_layout((128, 2)))
+        tScS_vec_layout = cute.composition(tScS.layout, cute.make_layout((128, self.stats_cols)))
         tScS_vec = cute.make_tensor(tScS.iterator, tScS_vec_layout)
         tStS_P_layout = cute.composition(
             tStS.layout, cute.make_layout((128, tilePlikeFP32))
@@ -4694,7 +4736,7 @@ class BlackwellFusedMultiHeadAttentionForward:
         thr_tmem_load = tiled_tmem_load.get_slice(thread_idx)
         tTMEM_LOADtS = thr_tmem_load.partition_S(tStSi)
         tmem_store_vec_atom = cute.make_copy_atom(
-            tcgen05.copy.St32x32bOp(tcgen05.copy.Repetition(2)),
+            tcgen05.copy.St32x32bOp(tcgen05.copy.Repetition(self.stats_cols)),
             self.qk_acc_dtype,
         )
         tiled_tmem_store_vec = tcgen05.make_tmem_copy(tmem_store_vec_atom, tStS_vec)
@@ -4838,21 +4880,67 @@ class BlackwellFusedMultiHeadAttentionForward:
                     inplace_producer,
                     inplace_consumer,
                 )
-                # 1. Leading mask loop
-                loop_args = (st_cnt, ld_mask_cnt, end_cnt)
-                stats_args, pipeline_args_ = softmax_loop_fn(
-                    True, loop_args, stats_args, pipeline_args_
-                )
-                # 2. Unmasked loop
-                loop_args = (st_cnt + ld_mask_cnt, unmask_cnt, end_cnt)
-                stats_args, pipeline_args_ = softmax_loop_fn(
-                    False, loop_args, stats_args, pipeline_args_
-                )
-                # 3. Trailing mask loop
-                loop_args = (st_cnt + ld_mask_cnt + unmask_cnt, tl_mask_cnt, end_cnt)
-                stats_args, pipeline_args_ = softmax_loop_fn(
-                    True, loop_args, stats_args, pipeline_args_
-                )
+                padding = False
+                if cutlass.const_expr(self.skip_padded_warps):
+                    # LdRed32x32b assigns consecutive rows to one warp. Never split a warp.
+                    warp_row = (thread_idx // self.threads_per_warp) * self.threads_per_warp
+                    padding = logical_offset[0] + warp_row >= seqlen_q_
+                elif cutlass.const_expr(self.skip_empty_half and stage == 1):
+                    padding = logical_offset[0] >= seqlen_q_
+                if padding:
+                    # The peer still stores P over our S. Match every pipeline phase,
+                    # including the extra initial/final in-place handshake outside this loop.
+                    neutral = cute.make_rmem_tensor(tTMEM_STORE_VECcS.shape, self.qk_acc_dtype)
+                    neutral[0] = Float32(1.0)
+                    if cutlass.const_expr(not self.share_rescale):
+                        neutral[1] = Float32(1.0)
+                    write_p = True
+                    if cutlass.const_expr(self.skip_empty_half and stage == 1):
+                        write_p = logical_offset[0] < seqlen_q_
+                    for i in cutlass.range(st_cnt, end_cnt, 1, unroll=1):
+                        mma_si_consumer.wait_and_advance().release()
+                        inplace_producer.commit()
+                        inplace_producer.advance()
+                        vec_handle = si_corr_producer.acquire_and_advance()
+                        cute.copy(tiled_tmem_store_vec, neutral, tTMEM_STORE_VECtS)
+                        cute.arch.fence_view_async_tmem_store()
+                        vec_handle.commit()
+                        inplace_consumer.wait_and_advance()
+                        pi_handle = pi_mma_producer.acquire_and_advance()
+                        if write_p:
+                            # PV still reads these rows. Use the register-side copy shape.
+                            p_layout = cute.composition(
+                                tScS.layout, cute.make_layout((128, tilePlikeFP32))
+                            )
+                            p_coords = thr_tmem_store.partition_S(
+                                cute.make_tensor(tScS.iterator, p_layout)
+                            )
+                            zeros = cute.make_rmem_tensor(p_coords.shape, self.qk_acc_dtype)
+                            zeros.fill(0.0)
+                            cute.copy(tiled_tmem_store, zeros, tTMEM_STOREtS_x4)
+                            cute.arch.fence_view_async_tmem_store()
+                        pi_handle.commit()
+                    stats_args = (Float32(1.0), Float32(0.0))
+                    pipeline_args_ = (
+                        si_peek_status, mma_si_consumer, si_corr_producer,
+                        pi_mma_producer, inplace_producer, inplace_consumer,
+                    )
+                else:
+                    # 1. Leading mask loop
+                    loop_args = (st_cnt, ld_mask_cnt, end_cnt)
+                    stats_args, pipeline_args_ = softmax_loop_fn(
+                        True, loop_args, stats_args, pipeline_args_
+                    )
+                    # 2. Unmasked loop
+                    loop_args = (st_cnt + ld_mask_cnt, unmask_cnt, end_cnt)
+                    stats_args, pipeline_args_ = softmax_loop_fn(
+                        False, loop_args, stats_args, pipeline_args_
+                    )
+                    # 3. Trailing mask loop
+                    loop_args = (st_cnt + ld_mask_cnt + unmask_cnt, tl_mask_cnt, end_cnt)
+                    stats_args, pipeline_args_ = softmax_loop_fn(
+                        True, loop_args, stats_args, pipeline_args_
+                    )
 
                 # Unpack pipeline_args
                 (
@@ -4871,7 +4959,8 @@ class BlackwellFusedMultiHeadAttentionForward:
                     tTMEM_STORE_VECcS.shape, self.qk_acc_dtype
                 )
                 tTMEM_STORE_VECrS[0] = stats_args[0]
-                tTMEM_STORE_VECrS[1] = stats_args[1]
+                if cutlass.const_expr(not self.share_rescale):
+                    tTMEM_STORE_VECrS[1] = stats_args[1]
                 vec_i_handle = si_corr_producer.acquire_and_advance()
                 cute.copy(tiled_tmem_store_vec, tTMEM_STORE_VECrS, tTMEM_STORE_VECtS)
                 cute.arch.fence_view_async_tmem_store()
@@ -5005,7 +5094,7 @@ class BlackwellFusedMultiHeadAttentionForward:
         tTMEM_LOAD_VECrS = cute.make_rmem_tensor(
             tTMEM_LOAD_VECcS.shape, self.qk_acc_dtype
         )
-        # Wait for vec_i (row_wise current max & previous max)
+        # Wait for vec_i (old/new maxima or their rescale factor)
         vec_i_handle = si_corr_consumer.wait_and_advance()
         cute.copy(tiled_tmem_load_vec, tTMEM_LOAD_VECtSi, tTMEM_LOAD_VECrS)
         cute.arch.fence_view_async_tmem_load()
@@ -5013,15 +5102,22 @@ class BlackwellFusedMultiHeadAttentionForward:
         # Wait for Oi (peek-token aware: None/False falls back to blocking).
         oi_handle = mma_corr_consumer.wait_and_advance(oi_peek_status)
         next_oi_peek_status = cutlass.Boolean(False)
-        vote_ballot_cnt = cute.arch.vote_ballot_sync(
-            tTMEM_LOAD_VECrS[0] != tTMEM_LOAD_VECrS[1]
-        )
+        if cutlass.const_expr(self.share_rescale):
+            # Changed maxima have delta > 2^-8, so exp2(-delta) cannot round to 1.
+            vote_ballot_cnt = cute.arch.vote_ballot_sync(tTMEM_LOAD_VECrS[0] != 1.0)
+        else:
+            vote_ballot_cnt = cute.arch.vote_ballot_sync(
+                tTMEM_LOAD_VECrS[0] != tTMEM_LOAD_VECrS[1]
+            )
         should_rescale = vote_ballot_cnt != 0
         if cutlass.const_expr(self.abl & 8):
             should_rescale = vote_ballot_cnt == vote_ballot_cnt + 1
         if should_rescale:
-            scale_ = scale_softmax_log2 * (tTMEM_LOAD_VECrS[0] - tTMEM_LOAD_VECrS[1])
-            scale = cute.math.exp2(scale_, fastmath=True)
+            if cutlass.const_expr(self.share_rescale):
+                scale = tTMEM_LOAD_VECrS[0]
+            else:
+                scale_ = scale_softmax_log2 * (tTMEM_LOAD_VECrS[0] - tTMEM_LOAD_VECrS[1])
+                scale = cute.math.exp2(scale_, fastmath=True)
             if cutlass.const_expr(self.enable_mma_rowsum):
                 tiled_tmem_load_rowsum = arch_state[0]
                 tiled_tmem_store_rowsum = arch_state[1]

@@ -245,6 +245,13 @@ class DataParallelController:
         self._scheduler_init_info_lock = threading.Lock()
         self._scheduler_init_infos: list[dict] = []
 
+        self.short_turn = (
+            envs.SGLANG_ERGO_D_SHORT_TURN.get()
+            and get_disagg().disaggregation_mode == "decode"
+            and parallel.attn_dp_enabled
+            and self.load_balance_method == LoadBalanceMethod.ROUND_ROBIN
+        )
+
         # Launch data parallel workers
         self.scheduler_procs = []
         self.local_kv_hint_sources = []
@@ -727,10 +734,22 @@ class DataParallelController:
                     slot,
                     bind_host,
                 )
+            if self.short_turn:
+                from sglang.srt.disaggregation.short_turn import RankHints
+
+                port, hints = get_zmq_socket_on_host(
+                    self.context, zmq.PULL, host=bind_host, restrict_peers=True
+                )
+                # The final port travels in the existing worker handshake.
+                worker_ports.append(port)
+                self.rank_hints = RankHints(hints)
+                self.dispatching = self.short_turn_scheduler
             broadcasted_ports = self._broadcast_worker_ports(server_args, worker_ports)
         else:
             broadcasted_ports = self._broadcast_worker_ports(server_args, None)
 
+        if self.short_turn:
+            self.hint_endpoint = NetworkAddress(bind_host, broadcasted_ports.pop()).to_tcp()
         self.launch_tensor_parallel_group(
             server_args, port_args, 0, None, broadcasted_ports
         )
@@ -802,6 +821,8 @@ class DataParallelController:
                     # so all dp ranks should use the same nccl port.
                     rank_port_args.nccl_port = port_args.nccl_port
                     rank_port_args.instance_id = port_args.instance_id
+                    if self.short_turn:
+                        rank_port_args.short_turn_hints = (self.hint_endpoint, dp_rank)
 
                 gpu_id = (
                     get_device().base_gpu_id
@@ -944,6 +965,18 @@ class DataParallelController:
             sock_send(self.workers[rank], req)
             return True
         return False
+
+    def short_turn_scheduler(self, req: Req):
+        if (
+            isinstance(req, TokenizedGenerateReqInput)
+            and req.routed_dp_rank is None
+            and req.input_ids is not None
+        ):
+            slot = self.rank_hints.choose(req.input_ids, req.cache_salt, self._routable_workers())
+            if slot is not None:
+                sock_send(self.workers[slot], req)
+                return
+        self.round_robin_scheduler(req)
 
     def round_robin_scheduler(self, req: Req):
         if self.maybe_external_dp_rank_routing(req):
