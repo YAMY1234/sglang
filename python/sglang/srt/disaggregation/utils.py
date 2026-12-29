@@ -17,6 +17,7 @@ from typing import (
     Iterable,
     List,
     Literal,
+    NamedTuple,
     Optional,
     Sequence,
     Tuple,
@@ -67,6 +68,22 @@ logger = logging.getLogger(__name__)
 #########################
 # Constants & Enums
 #########################
+
+
+RELEASE_VOID = 2
+
+
+class VoidRoom(NamedTuple):
+    new_room: int
+
+
+def fresh_room(old_room: int) -> int:
+    import uuid
+
+    room = uuid.uuid4().int & ((1 << 63) - 1)
+    while room == old_room:
+        room = uuid.uuid4().int & ((1 << 63) - 1)
+    return room
 
 
 def pp_sync_polls(
@@ -186,6 +203,10 @@ def poll_and_all_reduce_prefill_pp_sections(
             )
         )
         payload = [rooms, [[next(flat) for _ in section] for section in sections]]
+        if KVPoll.Failed in payload[1][-1]:
+            _resolve_failures(
+                payload[1][-1], sections[-1], attn_cp_cpu_group, attn_tp_cpu_group
+            )
     pp0_rooms, polls = pp_sync_polls(
         payload, pp_group, pp_rank, pp_size, pp_poll_send_window, p2p_tag
     )
@@ -754,15 +775,34 @@ def _agree_transfer_release(
     polls = _all_reduce_attn_tp_cp(local_polls, attn_cp_cpu_group, attn_tp_cpu_group)
     if KVPoll.Failed not in polls:
         return polls, frozenset()
+    return polls, _resolve_failures(
+        polls, pollers, attn_cp_cpu_group, attn_tp_cpu_group, local_polls
+    )
+
+
+def _resolve_failures(polls, pollers, cp_group, tp_group, local_polls=None):
     failed = [i for i, poll in enumerate(polls) if poll == KVPoll.Failed]
-    # A rank whose own poll did not fail holds no reason and stays neutral;
-    # the MIN reduce lets a transfer error on any rank outrank an abort.
-    aborted = [
-        int(local_polls[i] != KVPoll.Failed or pollers[i].failed_by_requested_abort())
-        for i in failed
-    ]
-    aborted = _all_reduce_attn_tp_cp(aborted, attn_cp_cpu_group, attn_tp_cpu_group)
-    return polls, frozenset(i for i, flag in zip(failed, aborted) if flag)
+    reasons = []
+    for i in failed:
+        sender = pollers[i]
+        # The bootstrap sections only retain the reduced polls. A peer may
+        # have seen Failed before this rank received the replicated status.
+        local = sender.poll_pp_consensus() if local_polls is None else local_polls[i]
+        if local != KVPoll.Failed:
+            reasons.append(RELEASE_VOID + 1)  # neutral under MIN
+        elif hasattr(sender, "pp_failure_reason") and get_parallel().pp_size > 1:
+            reasons.append(sender.pp_failure_reason())
+        else:
+            reasons.append(int(sender.failed_by_requested_abort()))
+    reasons = _all_reduce_attn_tp_cp(reasons, cp_group, tp_group)
+    if RELEASE_VOID in reasons:
+        from sglang.srt.distributed.communication_op import attn_cp_tp_broadcast_pyobj
+
+        indices = [i for i, reason in zip(failed, reasons) if reason == RELEASE_VOID]
+        rooms = [fresh_room(pollers[i].bootstrap_room) for i in indices]
+        for i, room in zip(indices, attn_cp_tp_broadcast_pyobj(rooms)):
+            polls[i] = VoidRoom(room)
+    return frozenset(i for i, reason in zip(failed, reasons) if reason == 1)
 
 
 def _all_reduce_attn_tp_cp(

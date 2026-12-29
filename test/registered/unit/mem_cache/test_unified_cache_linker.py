@@ -366,6 +366,7 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         session=False,
         metrics=None,
         load_mode="prefetch",
+        claimer=None,
     ):
         cfg = CacheConfig(
             page_size=1 if mamba else 2,
@@ -385,6 +386,7 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         backend = _FakeLinker()
         if swa:
             backend.pools[PoolName.SWA] = object()
+        backend.local_tier_claimer = claimer
         backend.load_mode = load_mode
         backend.prefetch_policy = policy
         backend.prefetch_futures = []
@@ -458,6 +460,37 @@ class TestLinkerDevicePrefetch(CustomTestCase):
             tree_cache=cache,
         )
         Scheduler._prefetch_kvcache(scheduler, req)
+
+    def test_handover_adopts_full_page_and_loads_window_in_one_pick(self):
+        for refuse in (False, True):
+            with self.subTest(refuse=refuse):
+                claimer = MagicMock()
+                cache, backend, req, allocator = self._fixture(
+                    swa=True, load_mode="layer_wise", claimer=claimer
+                )
+                full = allocator.full_attn_allocator
+                page = full.alloc(2)
+                claimer.claim_local.return_value = SimpleNamespace(
+                    accepted=[(2, 0, 1)], pages=[int(page[0]) // 2]
+                )
+                cache.linker.hit_markers[req.rid] = ExternalCacheHitMarker(
+                    ["a", "b"], device_hit_len=2
+                )
+                if refuse:
+                    backend.load = MagicMock(return_value=False)
+                length, _ = cache.linker.load_back(req)
+                claimer.claim_local.assert_called_once_with(req.rid, 1, 3)
+                if refuse:
+                    assert length == 0
+                    self._assert_balanced(cache, allocator)
+                    continue
+                assert length == 4 and full.available_size() == 28
+                kv, window = backend.queued_loads[req.rid]
+                assert kv.keys == ["a", "b"] and window.keys == ["b"]
+                assert torch.equal(kv.device_indices[-2:], page)
+                assert torch.equal(
+                    allocator.translate_loc_from_full_to_swa(page), window.device_indices
+                )
 
     def test_layer_wise_hit_needs_this_rank_to_hold_the_agreed_prefix(self):
         """A layer-wise hit agreed below this rank's longest hit is kept only if this rank can lease it; agreeing ranks pay no extra collective."""

@@ -24,6 +24,7 @@ from sglang.srt.disaggregation import utils  # noqa: E402
 from sglang.srt.disaggregation.base import KVPoll  # noqa: E402
 from sglang.srt.disaggregation.common.conn import (  # noqa: E402
     CommonKVManager,
+    _pp_abort_key,
     _pp_held_key,
 )
 from sglang.srt.disaggregation.mode import DisaggregationMode  # noqa: E402
@@ -81,9 +82,10 @@ class _PPGroup:
 class _Sender:
     """Reads the stage's real store the way CommonKVSender does."""
 
-    def __init__(self, kv_mgr, room):
+    def __init__(self, kv_mgr, room, new_room=None, **kwargs):
+        self.bootstrap_server_url = "test"
         self.kv_mgr = kv_mgr
-        self.bootstrap_room = room
+        self.bootstrap_room = room if new_room is None else new_room
         self.local_polls = 0
 
     def poll(self):
@@ -93,15 +95,20 @@ class _Sender:
     def poll_pp_release(self):
         return CommonKVManager.check_status_pp_release(self.kv_mgr, self.bootstrap_room)
 
-    def failed_by_requested_abort(self):
-        return CommonKVManager._failed_by_requested_abort_pp(
+    def poll_pp_consensus(self):
+        return CommonKVManager.check_status_pp_consensus(
             self.kv_mgr, self.bootstrap_room
         )
 
+    def pp_failure_reason(self):
+        return self.kv_mgr.pp_failure_reason(self.bootstrap_room)
+
     def clear(self):
-        pass
+        self.kv_mgr.request_status.pop(_pp_abort_key(self.bootstrap_room), None)
+        self.kv_mgr.request_status.pop(self.bootstrap_room, None)
 
     def failure_exception(self):
+        self.clear()
         raise RuntimeError(self.kv_mgr.failure_records.get(self.bootstrap_room))
 
     def get_transfer_metric(self):
@@ -121,6 +128,14 @@ class _Stage(SchedulerDisaggregationPrefillMixin):
             _status_lock=threading.Lock(),
             deferred_bootstrap=None,
         )
+        for name in (
+            "void_prefill_load",
+            "clear_void_prefill_load",
+            "pp_failure_reason",
+        ):
+            setattr(
+                self.kv_mgr, name, partial(getattr(CommonKVManager, name), self.kv_mgr)
+            )
         self.kv_mgr._room_awaits_release = partial(
             CommonKVManager._room_awaits_release, self.kv_mgr
         )
@@ -190,6 +205,10 @@ class TestPPPrefillReleaseConsensus(CustomTestCase):
         self._patches = [
             patch.object(utils, "_all_reduce_polls", lambda polls, group: polls),
             patch.object(prefill_module, "prepare_abort", _classify),
+            patch(
+                "sglang.srt.distributed.communication_op.attn_cp_tp_broadcast_pyobj",
+                lambda x: x,
+            ),
         ]
         for p in self._patches:
             p.start()
@@ -215,6 +234,192 @@ class TestPPPrefillReleaseConsensus(CustomTestCase):
 
     def _both(self, rid, room):
         return self.pp0.transfer(rid, room), self.pp1.transfer(rid, room)
+
+    def _result(self, stage, reqs, failed=(), parked=False, size=2):
+        def drop_failed(batch):
+            for req in batch:
+                if req.rid in failed:
+                    prefill_module.void_failed_load(req)
+            return []
+
+        def retry(req, src, *, new_room, hold_kv):
+            self.assertIs(hold_kv, linker.hold_kv)
+            self.assertIs(req.owner_list, src)
+            req.bootstrap_room = new_room
+            move([req], stage.waiting_queue)
+
+        linker = Mock()
+        stage.tree_cache = SimpleNamespace(
+            linker=SimpleNamespace(cache_linker=linker),
+            external_linker_finishes_itself=True,
+            drop_failed_external_loads=drop_failed,
+        )
+        stage.enable_unified_cache_external_linker = True
+        stage.chunked_req = None
+        stage.prefill_launched_reqs = IndexedReqList(ListKind.PREFILL_LAUNCHED)
+        stage.waiting_queue = IndexedReqList(ListKind.WAITING)
+        move(reqs, stage.prefill_launched_reqs)
+        stage._pp_sync_voided_loads = Mock()
+        stage.requeue_failed_load = retry
+        stage.kv_mgr.quarantine_eager_recompute_sender = Mock()
+        stage.kv_mgr.request_eager_recompute = Mock()
+        stage.kv_mgr.install_eager_recompute_sender = Mock()
+        stage.kv_mgr.revoke_eager_recompute = Mock()
+        stage.batch_result_processor = stage.metrics_reporter = Mock()
+        stage.spec_algorithm = Mock(is_eagle=lambda: False)
+        stage.maybe_send_health_check_signal = stage.checkpoint_disagg_prefill = Mock()
+        stage._can_send_kv_on_transfer_info = lambda: False
+        stage.sent = []
+        stage.send_kv = lambda req: stage.sent.append(req.rid)
+        for req in reqs:
+            req.pending_bootstrap = parked
+            req.to_finish = req.grammar = req.discard_output_reason = None
+            req.request_discard = lambda reason, r=req: setattr(
+                r, "discard_output_reason", reason
+            )
+            req.return_sampling_mask = False
+            req.output_ids = []
+            req.time_stats = Mock()
+            req.disagg_kv_sender.mark_prefill_complete = Mock()
+        batch = Mock(reqs=reqs, chunked_req=None, spec_info=None)
+        result = Mock(
+            copy_done=None,
+            logits_output=None,
+            next_draft_input=None,
+            auxiliary_host_output=None,
+            routed_experts_output=None,
+            indexer_topk_output=None,
+            kv_weight_version_record=None,
+        )
+        result.next_token_ids.tolist.return_value = [1] * len(reqs)
+        with (
+            get_parallel().override(pp_rank=stage.pp_rank, pp_size=size, tp_rank=0),
+            patch.object(
+                prefill_module,
+                "get_disagg",
+                return_value=SimpleNamespace(
+                    disaggregation_decode_allocation_policy="prefill_complete"
+                ),
+            ),
+        ):
+            stage.process_batch_result_disagg_prefill(batch, result)
+
+    def test_healthy_load_sends_at_local_result_without_store_access(self):
+        reqs = self._both("good", 8)
+        self._replicated(8, [KVPoll.Transferring] * 2)
+        for stage, req in zip((self.pp0, self.pp1), reqs):
+            with patch.object(
+                stage.kv_mgr, "request_status", wraps=stage.store
+            ) as store:
+                self._result(stage, [req])
+                self.assertEqual(stage.sent, ["good"])
+                req.disagg_kv_sender.mark_prefill_complete.assert_called_once()
+                self.assertEqual(store.mock_calls, [])
+                stage.release()
+                self.assertEqual(store.collect.call_count, 1 - stage.pp_rank)
+                stage._pp_sync_voided_loads.assert_not_called()
+
+    def _failed_results(self, both=False, parked=False):
+        bad = self._both("bad", 8)
+        good = self._both("good", 9)
+        for i, stage in enumerate((self.pp0, self.pp1)):
+            fails = both or i == 1
+            self._result(stage, [bad[i], good[i]], ["bad"] if fails else [], parked)
+            self.assertEqual(
+                stage.sent, [] if parked else ["good"] if fails else ["bad", "good"]
+            )
+            self.assertEqual(
+                bad[i].disagg_kv_sender.mark_prefill_complete.call_count, int(not fails)
+            )
+            good[i].disagg_kv_sender.mark_prefill_complete.assert_called_once()
+        self._replicated(
+            8, [KVPoll.Failed if both else KVPoll.Transferring, KVPoll.Failed]
+        )
+        return bad
+
+    def _assert_retry(self, bad, parked=False):
+        self.assertEqual(bad[0].bootstrap_room, bad[1].bootstrap_room)
+        self.assertNotIn(bad[0].bootstrap_room, (None, 8))
+        for stage, req in zip((self.pp0, self.pp1), bad):
+            self.assertEqual(list(stage.waiting_queue), [req])
+            stage.tree_cache.linker.cache_linker.load_requeued.assert_called_once_with(
+                "bad"
+            )
+            self.assertEqual(stage._pp_sync_voided_loads.call_count, int(not parked))
+            self.assertNotIn(_pp_abort_key(8), stage.store)
+            stage.kv_mgr.revoke_eager_recompute.assert_called_once_with(
+                8, req.bootstrap_room
+            )
+        self.pp0.kv_mgr.request_eager_recompute.assert_called_once_with(
+            8, bad[0].bootstrap_room
+        )
+        self.pp1.kv_mgr.request_eager_recompute.assert_not_called()
+
+    def test_failed_stage_does_not_wait_for_other_send(self):
+        bad = self._failed_results()
+        self._iterate()
+        self._iterate()
+        self._assert_retry(bad)
+
+    def test_two_failed_stages_retry_once(self):
+        bad = self._failed_results(both=True)
+        self._iterate()
+        self._assert_retry(bad)
+
+    def test_abort_beats_void(self):
+        self._failed_results()
+        self.pp0.fail(8, ABORT_REASON_REQUEST)
+        self._iterate()
+        for stage in (self.pp0, self.pp1):
+            self.assertEqual(stage.streamed, [("bad", "abort")])
+            self.assertNotIn(_pp_abort_key(8), stage.store)
+            self.assertNotIn(8, stage.store)
+            self.assertFalse(stage.waiting_queue)
+
+    def _poll_parked(self, bad):
+        self._iterate()
+        for stage, req in zip((self.pp0, self.pp1), bad):
+            with get_parallel().override(pp_rank=stage.pp_rank, pp_size=2, tp_rank=0):
+                polls = utils.poll_and_all_reduce_prefill_pp_sections(
+                    [[], [], [req.disagg_kv_sender]],
+                    None,
+                    None,
+                    stage.pp_group,
+                    stage.pp_rank,
+                    2,
+                    stage.pp_transfer_poll_send_window,
+                    0,
+                )
+                stage._resolve_parked_bootstrap(parked=[req], polls=polls[-1])
+
+    def test_parked_void_uses_bootstrap_poll(self):
+        bad = self._failed_results(parked=True)
+        self._poll_parked(bad)
+        self._assert_retry(bad, parked=True)
+
+    def test_parked_void_revokes_held_send(self):
+        bad = self._failed_results(parked=True)
+        bad[0].kv_sent_on_transfer_info = True
+        self._poll_parked(bad)
+        self._assert_retry(bad, parked=True)
+
+    def test_abort_beats_parked_void_with_held_send(self):
+        bad = self._failed_results(parked=True)
+        bad[0].kv_sent_on_transfer_info = True
+        self.pp1._can_send_kv_on_transfer_info = lambda: True
+        self.pp0.fail(8, ABORT_REASON_REQUEST)
+        self._poll_parked(bad)
+        self._iterate()
+        for stage in (self.pp0, self.pp1):
+            self.assertEqual(stage.streamed, [("bad", "abort")])
+            self.assertNotIn(_pp_abort_key(8), stage.store)
+
+    def test_single_stage_requeues_at_result(self):
+        req = self.pp0.transfer("bad", 8)
+        self._result(self.pp0, [req], ["bad"], size=1)
+        self.assertEqual(list(self.pp0.waiting_queue), [req])
+        self.assertEqual(self.pp0.sent, [])
+        self.pp0.kv_mgr.revoke_eager_recompute.assert_not_called()
 
     def test_release_waits_for_every_stage_then_frees_together(self):
         self._both("x", 8)

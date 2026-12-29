@@ -12,10 +12,12 @@ import torch.distributed
 
 from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.utils import (
+    RELEASE_VOID,
     all_reduce_flags,
     poll_and_all_reduce_attn_cp_tp_group,
 )
 from sglang.srt.distributed.communication_op import attn_cp_tp_broadcast_pyobj
+from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.parallel_state import P2PWork
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.environ import InvariantCheckLevel, envs
@@ -2109,6 +2111,28 @@ class SchedulerPPMixin:
                 ]
             )
         return tuple(rids) if len(rids) > 1 else rids[0]
+
+    def _pp_pd_get_prefill_transferred_ids_void(self: Scheduler):
+        # The linker may attach a recoverable prefix to each void verdict.
+        return dict.fromkeys(self.disagg_void_rids, RELEASE_VOID)
+
+    def _pp_sync_voided_loads(self: Scheduler) -> None:
+        # Only a void needs the prefix reduction and its return to every stage.
+        pp = self.pp_group
+        rank, size = get_parallel().pp_rank, get_parallel().pp_size
+        tag = P2PTag.DISAGG_TRANSFER_PP_SYNC
+        verdicts = (
+            self._pp_pd_get_prefill_transferred_ids_void()
+            if rank == 0
+            else pp.recv_object(src=rank - 1, tag=tag)
+        )
+        pp.send_object(verdicts, dst=(rank + 1) % size, tag=tag)
+        if rank + 1 < size:
+            # The last stage already has the reduced prefix.
+            verdicts = pp.recv_object(src=(rank - 1) % size, tag=tag)
+            if rank + 2 < size:
+                pp.send_object(verdicts, dst=rank + 1, tag=tag)
+        self.disagg_void_rids = ()
 
     def _pp_pd_get_retract_ids(self: Scheduler, mb_id: int):
         # communicate pre-consensus retracted reqs
