@@ -178,6 +178,7 @@ _A2A_DIRECT = os.environ.get("MSPARK_A2A_DIRECT", "0") == "1" or _A2A_PUSH
 # peers' rows, masks empty slots, unpacks the per-token scales and writes the expert routing
 # metadata, replacing FlashInfer's id sanitize, the scale unpack and the MoE routing kernel.
 _ROUTE_FUSED = os.environ.get("MSPARK_ROUTE_FUSED", "0") == "1"
+_SEND_FUSED = os.environ.get("MSPARK_SEND_FUSED", "0") == "1"
 
 # MSPARK_PP_FFN_NEXT=s[,s...]: each listed PP stage's last layer runs only its attention
 # half; its FFN half (norms, residual gate, experts) runs first on stage s + 1. The
@@ -637,6 +638,17 @@ def _ptfp4_combine(dispatcher, dispatch_output, combine_input):
         return push_combine(dispatcher.active_moe_a2a)
     finally:
         dispatcher._clear_active_a2a()
+
+
+def _ptfp4_rows() -> int:
+    from sglang.srt.layers.dp_attention import get_dp_global_num_tokens
+    from sglang.srt.layers.moe.token_dispatcher.flashinfer import (
+        _max_tokens_per_scattered_source,
+    )
+
+    return _max_tokens_per_scattered_source(
+        get_dp_global_num_tokens(), get_parallel().attn_tp_size
+    )
 
 
 def _ptfp4_global_scale() -> float:
@@ -1315,6 +1327,12 @@ class MuseSpark1xMoE(nn.Module):
             if self._dp_a2a_direct
             else None
         )
+        if _SEND_FUSED and self._dp_a2a_scalebits:
+            # Private counters return to zero after every send. FlashInfer's
+            # counters may hold arbitrary counts from an intervening BF16 layer.
+            self._dp_send_scratch = torch.zeros(
+                dispatcher.ep_size + 1, dtype=torch.int32, device="cuda"
+            )
         # Routing metadata storage for up to the kernel's 1,024 rows per peer, shared by the layers.
         self._dp_route = None
         if self._dp_a2a_scalebits and _ROUTE_FUSED and self.num_local_experts == NUM_LOCAL_EXPERTS:
@@ -1518,6 +1536,22 @@ class MuseSpark1xMoE(nn.Module):
             0, local.clamp(0, n - 1), ((local >= 0) & (local < n)).long()
         )
 
+    def _use_fused_send(self) -> bool:
+        rows = _ptfp4_rows()
+        return (
+            self._dp_a2a_scalebits
+            and self.num_local_experts == NUM_LOCAL_EXPERTS
+            and self.expert_hidden_size == 4096
+            and self.top_k == 8
+            and rows <= MAX_ROWS_PER_PEER
+            and (
+                self.dp_sentinel_a2a is None
+                or rows > self.dp_sentinel_a2a.sentinel_max_tokens
+            )
+            and os.environ.get("FLASHINFER_NVFP4_4OVER6") != "1"
+            and os.environ.get("FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH") != "1"
+        )
+
     def _forward_dp_a2a(
         self,
         hidden_states: torch.Tensor,
@@ -1527,6 +1561,7 @@ class MuseSpark1xMoE(nn.Module):
         """DEP decode/verify: route this rank's own tokens, all-to-all them to the
         experts' ranks, and run post_expert_proj on the combined own rows only."""
         num_tokens = hidden_states.shape[0]
+        send = _SEND_FUSED and self._dp_ptfp4 and self._use_fused_send()
         if num_tokens:
             # Router input and GEMM as in _forward_experts (same numerics).
             use_split2 = (
@@ -1574,7 +1609,7 @@ class MuseSpark1xMoE(nn.Module):
                 if self.pre_expert_proj is None
                 else bf16_gemm_dispatch(hidden_states, self.pre_expert_proj.weight, None)
             )
-            if self.pre_expert_norm is not None:
+            if not send and self.pre_expert_norm is not None:
                 expert_input = self.pre_expert_norm(expert_input)
             main_stream.wait_stream(side_stream)
             if not torch.cuda.is_current_stream_capturing():
@@ -1592,7 +1627,7 @@ class MuseSpark1xMoE(nn.Module):
         dispatcher = self.dp_dispatcher
         if self._dp_ptfp4:
             dispatch_output = self._dp_dispatch_ptfp4(
-                expert_input, topk_scores, topk_ids, router_logits
+                expert_input, topk_scores, topk_ids, router_logits, send=send
             )
         else:
             dispatcher.quant_config = self._dp_a2a_quant_config()
@@ -1625,25 +1660,20 @@ class MuseSpark1xMoE(nn.Module):
             return hidden_states.new_zeros((0, self.hidden_size))
         return bf16_gemm_dispatch(output, self.post_expert_proj.weight, None)
 
-    def _dp_dispatch_ptfp4(self, expert_input, topk_scores, topk_ids, router_logits):
+    def _dp_dispatch_ptfp4(
+        self, expert_input, topk_scores, topk_ids, router_logits, *, send=False
+    ):
         from flashinfer import SfLayout, nvfp4_quantize
 
-        from sglang.srt.layers.dp_attention import get_dp_global_num_tokens
-        from sglang.srt.layers.moe.token_dispatcher.flashinfer import (
-            _max_tokens_per_scattered_source,
-        )
-
         d, n, h = self.dp_dispatcher, expert_input.shape[0], self.expert_hidden_size
-        rows = _max_tokens_per_scattered_source(
-            get_dp_global_num_tokens(), get_parallel().attn_tp_size
-        )
+        rows = _ptfp4_rows()
         # The sentinel step carries the per-token scale in the block scales' sign bits
         # (rows of exactly the NVFP4 format), the fence step as 4 bytes after them
         # unless MSPARK_A2A_SCALEBITS=1.
         sentinel_a2a = self.dp_sentinel_a2a
         sentinel = sentinel_a2a is not None and rows <= sentinel_a2a.sentinel_max_tokens
         bits = sentinel or self._dp_a2a_scalebits
-        if n:
+        if n and not send:
             inv = self._dp_ptfp4_inv
             if inv is None:
                 inv = torch.full(
@@ -1665,7 +1695,7 @@ class MuseSpark1xMoE(nn.Module):
                 _ptfp4_scale_bits(x_sf, pts, pack=True)
             else:
                 x_sf = torch.cat([x_sf, pts.reshape(n, 1).view(torch.uint8)], dim=1)
-        else:
+        elif not send:
             x = expert_input.new_zeros((0, h // 2), dtype=torch.uint8)
             x_sf = expert_input.new_zeros(
                 (0, h // 16 + (0 if bits else 4)), dtype=torch.uint8
@@ -1676,14 +1706,30 @@ class MuseSpark1xMoE(nn.Module):
         if sentinel:
             d.active_moe_a2a = sentinel_a2a
         try:
-            rec = d.active_moe_a2a.dispatch(
-                x,
-                topk_ids.to(torch.int32),
-                topk_scores,
-                hidden_states_scale=x_sf,
-                runtime_max_tokens_per_rank=rows,
-                **({} if route is None else {"sanitize_expert_ids": False}),
-            )
+            if send:
+                from sglang.kernels.ops.communication.muse_spark_a2a_send import (
+                    send_fused,
+                )
+
+                rec = send_fused(
+                    d.active_moe_a2a,
+                    self._dp_send_scratch,
+                    expert_input,
+                    self.pre_expert_norm,
+                    topk_ids.to(torch.int32),
+                    topk_scores,
+                    rows,
+                    sanitize=route is None,
+                )
+            else:
+                rec = d.active_moe_a2a.dispatch(
+                    x,
+                    topk_ids.to(torch.int32),
+                    topk_scores,
+                    hidden_states_scale=x_sf,
+                    runtime_max_tokens_per_rank=rows,
+                    **({} if route is None else {"sanitize_expert_ids": False}),
+                )
         except Exception:
             d._clear_active_a2a()
             raise

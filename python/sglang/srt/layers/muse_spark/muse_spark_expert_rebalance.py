@@ -3,7 +3,11 @@
 import os
 
 import torch
-from sglang.srt.eplb.online_rebalance import OnlineLayer, OnlineRebalance
+from sglang.srt.eplb.online_rebalance import (
+    OnlineLayer,
+    OnlineRebalance,
+    exchange_group,
+)
 
 
 def online_layer(moe) -> OnlineLayer:
@@ -41,9 +45,13 @@ def online_layer(moe) -> OnlineLayer:
 
 def make_online_rebalance(moe_layers, group) -> OnlineRebalance:
     try:
-        first, period, swaps, later = map(int, os.environ["MSPARK_EPLB"].split(","))
+        schedule = tuple(map(int, os.environ["MSPARK_EPLB"].split(",")))
+        if len(schedule) not in (4, 5):
+            raise ValueError
     except ValueError as exc:
-        raise ValueError("Expected MSPARK_EPLB=first,period,swaps,later_swaps") from exc
+        raise ValueError(
+            "Expected MSPARK_EPLB=first,period,swaps,later_swaps[,pairs]"
+        ) from exc
 
     for moe in moe_layers:
         if moe.nvfp4_checkpoint and moe._dp_route is None:
@@ -54,8 +62,8 @@ def make_online_rebalance(moe_layers, group) -> OnlineRebalance:
 
     manager = OnlineRebalance(
         [online_layer(moe) for moe in moe_layers],
-        group,
-        (first, period, swaps, later),
+        exchange_group(group),
+        schedule,
         moe_layers[0].top_k,
         check_ties=os.environ.get("MSPARK_EPLB_CHECK_TIES") == "1",
     )
