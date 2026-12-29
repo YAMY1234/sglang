@@ -163,6 +163,37 @@ class TestShortestPrefillFirst(CustomTestCase):
             queue = self.policy.calc_priority(queue)
         self.assertEqual([req.rid for req in queue], ["cached", "short", "long"])
 
+    def prefix_order(self, *prefixes):
+        reqs = [
+            self.make_req(str(i), i + 1, cached=prefix)
+            for i, prefix in enumerate(prefixes)
+        ]
+        with patch("sglang.srt.managers.schedule_policy._SPF_PREFIX_TOKENS", 10), patch.object(
+            self.policy, "_compute_prefix_matches", return_value=set()
+        ):
+            queue = self.policy.calc_priority(reversed(reqs))
+        return [req.rid for req in queue]
+
+    def test_prefix_budget_keeps_shortest_order_when_all_fit(self):
+        self.assertEqual(self.prefix_order(6, 3, 1), ["0", "1", "2"])
+
+    def test_prefix_budget_skips_to_exact_fit(self):
+        self.assertEqual(self.prefix_order(6, 5, 4), ["0", "2", "1"])
+
+    def test_prefix_budget_keeps_oversized_head(self):
+        self.assertEqual(self.prefix_order(11, 3, 0), ["0", "1", "2"])
+
+    def test_prefix_budget_preserves_order_in_both_groups(self):
+        self.assertEqual(
+            self.prefix_order(5, 6, 3, 4, 2), ["0", "2", "4", "1", "3"]
+        )
+
+    def test_prefix_budget_empty_queue(self):
+        self.assertEqual(self.prefix_order(), [])
+
+    def test_prefix_budget_single_request(self):
+        self.assertEqual(self.prefix_order(11), ["0"])
+
     def test_equal_work_uses_arrival_time(self):
         older = self.make_req("z", 32, arrived=1)
         newer = self.make_req("a", 32, arrived=2)

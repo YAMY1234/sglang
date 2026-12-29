@@ -190,6 +190,8 @@ BOUNDED_LPM_WINDOW_SIZE = 64
 UNIBOOST_MATCH_WINDOW_SIZE = 64
 
 
+# Cached prefix one pass takes before fitting requests go first: 24 GiB at Muse Spark's 32 KiB per token.
+_SPF_PREFIX_TOKENS = 786_432
 _SPF_MATCH_REFRESH_PASSES = int(os.environ.get("SGLANG_SPF_MATCH_REFRESH_PASSES", "1") or 1)
 _SPF_MATCH_HEAD = int(os.environ.get("SGLANG_SPF_MATCH_HEAD", "32") or 32)
 # SGLANG_PP_EXECUTOR_MODE (w11): ranking-refresh matches per iteration (0 = mw2 rule).
@@ -408,6 +410,7 @@ class SchedulePolicy:
                 )
                 if void_retries:
                     SchedulePolicy._put_void_retries_first(waiting_queue, void_retries)
+                waiting_queue = self._prioritize_fitting_prefixes(waiting_queue)
                 self._shortest_prefill_calls += 1
                 if waiting_queue and self._shortest_prefill_calls % 128 == 1:
                     self._log_shortest_prefill(waiting_queue)
@@ -854,6 +857,22 @@ class SchedulePolicy:
         if len(rest) < len(waiting_queue):
             waiting = {id(r) for r in waiting_queue}
             waiting_queue[:] = [r for i, r in first.items() if i in waiting] + rest
+
+    def _prioritize_fitting_prefixes(self, waiting_queue: List[Req]) -> List[Req]:
+        remaining = _SPF_PREFIX_TOKENS
+        if sum(r.num_matched_prefix_tokens for r in waiting_queue) <= remaining:
+            return waiting_queue
+
+        # Always keep the head. The tail can still fill unused batch slots.
+        first, deferred = [], []
+        for req in waiting_queue:
+            matched = req.num_matched_prefix_tokens
+            if first and matched > remaining:
+                deferred.append(req)
+            else:
+                first.append(req)
+                remaining -= matched
+        return first + deferred
 
     def _update_shortest_prefill_load(
         self, waiting_queue: List[Req], chunked_req: Optional[Req]
