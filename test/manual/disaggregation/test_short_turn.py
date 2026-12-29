@@ -195,15 +195,23 @@ class Rig:
         )
         rank.hints = None
         self.point()
-        req = Request(1024, 1)
-        acquire([req])
-        rows[1, :1024] = alloc.alloc_row(1024, 512)[0]
-        req.kv.commit_prealloc(1024)
-        req.kv.cursor = 512
-        windowdecode.after_transferred(([req],), None)
-        self.point()
+        req = self.land(1024, 1)
+        # The prompt is indexed only after the directory accepted its whole claim.
+        (claim,) = [m for m in self.sent if m["t"] == P.CLAIM]
+        ack = {"claim": True, "req": claim["req"], "cid": claim["cid"]}
+        rank._m_ack(dict(ack, fa_end=16, tracked=P.pack([0, 16])))
         self.release(req)
         self.point()
+
+    def land(self, n, room):
+        req = Request(n, room)
+        self.q._storage().acquire([req])
+        self.rows[1, :n] = self.alloc.alloc_row(n, n - 512)[0]
+        req.kv.commit_prealloc(n)
+        req.kv.cursor = n - 512
+        windowdecode.after_transferred(([req],), None)
+        self.point()
+        return req
 
     def point(self):
         self.k.incoming = self.k.decide()
@@ -503,6 +511,57 @@ def test_claim_roundtrip_with_directory(rig, monkeypatch):
     rig.free_all()
 
 
+def test_ordinary_turn_over_an_older_copy_stays_an_endpoint(rig, monkeypatch):
+    """The directory keeps the older copy of a shared prefix. The next turn still finds the whole prompt here."""
+    import test_running_reads as service
+
+    meta = service.meta
+    epoch = rig.rank.window_epoch.report()
+    monkeypatch.setattr(
+        service,
+        "meta",
+        lambda ep, sp: meta(
+            epoch["export_epoch"], sp if sp[0] else epoch["source_process"]
+        ),
+    )
+    world = service.local_world()
+    rig.rank.boot = world.svc.parts["d0"].boot
+
+    def deliver():
+        while rig.sent:
+            msg = rig.sent.pop(0)
+            out = world.send("d0", P.decode(P.encode(msg)))
+            for ack in world.to("d0", P.ACK, out):
+                rig.rank._m_ack(P.decode(P.encode(ack)))
+        rig.point()
+
+    def prefill(room, n):
+        attempt = {"req": f"room-{room}", "read_attempt": ["p0", room]}
+        keys = P.chain_keys(np.arange(n), 64, n // 64, b"salt:tenant")
+        world.send("p0", dict(attempt, t=P.ADMIT, keys=keys, at_pick=0))
+        world.send(
+            "p0", dict(attempt, t=P.PREFILL, k=n // 64, fa_slots=P.pack([-1] * (n // 64)))
+        )
+        world.send("p0", dict(attempt, t=P.CTX_FREE, expect_gen=True))
+
+    prefill(1, 1024)
+    deliver()
+    for room, n in ((5, 1536), (6, 2048)):
+        prefill(room, n)
+        req = rig.land(n, room)
+        deliver()
+        rig.release(req)
+        rig.point()
+        deliver()
+        assert world.svc.counters["claim_untracked_dup_blocks"] == (n - 512) // 64 + (
+            16 if n == 2048 else 0
+        )
+        e = rig.k.match(Request(n + 512, 9))
+        assert e is not None and len(e.ids) == n
+        assert len(e.pages) == n // 64 and rig.k.owns(e)
+    rig.free_all()
+
+
 @pytest.mark.parametrize("stage", ["before", "decided", "claimed"])
 def test_retract_preserves_only_the_original_loan_source(rig, stage):
     loan = rig.admit(1536)
@@ -529,7 +588,8 @@ def test_retract_preserves_only_the_original_loan_source(rig, stage):
 
 
 def test_late_ack_is_not_an_ordinary_claim(rig):
-    g = next(iter(rig.rank._claims.values()))
+    req = rig.land(1536, 3)
+    (g,) = rig.rank._claims.values()
     rig.rank._m_ack(
         {
             "claim": True,
@@ -540,6 +600,7 @@ def test_late_ack_is_not_an_ordinary_claim(rig):
         }
     )
     assert not g.acked
+    rig.release(req)
     rig.free_all()
 
 
