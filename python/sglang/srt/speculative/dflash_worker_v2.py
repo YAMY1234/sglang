@@ -1274,6 +1274,29 @@ class DFlashWorkerV2(BaseSpecWorker):
         _get_or_create_chain_verify_buffers(
             bs=bs, draft_token_num=block_size, device=target_logits.device
         )
+        top_k = self.model_config.get_default_sampling_params().get("top_k", 0)
+        if STEP_TAIL and self.selector is not None and top_k > 0:
+            # top_k is a template argument of these kernels: left to the first sampled
+            # step, their build stalls every rank for seconds.
+            q_shape = (bs, block_size - 1, self.selector.top_k)
+            target_lp = self._target_logits_processor
+            accept_sampling_sparse(
+                candidates=candidates,
+                raw_logits=target_logits,
+                candidate_ids=torch.zeros(q_shape, dtype=torch.int64, device=device),
+                q_rows=torch.zeros(q_shape, dtype=torch.float32, device=device),
+                sampling_info=SamplingBatchInfo(
+                    temperatures=sampling_info.temperatures,
+                    top_ps=torch.ones_like(sampling_info.top_ps),
+                    top_ks=torch.full_like(sampling_info.top_ks, top_k),
+                    min_ps=sampling_info.min_ps,
+                    facts=SamplingFacts(need_top_k=True, need_top_p=False),
+                    vocab_size=vocab_size,
+                ),
+                max_top_k=top_k,
+                logit_scale=target_lp.logit_scale,
+                softcap=target_lp.final_logit_softcapping,
+            )
         # One unborrowed pass, so any workspace a kernel caches for the process
         # lifetime lands outside graph storage and off the measured peak.
         with envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.override(False):
