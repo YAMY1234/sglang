@@ -92,8 +92,8 @@ struct RMSNormParams {
 // before `griddepcontrol.wait`, and rows spanning several warps reduce through shared memory with one
 // barrier. Rows past `num_tokens` (the last packed CTA's surplus) load zeros, store nothing and still
 // join the barrier.
-template <typename Tile, RMSNormMode kMode, bool kCastXBeforeOutMul, bool kUsePDL>
-__global__ __launch_bounds__(Tile::kNumThreads) void rmsnorm_kernel(const RMSNormParams __grid_constant__ params) {
+template <typename Tile, RMSNormMode kMode, bool kCastXBeforeOutMul, bool kUsePDL, typename Params = RMSNormParams>
+__global__ __launch_bounds__(Tile::kNumThreads) void rmsnorm_kernel(const Params __grid_constant__ params) {
   using namespace device;
   using T = typename Tile::T;
   using T2 = packed_t<T>;
@@ -251,6 +251,9 @@ __global__ __launch_bounds__(Tile::kNumThreads) void rmsnorm_kernel(const RMSNor
       }
       if (valid && Tile::in_bound(i, tid)) {
         out.store(output_ptr, i * kThreadsPerRow + tid);
+        if constexpr (!std::is_same_v<Params, RMSNormParams>) {
+          params.extra.store(out, row, i * kThreadsPerRow + tid, Tile::kDim);
+        }
       }
     }
   }

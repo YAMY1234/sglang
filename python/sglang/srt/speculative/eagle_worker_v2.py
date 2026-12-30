@@ -1,4 +1,5 @@
 import contextlib
+import copy
 import logging
 import time
 from typing import Callable, List, Optional
@@ -186,6 +187,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
     draft_extend_argmax_only: bool = False
     # Logits width of the opted-in draft processors (the token-id bound).
     draft_argmax_vocab_size: Optional[int] = None
+    # SGLANG_DRAFT_PREFILL_KV_ONLY; set in __init__.
+    draft_prefill_kv_only: bool = False
 
     def __init__(
         self,
@@ -250,6 +253,25 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         # Eager draft-extend seed buffer (graph paths use their own static ones).
         self.dsa_extend_topk_buf: Optional[torch.Tensor] = None
         self.tree_mask_mode = default_tree_mask_mode()
+        # The KV-only pass writes the KV the way MLA attention does; BF16 and FP8
+        # pools can take the MHA prefill path instead, which writes it elsewhere.
+        # A prefill graph would replay the draft forward without that pass.
+        self.draft_prefill_kv_only = (
+            envs.SGLANG_DRAFT_PREFILL_KV_ONLY.get()
+            and not get_parallel().attn_dp_enabled
+            and get_parallel().attn_cp_size <= 1
+            and not check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE)
+            and self.draft_runner.kv_cache_dtype
+            not in (torch.bfloat16, torch.float8_e4m3fn)
+            and hasattr(getattr(self.draft_runner.model, "model", None), "forward_kv_only")
+        )
+        self._kv_only_counts = [0, 0, 0]  # batches, rows in, rows computed
+        if envs.SGLANG_DRAFT_PREFILL_KV_ONLY.get():
+            logger.info(
+                "SGLANG_DRAFT_PREFILL_KV_ONLY: %s (prefill draft extend: KV for every row, "
+                "layer output for each request's last row)",
+                "on" if self.draft_prefill_kv_only else "requested, not supported here",
+            )
 
         self.plan_stream, self.plan_stream_ctx = get_plan_stream(self.device)
 
@@ -1125,6 +1147,12 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         forward_batch.return_logprob = False
         if mm_input_embeds is not None:
             forward_batch.mm_input_embeds = mm_input_embeds
+        if (
+            self.draft_prefill_kv_only
+            and capture_hidden_mode == CaptureHiddenMode.LAST
+            and not forward_batch.forward_mode.is_idle()
+        ):
+            forward_batch = self._last_rows_batch(forward_batch)
 
         # Seed the first draft-decode loop from each request's last prefill
         # position. Gather last-per-req before the copy (prefill can be long).
@@ -1154,6 +1182,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         )
         with canary_ctx:
             logits_output = self.draft_runner.forward(forward_batch).logits_output
+        assert forward_batch.spec_info.draft_kv_rows is None, "draft KV not written"
         maybe_detect_nan(logits_output.next_token_logits, "draft_extend_for_prefill")
         maybe_detect_inf(logits_output.next_token_logits, "draft_extend_for_prefill")
 
@@ -1188,6 +1217,54 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             dsa_topk_indices=prefill_dsa_topk,
             cuda_graph_compatible=not (seed_from_extend and prefill_dsa_topk is None),
         )
+
+    def _last_rows_batch(self, fb: ForwardBatch) -> ForwardBatch:
+        """``fb`` cut to each request's last row: an ordinary EXTEND batch of one new
+        token on a prefix of everything before it. The draft model first writes the
+        KV of every row of ``fb`` (``draft_kv_rows``); this batch's write ids all
+        name the sink, so its own copy of the last rows' KV never lands."""
+        bs = fb.batch_size
+        last = torch.cumsum(fb.extend_seq_lens, dim=0) - 1
+        out = copy.copy(fb)
+        out.input_ids = fb.input_ids[last]
+        out.positions = fb.positions[last]
+        fb.iteration_ids.bind(
+            out,
+            self.draft_runner.runner_ids,
+            cols=torch.full((bs,), -1, dtype=torch.int64, device=last.device),
+        )
+        out.extend_num_tokens = bs
+        out.extend_seq_lens = torch.ones_like(fb.extend_seq_lens)
+        out.extend_prefix_lens = fb.extend_prefix_lens + fb.extend_seq_lens - 1
+        out.extend_start_loc = torch.arange(
+            bs, dtype=fb.extend_start_loc.dtype, device=fb.extend_start_loc.device
+        )
+        out.extend_seq_lens_cpu = [1] * bs
+        out.extend_prefix_lens_cpu = [
+            p + n - 1 for p, n in zip(fb.extend_prefix_lens_cpu, fb.extend_seq_lens_cpu)
+        ]
+        out.spec_info = EagleDraftExtendInput(
+            hidden_states=fb.spec_info.hidden_states[last],
+            num_tokens_per_req=1,
+            num_tokens_for_logprob_per_req=1,
+        )
+        out.spec_info.draft_kv_rows = fb
+        if fb.mm_input_embeds is not None:
+            out.mm_input_embeds = fb.mm_input_embeds[last]
+        if fb.mm_token_modalities is not None:
+            out.mm_token_modalities = fb.mm_token_modalities[last]
+        out._init_num_token_non_padded(device=self.device, is_draft_worker=True)
+
+        counts = self._kv_only_counts
+        counts[0] += 1
+        counts[1] += fb.extend_num_tokens
+        counts[2] += bs
+        if counts[0] % 500 == 0:
+            logger.info(
+                "SGLANG_DRAFT_PREFILL_KV_ONLY: %d batches, rows in %d, rows computed %d",
+                *counts,
+            )
+        return out
 
     def _get_dsa_extend_topk_buf(self, num_tokens: int) -> torch.Tensor:
         buf = self.dsa_extend_topk_buf

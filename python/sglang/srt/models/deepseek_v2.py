@@ -221,6 +221,13 @@ from sglang.srt.models.deepseek_common.attention_forward_methods import (
     DeepseekMLAFusedRopeRocmForwardMixin,
     DeepseekMLARocmForwardMixin,
 )
+from sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla import (
+    _ENABLE_FUSED_MLA_QKV_A_NORM,
+    _P_RECORDS_FUSED_Q,
+)
+from sglang.srt.models.deepseek_common.attention_forward_methods.fused_qkv_a_norm import (
+    fused_qkv_a_rmsnorm,
+)
 from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
     DeepseekV2WeightLoaderMixin,
 )
@@ -2536,6 +2543,53 @@ class DeepseekV2AttentionMLA(
         )
         return self.forward_core(s)
 
+    def forward_kv_only(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        prev_topk_indices: Optional[torch.Tensor] = None,
+    ) -> None:
+        """The cache writes of the MLA forward for every row, with the same kernels:
+        index keys and the latent KV. No query, top-k or attention is computed."""
+        assert self.dispatch_attn_forward_method(forward_batch) == AttnForwardMethod.MLA
+        fuse_rope = self._fuse_rope_for_trtllm_mla(forward_batch)
+        assert not _P_RECORDS_FUSED_Q and (
+            not fuse_rope or self._nvfp4_fused_q_rope()
+        ), "the KV-only pass stores BF16 K RoPE'd here through store_mla"
+        fused_norms = (
+            fused_qkv_a_rmsnorm(self, forward_batch)
+            if _ENABLE_FUSED_MLA_QKV_A_NORM
+            else None
+        )
+        if fused_norms is None:
+            latent_cache = get_attn_tp_context().fetch_qkv_latent()[
+                ..., self.q_lora_rank :
+            ]
+            k_nope = self.kv_a_layernorm(latent_cache[..., : self.kv_lora_rank])
+        else:
+            _, k_nope, latent_cache = fused_norms
+        if self.use_dsa and self.should_run_indexer(prev_topk_indices):
+            from sglang.kernels.ops.quantization.act_quant_triton import act_quant
+
+            self.indexer._forward_cuda_k_only(
+                hidden_states,
+                positions,
+                forward_batch,
+                self.layer_id,
+                act_quant,
+                None,
+                return_indices=False,
+            )
+        k_pe = latent_cache[..., self.kv_lora_rank :].unsqueeze(1)
+        if self.rotary_emb is not None:
+            _, k_pe = self.rotary_emb(
+                positions, k_pe.new_empty((k_pe.shape[0], 1, k_pe.shape[-1])), k_pe
+            )
+        get_attn_backend().kv_layers.layer(self.attn_mqa.layer_id).store_mla(
+            self.attn_mqa, forward_batch.out_cache_loc, k_nope.unsqueeze(1), k_pe
+        )
+
     def forward_prepare(
         self,
         positions: torch.Tensor,
@@ -3072,6 +3126,24 @@ class DeepseekV2DecoderLayer(nn.Module):
         hidden_states = ffn_exit.finish(hidden_states)
 
         return (hidden_states, topk_indices)
+
+    def forward_kv_only(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        prev_topk_indices: Optional[torch.Tensor] = None,
+    ) -> None:
+        """forward()'s KV and index-key writes for every row; nothing after them."""
+        hidden_states = self.attn_boundary.prepare(
+            hidden_states,
+            forward_batch,
+            quant_format=self._resolve_gfx95_quant_format(),
+        )
+        self.self_attn.forward_kv_only(
+            positions, hidden_states, forward_batch, prev_topk_indices
+        )
+        get_attn_tp_context().clear_attn_inputs()
 
     def op_comm_prepare_attn(
         self,

@@ -1490,6 +1490,9 @@ class Envs:
     # warmup. Opt-in: the extra forward needs transient activation headroom
     # that small-VRAM or tightly-packed configs may not have.
     SGLANG_FLASHINFER_AUTOTUNE_EXTEND = EnvBool(False)
+    # Prefill draft extend: write the draft KV and index keys for every row, and
+    # run the rest of the draft layer only on each request's last row.
+    SGLANG_DRAFT_PREFILL_KV_ONLY = EnvBool(False)
     SGLANG_ENABLE_FLUX3_PRIMS_TS_AUTOTUNE = EnvBool(False)
     SGLANG_OPT_FLUX3_PRIMS_TS_TUNING_BUCKETS = EnvTuple(tuple())
     SGLANG_USE_SAGE_ATTENTION_IMPL = EnvStr("")
@@ -2315,6 +2318,7 @@ class Envs:
     # query as FP8 into the attention's q (no BF16 copy); the backend RoPEs only q_rope and skips the dead FP8 K.
     # Autotuned and byte-checked against today's path at start-up; logs MLA_Q_FP8_GEMM ENGAGED / OFF.
     SGLANG_MLA_Q_FP8_GEMM = EnvBool(False)
+    SGLANG_GLM_P_FP8_DENSE = EnvStr("")
     # NVFP4 P prefill: convert each request's whole context into the FP8 scratch in logical order
     # (pick -> request offset + position) instead of the slot compaction, when the batch's context
     # (sum of seq_lens) is <= SGLANG_DSA_P_LOGICAL_GATHER_MAX_ROWS; above it, the compaction runs.

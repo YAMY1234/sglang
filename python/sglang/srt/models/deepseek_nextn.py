@@ -162,6 +162,55 @@ class DeepseekModelNextN(nn.Module):
             input_embeds = self.embed_tokens(input_ids)
         return input_embeds
 
+    def _layer_input(
+        self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
+    ) -> torch.Tensor:
+        if hidden_states.shape[0] == 0:
+            return hidden_states
+        previous_hidden_states = forward_batch.spec_info.hidden_states
+        if self.rot_weight is not None:
+            previous_hidden_states = torch.matmul(
+                previous_hidden_states, self.rot_weight
+            )
+        if _is_cuda:
+            eh_input = fused_eh_norm(
+                hidden_states,
+                previous_hidden_states,
+                self.enorm.weight,
+                self.hnorm.weight,
+                self.enorm.variance_epsilon,
+            )
+        else:
+            eh_input = torch.cat(
+                (
+                    self.enorm(hidden_states),
+                    self.hnorm(previous_hidden_states),
+                ),
+                dim=-1,
+            )
+        if isinstance(self.eh_proj, ReplicatedLinear):
+            hidden_states, _ = self.eh_proj(eh_input)
+        else:
+            hidden_states = self.eh_proj(eh_input)
+        return hidden_states
+
+    def forward_kv_only(self, forward_batch: ForwardBatch) -> None:
+        """Write the draft KV and index keys of every row of ``forward_batch``
+        with the kernels of forward(); compute nothing after the writes."""
+        hidden_states = self._layer_input(
+            self.embed_input_ids(forward_batch.input_ids, forward_batch),
+            forward_batch,
+        )
+        residual_batch.start(forward_batch)
+        self.decoder.forward_kv_only(
+            forward_batch.positions,
+            hidden_states,
+            forward_batch,
+            prev_topk_indices=IndexTopKShareState.from_mtp_carry(
+                forward_batch
+            ).topk_indices,
+        )
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -192,36 +241,16 @@ class DeepseekModelNextN(nn.Module):
                 ),
             )
 
+            # Prefill draft extend with SGLANG_DRAFT_PREFILL_KV_ONLY: this batch is
+            # each request's last row; first write the KV of all the rows.
+            kv_rows = forward_batch.spec_info.draft_kv_rows
+            if kv_rows is not None:
+                self.forward_kv_only(kv_rows)
+                forward_batch.spec_info.draft_kv_rows = None
+
             if input_embeds is None:
                 input_embeds = self.embed_input_ids(input_ids, forward_batch)
-            hidden_states = input_embeds
-
-            if hidden_states.shape[0] > 0:
-                previous_hidden_states = forward_batch.spec_info.hidden_states
-                if self.rot_weight is not None:
-                    previous_hidden_states = torch.matmul(
-                        previous_hidden_states, self.rot_weight
-                    )
-                if _is_cuda:
-                    eh_input = fused_eh_norm(
-                        hidden_states,
-                        previous_hidden_states,
-                        self.enorm.weight,
-                        self.hnorm.weight,
-                        self.enorm.variance_epsilon,
-                    )
-                else:
-                    eh_input = torch.cat(
-                        (
-                            self.enorm(hidden_states),
-                            self.hnorm(previous_hidden_states),
-                        ),
-                        dim=-1,
-                    )
-                if isinstance(self.eh_proj, ReplicatedLinear):
-                    hidden_states, _ = self.eh_proj(eh_input)
-                else:
-                    hidden_states = self.eh_proj(eh_input)
+            hidden_states = self._layer_input(input_embeds, forward_batch)
 
             residual_batch.start(forward_batch)
             index_topk_share = IndexTopKShareState.from_mtp_carry(forward_batch)

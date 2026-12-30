@@ -89,7 +89,7 @@ from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
 from sglang.srt.models.deepseek_v2 import DeepseekV2ForCausalLM
 from sglang.srt.models.utils import WeightsMapper, apply_qk_norm
-from sglang.srt.runtime_context import get_exec, get_parallel, get_stream
+from sglang.srt.runtime_context import get_disagg, get_exec, get_parallel, get_stream
 from sglang.srt.utils import (
     cpu_has_amx_support,
     get_bool_env_var,
@@ -1283,6 +1283,9 @@ class Glm4MoeForCausalLM(nn.Module):
             self.model.layers_to_capture = [val + 1 for val in layer_ids]
 
 
+_GLM_P_FP8_DENSE = envs.SGLANG_GLM_P_FP8_DENSE.get()
+
+
 class GlmMoeDsaForCausalLM(DeepseekV2ForCausalLM):
     fused_shared_experts_architecture = "GlmMoeDsaForCausalLM"
 
@@ -1294,6 +1297,10 @@ class GlmMoeDsaForCausalLM(DeepseekV2ForCausalLM):
         return hf_config.n_shared_experts or 0
 
     def precompile_kernels_after_loading(self) -> None:
+        if _GLM_P_FP8_DENSE and get_disagg().disaggregation_mode == "prefill":
+            from sglang.srt.models.deepseek_common.glm_fp8_dense import install
+
+            install(self.model, _GLM_P_FP8_DENSE, logger)
         if precompile_sm107_splitk_tactics():
             logger.info("Precompiled SM107 BF16 split-K GEMM tactics for GLM-5")
 

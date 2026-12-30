@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from abc import ABC
 from enum import Enum, IntEnum, auto
-from typing import TYPE_CHECKING, Callable, List, Optional, Tuple, Type, Union
+from typing import TYPE_CHECKING, Any, Callable, List, Optional, Tuple, Type, Union
 
 import torch
 
@@ -414,6 +414,10 @@ class SpecInput(ABC):
     dsa_topk_indices: Optional[torch.Tensor] = None
     future_dsa_topk_indices_available: bool = False
     dsa_seed_topk_capture: Optional[torch.Tensor] = None
+
+    # Prefill draft extend cut to each request's last row: the ForwardBatch of
+    # all rows, whose KV the draft model writes first. The model clears it.
+    draft_kv_rows: Optional[Any] = None
 
     # A multi-step draft's per-step sliding-window read rail; only the
     # multi-step draft backend of a sliding-window KV pool builds it.

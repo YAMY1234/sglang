@@ -545,7 +545,7 @@ class RMSNorm(BaseFusedOp):
         )
 
     def fuse_input_quant(self, linear: nn.Module) -> None:
-        """Fuse the static per-tensor FP8 input quantization of ``linear``, the
+        """Fuse the FP8 input quantization of ``linear``, the
         projection that consumes this norm's output, whenever forward_cuda can.
         The projection stays out of this module's children."""
         self.__dict__["_quant_linear"] = linear
@@ -592,7 +592,7 @@ class RMSNorm(BaseFusedOp):
             if needs_reshape:
                 out = out.reshape(original_shape)
             return out
-        # Fuse the downstream FP8 static per-tensor activation quant into the
+        # Fuse the downstream FP8 activation quant into the
         # norm when supported. Placed after the empty / variance-override /
         # batch-invariant guards above (all incompatible with the fused kernel)
         # and gated on not-HF-cast, so it only runs on the standard RMSNorm path.
@@ -601,6 +601,12 @@ class RMSNorm(BaseFusedOp):
             and not self.cast_x_before_out_mul
             and (_flashinfer_rmsnorm_quant_available or self.use_jit_rmsnorm)
         ):
+            if hasattr(quant_linear, "glm_fp8_scale"):
+                from sglang.kernels.ops.gemm.glm_fp8_dense import norm_quant
+
+                if post_residual_addition is not None:
+                    residual = residual + post_residual_addition
+                return norm_quant(x, self.weight, self.variance_epsilon, residual)
             scale = _fp8_static_input_scale(quant_linear)
             if scale is not None:
                 return self.forward_with_per_tensor_quant_fusion(
