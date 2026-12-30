@@ -1,5 +1,6 @@
 """CPU checks for Ergo sequence-parallel prefill."""
 
+import sys
 import unittest
 from types import SimpleNamespace as NS
 from unittest.mock import patch
@@ -176,6 +177,47 @@ class TestErgoPrefill(CustomTestCase):
                 torch.equal(actual.view(torch.int32), expected.view(torch.int32))
             )
 
+    def test_shared_mxout(self):
+        weight = torch.empty(8192, 8192, device="meta", dtype=torch.float8_e4m3fn)
+        up = NS(weight=weight, mxfp8_weight_scale=object())
+        down = NS(quant_method=ergo._ErgoMxfp8LinearMethod())
+        ff = NS(
+            prefill_shared_up=None,
+            shard_shared_expert=False,
+            shared_up_proj=up,
+            shared_down_proj=down,
+            allreduce_ep=False,
+            use_mega_moe=False,
+            _routed_experts=lambda x: x,
+        )
+        packed = (object(), object())
+        module = "sglang.kernels.ops.gemm.mxfp8_gemm_relu2"
+
+        def fused(q, sf, w, ws):
+            self.assertIs(w, weight)
+            self.assertIs(ws, up.mxfp8_weight_scale)
+            return packed
+
+        with (
+            patch.dict(sys.modules, {module: NS(mxfp8_gemm_relu2=fused)}),
+            patch.multiple(
+                ergo,
+                _P_DENSE_MXFP8_FUSED=True,
+                _mxfp8_gemm=lambda q, scale, layer: (q, scale, layer),
+                relu2_mxfp8=lambda x: (x, None),
+            ),
+        ):
+            for enabled, n in ((False, 8192), (True, 8191), (True, 8192)):
+                shard = NS(num_real_rows=n, pad_rows=lambda x: x)
+                rows = (weight[:n], object())
+                with patch.object(ergo, "_P_SHARED_MXOUT", enabled):
+                    shared, routed = ergo.ErgoMoEFeedForward.seq_parallel_parts(
+                        ff, weight, shard, rows
+                    )
+                expected = packed if enabled and n == 8192 else ((*rows, up), None)
+                self.assertEqual(shared, (*expected, down))
+                self.assertEqual(routed.shape[0], n)
+
     def test_mixed_tail_context(self):
         # Simulate the prefix-only page list cached by an earlier global layer.
         md = mha.TRTLLMMHAMetadata(
@@ -241,7 +283,11 @@ class TestErgoPrefill(CustomTestCase):
             self.assertEqual((max_q, scale1, scale2), (1, 0.125, 0.5))
             self.assertIs(cu_k, md.cu_seqlens_k)
             self.assertIs(pages, table)
-            self.assertEqual(ids.tolist(), [2, 0, -1, 2, 4, 3])
+            if kwiden._COMPACT:
+                self.assertEqual(ids[0].item(), 4)
+                self.assertEqual(sorted(ids[1:5].tolist()), [0, 2, 3, 4])
+            else:
+                self.assertEqual(ids.tolist(), [2, 0, -1, 2, 4, 3])
             return out.copy_(query)
 
         with patch.multiple(

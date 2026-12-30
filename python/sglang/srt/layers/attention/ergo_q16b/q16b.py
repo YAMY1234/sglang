@@ -25,7 +25,7 @@ def initialize(pool_pages, device):
         fp8 = torch.zeros_like(keys, dtype=torch.int8).view(torch.float8_e4m3fn)
         table = torch.arange(len(keys), device=device, dtype=torch.int32).view(1, -1)
         cu = torch.arange(2, device=device, dtype=torch.int32) * n
-        kwiden.widen(fp8, keys, kwiden.page_ids(table, cu[1:]))
+        kwiden.widen(fp8, keys, kwiden.page_ids(table, cu[1:], len(keys)))
         args = (q, keys, fp8, table, cu, cu, n, D**-0.5, 1.0, torch.empty_like(q))
         _fmha = compile_variant("b", *args)
         _fmha(*args)

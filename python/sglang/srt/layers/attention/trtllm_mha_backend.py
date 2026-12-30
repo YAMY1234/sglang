@@ -2884,7 +2884,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                         md = self.forward_metadata
                         if md.q16b_page_ids is None:
                             md.q16b_page_ids = kwiden.page_ids(
-                                block_tables, cache_seqlens
+                                block_tables,
+                                cache_seqlens,
+                                k_cache_raw.shape[0] // self.page_size,
                             )
                         return q16b.run(*args, md.q16b_page_ids)
                     print_info_once(f"ergo_fmha49 global-layer prefill: {ergo_fmha49.SO}")

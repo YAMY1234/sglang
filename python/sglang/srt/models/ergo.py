@@ -246,6 +246,11 @@ _P_DENSE_MXFP8_SHARED_ONLY = (
 _P_DENSE_MXFP8_FUSED = (
     _P_DENSE_MXFP8 and os.environ.get("SGLANG_ERGO_P_DENSE_MXFP8_FUSED", "0") == "1"
 )
+_P_SHARED_MXOUT = (
+    _P_DENSE_MXFP8_FUSED
+    and _MXFP8_BACKEND == "cutlass"
+    and os.environ.get("SGLANG_ERGO_P_SHARED_MXOUT") == "1"
+)
 # SGLANG_ERGO_P_WO_MXFP8: wo on MXFP8 weights too; under SGLANG_ERGO_SP_GEMM_COMM its
 # input is quantized and the fused GEMM-RS runs the MXFP8 mainloop (BF16 partials).
 _P_WO_MXFP8 = _P_DENSE_MXFP8 and os.environ.get("SGLANG_ERGO_P_WO_MXFP8", "0") == "1"
@@ -1311,6 +1316,10 @@ class ErgoForCausalLM(nn.Module):
         from flashinfer.autotuner import autotune
 
         device = next(iter(shapes.values())).weight.device
+        if _P_SHARED_MXOUT and (8192, 8192) in shapes:
+            from sglang.kernels.ops.gemm.mxfp8_gemm_relu2 import compile_relu2
+
+            compile_relu2(device)
         with torch.inference_mode(), autotune(True):
             for (_, k), linear in shapes.items():
                 for m in (32768, 16384, 8192, 4096, 2048):
@@ -2243,6 +2252,17 @@ class ErgoMoEFeedForward(nn.Module):
             shared = seq_shard.row_parallel(
                 self.shared_down_proj, relu2(shared, fast_math=False)
             )
+        elif (
+            _P_SHARED_MXOUT
+            and mxfp8_rows is not None
+            and mxfp8_rows[0].shape == self.shared_up_proj.weight.shape == (8192, 8192)
+            and isinstance(self.shared_down_proj.quant_method, _ErgoMxfp8LinearMethod)
+        ):
+            from sglang.kernels.ops.gemm.mxfp8_gemm_relu2 import mxfp8_gemm_relu2
+
+            up = self.shared_up_proj
+            packed = mxfp8_gemm_relu2(*mxfp8_rows, up.weight, up.mxfp8_weight_scale)
+            shared = _mxfp8_gemm(*packed, self.shared_down_proj)
         else:
             if mxfp8_rows is None:
                 shared, _ = self.shared_up_proj(hidden_states)
