@@ -16,6 +16,7 @@
 
 import copy
 import logging
+import os
 import re
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
@@ -1283,8 +1284,32 @@ class Glm4MoeForCausalLM(nn.Module):
             self.model.layers_to_capture = [val + 1 for val in layer_ids]
 
 
+_GLM_FP8_ATTN_PROJ = os.environ.get("SGLANG_GLM_FP8_ATTN_PROJ", "")
+
+
+def _prepare_glm_fp8(model, *, draft):
+    from sglang.srt.runtime_context import get_disagg, get_spec
+
+    if get_disagg().disaggregation_mode == "decode":
+        from glm_fp8_lowm.projection import install
+
+        install(
+            model,
+            _GLM_FP8_ATTN_PROJ,
+            draft=draft,
+            with_draft=get_spec().speculative_algorithm in ("EAGLE", "NEXTN"),
+            logger=logger,
+        )
+
+
 class GlmMoeDsaForCausalLM(DeepseekV2ForCausalLM):
     fused_shared_experts_architecture = "GlmMoeDsaForCausalLM"
+
+    def load_weights(self, weights, is_nextn=False):
+        result = super().load_weights(weights, is_nextn=is_nextn)
+        if _GLM_FP8_ATTN_PROJ:
+            _prepare_glm_fp8(self.model, draft=is_nextn)
+        return result
 
     @classmethod
     def num_fusable_shared_experts(cls, hf_config) -> int:
@@ -1376,7 +1401,10 @@ class GlmMoeDsaForCausalLMNextN(DeepseekV3ForCausalLMNextN):
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         weights = self._maybe_quant_glm_nextn_moe_to_ptpc(weights)
-        return super().load_weights(weights)
+        result = super().load_weights(weights)
+        if _GLM_FP8_ATTN_PROJ:
+            _prepare_glm_fp8(self.model, draft=True)
+        return result
 
     def _resolve_nextn_quant_config(self, config, quant_config):
         if quant_config is None or quant_config.get_name() != "quark":

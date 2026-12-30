@@ -212,6 +212,7 @@ from sglang.srt.runtime_context import (
     assert_published,
     get_context,
     get_device,
+    get_disagg,
     get_exec,
     get_global_dwdp_manager,
     get_lora,
@@ -263,6 +264,7 @@ from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 _is_npu = is_npu()
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu_arm64 = is_host_cpu_arm64()
+_glm_online_eplb = envs.SGLANG_GLM_ONLINE_EPLB.get()
 
 if _is_npu:
     from sglang.srt.hardware_backend.npu.utils import init_npu_backend
@@ -738,6 +740,23 @@ class ModelRunner:
             )
 
     def initialize(self):
+        if _glm_online_eplb is not None and not self.is_draft_worker:
+            from sglang.srt.layers.moe.glm_expert_rebalance import (
+                check_config,
+                make_glm_online_rebalance,
+            )
+
+            if (
+                get_disagg().disaggregation_mode != "decode"
+                or not self.spec_algorithm.is_eagle()
+                or envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.get()
+                or self.model_config.hf_config.architectures[0] != "GlmMoeDsaForCausalLM"
+            ):
+                raise ValueError("GLM online EPLB requires DP-synchronized EAGLE decode")
+            schedule = check_config(
+                _glm_online_eplb, get_exec().moe, get_parallel(), self.model_config
+            )
+
         self.init_memory_saver_adapter()
         self.maybe_init_remote_instance_transfer_engine()
         self.maybe_init_expert_location_metadata()
@@ -753,6 +772,22 @@ class ModelRunner:
                 model=self.model, model_config=self.model_config
             )
         prepare_moe_topk(model=self.model, model_config=self.model_config)
+        if _glm_online_eplb is not None and not self.is_draft_worker:
+            from sglang.srt.layers.moe.flashinfer_megamoe import (
+                _resolve_max_tokens_per_rank,
+            )
+
+            # TP = EP and PP = 1, so every decode rank joins before KV sizing.
+            ranks = get_parallel().moe_ep_group.ranks
+            opts = dist.ProcessGroupNCCL.Options()
+            opts.config.max_ctas = opts.config.min_ctas = 4
+            eplb_group = dist.new_group(ranks, pg_options=opts)
+            self.glm_online_eplb = make_glm_online_rebalance(
+                self.model,
+                eplb_group,
+                schedule,
+                _resolve_max_tokens_per_rank(),
+            )
 
         self.maybe_init_dwdp()
 
@@ -1964,6 +1999,10 @@ class ModelRunner:
         # should_advance_eplb_counter is always True on non-hip platform
         if self.eplb_manager is not None and should_advance_eplb_counter(forward_batch):
             self.eplb_manager.on_forward_pass_end()
+        if _glm_online_eplb is not None and not self.is_draft_worker:
+            self.glm_online_eplb.after_target(
+                forward_batch.global_num_token_non_padded_cpu
+            )
 
         if dumper.may_enable:
             dumper.step()

@@ -1401,6 +1401,8 @@ class Envs:
     # On that SM107 inference kernel (FlashInfer 0.7.3), run the single-group router and
     # the NVFP4 input staging as one launch. Routes and staged bytes are unchanged.
     SGLANG_OPT_FLASHINFER_MEGAMOE_FUSED_ROUTE_QUANT = EnvBool(False)
+    # Target decode passes: first,period,swaps,later_swaps,pairs[,sample].
+    SGLANG_GLM_ONLINE_EPLB = EnvStr(None)
     # Enable per-token FP32 activation scaling for serialized ModelOpt FP4 with
     # FlashInfer TRT-LLM or CuTe DSL v2 MoE.
     SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION = EnvBool(False)

@@ -218,6 +218,7 @@ def try_route_stage_megamoe(
         stage_weights=stage.topk_weights,
         norm_const=stage.norm_const,
         scale_multiplier=stage.scale_multiplier,
+        out_ids=_handoff.request_layer.__dict__.get("online_topk_ids"),
     )
     _handoff.request_x = None
     _handoff.padded_rows_masked = True

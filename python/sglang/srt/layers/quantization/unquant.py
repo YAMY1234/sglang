@@ -340,7 +340,8 @@ def bf16_linear_splitk_partials(
 ) -> Optional[torch.Tensor]:
     """The FP32 partials [split_k, M, N] whose in-order sum is this BF16 linear's
     output, when its forward would take the TGV split-K heuristic route with
-    split_k > 1; else None. The caller owns the sum."""
+    split_k > 1; else None. Selected GLM o_proj can also return FP32
+    partials directly from the FP8 GEMM. The caller owns the sum."""
     weight = layer.weight
     if not (
         isinstance(layer.quant_method, UnquantizedLinearMethod)
@@ -354,6 +355,8 @@ def bf16_linear_splitk_partials(
         and not weight.requires_grad
         and not torch.compiler.is_compiling()
     ):
+        if isinstance(layer.quant_method, GlmFp8ProjectionMethod):
+            return layer.quant_method.partials(layer, x)
         return None
     # The routes _bf16_gemm_dispatch_impl tries first: the low-M autotune serves
     # M <= 32 only, below any TGV route; the SM107 tuned table wins its keys.
@@ -974,6 +977,27 @@ class UnquantizedLinearMethod(LinearMethodBase):
         if bias is not None:
             output.add_(bias)
         return output
+
+
+class GlmFp8ProjectionMethod(UnquantizedLinearMethod):
+    """Installed only after a selected bias-free GLM projection has loaded."""
+
+    def __init__(self, name):
+        from glm_fp8_lowm.projection import project
+
+        self.name = name
+        self.project = project
+
+    def apply(self, layer, x, bias=None):
+        return self.project(layer, x)
+
+    def apply_into(self, layer, x, output, bias=None):
+        return self.project(layer, x, out=output)
+
+    def partials(self, layer, x):
+        if self.name == "o_proj":
+            return self.project(layer, x, partials=True)
+        return None
 
 
 def _use_xpu_moe_ld_padding(use_triton_kernels: bool) -> bool:

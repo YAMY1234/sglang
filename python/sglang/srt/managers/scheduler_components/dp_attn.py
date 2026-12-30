@@ -60,6 +60,7 @@ if TYPE_CHECKING:
 
 
 _ENABLE_METRICS_DP_ATTENTION = envs.SGLANG_ENABLE_METRICS_DP_ATTENTION.get()
+_GLM_ONLINE_EPLB = envs.SGLANG_GLM_ONLINE_EPLB.is_set()
 
 # The MLP-sync gather carries each attention-DP group's listener drain state
 # (see DPDrainColumn).
@@ -694,6 +695,11 @@ def prepare_mlp_sync_batch_raw(
         and local_batch.reqs
         and all(is_health_check_generate_req(req) for req in local_batch.reqs)
     )
+    if _GLM_ONLINE_EPLB and local_batch:
+        # Startup probes arrive independently. Share their vote with idle peers.
+        is_health_check |= any(
+            req.rid.startswith("glm-eplb-warmup-") for req in local_batch.reqs
+        )
     if local_batch is not None:
         local_batch.is_extend_in_batch = is_extend_in_batch
 
@@ -777,6 +783,11 @@ def prepare_mlp_sync_batch_raw(
         need_idle_batch = not dwdp and num_dp_ranks > 1
     else:
         need_idle_batch = max(mlp_sync_info.global_num_tokens) > 0
+
+    if _GLM_ONLINE_EPLB:
+        model_runner.glm_online_eplb.serving = (
+            need_idle_batch and not mlp_sync_info.any_health_check
+        )
 
     batch_to_gather = local_batch
     if need_idle_batch:

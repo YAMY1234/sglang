@@ -76,6 +76,7 @@ def route_nvfp4_stage(
     stage_weights: torch.Tensor,
     norm_const: float,
     scale_multiplier: float,
+    out_ids: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Returns the router's (weights [T, topk] fp32, ids [T, topk] int32), rows past
     ``num_token_non_padded`` as zero and -1. Also writes the workspace: ``x_q``
@@ -85,7 +86,11 @@ def route_nvfp4_stage(
     the fp32 values the stager receives. Caller must have checked covered()."""
     num_tokens = scores.shape[0]
     out_w = torch.empty((num_tokens, topk), dtype=torch.float32, device=scores.device)
-    out_i = torch.empty((num_tokens, topk), dtype=torch.int32, device=scores.device)
+    out_i = (
+        torch.empty((num_tokens, topk), dtype=torch.int32, device=scores.device)
+        if out_ids is None
+        else out_ids[:num_tokens]
+    )
     _jit_module(scores.shape[1], topk, scores.dtype, bias.dtype).run(
         scores,
         bias,

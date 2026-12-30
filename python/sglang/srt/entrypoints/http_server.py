@@ -2359,6 +2359,8 @@ async def _send_disaggregation_warmup_requests(
             "input_ids": [10, 11, 12, 13],
             "routed_dp_rank": dp_rank,
         }
+        if envs.SGLANG_GLM_ONLINE_EPLB.is_set():
+            json_data["rid"] = f"glm-eplb-warmup-{uuid.uuid4().hex}"
         async with session.post(
             url + "/generate", json=json_data, ssl=ssl_context
         ) as response:
