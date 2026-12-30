@@ -250,7 +250,8 @@ def launch_a(w, hidden_states, bs: int, block: int) -> None:
     _once(("early", key), "DV2_AUXEARLY ENGAGED early A rows=%d bs=%d block=%d", key[0][0], bs, block)
 
 
-def run_b(w, target_hidden, cache_loc, positions, cache_loc_2d, commit_lens, corrector_locs) -> bool:
+def run_b(w, target_hidden, cache_loc, positions, cache_loc_2d, commit_lens, corrector_locs, *,
+          precapture=False, check=None) -> bool:
     """At the stock aux-graph site: replay B after this step's A; False = stock path runs."""
     why = decline_reason(w)
     if why is None:
@@ -262,19 +263,29 @@ def run_b(w, target_hidden, cache_loc, positions, cache_loc_2d, commit_lens, cor
     bs, block = int(cache_loc_2d.shape[0]), int(cache_loc_2d.shape[1])
     key = (tuple(target_hidden.shape), (bs, block))
     e = d["entries"].get(key)
-    if e is not None and e.ga is None and not _direct_ok(e, target_hidden):  # v5 LEAN entry, hidden moved: stock path
-        _once(("leanmiss", key), "DV2_AUXEARLY LEAN: hidden moved rows=%d (stock eager append runs for such calls)", key[0][0])
-        d["n"]["leanmiss"] = d["n"].get("leanmiss", 0) + 1
+    if e is None and w.__dict__.get("_k31_precaptured"):
+        logger.warning("LATE CAPTURE DV2_AUXEARLY bs=%d avoided, using eager append", bs)
         d["pending"] = None
         return False
+    if e is not None and e.ga is None and not _direct_ok(e, target_hidden):
+        d["n"]["leanmiss"] = d["n"].get("leanmiss", 0) + 1
+        d["pending"] = None
+        if e.hidden is None:
+            _once(("leanmiss", key), "DV2_AUXEARLY LEAN: hidden moved rows=%d (stock eager append runs for such calls)", key[0][0])
+            return False
+        # A moved prefix missed launch_a. Stage it on main before the auxiliary stream waits.
+        with torch.inference_mode():
+            e.hidden.copy_(target_hidden)
+        target_hidden = e.hidden
     pend, d["pending"] = d["pending"], None
     current = torch.cuda.current_stream(target_hidden.device)
-    n = d["n"]
+    n = d["n"].copy() if precapture else d["n"]
     n["calls"] += 1
     fresh = e is None
     if e is None and LEAN and _eager(w) and DIRECT:  # v5 LEAN capture (module doc)
         e = _Entry()
-        e.hidden = e.ga = e.gb = e.outs = e.outs_d = None
+        e.hidden = target_hidden if precapture else None
+        e.ga = e.gb = e.outs = e.outs_d = None
         e.loc, e.pos, e.commit = cache_loc.clone(), positions.clone(), commit_lens.clone()
         e.corr = corrector_locs.clone() if corrector_locs is not None else None
         e.shape2d = tuple(cache_loc_2d.shape)
@@ -287,17 +298,22 @@ def run_b(w, target_hidden, cache_loc, positions, cache_loc_2d, commit_lens, cor
             _phase_b(w, e, _phase_a(w, target_hidden))
         current.wait_stream(s)
         e.gd, e.gbd = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
-        with torch.cuda.graph(e.gd, pool=p["pa"], stream=s):
+        with torch.cuda.graph(e.gd, pool=p["pa"], stream=s, capture_error_mode="thread_local"):
             outs_d = _phase_a(w, target_hidden)
-        with torch.cuda.graph(e.gbd, pool=p["pb"], stream=s):
+        with torch.cuda.graph(e.gbd, pool=p["pb"], stream=s, capture_error_mode="thread_local"):
             _phase_b(w, e, outs_d)
         if p["pa"] is None:
             p["pa"] = e.gd.pool()
         if p["pb"] is None:
             p["pb"] = e.gbd.pool()
+        current.wait_stream(s)
+        if check is not None:
+            from sglang.srt.speculative.k31_check_aux import check_aux
+
+            with torch.inference_mode():
+                check_aux(w, target_hidden, e, outs_d, check)
         del outs_d  # released into the A pool: later captures may reuse these blocks (aliasing argument, module doc)
         e.dsig = _sig(target_hidden)
-        current.wait_stream(s)
         d["entries"][key] = e
         logger.info("DV2_AUXEARLY captured A + B rows=%d bs=%d block=%d form=eager direct=on lean=1", key[0][0], bs, block)
         n["capture"] += 1
@@ -317,15 +333,15 @@ def run_b(w, target_hidden, cache_loc, positions, cache_loc_2d, commit_lens, cor
             _phase_b(w, e, e.outs)
         current.wait_stream(s)
         e.ga, e.gb = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
-        with torch.cuda.graph(e.ga, stream=s):
+        with torch.cuda.graph(e.ga, stream=s, capture_error_mode="thread_local"):
             e.outs = _phase_a(w, e.hidden)
-        with torch.cuda.graph(e.gb, stream=s):
+        with torch.cuda.graph(e.gb, stream=s, capture_error_mode="thread_local"):
             _phase_b(w, e, e.outs)
         if _eager(w) and DIRECT:  # v3: A on the live hidden buffer, no staging copy; pools shared (one A + its B a step)
             e.gd, e.gbd = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
-            with torch.cuda.graph(e.gd, pool=e.ga.pool(), stream=s):
+            with torch.cuda.graph(e.gd, pool=e.ga.pool(), stream=s, capture_error_mode="thread_local"):
                 e.outs_d = _phase_a(w, target_hidden)
-            with torch.cuda.graph(e.gbd, pool=e.gb.pool(), stream=s):
+            with torch.cuda.graph(e.gbd, pool=e.gb.pool(), stream=s, capture_error_mode="thread_local"):
                 _phase_b(w, e, e.outs_d)
             e.dsig = _sig(target_hidden)
         current.wait_stream(s)

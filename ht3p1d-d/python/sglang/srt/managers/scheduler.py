@@ -1172,6 +1172,14 @@ class Scheduler(
             self.tp_worker.model_runner.token_to_kv_pool_allocator.prewarm_compaction()
 
         self.init_all_attention_backends()
+        self._k31_memory_at = float("inf")
+        record_decode = (
+            os.environ.get("SGLANG_K31_PRECAPTURE", "0") == "1"
+            and get_disagg().disaggregation_mode == "decode"
+            and self.spec_algorithm.is_dflash()
+        )
+        if record_decode:
+            self.draft_worker._arm_plain_deferral("K31 precapture")
         self.init_all_cuda_graphs()
 
         model_runner = self.tp_worker.model_runner
@@ -1211,6 +1219,13 @@ class Scheduler(
 
         if get_model().is_startup_weight_load_overlap:
             self.tp_worker.finalize_startup_weight_load()
+
+        if record_decode:
+            from sglang.srt.speculative.k31_precapture import precapture
+
+            with device_module.stream(forward_stream):
+                precapture(self.draft_worker)
+            self._k31_memory_at = time.monotonic() + 600
 
         # Adaptive/speculative graphs and post-capture KV sizing can consume
         # the headroom seen by the initial DeepGEMM layout budget. Refresh it
@@ -2424,6 +2439,11 @@ class Scheduler(
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_REQUESTS)
     def process_input_requests(self, recv_reqs: List):
         now = time.monotonic()
+        if now >= self._k31_memory_at:
+            from sglang.srt.speculative.k31_precapture import log_free_memory
+
+            log_free_memory("serving", self.draft_worker)
+            self._k31_memory_at = now + 600
         self.session_controller.maybe_reap(now)
 
         for recv_req in recv_reqs:
@@ -3403,6 +3423,7 @@ class Scheduler(
 
         if recv_req.decode_prompt_len is not None:
             req.decode_compact_prompt = True
+            req.decode_prompt_ids = recv_req.decode_prompt_ids
             if error_msg := self._decode_compact_prompt_error():
                 req.set_finish_with_abort(error_msg)
                 self.init_req_max_new_tokens(req)

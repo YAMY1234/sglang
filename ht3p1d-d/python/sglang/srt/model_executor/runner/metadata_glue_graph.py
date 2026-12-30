@@ -94,6 +94,11 @@ class MetadataGlueGraph:
         """Run ``init_forward_metadata_out_graph`` for this replay, through the
         captured glue graph once it is ready."""
         st = self._states.get(key)
+        if (st is None or st["graph"] is None) and self.__dict__.get("_k31_precaptured"):
+            logger.warning("LATE CAPTURE DV2_DMGLUE bs=%d avoided, using eager prep", key[0])
+            self.eager += 1
+            attn_backend.init_forward_metadata_out_graph(fb_view)
+            return
         if st is None:
             st = {"warmups": 0, "graph": None, "meta": None}
             self._states[key] = st
@@ -137,5 +142,7 @@ class MetadataGlueGraph:
 
         st["meta"] = [(b, b.forward_metadata) for b in self._leaves(attn_backend)]
         st["graph"] = graph
+        if "_k31_captures" in self.__dict__:
+            self._k31_captures += 1
         # Capture records without executing; replay once to do this step's prep.
         graph.replay()

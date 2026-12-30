@@ -1291,15 +1291,18 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             mm_inputs = None
 
         self._validate_one_request(obj, input_ids)
-        decode_prompt_len = None
+        decode_prompt_len = decode_prompt_ids = None
         if self._can_compact_decode_prompt(obj, input_ids, input_embeds, mm_inputs):
             decode_prompt_len = len(input_ids)
+            if envs.SGLANG_PD_SRC_PREFIX.get():
+                decode_prompt_ids = array("i", input_ids).tobytes()
             input_ids = input_ids[-DECODE_PROMPT_TAIL_LEN:]
         tokenized_obj = self._create_tokenized_object(
             obj, input_text, input_ids, input_embeds, mm_inputs, token_type_ids
         )
         if decode_prompt_len is not None:
             tokenized_obj.decode_prompt_len = decode_prompt_len
+            tokenized_obj.decode_prompt_ids = decode_prompt_ids
         return tokenized_obj
 
     def _can_compact_decode_prompt(

@@ -104,7 +104,10 @@ class SchedulerRequestReceiver:
         if self.input_blocker is not None:
             recv_reqs = self.input_blocker.handle(recv_reqs)
 
+        held = _hold_prompt_ids(recv_reqs)
         recv_reqs = self._broadcast_reqs_across_ranks(recv_reqs, local_reqs)
+        for req, ids in held:
+            req.decode_prompt_ids = ids
 
         if get_parallel().pp_rank == 0:
             self.unwrap_pickle_wrapper(recv_reqs)
@@ -353,6 +356,17 @@ class SchedulerRequestReceiver:
             )
         ]
         return work_reqs, control_reqs
+
+
+def _hold_prompt_ids(recv_reqs: Optional[List]) -> List:
+    """Take the whole prompts off the requests for the broadcast: only this rank asks
+    prefill to compute a request again (``submit_prefill_recompute``)."""
+    held = []
+    for req in recv_reqs or ():
+        if isinstance(req, TokenizedGenerateReqInput) and req.decode_prompt_ids:
+            held.append((req, req.decode_prompt_ids))
+            req.decode_prompt_ids = None
+    return held
 
 
 def _broadcast_via_exchange(

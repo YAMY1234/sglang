@@ -145,6 +145,14 @@ def get_front_strategy(num_tokens: int, device) -> str:
     return "merged_fp32" if num_tokens <= MERGED_FRONT_MAX_TOKENS else "unfused"
 
 
+def _front_cflags():
+    from sglang.srt.environ import envs
+
+    if envs.SGLANG_K31_ONLINE_EPLB.get():
+        return ["-O3", "-DSGLANG_K31_ONLINE_EPLB"]
+    return ["-O3"]
+
+
 @cache_once
 def _jit_module() -> Module:
     args = make_cpp_args(is_arch_support_pdl())
@@ -158,7 +166,7 @@ def _jit_module() -> Module:
         ],
         # No fast-math: scoring and expert-id selection must stay comparable to
         # route_radix / the Triton router under ties and NaN.
-        extra_cuda_cflags=["-O3"],
+        extra_cuda_cflags=_front_cflags(),
     )
 
 
@@ -175,7 +183,7 @@ def _jit_module_trig() -> Module:
             ("front_epilogue", f"FusedFrontEpilogueKernel<{args}, true>::run"),
             ("front_epilogue_mapped", f"FusedFrontEpilogueKernel<{args}, true>::run_mapped"),
         ],
-        extra_cuda_cflags=["-O3"],
+        extra_cuda_cflags=_front_cflags(),
     )
 
 
@@ -209,7 +217,7 @@ def _jit_module_split() -> Module:
             ("front_epilogue_trig", f"FusedFrontEpilogueKernel<{args}, true, true>::run"),
             ("front_epilogue_trig_mapped", f"FusedFrontEpilogueKernel<{args}, true, true>::run_mapped"),
         ],
-        extra_cuda_cflags=["-O3"],
+        extra_cuda_cflags=_front_cflags(),
     )
 
 
@@ -245,7 +253,7 @@ def _jit_module_fold() -> Module:
             ("front_stage_mapped_counted", f"FusedFrontStageKernel<{args}, false>::run_mapped_counted"),  # wexp ECOUNT v0.1
             ("front_stage_trig_mapped_counted", f"FusedFrontStageKernel<{args}, true>::run_mapped_counted"),
         ],
-        extra_cuda_cflags=["-O3"],
+        extra_cuda_cflags=_front_cflags(),
     )
 
 
@@ -268,7 +276,7 @@ def _jit_module_fold_split() -> Module:
             ("front_stage_mapped_counted", f"FusedFrontStageKernel<{args}, false, 0, true>::run_mapped_counted"),  # wexp ECOUNT v0.1
             ("front_stage_trig_mapped_counted", f"FusedFrontStageKernel<{args}, true, 0, true>::run_mapped_counted"),
         ],
-        extra_cuda_cflags=["-O3"],
+        extra_cuda_cflags=_front_cflags(),
     )
 
 

@@ -537,6 +537,32 @@ class RubinMegaMoeSession:
 
     # -- bind / compile / launch ------------------------------------------------------
 
+    def bind_online_picks(self, picks: dict[int, torch.Tensor]) -> None:
+        """Bind one counter row per RubinMoeWeights object before warmup."""
+        if self.cfg.kernel_variant != "genphase" or self.compiled or self._bound:
+            raise ValueError("Bind online picks on a fresh GenPhase session.")
+        for row in picks.values():
+            if (
+                row.shape != (self.cfg.experts_per_rank,)
+                or row.dtype != torch.int64
+                or row.device != self.device
+                or not row.is_contiguous()
+            ):
+                raise ValueError("Expected contiguous local int64 expert counters.")
+        # The pointer is part of the cached weight binding, including graph capture.
+        # Only enabled sessions need a different binder and compiled signature.
+        bind = self._base_kwargs
+
+        def bind_counted(w):
+            kwargs = bind(w)
+            kwargs["online_picks"] = _to_cute(
+                picks[id(w)], assumed_align=8, dynamic_leading=False
+            )
+            return kwargs
+
+        self._base_kwargs = bind_counted
+        self.names = {k: name + "_online_picks" for k, name in self.names.items()}
+
     def _base_kwargs(self, w: RubinMoeWeights) -> dict:
         """Everything but the output (FlashInfer ``_runtime_kwargs``)."""
         kwargs = {
@@ -919,6 +945,7 @@ class RubinMegaMoeSession:
             wexp_rst.unregister(self)
 
     def release(self) -> None:
+        self.__dict__.pop("_base_kwargs", None)
         self._issued_view = None  # the progress word lives in the arena being released
         self._wexp_rst_unregister()
         self._bound.clear()

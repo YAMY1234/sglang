@@ -1187,6 +1187,9 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     # and the Rust frontend's positional schema still decode; the tokenizer fills it
     # only under SGLANG_OPT_HICACHE_SUBAGENT_HOST_EVICT_FIRST.
     parent_session_id: Optional[str] = None
+    # With decode_prompt_len and SGLANG_PD_SRC_PREFIX: the whole prompt as int32, for
+    # a request prefill computes again. Only the DP shard's first rank keeps it.
+    decode_prompt_ids: Optional[bytes] = None
 
     def wrap_pickle_fields(self):
         self.time_stats = wrap_as_pickle(self.time_stats)

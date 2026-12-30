@@ -196,6 +196,7 @@ from sglang.srt.multimodal.kimi_k3_image_processing import (
 )
 from sglang.srt.multimodal.mm_utils import materialize_multimodal_features
 from sglang.srt.runtime_context import (
+    get_disagg,
     get_exec,
     get_parallel,
     get_platform,
@@ -1870,6 +1871,9 @@ class KimiK3MoE(nn.Module):
         map in its epilogue, the unfused paths in _to_physical. Fails closed on
         what a static map cannot serve.
         """
+        if envs.SGLANG_K31_ONLINE_EPLB.get():
+            # Repeated post-load hooks must preserve the live logical-to-physical map.
+            return
         self._k3_id_map = None
         if not envs.SGLANG_K3_ROUTER_PHYSICAL_ORDER.get():
             return
@@ -6451,6 +6455,12 @@ class KimiK3LinearForCausalLM(nn.Module):
                     upw.data = upw.data.new_empty((0,))
                     mx_freed += 1
         torch.cuda.empty_cache()
+        if envs.SGLANG_K31_ONLINE_EPLB.get() and not first.topk.is_draft:
+            from sglang.srt.layers.moe.k31_genphase.online_eplb import (
+                make_online_rebalance,
+            )
+
+            self._k31_online_eplb = make_online_rebalance(moes, gp)
         gp.warmup()
         self._k31_gp = gp
         if gp._mxup:
@@ -6527,8 +6537,17 @@ class KimiK3ForConditionalGeneration(nn.Module):
         # shard work across ranks image-wise via the DP runner.
         self.use_data_parallel = True
 
-        self.vision_tower = KimiK3VisionTower(config.vision_config)
-        self.mm_projector = KimiK3MultiModalProjector(config.vision_config)
+        if (
+            os.environ.get("SGLANG_K31_DECODE_SKIP_VISION") == "1"
+            and get_disagg().disaggregation_mode == "decode"
+            and not get_disagg().enable_pd_role_switch
+            and not config.encoder_only
+        ):
+            self.vision_tower = self.mm_projector = None
+            logger.info("Kimi K3 decode skipping vision tower and projector")
+        else:
+            self.vision_tower = KimiK3VisionTower(config.vision_config)
+            self.mm_projector = KimiK3MultiModalProjector(config.vision_config)
 
         self.language_model = None
         if not config.encoder_only:
@@ -6567,7 +6586,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
 
         if self.language_model is not None and precompile_dg_bf16_gemms():
             logger.info("Precompiled K3.1 DeepGEMM BF16 decode GEMMs")
-        if self.config.language_only:
+        if self.config.language_only or self.vision_tower is None:
             return
         if self.vision_tower.precompile_fused_rope():
             logger.info("Precompiled dynamic-token fused K3 vision RoPE kernel")
@@ -6895,7 +6914,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
 
         vision_params = (
             None
-            if self.config.language_only
+            if self.config.language_only or self.vision_tower is None
             else dict(self.named_parameters(remove_duplicate=False))
         )
 

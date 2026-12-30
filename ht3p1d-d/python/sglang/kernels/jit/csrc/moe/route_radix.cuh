@@ -470,6 +470,17 @@ SGL_DEVICE void fgt_select_topk(
   uint32_t keys[kVecSize];
   float act[kVecSize];
   {
+#ifdef SGLANG_K31_ONLINE_EPLB
+    // Physical router rows, logical radix lanes: preserve ties, compaction and summation order.
+    const auto* row = params.logits + (long long)m * params.logits_stride;
+#pragma unroll
+    for (uint32_t i = 0; i < kVecSize; ++i) {
+      const int logical = tx * kVecSize + i;
+      const int slot = params.id_map ? params.id_map[logical] : logical;
+      act[i] = moe::radix::sigmoid_match(row[slot]);
+      keys[i] = moe::radix::biased_to_key(moe::radix::nan_floor(act[i] + params.bias[slot]));
+    }
+#else
     // 4 experts per thread as two fp32x2 (16B) loads, matching route_radix.
     device::AlignedVector<fp32x2_t, kVecSize / 2> bias_vec;
     bias_vec.load(params.bias, tx);
@@ -490,6 +501,7 @@ SGL_DEVICE void fgt_select_topk(
       keys[2 * i + 0] = moe::radix::biased_to_key(moe::radix::nan_floor(sx + bias_vec[i].x));
       keys[2 * i + 1] = moe::radix::biased_to_key(moe::radix::nan_floor(sy + bias_vec[i].y));
     }
+#endif
   }
 
   bool active[kVecSize];

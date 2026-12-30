@@ -755,6 +755,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._draft_probs_buf = None
         self._logged_first_verify = False
         self._full_embed_gpu: Optional[torch.Tensor] = None
+        self._shard_draft_embed = False
         # Under dp attention, peer DP ranks run different (idle) paths, so
         # spec broadcasts must stay within the attn-TP group.
         self._tp_sync = SpecTpSync(get_dp_tp_group())
@@ -1585,6 +1586,8 @@ class DFlashWorkerV2(BaseSpecWorker):
 
     def _maybe_attach_megakernel_embed(self):
         """Megakernel block embedding if it covers every draft graph bs, else None."""
+        if self._shard_draft_embed:
+            return None
         embed = megakernel_draft_embed(self.draft_model)
         graph_bs = set(get_exec().graph.cuda_graph_config.decode.bs)
         if embed is None or not graph_bs <= set(embed.draft_embed_requests):
@@ -1808,6 +1811,13 @@ class DFlashWorkerV2(BaseSpecWorker):
             embedding = functools.partial(
                 torch.nn.functional.embedding, weight=self._full_embed_gpu
             )
+        elif self._shard_draft_embed:
+            # Keep the corrector's 8192-row projection intact. Reduce 14 MiB
+            # at a time so the boot lookup stays on the existing TP4 workspace.
+            def lookup(ids, table=embedding):
+                return torch.cat([table(part) for part in ids.split(1024)])
+
+            embedding = lookup
         return CorrectorDraftSampler(
             corrector=self.corrector,
             context=self.corrector_context,
@@ -2211,6 +2221,29 @@ class DFlashWorkerV2(BaseSpecWorker):
                 self.draft_model, self._target_worker.model_runner.model
             )
         )
+        if (
+            os.environ.get("SGLANG_K31_DRAFT_SHARD_EMBED") == "1"
+            and get_disagg().disaggregation_mode == "decode"
+            and not get_disagg().enable_pd_role_switch
+            and self.corrector is not None
+        ):
+            from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
+
+            group = get_parallel().attn_tp_group
+            if (
+                isinstance(embedding, VocabParallelEmbedding)
+                and embedding.use_attn_tp_group
+                and embedding.tp_group is group
+                and self.draft_parallel_layout.tp_group is group
+                and group.world_size == 4
+            ):
+                self._shard_draft_embed = True
+                logger.info(
+                    "DFLASH sharded embedding TP=%d local=%s",
+                    group.world_size,
+                    tuple(embedding.weight.shape),
+                )
+                return
         # Reconstruct on the table's own group before DP ranks can go idle.
         self._full_embed_gpu = gather_draft_embedding(embedding)
 
@@ -3300,6 +3333,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             noise_embedding = torch.nn.functional.embedding(
                 block_ids, self._full_embed_gpu
             )
+        elif self._shard_draft_embed:
+            # Only slot zero varies. Reduce the bonus rows and one shared mask.
+            rows = embed_module(torch.cat((block_ids[:, 0], block_ids[:1, 1])))
+            masks = rows[bs:, None].expand(bs, self.block_size - 1, -1)
+            noise_embedding = torch.cat((rows[:bs, None], masks), dim=1)
         else:
             noise_embedding = embed_module(block_ids)
         if self._noise_embed_scale != 1.0:

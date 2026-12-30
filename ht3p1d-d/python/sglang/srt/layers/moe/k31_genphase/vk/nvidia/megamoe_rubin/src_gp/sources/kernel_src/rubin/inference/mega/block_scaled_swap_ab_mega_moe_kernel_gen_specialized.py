@@ -1025,6 +1025,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         rmsnorm_eps: Optional[Float32] = None,
         mx_out: Optional[cute.Tensor] = None,  # K3.1 MXUP (wcore): (rows, hidden) uint8 E4M3 copy of the normed output
         mx_sf: Optional[cute.Tensor] = None,  # K3.1 MXUP (wcore): uint8 F8_128x4 UE8M0 scale plane of that copy
+        online_picks: Optional[cute.Tensor] = None,
     ) -> None:
         """Launch generation-phase dispatch, fused FC12, and the optional top-k reduce."""
         if cutlass.const_expr((mx_out is None) != (mx_sf is None) or (mx_out is not None and rmsnorm_weight is None)):
@@ -1098,6 +1099,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             peer_rank_ptr_mapper_host,
             self._device_workspace,
             stream,
+            online_picks,
         )
 
         self._device_workspace.assign_device_members(local_workspace, shared_workspace)

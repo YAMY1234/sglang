@@ -387,6 +387,9 @@ class CommonKVManager(BaseKVManager):
     PROMISE_CAPABLE = b"promise"
     # Decode: room -> promised tokens, until the prealloc queue takes it (None: off).
     promised_rooms: Optional[Dict[int, int]] = None
+    # Decode, SGLANG_PD_SRC_PREFIX: room -> the SRCPFX frame its readiness carried, until
+    # the prealloc queue takes it (None: off).
+    srcpfx_frames: Optional[Dict[int, bytes]] = None
 
     # Wire layout of the prefill->decode terminal status message. The legacy
     # layout (mooncake, and ascend which inherits it) is three untagged frames
@@ -565,6 +568,8 @@ class CommonKVManager(BaseKVManager):
                 self.closing_rooms = ClosingRooms(room_timeout)
                 if envs.SGLANG_PD_PROMISE_AT_ADMIT.get():
                     self.promised_rooms = {}
+                if envs.SGLANG_PD_SRC_PREFIX.get():
+                    self.srcpfx_frames = {}
 
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
             # When SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER is True, all CP ranks
@@ -1012,6 +1017,14 @@ class CommonKVManager(BaseKVManager):
             if len(msg) > 3 and msg[3]
             else None
         )
+        if (
+            self.srcpfx_frames is not None
+            and len(msg) > 4
+            and msg[4][:4] == b"SPX1"
+            and status == KVPoll.WaitingForInput
+        ):
+            # (stored before the status applies: the queue that sees readiness finds it)
+            self.srcpfx_frames[bootstrap_room] = bytes(msg[4])
         return bootstrap_room, status, prefill_rank, failure_reason
 
     def send_kv_status_message(
@@ -3388,6 +3401,8 @@ class CommonKVReceiver(BaseKVReceiver):
         self.kv_mgr.request_status.pop(self.bootstrap_room, None)
         if self.kv_mgr.promised_rooms is not None:
             self.kv_mgr.promised_rooms.pop(self.bootstrap_room, None)
+        if self.kv_mgr.srcpfx_frames is not None:
+            self.kv_mgr.srcpfx_frames.pop(self.bootstrap_room, None)
         self.kv_mgr.required_prefill_response_num_table.pop(self.bootstrap_room, None)
         self.kv_mgr.prefill_response_tracker.pop(self.bootstrap_room, None)
         if self.kv_mgr.mamba_state_last:

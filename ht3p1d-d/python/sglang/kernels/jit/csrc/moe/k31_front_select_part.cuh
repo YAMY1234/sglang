@@ -54,6 +54,10 @@ __global__ __launch_bounds__(kBlockSize) void front_select_stage_part_kernel(
     }
   }
   acc.store(rowbuf, tx);
+#ifdef SGLANG_K31_ONLINE_EPLB
+  // The logical lane may read a physical slot written by another warp.
+  __syncthreads();
+#endif
 
   MoEFrontParams q = params;
   q.logits = rowbuf;
@@ -223,6 +227,17 @@ struct FrontSelectStagePart {
       int64_t num_experts,
       int64_t mode,
       int64_t planes,
+#ifdef SGLANG_K31_ONLINE_EPLB
+      const tvm::ffi::TensorView id_map) {
+    using namespace host;
+    auto E_ = SymbolicSize{"num_experts"};
+    auto device = SymbolicDevice{};
+    device.set_options<kDLCUDA>();
+    TensorMatcher({E_}).with_dtype<int32_t>().with_device(device).with_strides({1}).verify(id_map);
+    RuntimeCheck(E_.unwrap() == kFGTNumExperts, "Online select needs 896 entries");
+    run_impl(router, bias, out_w, out_i, x_sf, topk_idx, staged_w, route_error, pad, has_pad, routed_scaling_factor, renormalize,
+             apply_scale, block_size, latent, num_experts, mode, planes, static_cast<const int32_t*>(id_map.data_ptr()), nullptr);
+#else
       const tvm::ffi::TensorView id_map,
       const tvm::ffi::TensorView cnt) {
     using namespace host;
@@ -234,6 +249,7 @@ struct FrontSelectStagePart {
     RuntimeCheck(E_.unwrap() == kFGTNumExperts, "ECFG select: id_map / cnt must have 896 entries");
     run_impl(router, bias, out_w, out_i, x_sf, topk_idx, staged_w, route_error, pad, has_pad, routed_scaling_factor, renormalize,
              apply_scale, block_size, latent, num_experts, mode, planes, static_cast<const int32_t*>(id_map.data_ptr()), static_cast<int32_t*>(cnt.data_ptr()));
+#endif
   }
 };
 

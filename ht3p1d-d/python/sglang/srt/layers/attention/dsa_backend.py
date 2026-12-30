@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
@@ -23,6 +24,7 @@ from sglang.srt.configs.model_config import (
 from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH
 from sglang.srt.runtime_context import (
     get_buffer,
+    get_disagg,
     get_exec,
     get_parallel,
     get_platform,
@@ -1017,6 +1019,17 @@ class DeepseekSparseAttnBackend(
                     device=model_runner.device,
                 ),
             )
+        elif (
+            os.environ.get("SGLANG_K31_DECODE_TRIM_ATTN") == "1"
+            and kimi_k31
+            and self.dsa_prefill_impl == self.dsa_decode_impl == "prims_ts"
+            and model_runner.spec_algorithm.is_dflash()
+            and get_disagg().disaggregation_mode == "decode"
+            and not get_disagg().enable_pd_role_switch
+        ):
+            # Verify returns through Prims-TS before TRT-LLM. Only real extend can use MHA.
+            self.workspace_buffer = None
+            logger.info("K31 decode skipping DSA TRT-LLM workspace")
         # Allocate global workspace buffer for TRT-LLM kernels (ragged attention on SM100/B200, or trtllm decode).
         # These come from flashinfer, which is CUDA-only, so the SM major alone
         # cannot gate them: ROCm gfx1250 also reports compute capability (12, 5).

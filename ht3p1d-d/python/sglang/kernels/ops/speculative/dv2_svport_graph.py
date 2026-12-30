@@ -63,6 +63,7 @@ from sglang.kernels.ops.speculative import dv2_svport_wire as _w
 logger = logging.getLogger(__name__)
 
 GRAPH = os.environ.get("SGLANG_DV2_SVPORT_GRAPH", "0").strip() == "1"
+SHARED_POOL = os.environ.get("SGLANG_DV2_SVPORT_SHARED_POOL", "0") == "1"
 MAXPTR = max(1, int(os.environ.get("SGLANG_DV2_SVPORT_GRAPH_MAXPTR", "4") or 4))
 INPLACE = os.environ.get("SGLANG_DV2_SVPORT_INPLACE", "0").strip() == "1"  # v2 SVIN
 EAGERU = os.environ.get("SGLANG_DV2_SVPORT_EAGERU", "0").strip() == "1"  # v3
@@ -92,6 +93,20 @@ class _Sig:
         self.moved = set()
         self.shards = set()
         self.ubuf = None  # v3 EAGERU: (uni [bs, gamma], unif [bs]) float32, or None
+
+
+def _fallback(worker, name, src):
+    shape, dtype = ((src.shape[0],), torch.float32) if name == "temps" else (src.shape, src.dtype)
+    if not SHARED_POOL:
+        return torch.empty(shape, dtype=dtype, device=src.device)
+    buffers = worker.__dict__.setdefault("_svport_fallback", {})
+    key = (name, shape[1:], dtype, src.device)
+    if key not in buffers:
+        rows = worker.model_runner.max_running_requests
+        if name == "shard":
+            rows *= worker.block_size
+        buffers[key] = torch.empty((rows, *shape[1:]), dtype=dtype, device=src.device)
+    return buffers[key][:shape[0]]
 
 
 def _copy_all(dsts, srcs):
@@ -130,6 +145,12 @@ def _capture(worker, st, shard, commit, commit_fn, ins=None, uniforms=None):
     if ins is None:
         ins = {k: s[k] for k in _INPUTS}
     g = torch.cuda.CUDAGraph()
+    if SHARED_POOL:
+        # Independent accepts replay on the worker's forward stream. Both paths
+        # copy all live outputs out on that stream before the next replay.
+        if "_svport_pool" not in worker.__dict__:
+            worker._svport_pool = torch.cuda.graph_pool_handle()
+        st.pool = worker._svport_pool
     with torch.cuda.graph(g, pool=st.pool, capture_error_mode="thread_local"):
         outs = _eager(worker, shard, ins["temps"], ins["cand"], ins["cids"], ins["q"], commit, commit_fn,
                       uniforms=uniforms)
@@ -183,6 +204,19 @@ def run(worker, *, shard, temperatures, candidates, candidate_ids, q_rows, commi
     commit_lens are set only when commit is True."""
     bs = int(candidates.shape[0])
     temps = temperatures.reshape(-1)[:bs].to(torch.float32)
+    plans = worker.__dict__.get("_k31_svport")
+    if plans is not None:
+        st, ent = plans[bs]
+        st.static["temps"].copy_(temps)
+        for key, src in (("shard", shard), ("cand", candidates), ("cids", candidate_ids), ("q", q_rows)):
+            dst = st.static[key]
+            if src.data_ptr() != dst.data_ptr() or src.stride() != dst.stride():
+                # The zero-unary sampler broadcasts one candidate pool across all slots.
+                if key == "cids" and dst.stride(1) == 0:
+                    dst, src = dst[:, 0], src[:, 0]
+                with torch.inference_mode():
+                    dst.copy_(src)
+        return _replay(st, ent, st.ubuf, commit)
     if not GRAPH or not shard.is_cuda:
         return _eager(worker, shard, temps, candidates, candidate_ids, q_rows, commit, commit_fn)
     if _w._STATE["check_left"] > 0:
@@ -197,12 +231,11 @@ def run(worker, *, shard, temperatures, candidates, candidate_ids, q_rows, commi
         STATS["eager_first"] += 1
         return _eager(worker, shard, temps, candidates, candidate_ids, q_rows, commit, commit_fn)
     if st.static is None:
-        dev = candidates.device
         st.static = {
-            "temps": torch.empty((bs,), dtype=torch.float32, device=dev),
-            "cand": torch.empty(tuple(candidates.shape), dtype=candidates.dtype, device=dev),
-            "cids": torch.empty(tuple(candidate_ids.shape), dtype=candidate_ids.dtype, device=dev),
-            "q": torch.empty(tuple(q_rows.shape), dtype=q_rows.dtype, device=dev),
+            "temps": _fallback(worker, "temps", candidates),
+            "cand": _fallback(worker, "cand", candidates),
+            "cids": _fallback(worker, "cids", candidate_ids),
+            "q": _fallback(worker, "q", q_rows),
         }
     s = st.static
     ub = _eageru_buf(worker, st, sig, candidates)  # v3 EAGERU (None = v2 form)
@@ -218,7 +251,7 @@ def run(worker, *, shard, temperatures, candidates, candidate_ids, q_rows, commi
         skey = "copy"
         ent = st.graphs.get(skey)
         if st.copy_shard is None:
-            st.copy_shard = torch.empty(tuple(shard.shape), dtype=shard.dtype, device=shard.device)
+            st.copy_shard = _fallback(worker, "shard", shard)
             STATS["copy_sigs"] += 1
             _w._once(("graph_copy", sig), "DV2_SVPORT GRAPH copy mode bs=%d (more than %d shard pointers)", bs, MAXPTR)
     elif skey == "copy":
@@ -262,7 +295,7 @@ def _run_inplace(worker, st, sig, shard, temps, candidates, candidate_ids, q_row
             use_copy = True
             skey = "copy"
             if st.copy_shard is None:
-                st.copy_shard = torch.empty(tuple(shard.shape), dtype=shard.dtype, device=shard.device)
+                st.copy_shard = _fallback(worker, "shard", shard)
                 STATS["copy_sigs"] += 1
                 _w._once(("graph_copy", sig), "DV2_SVPORT GRAPH copy mode bs=%d (more than %d shard pointers)",
                          int(candidates.shape[0]), MAXPTR)
@@ -297,6 +330,10 @@ def _run_inplace(worker, st, sig, shard, temps, candidates, candidate_ids, q_row
     if ent is None:
         ent = _capture(worker, st, st.copy_shard if use_copy else shard, commit, commit_fn, ins=ins, uniforms=ub)
         st.graphs[gkey] = ent
+    return _replay(st, ent, ub, commit)
+
+
+def _replay(st, ent, ub, commit):
     graph, outs = ent
     _eageru_draw(st, ub)
     graph.replay()

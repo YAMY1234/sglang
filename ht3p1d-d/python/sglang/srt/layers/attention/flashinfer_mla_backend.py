@@ -18,6 +18,8 @@ and uses BatchMLAPaged wrapper for decoding.
 More details can be found in https://docs.flashinfer.ai/api/mla.html
 """
 
+import logging
+import os
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Callable, Optional, Union
@@ -61,9 +63,9 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.speculative.spec_info import SpecInput
 
-if envs.SGLANG_ENABLE_TORCH_COMPILE.get():
-    import logging
+logger = logging.getLogger(__name__)
 
+if envs.SGLANG_ENABLE_TORCH_COMPILE.get():
     torch._logging.set_logs(dynamo=logging.ERROR)
     torch._dynamo.config.suppress_errors = True
 
@@ -260,9 +262,17 @@ class FlashInferMLAAttnBackend(AttentionBackend):
         )
         self.page_size = model_runner.page_size
 
+        self._paged_draft_only = (
+            os.environ.get("SGLANG_K31_DECODE_TRIM_ATTN") == "1"
+            and self.is_dflash_mla_draft
+            and model_runner.is_draft_worker
+            and model_runner.draft_attention_backend == "cutedsl_mla"
+            and get_disagg().disaggregation_mode == "decode"
+            and not get_disagg().enable_pd_role_switch
+        )
         # Allocate buffers
         # different from flashinfer zero_init_global_workspace_buffer
-        self.workspace_buffer = get_buffer(
+        self.workspace_buffer = None if self._paged_draft_only else get_buffer(
             "flashinfer_mla_workspace",
             lambda: torch.empty(
                 envs.SGLANG_FLASHINFER_WORKSPACE_SIZE.get(),
@@ -293,6 +303,11 @@ class FlashInferMLAAttnBackend(AttentionBackend):
             )
         else:
             self.q_indptr_decode = q_indptr_decode_buf
+
+        # CuteDSL owns the paged verify path, but still needs q_indptr_decode.
+        if self._paged_draft_only:
+            logger.info("K31 decode skipping draft FlashInfer MLA workspace")
+            return
 
         if get_platform().is_sm100:
             self.fmha_backend = "cutlass"
@@ -515,6 +530,9 @@ class FlashInferMLAAttnBackend(AttentionBackend):
         max_num_tokens: int,
         kv_indices_buf: Optional[torch.Tensor] = None,
     ):
+        if self._paged_draft_only:
+            logger.info("K31 decode skipping flat draft indices [%d, %d]", max_bs, self.max_context_len)
+            return
         if kv_indices_buf is None:
             cuda_graph_kv_indices = torch.zeros(
                 (max_bs * self.max_context_len,),

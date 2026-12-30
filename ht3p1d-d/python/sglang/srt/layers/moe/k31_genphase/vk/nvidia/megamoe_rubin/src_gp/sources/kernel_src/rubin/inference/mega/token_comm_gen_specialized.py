@@ -1302,6 +1302,7 @@ class GenphaseTokenComm(KernelComponent):
         peer_rank_ptr_mapper_host,
         device_workspace: DeviceWorkspace,
         stream: cuda.CUstream,
+        online_picks: Optional[cute.Tensor] = None,
     ) -> None:
         """Launch the communication kernel ahead of the dependent main kernel."""
         if cutlass.const_expr(self.apply_topk_at_fc1 and args.topk_scores is None):
@@ -1343,6 +1344,7 @@ class GenphaseTokenComm(KernelComponent):
             shared_workspace,
             peer_rank_ptr_mapper_host.make_device_object(),
             device_workspace,
+            online_picks,
         ).launch(
             grid=[self.launch_cluster_width, 1, self.launch_cluster_count],
             cluster=(self.launch_cluster_width, 1, 1),
@@ -1367,6 +1369,7 @@ class GenphaseTokenComm(KernelComponent):
         shared_workspace: cute.Pointer,
         peer_rank_ptr_mapper: SymmetricBufferDevice,
         device_workspace: DeviceWorkspace,
+        online_picks: Optional[cute.Tensor],
     ) -> None:
         """Dispatch CTA roles.
 
@@ -1481,6 +1484,14 @@ class GenphaseTokenComm(KernelComponent):
             # Served EP-balance log, after every helper duty the main kernel waits on (sizes_ready, prefix_ready,
             # refine blocks; DCRIT r69): only this CTA's tail arrival can wait on it, on one call in EPBAL_PERIOD.
             self._log_ep_balance(device_workspace, local_rank, thread_idx)
+            if cutlass.const_expr(online_picks is not None):
+                # One helper CTA, one lane per physical expert. The main grid waits
+                # for this kernel before tail reset. Successive calls are stream ordered.
+                sizes = device_workspace.tensor(self.expert_sizes_region)
+                for r in cutlass.range_constexpr(ceil_div(self.experts_per_rank, self.threads_per_cta)):
+                    expert = Int32(r * self.threads_per_cta) + thread_idx
+                    if expert < Int32(self.experts_per_rank):
+                        online_picks[expert] = online_picks[expert] + Int64(sizes[expert])
         self._leave(device_workspace, thread_idx)
 
         device_workspace.remove_device_members()

@@ -752,6 +752,14 @@ class ModelRunner:
     def initialize(self):
         self.init_memory_saver_adapter()
         self.maybe_init_remote_instance_transfer_engine()
+        online = not self.is_draft_worker and envs.SGLANG_K31_ONLINE_EPLB.get()
+        if online:
+            from sglang.srt.layers.moe.k31_genphase.online_eplb import (
+                check_config,
+                with_online_rebalance,
+            )
+
+            check_config(get_exec().moe)
         self.maybe_init_expert_location_metadata()
         self.maybe_init_lplb_solvers()
         self.maybe_init_eplb_manager()
@@ -765,6 +773,13 @@ class ModelRunner:
             mem_fraction_static=self.mem_fraction_static,
         )
         self.load_model()
+        if online:
+            lm = (
+                self.model.language_model
+                if hasattr(self.model, "language_model")
+                else self.model
+            )
+            self.forward = with_online_rebalance(self.forward, lm._k31_online_eplb)
         prepare_moe_topk(model=self.model, model_config=self.model_config)
         self.maybe_warmup_bf16_gemms()
 

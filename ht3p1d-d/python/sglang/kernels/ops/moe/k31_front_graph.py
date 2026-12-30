@@ -95,6 +95,8 @@ from typing import Optional
 import torch
 
 from sglang.kernels.jit.utils import cache_once, is_arch_support_pdl, load_jit, make_cpp_args
+from sglang.kernels.ops.moe.moe_front import _front_cflags
+from sglang.srt.environ import envs
 
 logger = logging.getLogger(__name__)
 
@@ -193,7 +195,7 @@ def _jit_select_part():
             ("select_part_mc", f"wcore_rpart::FrontSelectStagePart<{args}, false>::run_mapped_counted"),  # wexp ECFG
             ("select_part_trig_mc", f"wcore_rpart::FrontSelectStagePart<{args}, true>::run_mapped_counted"),  # wexp ECFG
         ],
-        extra_cuda_cflags=["-O3"],
+        extra_cuda_cflags=_front_cflags(),
         extra_include_paths=[csrc],
     )
 
@@ -296,7 +298,7 @@ def _jit_select():
             ("select_stage_mc", f"wcore_fe6::FrontSelectStage<{args}, false>::run_mapped_counted"),  # wexp ECFG
             ("select_stage_trig_mc", f"wcore_fe6::FrontSelectStage<{args}, true>::run_mapped_counted"),  # wexp ECFG
         ],
-        extra_cuda_cflags=["-O3"],
+        extra_cuda_cflags=_front_cflags(),
         extra_include_paths=[csrc],
     )
 
@@ -679,14 +681,18 @@ def _prep(merged_weight: torch.Tensor, latent: int, m: int, rows) -> Optional[_P
     return prep
 
 
-def _ecfg_pick(mod, name, early_trigger, count):
-    """wexp ECFG: the mapped + counted select entry when a count buffer is given, else the served entry."""
-    return getattr(mod, name + ("_trig" if early_trigger else "") + ("_mc" if count is not None else ""))
+def _ecfg_pick(mod, name, early_trigger, id_map):
+    """Online builds take just the map. ECOUNT builds take the map and counts."""
+    return getattr(mod, name + ("_trig" if early_trigger else "") + ("_mc" if id_map is not None else ""))
+
+
+_ONLINE_EPLB = envs.SGLANG_K31_ONLINE_EPLB.get()
 
 
 def _ecfg_args(id_map, count):
-    """wexp ECFG: the _mc entries' two trailing arguments (id_map [E] int32, count [E] int32)."""
-    return (id_map, count) if count is not None else ()
+    if id_map is None:
+        return ()
+    return (id_map,) if count is None else (id_map, count)
 
 
 def front_graph(
@@ -713,7 +719,7 @@ def front_graph(
     reason = None
     if count is not None and id_map is None:  # wexp ECFG: the counted form is mapped (as moe_front's served counted path)
         raise ValueError("front_graph: count needs id_map")
-    if id_map is not None and count is None:  # wexp ECFG: a map without ECOUNT's count stays refused (as before)
+    if id_map is not None and count is None and not _ONLINE_EPLB:
         reason = "id_map (SGLANG_K3_ROUTER_PHYSICAL_ORDER) is not supported"
     elif not rows[0] <= m <= rows[1]:
         return None  # outside the band: the served front, silently
@@ -774,7 +780,7 @@ def front_graph(
     with torch.cuda.stream(side):
         if planes:  # RPART: the partials router, then the select sums its planes in fixed order 0..planes-1 (served select after)
             prep.router_part.run(hidden_states, router)
-            selp = _ecfg_pick(prep.selp, "select_part", early_trigger, count)  # wexp ECFG
+            selp = _ecfg_pick(prep.selp, "select_part", early_trigger, id_map)  # wexp ECFG
             selp(
                 router[:, :NUM_EXPERTS], correction_bias, weights, ids, stage.x_sf, stage.topk_idx, stage.topk_weights,
                 stage.route_error, stage.pad if stage.pad is not None else stage.x_sf, stage.pad is not None,
@@ -784,7 +790,7 @@ def front_graph(
             )  # fmt: skip
         else:
             prep.router.run(hidden_states, router)
-            sel = _ecfg_pick(prep.select, "select_stage", early_trigger, count)  # wexp ECFG
+            sel = _ecfg_pick(prep.select, "select_stage", early_trigger, id_map)  # wexp ECFG
             sel(
                 router, correction_bias, weights, ids, stage.x_sf, stage.topk_idx, stage.topk_weights, stage.route_error,
                 stage.pad if stage.pad is not None else stage.x_sf, stage.pad is not None,

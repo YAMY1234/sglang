@@ -824,6 +824,10 @@ class Envs:
     # P stages 0..n-2 has landed and then sends STATE_DST; each P stage holds its final
     # mamba state in its own slot until then. Rows, KV and metadata are taken as today.
     SGLANG_PD_MAMBA_STATE_LAST = EnvBool(False)
+    # PD source prefix (set on P and D, Atrium srcpfx-1228): P's readiness carries the SRCPFX frame (where the
+    # request's cached prefix [K_lend, K_read) is at rest); D allocates the tail at readiness, the prefix late, and
+    # reads it itself; P sends only [K_read, L). A D without it ignores the frame.
+    SGLANG_PD_SRC_PREFIX = EnvBool(False)
     # Decode mamba slots beyond the running cap under SGLANG_PD_MAMBA_STATE_LAST.
     SGLANG_PD_MAMBA_STATE_LAST_EXTRA_SLOTS = EnvInt(10)
     # A wedged RDMA stack fails startup here instead of at the scheduler watchdog.
@@ -2860,6 +2864,12 @@ class Envs:
     # RMSNorm fused in) instead of DeepGEMM MegaMoE + the side-stream shared expert. Decode only, at most 128
     # rows a rank (one fused bucket); a server that can exceed that refuses at boot. Default off.
     SGLANG_K31_RUBIN_GENPHASE_MOE = EnvBool(False)
+    SGLANG_K31_ONLINE_EPLB = EnvBool(False)
+    SGLANG_K31_ONLINE_EPLB_FIRST = EnvInt(1000)
+    SGLANG_K31_ONLINE_EPLB_PERIOD = EnvInt(6000)
+    SGLANG_K31_ONLINE_EPLB_FIRST_PAIRS = EnvInt(16)
+    SGLANG_K31_ONLINE_EPLB_PAIRS = EnvInt(4)
+    SGLANG_K31_ONLINE_EPLB_LAYERS = EnvInt(1)
     # Under SGLANG_K31_RUBIN_GENPHASE_MOE: the shared expert's input cast. 'side' (default): the one-launch cast on
     # the MoE's alt_stream beside the front, joined before the GenPhase launch (inline without an alt_stream).
     # 'fused': the same launch inline before the front; it writes MXFP8 rows + 128x4 scales straight into the

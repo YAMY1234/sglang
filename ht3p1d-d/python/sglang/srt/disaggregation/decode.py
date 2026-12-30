@@ -65,6 +65,12 @@ from sglang.srt.disaggregation.decode_hicache_mixin import (
     HiCacheRestoreResult,
 )
 from sglang.srt.disaggregation.minimax import minimax_index_transfer_pages
+from sglang.srt.disaggregation.srcpfx_decode import (
+    SRCPFX_FAILED,
+    SRCPFX_READ,
+    SRCPFX_TAIL,
+    SRCPFX_WANT,
+)
 from sglang.srt.disaggregation.utils import (
     DisaggregationMode,
     KVClassType,
@@ -466,6 +472,18 @@ class DecodeRequest:
     # SGLANG_PD_PROMISE_AT_ADMIT: tokens the prefill promised at its pick, before readiness;
     # no page is taken for it (Atrium nets it from its free report). Ends with the entry.
     promised_tokens: int = 0
+    # SGLANG_PD_SRC_PREFIX: the readiness frame, K_read agreed by every rank at readiness
+    # (srcpfx_k), the lent / read bounds taken at prealloc, and SRCPFX_* below.
+    srcpfx_frame: Optional[bytes] = None
+    srcpfx_cand: int = 0
+    srcpfx_k: int = 0
+    srcpfx_k_lend: int = 0
+    srcpfx_k_read: int = 0
+    srcpfx_state: int = 0
+    srcpfx_t_alloc: float = 0.0
+    srcpfx_t_notice: float = 0.0
+    srcpfx_recompute: bool = False
+    srcpfx_waited_member: bool = False
 
     # HiCache Status
     prefix_match: Optional[DecodePrefixMatch] = None
@@ -492,6 +510,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     # SGLANG_PD_DECODE_HEADROOM (set in __init__) and the last (tokens, request slots,
     # queued requests) split and sent.
     publish_headroom: bool = False
+    srcpfx = None  # SGLANG_PD_SRC_PREFIX (srcpfx_decode.SrcPfx; set in __init__)
     _published_headroom: Optional[tuple] = None
     # ... KV tokens the queue head lacks under that split (split_decode_headroom): the
     # room Atrium's keeper asks for. None while headroom is not published.
@@ -596,6 +615,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self.mamba_state_last = envs.SGLANG_PD_MAMBA_STATE_LAST.get()
         if self.mamba_state_last:
             self._check_mamba_state_last()
+        if envs.SGLANG_PD_SRC_PREFIX.get():
+            from sglang.srt.disaggregation.srcpfx_decode import SrcPfx
+
+            self.srcpfx = SrcPfx.make(
+                self.scheduler, self.mamba_state_last, self.pp_size
+            )
+            self.transfer_queue.srcpfx = self.srcpfx
 
         if (
             self.scheduler.tp_worker.is_hybrid_swa
@@ -1326,6 +1352,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         # A fake transfer has no prefill; its receiver completes once metadata is sent.
         if _is_fake_transfer(decode_req.req):
             return
+        if self.srcpfx is not None:
+            self.srcpfx.submit_recompute(self.kv_manager, decode_req)
+            return
         self.kv_manager.submit_prefill_recompute(
             decode_req.kv_receiver, decode_req.req.build_rebootstrap_payload()
         )
@@ -1347,6 +1376,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 KVPoll.WaitingForInput,
                 pp_good_rids,
                 pp_bad_rids,
+            )
+        elif self.srcpfx is not None:
+            polls = self.srcpfx.handshake_polls(
+                self.queue,
+                self.gloo_group,
+                self.kv_manager,
+                self.token_to_kv_pool_allocator.page_size,
             )
         else:
             polls = poll_and_all_reduce(
@@ -1667,8 +1703,15 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             self.num_tokens_pre_allocated if prealloc_cap_tokens is not None else 0
         )
 
+        srcpfx_blocked = False
+        if self.srcpfx is not None:
+            self.srcpfx.note(self.transfer_queue.queue)
+            srcpfx_blocked = self.srcpfx.blocked(self.transfer_queue.queue)
+
         # Then, preallocate the remaining requests if possible
         for i, decode_req in enumerate(self.queue):
+            if srcpfx_blocked:
+                break
             if rids_to_check is not None and decode_req.req.rid not in rids_to_check:
                 continue
 
@@ -1805,10 +1848,35 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     fill_len=self._pre_alloc_fill_len(decode_req.req),
                     prefix_len=prefix_len,
                 )
+            if self.srcpfx is not None and prefix_match is None:
+                # [prefix_len, K_read) is read here at the trigger: only the tail now.
+                self.srcpfx.plan(
+                    decode_req, prefix_len, self.kv_manager.kv_args.state_types
+                )
+                if decode_req.srcpfx_k_read:
+                    total_prefix_len = decode_req.srcpfx_k_read
+                    required_alloc_tokens = self._required_alloc_tokens(
+                        fill_len=self._pre_alloc_fill_len(decode_req.req),
+                        prefix_len=total_prefix_len,
+                    )
 
             full_required_for_admission = self._required_admission_tokens(
                 decode_req.req, required_alloc_tokens, prefix_len, retractable_tokens
             )
+            if decode_req.srcpfx_k_read:
+                full_required_for_admission = self._required_admission_tokens(
+                    decode_req.req,
+                    required_alloc_tokens,
+                    total_prefix_len,
+                    retractable_tokens,
+                )
+                if not self.srcpfx.tail_fits(
+                    self, decode_req, required_alloc_tokens, preallocated_reqs
+                ):
+                    if prefix_len > 0:
+                        _atrium_lender(self.scheduler).unlend_prefix(decode_req.req)
+                    self._prealloc_blocked_tokens += 1
+                    break
             swa_required_for_admission = 0
             swa_len = required_alloc_tokens
             if uses_swa_tail_prealloc:
@@ -2096,6 +2164,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 state_indices,
                 **metadata_kwargs,
             )
+            if decode_req.srcpfx_k_read:
+                self.srcpfx.preallocated(decode_req)
             num_device_preallocated += 1
             reserved_tokens += reserve_len
             preallocated_reqs.append(decode_req)
@@ -2943,6 +3013,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
     """
 
     enable_host_receive: bool = False
+    srcpfx = None  # SGLANG_PD_SRC_PREFIX (the prealloc queue's, set by it)
 
     def __init__(
         self,
@@ -3225,6 +3296,10 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         return [dr.kv_receiver for dr in self.queue]
 
     def _poll_with_metadata_gate(self) -> List[int]:
+        if self.srcpfx is not None:
+            return self.srcpfx.transfer_polls(
+                self.queue, self._pollers(), self.gloo_group, self.metadata_buffers
+            )
         if self.mamba_state_last:
             return poll_and_all_reduce_state_last(
                 self._pollers(), self.gloo_group, self.queue, self.metadata_buffers
@@ -3308,7 +3383,18 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             if rids_to_check is not None and decode_req.req.rid not in rids_to_check:
                 continue
 
+            if self.srcpfx is not None and poll < 0:
+                # SRCPFX_DRAIN: a rank still awaits its read, tail or metadata; SRCPFX_FAILED: every
+                # READ ended, the P's tail landed, a read failed: compute it again.
+                if poll == SRCPFX_FAILED:
+                    if decode_req.srcpfx_waited_member:
+                        self.scheduler._atrium_keeper.rank.counters["recompute_waited_member"] += 1
+                    self.srcpfx.recompute(self, decode_req)
+                    indices_to_remove.add(i)
+                continue
             if poll == KVPoll.Failed:
+                if self.srcpfx is not None:
+                    self.srcpfx.done(decode_req)
                 self._abort_failed_transfer(decode_req)
                 error_message = (
                     f"Decode transfer failed for request rank={self.tp_rank} "
@@ -3367,9 +3453,15 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 continue
             elif poll == KVPoll.Success:
                 if decode_req.mamba_state_pending:
+                    if decode_req.srcpfx_state in (SRCPFX_TAIL, SRCPFX_WANT):
+                        # The prefix pages with the KDA slot, both or neither; then its reads.
+                        self.srcpfx.trigger(self, decode_req)
+                        continue
                     # Trigger: the KV of prefill stages 0..n-2 landed on every rank.
                     self._send_state_destinations(decode_req)
                     continue
+                if decode_req.srcpfx_state == SRCPFX_READ:
+                    self.srcpfx.done(decode_req)
                 if self._is_host_destination(decode_req):
                     if isinstance(decode_req.req.finished_reason, FINISH_ABORT):
                         self.scheduler.output_streamer.stream_output(
