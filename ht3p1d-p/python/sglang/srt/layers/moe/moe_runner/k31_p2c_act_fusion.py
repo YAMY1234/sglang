@@ -15,7 +15,15 @@
 # Modified by NVIDIA (K3.1 prefill-moe P2C, 11-30-2026; Claude Code): vendored from FlashInfer v0.7.2
 # flashinfer/fused_moe/cute_dsl/blockscaled_contiguous_gather_grouped_gemm_act_fusion.py (git blob 7ee7dae2f3db05755be977c3b53ad8f90bcd676b).
 # Changes: the SM107 kernel comes from rubin/k31_p2c_gather_kernel.py; keyword words k31_tile_offset / k31_plant pass through
-# to it (and into the compile cache key); marked 'K31 P2C'.
+# to it (and into the compile cache key); marked 'K31 P2C'. k31_situ_fold (12-13) passes through the same way; marked
+# 'K31 K1 SITU FOLD'; 0 = stock. k31_split_sync (12-14) passes through the same way; marked 'K31 K1 SPLIT SYNC'; False = stock.
+# k31_a_path (the kernel's existing a_path: 'cpasync' = stock, 'tma' = TMA gather4 A) and k31_epi_floor (diagnostic only, never
+# served: 0 = stock) pass through the same way (12-15); marked 'K31 K1 EPI FLOOR'. k31_acc_decouple (diagnostic only, never
+# served: 0 = stock) passes through the same way (12-18); marked 'K31 K1 ACC DECOUPLE'. k31_a_split and k31_tok_hoist (diagnostic
+# only, never served: 0 = stock) pass through the same way (12-19); marked 'K31 K1 A SPLIT' and 'K31 K1 TOK HOIST'.
+# k31_sfa_tma and k31_epi_wg2 (diagnostic only, never served: 0 = stock) pass through the same way (12-20); with k31_sfa_tma the
+# wrapper first gathers A's scale factors into the permuted row order in the block-scale atom layout (_k31_pregather_sfa) and
+# hands that buffer to the kernel as its SFA; marked 'K31 K1 SFA TMA' and 'K31 K1 EPI WG2'.
 
 # This file wraps TensorRT-LLM's CuteDSL grouped GEMM with gather and SwiGLU fusion:
 # tensorrt_llm/_torch/cute_dsl_kernels/blackwell/blockscaled_contiguous_gather_grouped_gemm_swiglu_fusion.py
@@ -223,6 +231,79 @@ def create_gather_gemm_tensors(
 _gather_kernel_cache: Dict[Tuple, Any] = {}
 
 
+def _k31_check_epi_floor_words(k31_a_path, k31_epi_floor, k31_tile_offset, k31_plant, k31_situ_fold, k31_split_sync,
+                               k31_acc_decouple=0, k31_a_split=0, k31_tok_hoist=0, k31_sfa_tma=0, k31_epi_wg2=0):
+    """K31 K1 EPI FLOOR: legal values; the diagnostic epilogue takes no other K31 word. K31 K1 ACC DECOUPLE: 0 or 1, and only
+    on the plain K1 (no P2C offset, plant, SiTU fold or split sync word). K31 K1 A SPLIT (0 or 1) and K31 K1 TOK HOIST (0..64):
+    the TMA A path of the plain K1 only (the split also needs cluster N 2, checked by the kernel). K31 K1 SFA TMA / K31 K1 EPI
+    WG2 (0 or 1): the TMA A path of the plain K1 without the accumulator decouple; EPI WG2 needs SFA TMA."""
+    if k31_sfa_tma not in (0, 1) or k31_epi_wg2 not in (0, 1):
+        raise ValueError(f"k31_sfa_tma={k31_sfa_tma!r} / k31_epi_wg2={k31_epi_wg2!r}: expected 0 or 1")
+    if k31_epi_wg2 and not k31_sfa_tma:
+        raise ValueError("k31_epi_wg2 needs k31_sfa_tma")
+    if k31_sfa_tma and (k31_a_path != "tma" or k31_acc_decouple or k31_tile_offset or k31_plant or k31_situ_fold
+                        or k31_split_sync):
+        raise ValueError("k31_sfa_tma needs k31_a_path 'tma' on the plain K1: no acc decouple, P2C offset, plant, SiTU fold or "
+                         "split sync word")
+    if k31_a_split not in (0, 1):
+        raise ValueError(f"k31_a_split={k31_a_split!r}: expected 0 or 1")
+    if type(k31_tok_hoist) is not int or not 0 <= k31_tok_hoist <= 64:
+        raise ValueError(f"k31_tok_hoist={k31_tok_hoist!r}: expected an int in 0..64")
+    if (k31_a_split or k31_tok_hoist) and k31_a_path != "tma":
+        raise ValueError("k31_a_split / k31_tok_hoist need k31_a_path 'tma'")
+    if (k31_a_split or k31_tok_hoist) and (k31_tile_offset or k31_plant or k31_situ_fold or k31_split_sync):
+        raise ValueError("k31_a_split / k31_tok_hoist are diagnostics of the plain K1: no P2C offset, plant, SiTU fold or split sync word")
+    if k31_acc_decouple not in (0, 1):
+        raise ValueError(f"k31_acc_decouple={k31_acc_decouple!r}: expected 0 or 1")
+    if k31_acc_decouple and (k31_tile_offset or k31_plant or k31_situ_fold or k31_split_sync):
+        raise ValueError("k31_acc_decouple is a diagnostic of the plain K1: no P2C offset, plant, SiTU fold or split sync word with it")
+    if k31_a_path not in ("cpasync", "tma"):
+        raise ValueError(f"k31_a_path={k31_a_path!r}: expected 'cpasync' or 'tma'")
+    if k31_epi_floor not in (0, 1):
+        raise ValueError(f"k31_epi_floor={k31_epi_floor!r}: expected 0 or 1")
+    if k31_epi_floor and (k31_tile_offset or k31_plant or k31_situ_fold or k31_split_sync):
+        raise ValueError("k31_epi_floor is a diagnostic of the plain K1 epilogue: no other K31 word with it")
+
+
+# K31 K1 SFA TMA stamp hook (diagnostic only): None, or a callable the 1-GPU read sets to see each pre-gather's rows (it may sync)
+_k31_sfa_stamp = None
+# K31 K1 SFA producer check hook (diagnostic only): None, or a callable the 1-GPU read sets around its untimed correctness arms. With
+# a producer-written SFA (k31_sfa_atom) the wrapper then also runs the pre-gather and hands both to the hook (it may sync)
+_k31_sfa_atom_stamp = None
+
+
+def _k31_pregather_sfa(a_scale, token_id_mapping, topk, permuted_m, scale_k, tile_idx_to_mn_limit, num_non_exiting_tiles,
+                       tile_size):
+    """K31 K1 SFA TMA: A's scale factors (linear (orig_m, scale_k) bytes, the layout the kernel's wrapper gives a_sf) gathered
+    into the permuted row order, row r = token_id_mapping[r] // topk as the kernel's SFA gather reads it, laid out as the
+    block-scale atom (32 x 4 rows x 4 scale factors; byte offset jk + 4 r1 + 16 r0 + 512 ka + 512 (scale_k / 4) mt for row
+    mt 128 + r1 32 + r0 and scale factor 4 ka + jk), the layout the kernel's TMA reads.
+    Rows gathered are exactly the rows the kernel itself treats as valid (its mn_limit predicate): tile r // tile_size below
+    num_non_exiting_tiles[0] and r below tile_idx_to_mn_limit[r // tile_size], token id not -1. Every other row is zero: the
+    P2C map (p2c_maps) never writes perm2exp at or past its count, so rows there hold whatever the workspace held, and moe_sort
+    leaves 0 in a tile's padding rows (dlc 3802822: stale ids past the count indexed past the scale rows). As a last bound an id
+    whose row is not below the scale rows is zeroed too (never expected in a valid row; the stamp counts it). All on device."""
+    assert permuted_m % 128 == 0 and scale_k % 4 == 0, ("k31_sfa_tma: permuted_m % 128, scale_k % 4", permuted_m, scale_k)
+    sf = a_scale.view(torch.uint8).reshape(-1, scale_k)
+    tok = token_id_mapping[:permuted_m]
+    dev = tok.device
+    r = torch.arange(permuted_m, device=dev, dtype=torch.int64)
+    t = torch.div(r, tile_size, rounding_mode="floor")
+    nlim = tile_idx_to_mn_limit.numel()
+    lim = tile_idx_to_mn_limit.index_select(0, t.clamp(max=max(nlim - 1, 0))).long()
+    in_tile = (t < num_non_exiting_tiles.reshape(-1)[0].long()) & (t < nlim) & (r < lim)
+    row = torch.div(tok.long(), topk, rounding_mode="floor")
+    in_rows = (tok >= 0) & (row < sf.shape[0])
+    valid = in_tile & (tok != -1) & in_rows
+    rows = torch.where(valid, row, torch.zeros_like(row))
+    if _k31_sfa_stamp is not None:
+        _k31_sfa_stamp(rows=rows, valid=valid, in_tile=in_tile, in_rows=in_rows, tok=tok, sf_rows=sf.shape[0], topk=topk,
+                       permuted_m=permuted_m, tile_size=tile_size)
+    g = sf.index_select(0, rows)
+    g.masked_fill_(~valid.unsqueeze(1), 0)
+    return g.view(permuted_m // 128, 4, 32, scale_k // 4, 4).permute(0, 3, 2, 1, 4).contiguous().view(a_scale.dtype)
+
+
 def _get_compiled_gather_kernel(
     # Problem dimensions (runtime parameters - NOT in cache key)
     orig_m: int,
@@ -277,6 +358,15 @@ def _get_compiled_gather_kernel(
     use_a_per_token_scale: bool = False,
     k31_tile_offset: bool = False,  # K31 P2C
     k31_plant: int = 0,  # K31 P2C
+    k31_situ_fold: int = 0,  # K31 K1 SITU FOLD
+    k31_split_sync: bool = False,  # K31 K1 SPLIT SYNC
+    k31_a_path: str = "cpasync",  # K31 K1 EPI FLOOR
+    k31_epi_floor: int = 0,  # K31 K1 EPI FLOOR (diagnostic only)
+    k31_acc_decouple: int = 0,  # K31 K1 ACC DECOUPLE (diagnostic only)
+    k31_a_split: int = 0,  # K31 K1 A SPLIT (diagnostic only)
+    k31_tok_hoist: int = 0,  # K31 K1 TOK HOIST (diagnostic only)
+    k31_sfa_tma: int = 0,  # K31 K1 SFA TMA (diagnostic only)
+    k31_epi_wg2: int = 0,  # K31 K1 EPI WG2 (diagnostic only)
 ):
     """Get or compile the gather grouped GEMM with FC1 activation fusion.
 
@@ -327,6 +417,15 @@ def _get_compiled_gather_kernel(
         use_a_per_token_scale,
         bool(k31_tile_offset),  # K31 P2C
         int(k31_plant),  # K31 P2C
+        int(k31_situ_fold),  # K31 K1 SITU FOLD
+        bool(k31_split_sync),  # K31 K1 SPLIT SYNC
+        str(k31_a_path),  # K31 K1 EPI FLOOR
+        int(k31_epi_floor),  # K31 K1 EPI FLOOR
+        int(k31_acc_decouple),  # K31 K1 ACC DECOUPLE
+        int(k31_a_split),  # K31 K1 A SPLIT
+        int(k31_tok_hoist),  # K31 K1 TOK HOIST
+        int(k31_sfa_tma),  # K31 K1 SFA TMA
+        int(k31_epi_wg2),  # K31 K1 EPI WG2
     )
 
     if cache_key not in _gather_kernel_cache:
@@ -388,9 +487,18 @@ def _get_compiled_gather_kernel(
                 situ_beta=situ_beta,
                 situ_linear_beta=situ_linear_beta,
                 swiglu_limit=sm107_swiglu_limit,
+                a_path=str(k31_a_path),  # K31 K1 EPI FLOOR: "cpasync" = the stock default
             )
             gemm.k31_tile_offset = bool(k31_tile_offset)  # K31 P2C
             gemm.k31_plant = int(k31_plant)  # K31 P2C
+            gemm.k31_situ_fold = int(k31_situ_fold)  # K31 K1 SITU FOLD
+            gemm.k31_split_sync = bool(k31_split_sync)  # K31 K1 SPLIT SYNC
+            gemm.k31_epi_floor = int(k31_epi_floor)  # K31 K1 EPI FLOOR
+            gemm.k31_acc_decouple = int(k31_acc_decouple)  # K31 K1 ACC DECOUPLE
+            gemm.k31_a_split = int(k31_a_split)  # K31 K1 A SPLIT
+            gemm.k31_tok_hoist = int(k31_tok_hoist)  # K31 K1 TOK HOIST
+            gemm.k31_sfa_tma = int(k31_sfa_tma)  # K31 K1 SFA TMA
+            gemm.k31_epi_wg2 = int(k31_epi_wg2)  # K31 K1 EPI WG2
         else:
             # Create kernel instance
             gemm = BlockScaledContiguousGatherGroupedGemmKernel(
@@ -494,6 +602,16 @@ def blockscaled_contiguous_gather_grouped_gemm_act_fusion(
     gated: bool = True,
     k31_tile_offset: bool = False,  # K31 P2C
     k31_plant: int = 0,  # K31 P2C
+    k31_situ_fold: int = 0,  # K31 K1 SITU FOLD
+    k31_split_sync: bool = False,  # K31 K1 SPLIT SYNC
+    k31_a_path: str = "cpasync",  # K31 K1 EPI FLOOR
+    k31_epi_floor: int = 0,  # K31 K1 EPI FLOOR (diagnostic only)
+    k31_acc_decouple: int = 0,  # K31 K1 ACC DECOUPLE (diagnostic only)
+    k31_a_split: int = 0,  # K31 K1 A SPLIT (diagnostic only)
+    k31_tok_hoist: int = 0,  # K31 K1 TOK HOIST (diagnostic only)
+    k31_sfa_tma: int = 0,  # K31 K1 SFA TMA (diagnostic only)
+    k31_epi_wg2: int = 0,  # K31 K1 EPI WG2 (diagnostic only)
+    k31_sfa_atom: Optional[torch.Tensor] = None,  # K31 K1 SFA producer write (diagnostic only; needs k31_sfa_tma)
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Blockscaled contiguous gather grouped GEMM with fused FC1 activation.
 
@@ -612,6 +730,10 @@ def blockscaled_contiguous_gather_grouped_gemm_act_fusion(
             "k31_tile_offset needs the cta_group::1 tactic", mma_inst_shape, cluster_shape_mn)
         assert num_non_exiting_tiles.numel() >= 2 and num_non_exiting_tiles.dtype == torch.int32, "[count, s_start] int32"
     assert b.device.type == "cuda", "Input tensors must be on CUDA device"
+    _k31_check_epi_floor_words(k31_a_path, k31_epi_floor, k31_tile_offset, k31_plant, k31_situ_fold, k31_split_sync,
+                               k31_acc_decouple, k31_a_split, k31_tok_hoist, k31_sfa_tma, k31_epi_wg2)
+    if k31_sfa_atom is not None and not k31_sfa_tma:
+        raise ValueError("k31_sfa_atom (the producer-written SFA) needs k31_sfa_tma")
     normalized_activation_type, expected_gated = normalize_cute_dsl_moe_activation_type(
         activation_type
     )
@@ -790,6 +912,22 @@ def blockscaled_contiguous_gather_grouped_gemm_act_fusion(
     b_ptr = make_ptr(
         b_dtype_cutlass, b.data_ptr(), cute.AddressSpace.gmem, assumed_align=32
     )
+    if k31_sfa_tma and k31_sfa_atom is not None:
+        # K31 K1 SFA producer write: the caller wrote the permuted atom-layout SFA over the rows K1 reads (p2c_maps.p2c_sfa_atom)
+        assert is_rubin and sf_vec_size == 16 and a_scale.element_size() == 1, ("k31_sfa_tma: Rubin NVFP4 only", sf_vec_size)
+        assert (k31_sfa_atom.dtype == torch.uint8 and k31_sfa_atom.is_contiguous()
+                and k31_sfa_atom.numel() == permuted_m * (k // sf_vec_size)), ("k31_sfa_atom: uint8 (permuted_m x scale_k) bytes",
+                                                                             k31_sfa_atom.dtype, k31_sfa_atom.numel(), permuted_m, k)
+        if _k31_sfa_atom_stamp is not None:  # untimed correctness arms only: the pre-gather beside it (both kept to the launch)
+            _k31_sfa_atom_stamp(atom=k31_sfa_atom, ref=_k31_pregather_sfa(
+                a_scale, token_id_mapping, topk, permuted_m, k // sf_vec_size, tile_idx_to_mn_limit, num_non_exiting_tiles, tile_size),
+                num_tiles=num_non_exiting_tiles, tile_size=tile_size, scale_k=k // sf_vec_size, permuted_m=permuted_m)
+        a_scale = k31_sfa_atom.view(a_scale.dtype)
+    elif k31_sfa_tma:
+        # K31 K1 SFA TMA: the kernel loads SFA by TMA in the permuted row order; gather it here (kept alive to the launch)
+        assert is_rubin and sf_vec_size == 16 and a_scale.element_size() == 1, ("k31_sfa_tma: Rubin NVFP4 only", sf_vec_size)
+        a_scale = _k31_pregather_sfa(a_scale, token_id_mapping, topk, permuted_m, k // sf_vec_size, tile_idx_to_mn_limit,
+                                     num_non_exiting_tiles, tile_size)
     a_sf_ptr = make_ptr(
         sf_dtype_cutlass, a_scale.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
     )
@@ -904,6 +1042,15 @@ def blockscaled_contiguous_gather_grouped_gemm_act_fusion(
         use_a_per_token_scale=use_a_per_token_scale,
         k31_tile_offset=k31_tile_offset,  # K31 P2C
         k31_plant=k31_plant,  # K31 P2C
+        k31_situ_fold=k31_situ_fold,  # K31 K1 SITU FOLD
+        k31_split_sync=k31_split_sync,  # K31 K1 SPLIT SYNC
+        k31_a_path=k31_a_path,  # K31 K1 EPI FLOOR
+        k31_epi_floor=k31_epi_floor,  # K31 K1 EPI FLOOR
+        k31_acc_decouple=k31_acc_decouple,  # K31 K1 ACC DECOUPLE
+        k31_a_split=k31_a_split,  # K31 K1 A SPLIT
+        k31_tok_hoist=k31_tok_hoist,  # K31 K1 TOK HOIST
+        k31_sfa_tma=k31_sfa_tma,  # K31 K1 SFA TMA
+        k31_epi_wg2=k31_epi_wg2,  # K31 K1 EPI WG2
     )
 
     # Execute kernel with runtime parameters.

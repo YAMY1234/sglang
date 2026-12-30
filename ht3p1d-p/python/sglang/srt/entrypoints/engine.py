@@ -274,6 +274,7 @@ class Engine(EngineScoreMixin, EngineBase):
     _attached = False
     tokenizer_router: Optional[MultiTokenizerRouter] = None
     _multi_tokenizer_shm = None
+    _recompute_server = None
 
     def __init__(self, **kwargs):
         """
@@ -394,6 +395,61 @@ class Engine(EngineScoreMixin, EngineBase):
             trace_set_thread_info(thread_label)
 
         self.loop = self._ensure_event_loop()
+        if (
+            envs.SGLANG_PD_SRC_PREFIX.get()
+            and get_disagg().disaggregation_mode == "prefill"
+            and get_parallel().node_rank == 0
+        ):
+            self._start_prefill_recompute()
+
+    def _start_prefill_recompute(self):
+        """Dynamo embeds Engine without the HTTP frontend used for PD retries."""
+        import json
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        loop = asyncio.get_running_loop()
+        addr = NetworkAddress(get_serving().host, get_serving().port)
+        # Only accept the token-only Req.build_rebootstrap_payload contract.
+        fields = set(
+            "rid input_ids sampling_params stream return_logprob priority extra_key "
+            "cache_salt routing_key routed_dp_rank disagg_prefill_dp_rank "
+            "bootstrap_host bootstrap_port bootstrap_room".split()
+        )
+
+        async def recompute(payload):
+            req = GenerateReqInput(**payload)
+            finish = None
+            async for result in self.tokenizer_manager.generate_request(req, None):
+                finish = result["meta_info"]["finish_reason"]
+            if not finish or finish["type"] == "abort":
+                raise RuntimeError(f"Prefill recompute failed for {req.rid}: {finish}")
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                if self.path != "/generate":
+                    self.send_error(404)
+                    return
+                try:
+                    size = int(self.headers["Content-Length"])
+                    payload = json.loads(self.rfile.read(size))
+                    if payload.keys() - fields or payload.get("bootstrap_room") is None:
+                        self.send_error(400)
+                        return
+                    asyncio.run_coroutine_threadsafe(recompute(payload), loop).result()
+                except Exception:
+                    logger.exception("Prefill recompute failed")
+                    self.send_error(500)
+                    return
+                self.send_response(204)
+                self.end_headers()
+
+        class Server(ThreadingHTTPServer):
+            address_family = addr.family
+
+        # Bind and listen synchronously. Only HTTP I/O runs off the engine loop.
+        server = Server(addr.to_bind_tuple(), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self._recompute_server = server
 
     def get_all_child_pids(self) -> List[int]:
         """Returns a list of all child process PIDs."""
@@ -1455,6 +1511,10 @@ class Engine(EngineScoreMixin, EngineBase):
         """Shutdown the engine; block until the scheduler subprocess releases
         its GPU context so the caller can immediately reallocate on the same
         device."""
+        if self._recompute_server is not None:
+            self._recompute_server.shutdown()
+            self._recompute_server.server_close()
+            self._recompute_server = None
         if self._attached:
             if isinstance(self.tokenizer_manager, TokenizerManager):
                 mm_processor = getattr(self.tokenizer_manager, "mm_processor", None)

@@ -199,6 +199,171 @@ _p2c_dl_calls = 0
 # Unset / other = off (default): P2C's GEMM2 is the stock finalize over the joint order.
 _G2V_ENV = "K31PF_A4W4_P2C_G2V"
 _g2v = False
+# K31PF_A4W4_G2V_NPASS (12-13, needs K31PF_A4W4_P2C_G2V=1): an integer W >= 1 = G2V's finalize walks the output in column passes of
+# W 256-column N-tiles (k31_npass in k31_g2v_finalize_kernel.py), so its BF16 atomic adds land in an L2-sized window (W 4: 67 MB at
+# 32K rows) instead of the whole output. Same products and adds; only their order into an output element changes.
+# Unset / "" / "0" = off (default): stock order, every path unchanged.
+_G2V_NPASS_ENV = "K31PF_A4W4_G2V_NPASS"
+_g2v_npass = 0
+# K31PF_A4W4_G2V_EPF (12-13, needs K31PF_A4W4_P2C_G2V=1): '1' = G2V's finalize epilogue keeps each row's token and router weight in
+# registers and loads the next unit's while the current unit's bulk reductions drain (k31_epf), instead of two dependent global
+# loads after the accumulator wait and a third before the reduction. Same values and operations.
+# Unset / other = off (default): stock epilogue, every path unchanged.
+_G2V_EPF_ENV = "K31PF_A4W4_G2V_EPF"
+_g2v_epf = False
+# K31PF_A4W4_K1_SITU_FOLD (12-13, needs K31PF_A4W4_P2C): K1 (the P2C pairs GEMM1) runs through the vendored copy of the stock act
+# kernel with its SiTU epilogue's exact folds (k31_situ_fold in k31_p2c_gather_kernel.py): '1' = the gate tanh step as one fused
+# multiply-add (its product by 2 * beta is exact for beta 4); '2' = also the gate tanh exponent as one multiply (equal to the stock
+# two whenever |g| >= 2^-124). Unset / "" / "0" = off (default): the stock act kernel, every path unchanged.
+_K1_SITU_FOLD_ENV = "K31PF_A4W4_K1_SITU_FOLD"
+_k1_situ_fold = 0
+# K31PF_A4W4_K1_SPLIT_SYNC (12-14, needs K31PF_A4W4_P2C): '1' = K1 (the P2C pairs GEMM1) runs through the vendored act kernel with
+# k31_split_sync: its epilogue C store meets on split full/free named barriers instead of two full-warpgroup barriers per subtile,
+# and its gather-SFA warps read each row's token id once per tile instead of once per k-tile. Same loads, math, stores and store
+# order (bitwise). Unset / "" / "0" = off (default): every path unchanged.
+_K1_SPLIT_SYNC_ENV = "K31PF_A4W4_K1_SPLIT_SYNC"
+_k1_split_sync = False
+# K1 ingress diagnostic (12-15): set by a microbenchmark that assigns these module attributes; no environment word reads them one by
+# one, so a served process reaches them only through K31PF_A4W4_K1_TMA_SPLIT=1 (below: the measured TMA form, all at once).
+# _k1_a_path "tma" = K1 (the P2C pairs GEMM1) loads A with the vendored kernel's TMA gather4 path; _k1_epi_floor 1 = K1's epilogue
+# only loads and releases the accumulator (fc1 is NOT written: every output of the call is invalid). Defaults "cpasync" / 0 = every
+# path unchanged.
+_k1_a_path = "cpasync"
+_k1_epi_floor = 0
+# K1 L2 multicast diagnostic (12-16): set only by a microbenchmark, like the two above. 2 = K1 runs at cluster (2, 2): the two
+# N-tile CTA pairs of a cluster share their A rows through one TMA gather4 multicast load (needs _k1_a_path "tma"; p2c_core
+# refuses any other A path). Default 1 = cluster (2, 1), every path unchanged.
+_k1_cluster_n = 1
+# Die partition co-scheduling for that diagnostic (12-16): set only by a microbenchmark, like the words above. The die green contexts
+# are split with coscheduledSmCount _dl_cos: a green context co-schedules SMs only in groups of that size, so it can place clusters
+# of at most _dl_cos CTAs (cluster (2, 2) needs 4). Above 2, each partition is also probed for clusters of 2 and _dl_cos CTAs
+# (_dl_cluster_probe), the engage refuses when a die cannot hold one, and the persistent grids of those cluster sizes are the
+# probed counts. Default 2 = every path unchanged.
+_dl_cos = 2
+# K1 accumulator decouple diagnostic (12-18): set only by a microbenchmark, like the words above. 1 = K1's accumulator pipeline
+# has two barrier stages over its two overlapping TMEM slots: its MMA no longer waits for the previous tile's epilogue (the
+# tensor pipe does not drain at tile boundaries), and K1's outputs are INVALID (needs _k1_a_path "tma"). Default 0 = unchanged.
+_k1_acc_decouple = 0
+# K1 A-issue split / token-id hoist diagnostic (12-19): set only by a microbenchmark, like the words above. _k1_a_split 1 = at cluster
+# (2, 2) every CTA issues half of the A rows multicast to its N peer; _k1_tok_hoist D > 0 = the gather-A warps build the next tile's
+# row ids one tile ahead (from k-tile k_tile_cnt - D). Outputs bitwise unchanged; both need _k1_a_path "tma". Default 0 = unchanged.
+_k1_a_split = 0
+_k1_tok_hoist = 0
+# K1 SFA TMA / second epilogue warpgroup diagnostic (12-20): set only by a microbenchmark, like the words above. _k1_sfa_tma 1 = K1's
+# A scale factors are gathered into the permuted order before the launch and loaded by TMA (no SFA gather or transform warps);
+# _k1_epi_wg2 1 (needs _k1_sfa_tma) = a second epilogue warpgroup. Valid rows bitwise unchanged; need _k1_a_path "tma". Default 0.
+_k1_sfa_tma = 0
+_k1_epi_wg2 = 0
+# K1 SFA producer write (12-20, diagnostic only, set by a microbenchmark like the words above; needs _k1_sfa_tma): 1 = the permuted
+# atom-layout SFA K1 loads by TMA is written by one kernel over the P2C pair rows only (p2c_maps.p2c_sfa_atom, on the die stream
+# before K1), instead of the act wrapper's torch pre-gather over every workspace row. Same bytes on every row K1 reads. Default 0.
+_k1_sfa_producer = 0
+# K31PF_A4W4_K1_TMA_SPLIT (12-20, needs K31PF_A4W4_DIELOC and K31PF_A4W4_P2C): '1' = K1 (the P2C pairs GEMM1) serves the TMA form
+# the words above describe, all of them at once: A by TMA gather4 at cluster (2, 2) on die partitions co-scheduled in groups of 4
+# (_dl_cos 4), each CTA issuing half of the A rows multicast to its N peer, the row ids built one tile ahead (4), A's scale factors
+# written once over the pair rows by p2c_maps.p2c_sfa_atom and loaded by TMA, and a second epilogue warpgroup. The same scale
+# factors, MMAs and per-subtile math: K1's valid rows are bitwise unchanged. It takes no K31PF_A4W4_K1_SITU_FOLD or
+# K31PF_A4W4_K1_SPLIT_SYNC (the TMA form is the plain K1). Unset / "" / "0" = off (default): every path unchanged.
+_K1_TMA_SPLIT_ENV = "K31PF_A4W4_K1_TMA_SPLIT"
+_k1_tma_split = False
+_k1_diag_logged = False
+_k1_decouple_logged = False
+_k1_diag_forms = set()
+
+
+def _parse_g2v_npass(value):
+    value = (value or "").strip()
+    if value in ("", "0"):
+        return 0
+    n = int(value)
+    if n < 1:
+        raise ValueError(f"{_G2V_NPASS_ENV}={value!r}: expected an integer >= 1 (N-tiles per pass) or unset")
+    return n
+
+
+def _parse_k1_situ_fold(value):
+    value = (value or "").strip()
+    if value in ("", "0"):
+        return 0
+    if value not in ("1", "2"):
+        raise ValueError(f"{_K1_SITU_FOLD_ENV}={value!r}: expected 1, 2 or unset")
+    return int(value)
+
+
+def _parse_k1_split_sync(value):
+    value = (value or "").strip()
+    if value in ("", "0"):
+        return False
+    if value != "1":
+        raise ValueError(f"{_K1_SPLIT_SYNC_ENV}={value!r}: expected 1 or unset")
+    return True
+
+
+def _parse_k1_tma_split(value):
+    value = (value or "").strip()
+    if value in ("", "0"):
+        return False
+    if value != "1":
+        raise ValueError(f"{_K1_TMA_SPLIT_ENV}={value!r}: expected 1 or unset")
+    return True
+
+
+def _k1_tma_split_engage() -> None:
+    """K31PF_A4W4_K1_TMA_SPLIT=1: set K1's TMA-form words before the die path engages (the green contexts take _dl_cos)."""
+    global _k1_tma_split, _k1_a_path, _k1_cluster_n, _dl_cos, _k1_a_split, _k1_tok_hoist, _k1_sfa_tma, _k1_epi_wg2, _k1_sfa_producer
+    if _p2c_min_rows is None or _DL is None:
+        logger.warning("K31PF_A4W4_K1_TMA_SPLIT=1 is inert: it needs K31PF_A4W4_DIELOC and K31PF_A4W4_P2C")
+        return
+    if _k1_situ_fold or _k1_split_sync:
+        raise ValueError("K31PF_A4W4_K1_TMA_SPLIT=1 takes no K31PF_A4W4_K1_SITU_FOLD or K31PF_A4W4_K1_SPLIT_SYNC: the TMA form is "
+                         "the plain K1")
+    _k1_tma_split = True
+    _k1_a_path, _k1_cluster_n, _dl_cos = "tma", 2, 4
+    _k1_a_split, _k1_tok_hoist, _k1_sfa_tma, _k1_epi_wg2, _k1_sfa_producer = 1, 4, 1, 1, 1
+    logger.info("K31PF_A4W4_K1_TMA_SPLIT on: a_path=%s cluster=(2,%d) cos=%d a_split=%d tok_hoist=%d sfa_tma=%d epi_wg2=%d "
+                "sfa_producer=%d", _k1_a_path, _k1_cluster_n, _dl_cos, _k1_a_split, _k1_tok_hoist, _k1_sfa_tma, _k1_epi_wg2,
+                _k1_sfa_producer)
+
+
+def _k1_diag_note() -> None:
+    """Once a process: the K1 ingress diagnostic is on (a microbenchmark set _k1_a_path / _k1_epi_floor / _k1_cluster_n); the
+    accumulator decouple form (_k1_acc_decouple) logs once more, the first time it runs; with the A-issue split or the token-id
+    hoist (_k1_a_split / _k1_tok_hoist), or the SFA TMA / second epilogue warpgroup (_k1_sfa_tma / _k1_epi_wg2) set, once for each
+    distinct form."""
+    global _k1_diag_logged, _k1_decouple_logged
+    if _k1_sfa_tma or _k1_epi_wg2:
+        form = (_k1_a_path, _k1_epi_floor, _k1_cluster_n, _k1_acc_decouple, _k1_a_split, _k1_tok_hoist, _k1_sfa_tma, _k1_epi_wg2)
+        if _k1_sfa_producer:  # the SFA producer write: one more element, so the pre-gather and producer forms log apart
+            form = form + (_k1_sfa_producer,)
+        if form in _k1_diag_forms:
+            return
+        _k1_diag_forms.add(form)
+        _k1_diag_logged = True
+        logger.warning("K1 ingress diagnostic on: a_path=%s epi_floor=%d cluster=(2,%d) acc_decouple=%d a_split=%d tok_hoist=%d "
+                       "sfa_tma=%d epi_wg2=%d%s%s", *form[:8], " sfa_producer=%d" % form[8] if len(form) > 8 else "",
+                       " (fc1 not written: call outputs invalid)" if _k1_epi_floor else "")
+        return
+    if _k1_a_split or _k1_tok_hoist:
+        form = (_k1_a_path, _k1_epi_floor, _k1_cluster_n, _k1_acc_decouple, _k1_a_split, _k1_tok_hoist)
+        if form in _k1_diag_forms:
+            return
+        _k1_diag_forms.add(form)
+        _k1_diag_logged = True
+        logger.warning("K1 ingress diagnostic on: a_path=%s epi_floor=%d cluster=(2,%d) acc_decouple=%d a_split=%d tok_hoist=%d%s",
+                       *form, " (fc1 not written: call outputs invalid)" if _k1_epi_floor else (
+                           " (call outputs invalid)" if _k1_acc_decouple else ""))
+        return
+    if _k1_acc_decouple:
+        if _k1_decouple_logged:
+            return
+        _k1_decouple_logged = True
+    elif _k1_diag_logged or not (_k1_a_path != "cpasync" or _k1_epi_floor or _k1_cluster_n != 1):
+        return
+    else:
+        _k1_diag_logged = True
+    logger.warning("K1 ingress diagnostic on: a_path=%s epi_floor=%d cluster=(2,%d) acc_decouple=%d%s", _k1_a_path, _k1_epi_floor,
+                   _k1_cluster_n, _k1_acc_decouple,
+                   " (fc1 not written: call outputs invalid)" if _k1_epi_floor else (" (call outputs invalid)" if _k1_acc_decouple else ""))
 
 
 def _parse_p2c(value):
@@ -493,7 +658,7 @@ _tuned_max_tokens = 0
 def ensure_tuned(weights: CuteDslA4W4Weights, *, top_k: int, max_tokens: int) -> None:
     """Tune the kernel tactics for every token bucket up to max_tokens once per process (all layers share them);
     the default tactic is far slower at prefill sizes and the K3 model has no EXTEND autotune pass."""
-    global _tuned_max_tokens, _table, _p2c_min_rows, _pin, _g2v
+    global _tuned_max_tokens, _table, _p2c_min_rows, _pin, _g2v, _g2v_npass, _g2v_epf, _k1_situ_fold, _k1_split_sync
     if max_tokens <= _tuned_max_tokens:
         return
     from flashinfer.autotuner import autotune as fi_autotune
@@ -526,6 +691,36 @@ def ensure_tuned(weights: CuteDslA4W4Weights, *, top_k: int, max_tokens: int) ->
         )
     _p2c_min_rows = _parse_p2c(os.environ.get(_P2C_ENV))
     _g2v = _p2c_min_rows is not None and os.environ.get(_G2V_ENV, "").strip() == "1"
+    _g2v_npass = _parse_g2v_npass(os.environ.get(_G2V_NPASS_ENV))
+    if _g2v_npass:
+        if _g2v:
+            logger.info("K31PF_A4W4_G2V_NPASS on n_tiles_per_pass=%d", _g2v_npass)
+        else:
+            logger.warning("K31PF_A4W4_G2V_NPASS=%d is inert: it needs K31PF_A4W4_P2C and K31PF_A4W4_P2C_G2V=1", _g2v_npass)
+            _g2v_npass = 0
+    _g2v_epf = os.environ.get(_G2V_EPF_ENV, "").strip() == "1"
+    if _g2v_epf:
+        if _g2v:
+            logger.info("K31PF_A4W4_G2V_EPF on")
+        else:
+            logger.warning("K31PF_A4W4_G2V_EPF=1 is inert: it needs K31PF_A4W4_P2C and K31PF_A4W4_P2C_G2V=1")
+            _g2v_epf = False
+    _k1_situ_fold = _parse_k1_situ_fold(os.environ.get(_K1_SITU_FOLD_ENV))
+    if _k1_situ_fold:
+        if _p2c_min_rows is not None:
+            logger.info("K31PF_A4W4_K1_SITU_FOLD on level=%d", _k1_situ_fold)
+        else:
+            logger.warning("K31PF_A4W4_K1_SITU_FOLD=%d is inert: it needs K31PF_A4W4_P2C", _k1_situ_fold)
+            _k1_situ_fold = 0
+    _k1_split_sync = _parse_k1_split_sync(os.environ.get(_K1_SPLIT_SYNC_ENV))
+    if _k1_split_sync:
+        if _p2c_min_rows is not None:
+            logger.info("K31PF_A4W4_K1_SPLIT_SYNC on")
+        else:
+            logger.warning("K31PF_A4W4_K1_SPLIT_SYNC=1 is inert: it needs K31PF_A4W4_P2C")
+            _k1_split_sync = False
+    if _parse_k1_tma_split(os.environ.get(_K1_TMA_SPLIT_ENV)):
+        _k1_tma_split_engage()
     workspace_bytes = 0
     if _table.tactics:
         ws = _get_workspace(weights, top_k)
@@ -631,6 +826,23 @@ __global__ void k_smid(unsigned* bm) {
     unsigned s;
     asm volatile("mov.u32 %0, %%smid;" : "=r"(s));
     if (threadIdx.x == 0 && s < 2048) atomicOr(&bm[s / 32], 1u << (s % 32));
+}
+
+__global__ void k_cprobe(unsigned* c, unsigned total, unsigned long long limit_ns) {
+    extern __shared__ unsigned char cprobe_smem[];
+    if (threadIdx.x == 0) {
+        cprobe_smem[0] = 1;
+        atomicAdd(&c[0], 1u);
+        unsigned long long t0, t;
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+        while (*(volatile unsigned*)&c[0] < total) {
+            asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+            if (t - t0 > limit_ns) {
+                atomicAdd(&c[1], 1u);
+                break;
+            }
+        }
+    }
 }
 
 static void prop_ld(CUmemAllocationProp* p, int ld) {
@@ -786,6 +998,50 @@ int dl_smids(int d, unsigned long long bm) {
     cuCtxPopCurrent(&c);
     if (e != 0) return 9100 + e;
     return rs == CUDA_SUCCESS ? 0 : 9200 + (int)rs;
+}
+
+// Cluster placement on green partition d: cudaOccupancyMaxActiveClusters at cluster size cs for a one-CTA-per-SM kernel (all
+// opt-in shared memory) on the partition's own stream, then one launch of that many clusters whose CTAs wait (at most 200 ms)
+// until all have arrived. c: 2 x u32 zeroed by the caller; c[0] = CTAs that ran, c[1] = CTAs that gave up waiting (not
+// co-resident). *max_clusters = the occupancy answer (0 on error).
+int dl_cluster_probe(int d, int cs, int* max_clusters, unsigned long long c) {
+    *max_clusters = 0;
+    CUresult r = cuCtxPushCurrent(g_gc[d]);
+    if (r != CUDA_SUCCESS) return 11000 + (int)r;
+    int smem = 0, n = 0, rc = 0;
+    cudaError_t e = cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, g_ord);
+    if (e == cudaSuccess) e = cudaFuncSetAttribute(k_cprobe, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+    cudaLaunchAttribute at[1];
+    memset(at, 0, sizeof(at));
+    at[0].id = cudaLaunchAttributeClusterDimension;
+    at[0].val.clusterDim.x = (unsigned)cs;
+    at[0].val.clusterDim.y = 1;
+    at[0].val.clusterDim.z = 1;
+    cudaLaunchConfig_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.gridDim = dim3((unsigned)cs, 1, 1);
+    cfg.blockDim = dim3(128, 1, 1);
+    cfg.dynamicSmemBytes = (size_t)smem;
+    cfg.stream = (cudaStream_t)g_s[d];
+    cfg.attrs = at;
+    cfg.numAttrs = 1;
+    if (e == cudaSuccess) e = cudaOccupancyMaxActiveClusters(&n, (void*)k_cprobe, &cfg);
+    if (e != cudaSuccess) rc = 11100 + (int)e;
+    *max_clusters = n;
+    if (rc == 0 && n > 0) {
+        unsigned* cp = (unsigned*)c;
+        unsigned total = (unsigned)(n * cs);
+        unsigned long long limit_ns = 200000000ull;
+        void* args[] = {&cp, &total, &limit_ns};
+        cfg.gridDim = dim3(total, 1, 1);
+        e = cudaLaunchKernelExC(&cfg, (const void*)k_cprobe, args);
+        if (e == cudaSuccess) e = cudaStreamSynchronize(cfg.stream);
+        if (e != cudaSuccess) rc = 11200 + (int)e;
+    }
+    cudaGetLastError();
+    CUcontext cc;
+    cuCtxPopCurrent(&cc);
+    return rc;
 }
 
 }  // extern "C"
@@ -961,6 +1217,7 @@ def _dl_lib():
     lib.dl_stitch.argtypes = [u64, u64, ctypes.POINTER(u64), ctypes.POINTER(u64), ctypes.POINTER(u64), ctypes.POINTER(cint)]
     lib.dl_unstitch.argtypes = [u64, u64, u64]
     lib.dl_smids.argtypes = [cint, u64]
+    lib.dl_cluster_probe.argtypes = [cint, cint, ctypes.POINTER(cint), u64]
     _dl_ck(lib.dl_init(dev), "cuInit / cuDeviceGet")
     st["lib"], st["dev"] = lib, dev
     return lib
@@ -1132,6 +1389,68 @@ def _dl_workspace(weights: CuteDslA4W4Weights, top_k: int) -> _Workspace:
     )
 
 
+def _dl_partitions(lib, dev, nsm: int):
+    """The two die green contexts (coscheduledSmCount _dl_cos, nsm // 2 SMs each, LD flag + BACKFILL) and the SM-id check that they
+    are disjoint and as large as the driver says -> (parts, device SMs). Above cos 2, a split the driver refuses at nsm // 2 SMs is
+    retried once at the largest multiple of _dl_cos below it (nothing exists yet when cuDevSmResourceSplit fails)."""
+    import ctypes
+
+    n, dev_sm = (ctypes.c_uint * 2)(), ctypes.c_uint()
+    want = nsm // 2
+    rc = lib.dl_split(want, _dl_cos, n, ctypes.byref(dev_sm))
+    if rc != 0 and _dl_cos > 2 and 2000 <= rc < 3000 and want % _dl_cos:
+        logger.warning("K31PF_A4W4_DIELOC split at %d SMs, cos %d: CUDA driver rc %d; retrying at %d SMs", want, _dl_cos, rc,
+                       want - want % _dl_cos)
+        want -= want % _dl_cos
+        rc = lib.dl_split(want, _dl_cos, n, ctypes.byref(dev_sm))
+    _dl_ck(rc, "green context split")
+    parts = [int(n[0]), int(n[1])]
+    bm = torch.zeros(64, dtype=torch.int32, device=dev)
+    seen = []
+    for d in (0, 1):
+        bm.zero_()
+        torch.cuda.synchronize(dev)
+        _dl_ck(lib.dl_smids(d, bm.data_ptr()), f"SM id probe {d}")
+        words = [w & 0xFFFFFFFF for w in bm.cpu().tolist()]
+        seen.append({i * 32 + b for i in range(64) for b in range(32) if (words[i] >> b) & 1})
+    if [len(s) for s in seen] != parts or seen[0] & seen[1] or min(parts) <= 0:
+        raise RuntimeError(f"green partitions {parts}: SMs seen {[len(s) for s in seen]}, overlap {len(seen[0] & seen[1])}")
+    return parts, int(dev_sm.value)
+
+
+def _dl_cluster_probe(lib, dev, sizes) -> dict:
+    """Per cluster size, per die partition: the clusters cudaOccupancyMaxActiveClusters places on the partition's own stream for a
+    one-CTA-per-SM kernel, proven by one launch of that many clusters whose CTAs all meet (co-resident, one wave). Raises when a die
+    cannot hold one cluster of a size, or the launch fails, loses a CTA or is not co-resident. -> {cluster size: [die 0, die 1]}."""
+    import ctypes
+
+    cnt = torch.zeros(2, dtype=torch.int32, device=dev)
+    out = {}
+    for cs in sizes:
+        out[cs] = []
+        for d in (0, 1):
+            m = ctypes.c_int(0)
+            cnt.zero_()
+            torch.cuda.synchronize(dev)
+            rc = lib.dl_cluster_probe(d, cs, ctypes.byref(m), cnt.data_ptr())
+            ran, late = (int(v) for v in cnt.cpu().tolist())
+            if rc != 0 or m.value < 1 or ran != m.value * cs or late:
+                raise RuntimeError(
+                    f"cluster probe: clusters of {cs} do not fit green partition {d} (cos {_dl_cos}): rc {rc}, max active clusters "
+                    f"{m.value}, CTAs ran {ran} of {m.value * cs}, not co-resident {late}"
+                )
+            out[cs].append(m.value)
+    logger.info("K31PF_A4W4_DIELOC cluster probe cos=%d clusters_per_part=%s", _dl_cos, out)
+    return out
+
+
+def _dl_grid(v: int, cluster_size: int, part: int, nsm: int) -> int:
+    """Persistent grid (clusters) of a die call: the probed count of the smaller partition when this cluster size was probed, else
+    the device's count v scaled to the partition."""
+    probed = _DL_STATE.get("probe", {}).get(cluster_size)
+    return min(probed) if probed else max(1, (v * part) // nsm)
+
+
 def _dl_engage(weights: CuteDslA4W4Weights, top_k: int) -> None:
     """Once a process, after the tactic table exists: green contexts, placement check, grid hook, workspace, warm-up."""
     import ctypes
@@ -1158,19 +1477,9 @@ def _dl_engage(weights: CuteDslA4W4Weights, top_k: int) -> None:
         lib = _dl_lib()
         dev = torch.device("cuda", st["dev"])
         nsm = torch.cuda.get_device_properties(dev).multi_processor_count
-        n, dev_sm = (ctypes.c_uint * 2)(), ctypes.c_uint()
-        _dl_ck(lib.dl_split(nsm // 2, 2, n, ctypes.byref(dev_sm)), "green context split")
-        parts = [int(n[0]), int(n[1])]
-        bm = torch.zeros(64, dtype=torch.int32, device=dev)
-        seen = []
-        for d in (0, 1):
-            bm.zero_()
-            torch.cuda.synchronize(dev)
-            _dl_ck(lib.dl_smids(d, bm.data_ptr()), f"SM id probe {d}")
-            words = [w & 0xFFFFFFFF for w in bm.cpu().tolist()]
-            seen.append({i * 32 + b for i in range(64) for b in range(32) if (words[i] >> b) & 1})
-        if [len(s) for s in seen] != parts or seen[0] & seen[1] or min(parts) <= 0:
-            raise RuntimeError(f"green partitions {parts}: SMs seen {[len(s) for s in seen]}, overlap {len(seen[0] & seen[1])}")
+        parts, dev_sm = _dl_partitions(lib, dev, nsm)
+        if _dl_cos > 2:
+            st["probe"] = _dl_cluster_probe(lib, dev, (2, _dl_cos))
         ev = [ctypes.c_ulonglong() for _ in range(3)]
         _dl_ck(lib.dl_event(-1, ctypes.byref(ev[0])), "fork event")
         for d in (0, 1):
@@ -1193,7 +1502,7 @@ def _dl_engage(weights: CuteDslA4W4Weights, top_k: int) -> None:
 
         def _mac(cluster_size):
             v = orig(cluster_size)
-            return max(1, (v * part) // nsm) if st["die"] else v
+            return _dl_grid(v, cluster_size, part, nsm) if st["die"] else v
 
         hooked = (g1, g2, orig, g2.get_max_active_clusters)
         g1.get_max_active_clusters = _mac
@@ -1249,7 +1558,7 @@ def _dl_engage(weights: CuteDslA4W4Weights, top_k: int) -> None:
         "ws1_gb=%.3f warm_tactics=%d grid_per_part=%d/%d",
         _dl_rank(),
         st["parts"],
-        int(dev_sm.value),
+        dev_sm,
         _DL["min_rows"],
         st["layers"],
         st["loc_bytes"] / 1e9,
@@ -1320,7 +1629,7 @@ def _dl_run(
     if p2c:
         core = _p2c_core()
         n1 = p["gemm1_mma_tiler"][1]
-        k1_tactic = ((256, n1, 256), (256, n1, 128), (2, 1), False)
+        k1_tactic = ((256, n1, 256), (256, n1, 128), (2, _k1_cluster_n), False)
         cws = []
         for h, ws in enumerate(workspaces):
             te, tl, _e2p, p2e, _tp, _nx = sorted_[h]
@@ -1344,6 +1653,8 @@ def _dl_run(
     if g2v:
         st["g2v_vf"]._finalize_kernel_cache = st["g2v_caches"]["die"]
     st["die"] = True
+    if p2c:
+        _k1_diag_note()
     try:
         for h, ws in enumerate(workspaces):
             te, tl, _e2p, p2e, _tp, nx = sorted_[h]
@@ -1353,7 +1664,13 @@ def _dl_run(
                 if p2c:
                     hw = dict(w)
                     hw.update(unit_scale=weights.unit_scale, beta=weights.beta, lbeta=weights.lbeta)
-                    core.p2c_split_gemms(x_fp4, x_sf, topk_weights, hw, cws[h], output, p, k1_tactic, g2v=g2v)
+                    core.p2c_split_gemms(x_fp4, x_sf, topk_weights, hw, cws[h], output, p, k1_tactic, g2v=g2v,
+                                         g2v_npass=_g2v_npass if g2v else 0, g2v_epf=_g2v_epf and g2v,
+                                         k1_situ_fold=_k1_situ_fold, k1_split_sync=_k1_split_sync,
+                                         k1_a_path=_k1_a_path, k1_epi_floor=_k1_epi_floor, k1_acc_decouple=_k1_acc_decouple,
+                                         k1_a_split=_k1_a_split, k1_tok_hoist=_k1_tok_hoist,
+                                         k1_sfa_tma=_k1_sfa_tma, k1_epi_wg2=_k1_epi_wg2,
+                                         k1_sfa_producer=_k1_sfa_producer)
                 else:
                     inter, inter_sf = st["gemm1"](
                         a=x_fp4,
@@ -1452,7 +1769,7 @@ def _p2c_dl_engage(weights: CuteDslA4W4Weights, top_k: int) -> None:
 
         def _mac(cluster_size):
             v = orig(cluster_size)
-            return max(1, (v * part) // nsm) if st["die"] else v
+            return _dl_grid(v, cluster_size, part, nsm) if st["die"] else v
 
         VA.get_max_active_clusters = _mac
         hooked = (VA, orig)
@@ -1464,7 +1781,7 @@ def _p2c_dl_engage(weights: CuteDslA4W4Weights, top_k: int) -> None:
 
             def _macf(cluster_size):
                 v = origf(cluster_size)
-                return max(1, (v * part) // nsm) if st["die"] else v
+                return _dl_grid(v, cluster_size, part, nsm) if st["die"] else v
 
             VF.get_max_active_clusters = _macf
             st["g2v_hook"] = (VF, origf)
@@ -1507,6 +1824,7 @@ def _p2c_dl_engage(weights: CuteDslA4W4Weights, top_k: int) -> None:
         return
     maps_bytes = sum(t.nbytes for w_ in _p2c_dl_ws for k, t in w_["maps"].items() if k != "s_start") + 16
     logger.info(
-        "K31PF_A4W4_P2C dl on rank=%d min_rows=%d tiles=%d maps_mb=%.1f warm_tactics=%d grid_part=%d/%d g2v=%d",
+        "K31PF_A4W4_P2C dl on rank=%d min_rows=%d tiles=%d maps_mb=%.1f warm_tactics=%d grid_part=%d/%d g2v=%d g2v_npass=%d g2v_epf=%d k1_situ_fold=%d k1_split_sync=%d k1_tma_split=%d",
         _dl_rank(), _p2c_min_rows, _p2c_dl_ws[0]["tiles"], maps_bytes / 1e6, len(warm), part, nsm, int("g2v_vf" in st),
+        _g2v_npass if "g2v_vf" in st else 0, int(_g2v_epf and "g2v_vf" in st), _k1_situ_fold, int(_k1_split_sync), int(_k1_tma_split),
     )

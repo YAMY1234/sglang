@@ -561,6 +561,8 @@ class PrefillBootstrapQueue:
             bootstrap_room=req.bootstrap_room,
             req_has_disagg_prefill_dp_rank=req.disagg_prefill_dp_rank is not None,
         )
+        if getattr(self.kv_manager, "srcpfx_frames", None) is not None:
+            req.disagg_kv_sender.srcpfx_rid = req.rid
         room_rids = getattr(self.kv_manager, "room_rids", None)
         if room_rids is not None and self.kv_manager.transfer_timeout > 0:
             room_rids[req.bootstrap_room] = (
@@ -2702,6 +2704,10 @@ class SchedulerDisaggregationPrefillMixin:
         if isinstance(kv_mgr, CommonKVManager):
             kv_mgr.ready_at_admit = self._pp_ready_at_admit
             kv_mgr.ready_at_last_launch = self._pp_ready_at_last_launch
+            stage, last = envs.SGLANG_PP_PD_READY_STAGE.get(), get_parallel().pp_size - 1
+            if not 0 <= stage <= last:
+                raise ValueError(f"SGLANG_PP_PD_READY_STAGE={stage}: 0 .. {last}")
+            kv_mgr.ready_stage = stage
         self._pp_headroom_gate = (
             self._pp_ready_at_admit
             and envs.SGLANG_PD_DECODE_HEADROOM.get()
@@ -2738,7 +2744,9 @@ class SchedulerDisaggregationPrefillMixin:
                 self._pp_headroom_gate,
                 self._pp_ready_at_last_launch,
             )
-        self._pp_lead_frac = (get_parallel().pp_size - 1) / get_parallel().pp_size
+        self._pp_lead_frac = (
+            envs.SGLANG_PP_PD_READY_STAGE.get() or get_parallel().pp_size - 1
+        ) / get_parallel().pp_size
         if envs.SGLANG_PP_PD_READY_AT_ADMIT.get() and not self._pp_ready_at_admit:
             logger.warning(
                 "SGLANG_PP_PD_READY_AT_ADMIT ignored: it needs "
@@ -2752,10 +2760,11 @@ class SchedulerDisaggregationPrefillMixin:
                 "PP PD prefill: PP0 tells decode to allocate at admission; a request "
                 "bound at PP0's relayed poll sends at forward end and frees as under "
                 "early (SGLANG_PP_PD_READY_AT_ADMIT). Decode headroom gate: %s. "
-                "Ready at the last stage's launch instead: %s. Release forecast in the "
+                "Ready at the last stage's launch instead: %s (stage %s). Release forecast in the "
                 "credit (SGLANG_PD_DECODE_CREDIT_SOL): %s.",
                 self._pp_headroom_gate,
                 self._pp_ready_at_last_launch,
+                envs.SGLANG_PP_PD_READY_STAGE.get() or "last",
                 self._pp_credit_sol,
             )
         return self._pp_ready_at_admit
@@ -2933,8 +2942,8 @@ class SchedulerDisaggregationPrefillMixin:
         inserted by then, so a failed load is settled across PP: each stage judges its
         load batches once the forward passed their layer waits (_wd_judge: at the
         batch's result, or earlier once the linker's verdict is final), never at the
-        launch; the verdict travels down with the request relay (a stage after a failed
-        one computed on bad input), the last stage publishes it in the consensus store,
+        launch. The verdict travels with the requests or, if those have already
+        gone out, with the proxy. The last stage publishes it in the consensus store,
         PP0 relays it with the release polls, and every stage applies it at the same
         pass. Until a stage has its verdict and its upstream's it sends nothing of the
         round; until the PP-wide one a loaded request is not inserted and not freed
@@ -3031,7 +3040,7 @@ class SchedulerDisaggregationPrefillMixin:
         ``upto`` or a later one (every layer wait passed; the stage before judged it in
         this pass at the latest: its relay arrives before this stage's result). A
         position void here or upstream is tainted: this stage sends nothing of its round.
-        The verdict goes on to the next stage (_wd_relay_out); the last stage publishes
+        The verdict goes on to the next stage. The last stage publishes
         it for PP0's relay."""
         linker = self.tree_cache.linker
         while self._wd_open:
@@ -3588,6 +3597,10 @@ class SchedulerDisaggregationPrefillMixin:
             if not self._pp_kvf_ready(req):
                 continue  # this pass's verdict voided it after PP0 voted
             del self._pp_kvf_open[rid]
+            if self._pp_admit_before_credit:
+                self._pp_kvf_named_through = max(
+                    self._pp_kvf_named_through, req.disagg_kvf_iter
+                )
             self._pp_pd_free_kv(req, at_forward=True)
             # (its row goes at its result: the state store detaches its end state from the row until then)
             req.disagg_row_due = self._pp_rowf

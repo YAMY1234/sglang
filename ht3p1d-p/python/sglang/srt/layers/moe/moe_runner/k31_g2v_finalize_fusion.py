@@ -16,6 +16,10 @@
 # flashinfer/fused_moe/cute_dsl/blockscaled_contiguous_grouped_gemm_finalize_fusion.py (git blob c38ab8bcc28fc8a77ceead816ddd2d8ad7fbea14).
 # Changes: the SM107 kernel comes from rubin/k31_g2v_finalize_kernel.py; keyword words k31_visit / k31_plant pass through to it
 # (and into the compile cache key); marked 'K31 G2V'.
+# K31 G2V NPASS (12-13): keyword word k31_npass (N-tiles per output column pass, 0 = off) passes through to the kernel and into
+# the compile cache key; it needs k31_visit and raster along N.
+# K31 G2V EPF (12-13): keyword word k31_epf (epilogue row metadata off the critical path, False = stock epilogue) passes through
+# to the kernel and into the compile cache key; it needs k31_visit.
 
 # This file wraps TensorRT-LLM's CuteDSL grouped GEMM with finalize fusion:
 # tensorrt_llm/_torch/cute_dsl_kernels/blackwell/blockscaled_contiguous_grouped_gemm_finalize_fusion.py
@@ -229,6 +233,8 @@ def _get_compiled_finalize_kernel(
     use_fused_finalize: bool = True,
     k31_visit: bool = False,  # K31 G2V
     k31_plant: int = 0,  # K31 G2V
+    k31_npass: int = 0,  # K31 G2V NPASS
+    k31_epf: bool = False,  # K31 G2V EPF
 ):
     """Get or compile the grouped GEMM with finalize fusion kernel.
 
@@ -266,6 +272,8 @@ def _get_compiled_finalize_kernel(
         use_fused_finalize,
         bool(k31_visit),  # K31 G2V
         int(k31_plant),  # K31 G2V
+        int(k31_npass),  # K31 G2V NPASS
+        bool(k31_epf),  # K31 G2V EPF
     )
 
     if cache_key not in _finalize_kernel_cache:
@@ -308,6 +316,8 @@ def _get_compiled_finalize_kernel(
             )
             gemm_rubin.k31_visit = bool(k31_visit)  # K31 G2V
             gemm_rubin.k31_plant = int(k31_plant)  # K31 G2V
+            gemm_rubin.k31_npass = int(k31_npass)  # K31 G2V NPASS
+            gemm_rubin.k31_epf = bool(k31_epf)  # K31 G2V EPF
             wrapper_fn = gemm_rubin.wrapper  # type: ignore[attr-defined]
         else:
             gemm_bw = Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel(
@@ -394,6 +404,8 @@ def blockscaled_contiguous_grouped_gemm_finalize_fusion(
     use_fused_finalize: bool = True,
     k31_visit: bool = False,  # K31 G2V
     k31_plant: int = 0,  # K31 G2V
+    k31_npass: int = 0,  # K31 G2V NPASS
+    k31_epf: bool = False,  # K31 G2V EPF
 ) -> torch.Tensor:
     """Blockscaled contiguous grouped GEMM for MoE GEMM2 workloads.
 
@@ -487,6 +499,11 @@ def blockscaled_contiguous_grouped_gemm_finalize_fusion(
         assert permuted_m % 128 == 0 and tile_idx_to_mn_limit.dtype == torch.int32, ("k31_visit rows / dtype", permuted_m)
         assert tile_idx_to_mn_limit.numel() == 2 * (permuted_m // 128) and tile_idx_to_mn_limit.is_contiguous(), (
             "k31_visit: [limits | visit] must be exactly 2 x num_tiles", tile_idx_to_mn_limit.numel(), permuted_m // 128)
+    if k31_npass:  # K31 G2V NPASS: the remap sits in the visit scheduler (cta_group::1) and assumes raster along N
+        assert k31_visit and not raster_along_m and isinstance(k31_npass, int) and k31_npass >= 1, (
+            "k31_npass needs k31_visit, raster along N and an int >= 1", k31_npass, k31_visit, raster_along_m)
+    if k31_epf:  # K31 G2V EPF: one 128-row m-iteration per unit (cta_group::1 tile 128, no B-reuse), which k31_visit implies
+        assert k31_visit, ("k31_epf needs k31_visit", k31_epf, k31_visit)
     num_experts = b.shape[0]
     n = b.shape[1]
     k = a.shape[1]
@@ -715,6 +732,8 @@ def blockscaled_contiguous_grouped_gemm_finalize_fusion(
         use_a_per_token_scale=use_a_per_token_scale,
         k31_visit=k31_visit,  # K31 G2V
         k31_plant=k31_plant,  # K31 G2V
+        k31_npass=k31_npass,  # K31 G2V NPASS
+        k31_epf=k31_epf,  # K31 G2V EPF
     )
 
     # Execute kernel with runtime parameters.

@@ -180,6 +180,8 @@ class SchedulerPPMixin:
     # last stage finished, counted whenever the credit word exists so a bound switched on later starts aligned.
     _pp_launch_credit: int = 0
     _pp_credit_count: int = 0
+    _pp_admit_before_credit: bool = False
+    _pp_kvf_named_through: int = -1
     # SGLANG_PP_SEND_POOL: the stage's send pool (AttnBankPool) the model runner allocated before the KV plan.
     _pp_send_pool = None
 
@@ -328,6 +330,7 @@ class SchedulerPPMixin:
         PPConsensusStore instead of the legacy two-round RID sync.
 
         """
+        self._pp_admit_before_credit = envs.SGLANG_PP_ADMIT_BEFORE_CREDIT.get()
         self.init_pp_loop_state()
 
         # PD additional state initialization
@@ -402,6 +405,13 @@ class SchedulerPPMixin:
         self._pp_check_proxy_batch = envs.SGLANG_PP_CHECK_PROXY_BATCH.get()
         admit_out = self._pp_admit_init()
         self._pp_admit_require(release_relay)
+        admit_first = self._pp_admit_before_credit
+        if admit_first and not (
+            self._pp_launch_credit and (self._pp_admit_rec or self._pp_admit_replaying)
+        ):
+            raise ValueError(
+                "SGLANG_PP_ADMIT_BEFORE_CREDIT requires launch credit and PP0 admission replay"
+            )
         overlap_input_wait = (
             decoupled and early_send and not self.pp_group.is_first_rank
         )
@@ -445,12 +455,12 @@ class SchedulerPPMixin:
                     if early_send:
                         self._pp_pd_flush_early_sends()
                 if evict_at_top:
-                    # Before the first stage waits for its launch credit and the others
-                    # for their relay input, so the eviction falls in that wait. Every
+                    # Before ingest, regardless of where PP0 waits for credit. Every
                     # stage reaches this point after the same previous pass (its result,
                     # releases and sends done), so the pool sizes and the tree agree.
                     self.tree_cache.evict_ahead_loop_top()
-                if self._pp_launch_credit and self.pp_group.is_first_rank:
+                gate_launch = self._pp_launch_credit and self.pp_group.is_first_rank
+                if gate_launch and not admit_first:
                     # Before ingest too, so what lands while it waits joins this batch.
                     self._pp_wait_launch_credit(early_send)
                 if overlap_input_wait:
@@ -495,6 +505,8 @@ class SchedulerPPMixin:
                     else:
                         prefill_plan = self.get_new_batch_prefill(self.running_batch)
                     batch = prefill_plan.batch_to_run
+                    if admit_first and diag is not None:
+                        diag.mark_admitted()
                     if admit_out is not None:
                         self._pp_admit_emit(admit_out)
                     if self._pp_ready_at_admit:
@@ -511,6 +523,18 @@ class SchedulerPPMixin:
 
                 cur_batch: Optional[ScheduleBatch] = self.mbs[mb_id]
                 self.cur_batch_for_debug = cur_batch
+                # Relay each hop before waiting for the proxy. Empty passes have no
+                # proxy to carry late load verdicts, so keep their single send below.
+                relay_early = (
+                    admit_first
+                    and cur_batch is not None
+                    and not self.pp_group.is_last_rank
+                    and self._pp_can_relay_admission()
+                )
+                if relay_early:
+                    if diag is not None:
+                        diag.phase("send")
+                    self._pp_relay_prefill_requests(recv_reqs, admit_out)
                 if diag is not None:
                     diag.phase("launch")
                 if cur_batch:
@@ -518,6 +542,8 @@ class SchedulerPPMixin:
                     if overlap_input_wait:
                         self._pp_overlap_input_wait(self._pp_dict_inbox)
                     pp_proxy_tensors = self._pp_recv_proxy_tensors()
+                    if admit_first and self._wd_on and pp_proxy_tensors is not None:
+                        self._wd_up.update(pp_proxy_tensors.tensors.pop("__pp_wd__", ()))
                     if self._pp_check_proxy_batch:
                         self._pp_assert_proxy_batch(pp_proxy_tensors, cur_batch)
 
@@ -530,10 +556,14 @@ class SchedulerPPMixin:
                     )
                 self._pp_commit_proxy_send_work()
                 if cur_batch:
+                    if gate_launch and admit_first:
+                        self._pp_wait_launch_credit(early_send)
                     if self.enable_staging:
                         self.maybe_prefetch_staging_for_batch(cur_batch)
                     if fsf is not None:
                         fsf.begin_launch()
+                    if admit_first and diag is not None:
+                        diag.mark_launch()
                     result, self.launch_event = self._pp_launch_batch(
                         mb_id,
                         cur_batch,
@@ -644,12 +674,15 @@ class SchedulerPPMixin:
                 if diag is not None:
                     diag.phase("send")
                 if not self.pp_group.is_last_rank:
-                    if admit_out:
-                        recv_reqs = recv_reqs + admit_out
-                        admit_out.clear()
-                    if self._wd_on:
-                        recv_reqs = self._wd_relay_out(recv_reqs)
-                    self.send_req_work = self._pp_send_reqs_to_next_stage(recv_reqs)
+                    if not relay_early:
+                        self._pp_relay_prefill_requests(recv_reqs, admit_out)
+                    elif self._wd_on and self._wd_out:
+                        # Verdicts judged during credit or output must reach the peer
+                        # by this pass's result. Both CE and NCCL carry host metadata.
+                        result.pp_hidden_states_proxy_tensors.tensors[
+                            "__pp_wd__"
+                        ] = self._wd_out
+                        self._wd_out = []
                     if not release_relay:
                         send_transfer_work = self._pp_send_pyobj_to_next_stage(
                             transferred_rids, async_send=True
@@ -895,6 +928,7 @@ class SchedulerPPMixin:
             pp_rank=get_parallel().pp_rank,
             event_factory=self.device_module.Event,
             chunk_budget=self.chunked_prefill_size,
+            admit_before_credit=self._pp_admit_before_credit,
         )
         # Last stage, PD local result: own outputs held until the mb is processed.
         self._pp_local_outputs: Dict[int, Tuple[torch.Event, PPProxyTensors]] = {}
@@ -1143,7 +1177,7 @@ class SchedulerPPMixin:
         return get_parallel().pp_size + 1 if value < 0 else value
 
     def _pp_wait_launch_credit(self: Scheduler, early_send: bool) -> None:
-        """SGLANG_PP_LAUNCH_CREDIT (first stage): build the next micro-batch only once fewer than the bound of those
+        """SGLANG_PP_LAUNCH_CREDIT (first stage): launch the next micro-batch only once fewer than the bound of those
         launched have not finished on the last stage. Early KV sends whose forward ended go out meanwhile."""
         ce = self._pp_ce
         if self._pp_credit_count - ce.credit_seen < self._pp_launch_credit:
@@ -1557,6 +1591,28 @@ class SchedulerPPMixin:
             self.pp_outputs,
         )
         return next_pp_outputs, next_batch_result, d2h_event
+
+    def _pp_can_relay_admission(self: Scheduler) -> bool:
+        # Reusing previously named pages can force _pp_kvf_post during the
+        # peer's admission, before it receives this pass's proxy.
+        if (
+            self._pp_kvf
+            and self._wd_open
+            and self._wd_open[0][1] <= self._pp_kvf_named_through
+        ):
+            self._wd_judge()
+            return not self._wd_open or self._wd_open[0][1] > self._pp_kvf_named_through
+        return True
+
+    def _pp_relay_prefill_requests(
+        self: Scheduler, recv_reqs: List, admit_out: Optional[List[PPAdmitPlanReq]]
+    ) -> None:
+        if admit_out:
+            recv_reqs = recv_reqs + admit_out
+            admit_out.clear()
+        if self._wd_on:
+            recv_reqs = self._wd_relay_out(recv_reqs)
+        self.send_req_work = self._pp_send_reqs_to_next_stage(recv_reqs)
 
     def _pp_send_reqs_to_next_stage(self: Scheduler, recv_reqs: List):
         """Send this iteration's request list on; plugins hook this name."""

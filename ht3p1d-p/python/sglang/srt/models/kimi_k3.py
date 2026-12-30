@@ -27,6 +27,7 @@ from sglang.srt.distributed import (
     divide,
     tensor_model_parallel_all_reduce,
 )
+from sglang.srt.distributed import pp_half_split
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
@@ -35,7 +36,7 @@ from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_r
 from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
 from sglang.srt.layers import zero_copy_context
 from sglang.srt.layers.activation import SiluAndMul, SituAndMul
-from sglang.srt.layers.attn_residual import aggregate_stream, get_cw
+from sglang.srt.layers.attn_residual import aggregate_stream, get_cw, k31pf_armx8_on
 from sglang.srt.layers.aux_hidden_states import (
     AuxHiddenStateAccumulator,
     AuxHiddenStateList,
@@ -3632,6 +3633,16 @@ class KimiK3DeltaAttention(nn.Module):
             self._k31po_mxq1_ok = ok
         return ok
 
+    def _k31pf_armx8_ready(self, hidden_states) -> bool:
+        """K31PF_ARMX8: the attention read may hand this layer its input as
+        MXFP8: MXQ1's predicate (an eager forward whose only in-proj readers
+        are the three basis-B MXFP8 linears) on the full-rank-gate path."""
+        return (
+            self.use_full_rank_gate
+            and not _K31PF_CONVFE
+            and self._k31po_mxq1_ready(hidden_states)
+        )
+
     def _k31po_mxq1_merged_ready(self, hidden_states) -> bool:
         """K31PO_MXQ1=2: the merged in-proj exists and this is an eager forward
         with rows (a BF16 input or F2''s Mxfp8SwizzledInput)."""
@@ -5085,7 +5096,10 @@ class KimiK3DecoderLayer(nn.Module):
         prefix: str = "",
         alt_streams: Optional[List[torch.cuda.Stream]] = None,
         attn_bank: Optional[AttnBank] = None,
+        half: Optional[str] = None,
     ) -> None:
+        """``half``: build one half of the layer only, for a half-layer pipeline split (pp_half_split): "attn" (the
+        stage that ends inside this layer; no FFN) or "ffn" (the stage that starts inside it; no attention)."""
         super().__init__()
         self.hidden_size = config.hidden_size
         self.layer_idx = layer_idx
@@ -5098,7 +5112,9 @@ class KimiK3DecoderLayer(nn.Module):
         self._sp_rs_overlap = _overlaps_sp_o_proj_rs(config, self._sp_moe)
 
         # Attention
-        if config.is_kda_layer(layer_idx):
+        if half == "ffn":
+            self.self_attn = None
+        elif config.is_kda_layer(layer_idx):
             self.self_attn = KimiK3DeltaAttention(
                 layer_idx=layer_idx,
                 hidden_size=config.hidden_size,
@@ -5125,10 +5141,13 @@ class KimiK3DecoderLayer(nn.Module):
 
         # the attention drops the fusion when its o_proj cannot write into
         # caller-owned storage; the FFN read's fused all-reduce must agree
-        self.all_reduce_fusion = self.self_attn.all_reduce_fusion
+        if self.self_attn is not None:
+            self.all_reduce_fusion = self.self_attn.all_reduce_fusion
 
         # MLP / MoE
-        if self._is_moe_layer:
+        if half == "attn":
+            self.mlp = None
+        elif self._is_moe_layer:
             self.mlp = KimiK3MoE(
                 config=config,
                 quant_config=quant_config,
@@ -5215,6 +5234,13 @@ class KimiK3DecoderLayer(nn.Module):
                     and _layer_gathers_mxfp8(self, config, layer_idx, sp_collective)
                     else {}
                 ),
+                **(
+                    {"reads_mxfp8": self.self_attn._k31pf_armx8_ready}
+                    if k31pf_armx8_on()
+                    and config.is_kda_layer(layer_idx)
+                    and self.self_attn is not None  # half split: FFN half only
+                    else {}
+                ),
             ).residual_ops()
         attn, ffn = _stage_facts(
             config, layer_idx, sp_collective=sp_collective, bank=bank
@@ -5297,6 +5323,39 @@ class KimiK3DecoderLayer(nn.Module):
         )
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+        hidden_states = self._run_mlp(hidden_states, forward_batch)
+        return self.ffn_boundary.finish(hidden_states, forward_batch)
+
+    def forward_attn_half(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        zero_allocator: BumpAllocator,
+        capture_gathered: Optional[AuxHiddenStateAccumulator] = None,
+    ) -> torch.Tensor:
+        """The attention half of forward, for the last layer of a stage that ends inside it (pp_half_split): the
+        attention's contribution stays pending for the stage's fold."""
+        hidden_states = self.attn_boundary.prepare(
+            hidden_states, forward_batch, capture_gathered=capture_gathered
+        )
+        hidden_states = self._run_self_attn(
+            hidden_states, positions, forward_batch, zero_allocator
+        )
+        return self.attn_boundary.finish(hidden_states, forward_batch)
+
+    def forward_ffn_half(
+        self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
+    ) -> torch.Tensor:
+        """The FFN half of forward, for the first layer of a stage that starts inside it (pp_half_split), on the
+        stream the previous stage folded and sent."""
+        hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+        hidden_states = self._run_mlp(hidden_states, forward_batch)
+        return self.ffn_boundary.finish(hidden_states, forward_batch)
+
+    def _run_mlp(
+        self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
+    ) -> torch.Tensor:
         if isinstance(self.mlp, KimiK3MoE) and self.mlp._use_mega_moe:
             if is_interleave_extend(forward_batch):
                 from sglang.srt.layers.cp.base import get_cp_strategy
@@ -5330,7 +5389,7 @@ class KimiK3DecoderLayer(nn.Module):
             hidden_states = self.mlp(hidden_states, cp_shard_rows=True)
         else:
             hidden_states = self.mlp(hidden_states)
-        return self.ffn_boundary.finish(hidden_states, forward_batch)
+        return hidden_states
 
 
 class KimiK3LinearModel(nn.Module):
@@ -5424,22 +5483,51 @@ class KimiK3LinearModel(nn.Module):
             )
         else:
             self.norm = PPMissingLayer()
-        self.layers, self.start_layer, self.end_layer = make_pp_layers(
-            config.num_hidden_layers,
-            lambda idx, prefix: KimiK3DecoderLayer(
-                layer_idx=idx,
-                config=config,
-                quant_config=quant_config,
-                prefix=prefix,
-                alt_streams=self.alt_streams,
-                attn_bank=self.attn_bank,
-            ),
+        # [start_layer, end_layer) stays the stage's whole attention layers (its KV); a half split adds the FFN half of
+        # layer start_layer - 1 at the head and/or drops the FFN half of layer end_layer - 1 at the tail.
+        if pp_half_split.enabled() and self.pp_group.world_size > 1:
+            pp_half_split.check_same_partition(self.pp_group)
+        self._pp_half = pp_half_split.current_stage(config.num_hidden_layers)
+        layer_fn = lambda idx, prefix, half=None: KimiK3DecoderLayer(
+            layer_idx=idx,
+            config=config,
+            quant_config=quant_config,
+            prefix=prefix,
+            alt_streams=self.alt_streams,
+            attn_bank=self.attn_bank,
+            half=half,
+        )
+        layers_kwargs = dict(
             prefix=f"{prefix}.layers",
             final_read=self._final_read if self.pp_group.is_last_rank else None,
             stage_facts=lambda idx: _stage_facts(
                 config, idx, sp_collective=sp_collective
             ),
         )
+        if self._pp_half is None:
+            self.layers, self.start_layer, self.end_layer = make_pp_layers(
+                config.num_hidden_layers, layer_fn, **layers_kwargs
+            )
+        else:
+            # The handoff after an attention half is the bank's written head (fold / set_written); an FFN half
+            # has no attention output for a TP-fused read to reduce.
+            assert self.attn_bank is not None and get_parallel().attn_tp_size == 1, (
+                "SGLANG_PP_HALF_SPLIT needs the attention-residual bank and attention TP 1"
+            )
+            self.layers, self.start_layer, self.end_layer = (
+                pp_half_split.make_half_layers(
+                    config.num_hidden_layers, layer_fn, self._pp_half, **layers_kwargs
+                )
+            )
+            logger.info(
+                "PP half split: pp_rank=%d partition=%s KV layers [%d,%d) head_ffn=%s tail_attn=%s",
+                self.pp_group.rank_in_group,
+                pp_half_split.partition_string(),
+                self.start_layer,
+                self.end_layer,
+                self._pp_half.head_ffn,
+                self._pp_half.tail_attn,
+            )
 
     def forward(
         self,
@@ -5507,21 +5595,46 @@ class KimiK3LinearModel(nn.Module):
         # final norm's, after the last layer). The bank's is the mixture the
         # next read would form, captured after the layer.
         captures_at_input = self.attn_bank is None
+        head_ffn = self._pp_half is not None and self._pp_half.head_ffn
         if (
             self.dspark_layers_to_capture is not None
             and not self.pp_group.is_first_rank
         ):
             if "dspark_hidden_states" in pp_proxy_tensors.tensors:
                 aux_hidden_states.append(pp_proxy_tensors["dspark_hidden_states"])
-            if self.start_layer - 1 in captures and not captures_at_input:
+            if (
+                self.start_layer - 1 in captures
+                and not captures_at_input
+                and not head_ffn
+            ):
                 aux_hidden_states.append(
                     self._dspark_capture_stream(
                         self.start_layer - 1, hidden_states, forward_batch
                     )
                 )
+        if head_ffn:
+            # Layer start_layer - 1 ends here: its FFN, then its capture.
+            i = self.start_layer - 1
+            with get_global_expert_distribution_recorder().with_current_layer(i):
+                hidden_states = self.layers[i].forward_ffn_half(
+                    hidden_states, forward_batch
+                )
+            if i in captures:
+                aux_hidden_states.append(
+                    self._dspark_capture_stream(i, hidden_states, forward_batch)
+                )
+        attn_half_layer = (
+            self.end_layer - 1
+            if self._pp_half is not None and self._pp_half.tail_attn
+            else None
+        )
         for i in range(self.start_layer, self.end_layer):
             with get_global_expert_distribution_recorder().with_current_layer(i):
-                hidden_states = self.layers[i](
+                hidden_states = (
+                    self.layers[i].forward_attn_half
+                    if i == attn_half_layer
+                    else self.layers[i]
+                )(
                     positions=positions,
                     hidden_states=hidden_states,
                     forward_batch=forward_batch,
@@ -5941,7 +6054,11 @@ class KimiK3LinearForCausalLM(nn.Module):
                 loaded_weight = loaded_weight[:, 0, :, 0]
 
             layer_id = get_layer_id(name)
-            if layer_id is not None and (
+            half_skip = pp_half_split.skips_weight(name, self.model._pp_half)
+            if half_skip is not None:
+                if half_skip:
+                    continue
+            elif layer_id is not None and (
                 layer_id < self.model.start_layer or layer_id >= self.model.end_layer
             ):
                 continue
@@ -6106,7 +6223,7 @@ class KimiK3LinearForCausalLM(nn.Module):
             if layer_id >= len(self.model.layers):
                 continue  # truncated config (e.g. num_hidden_layers override)
             layer = self.model.layers[layer_id]
-            if isinstance(layer, PPMissingLayer):
+            if isinstance(layer, PPMissingLayer) or layer.self_attn is None:
                 continue
             self_attn = layer.self_attn
             if getattr(self_attn, "_kimi_split_gguf_kv_b", False):

@@ -107,6 +107,12 @@ def split_tensor_along_last_dim(
     return tensor_list
 
 
+def _half_split_enabled() -> bool:
+    from sglang.srt.distributed.pp_half_split import enabled
+
+    return enabled()
+
+
 def get_pp_indices(
     num_hidden_layers: int, pp_rank: int, pp_size: int
 ) -> Tuple[int, int]:
@@ -120,6 +126,13 @@ def get_pp_indices(
         # A singleton draft PP group owns every layer and must ignore the target's
         # process-global pipeline partition list.
         partition_list_str = None
+    if pp_size > 1 and _half_split_enabled():
+        # The stage's KV layers: whole, even where the split cuts a layer (pp_half_split).
+        from sglang.srt.distributed.pp_half_split import half_stage, partition_string
+
+        stage = half_stage(num_hidden_layers, pp_rank, pp_size, partition_string())
+        if stage is not None:
+            return (stage.start, stage.end)
     if partition_list_str is not None:
         try:
             partitions = [int(layer) for layer in partition_list_str.split(",")]

@@ -245,9 +245,13 @@ class AttnBankState:
     # F2' (SGLANG_K3_SP_AG_MXFP8): the gathering read may hand the attention its
     # input as MXFP8 (Mxfp8SwizzledInput); set only where every reader takes it.
     gathers_mxfp8: bool = False
+    # K31PF_ARMX8: called with the read's head before each attention read; True
+    # lets that read hand the attention its input as MXFP8. Set only where
+    # every reader of the input takes it.
+    reads_mxfp8: Optional[Callable] = None
 
     def _aggregate(
-        self, contribution, residual, norm, *, score_proj, score_norm, write
+        self, contribution, residual, norm, *, score_proj, score_norm, write, **kw
     ):
         bank = self.bank.require()
         return bank.forward(
@@ -258,6 +262,7 @@ class AttnBankState:
             norm,
             rows=_bank_rows(bank, contribution),
             write=write,
+            **kw,
         )
 
     def read_attn_input(self, residual, norm):
@@ -269,6 +274,7 @@ class AttnBankState:
         return self._attn_aggregate(contribution, residual, norm)
 
     def _attn_aggregate(self, contribution, residual, norm):
+        mxfp8 = self.reads_mxfp8 is not None and self.reads_mxfp8(contribution)
         normed, residual = self._aggregate(
             contribution,
             residual,
@@ -276,6 +282,7 @@ class AttnBankState:
             score_proj=self.attn_score_proj,
             score_norm=self.attn_score_norm,
             write=self.writes_block,
+            **({"mxfp8": True} if mxfp8 else {}),
         )
         return normed, None if self.writes_block else residual
 

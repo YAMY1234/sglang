@@ -38,6 +38,65 @@
 # flashinfer/fused_moe/cute_dsl/rubin/blockscaled_contiguous_gather_grouped_gemm_swiglu_fusion.py (git blob e34cf69e3b4c52ac1ed68dd5511243c921ad8984).
 # Changes: instance words k31_tile_offset (cta_group::1 K2 over joint tiles from s_start = num_non_exiting_tiles[1]) and
 # k31_plant (unit plants only); both default off, marked 'K31 P2C'.
+# K31 K1 SITU FOLD (12-13): instance word k31_situ_fold (0 = stock). In the vectorized SiTU epilogue, 1 = the gate tanh step
+# beta * tanh(g / beta) = fma(sigmoid(2g / beta), 2 * beta, -beta) when 2 * beta is a power of two (the product is exact, so the
+# fused form rounds once, like the stock add); 2 = also the gate tanh exponent g * (2 / beta) * (-log2 e) as one multiply by
+# the folded constant when 2 / beta is a power of two (equal to the stock two multiplies whenever |g| >= 2^-124). Every
+# other beta, the non-vectorized path and every MUFU op are the stock ones. Marked 'K31 K1 SITU FOLD'.
+# K31 K1 SPLIT SYNC (12-14): instance word k31_split_sync (False = stock). Same loads, math, stores and store order; only the
+# synchronization changes. (1) Epilogue C store: the four epilogue warps no longer meet twice per subtile on one named
+# barrier. Warps 1-3 arrive on a "C full" barrier after their smem write and go on to the next subtile; warp 0 waits on it,
+# issues the TMA store, waits for the previous store's smem read (as stock), then arrives on a "C free" barrier, which warps
+# 1-3 wait on just before their next smem write. Warp 0 pre-arrives "C free" once (both C buffers start free) and warps 1-3
+# consume the last arrival after the tile loop, so both barriers end balanced. (2) Gather SFA: each row's token id and
+# predicate are read once per tile instead of once per k-tile (token_id_mapping is read-only in the kernel). Marked
+# 'K31 K1 SPLIT SYNC'.
+# K31 K1 EPI FLOOR (12-15, diagnostic only, never served): instance word k31_epi_floor (0 = stock). The epilogue warps keep the
+# tile loop, the accumulator wait, both tcgen05.ld of each subtile and the accumulator release at the stock points, and drop
+# the activation, the NVFP4 quantization, the SFC store and the C smem/TMA store (C and SFC are NOT written): K1's
+# producer/MMA floor. 1 = on: the loaded registers are folded (max of up + max of gate, about 64 FMNMX3 a subtile) into one value
+# that is stored to alpha only if it equals -3e38, which no accumulator here reaches: ptxas removes tcgen05.ld whose registers
+# feed nothing (SASS LDTM 0 in the 12-15 CPU compile), so the fold is what keeps both loads in the kernel.
+# Marked 'K31 K1 EPI FLOOR'.
+# K31 K1 MCAST IDLE (12-16): with the TMA A path multicast along cluster N (cluster (2, 2)), the gather-A warps of the CTA that
+# neither leads its MMA pair nor issues A skip the A/B empty-barrier waits and the producer tail (they wrote no smem and gated
+# no stage, so they could fall two phases behind and wait forever). Compile-time off at every other cluster shape and A path.
+# Marked 'K31 K1 MCAST IDLE'.
+# K31 K1 ACC DECOUPLE (12-18, diagnostic only, never served): instance word k31_acc_decouple (0 = stock). Only with the overlap
+# accumulator (use_overlap_accum: one pipeline stage, two TMEM slots of 256 columns that share 64). On: the accumulator
+# pipeline gets two barrier stages over the same two TMEM slots (slot = the stage index, which alternates 0, 1 exactly as the
+# stock phase-derived slot does), so the MMA warp's accumulator-empty wait for tile i + 1 is released by the epilogue of tile
+# i - 1 instead of tile i: the tensor pipe no longer drains at each tile boundary. The MMA of tile i + 1 then writes columns the
+# epilogue of tile i may still be reading, so the K1 outputs are INVALID (the timing form of a two-stage accumulator that the
+# 576 TMEM columns cannot hold with the 4-stage SFA ring). Barriers stay balanced: every stage is committed once and released
+# once per tile by the same agents and counts as stock, and the producer tail waits both stages. Marked 'K31 K1 ACC DECOUPLE'.
+# K31 K1 A SPLIT (12-19, diagnostic only, never served): instance word k31_a_split (0 = stock). Only with the TMA A path multicast
+# along cluster N (cluster (2, 2)). On: every CTA of the cluster issues A, not only the N = 0 one: CTA (v, n) gathers rows
+# [n * M / 2, (n + 1) * M / 2) of its M tile (M / 8 rows a gather-A warp, a quarter of the gather4 calls) with the same
+# multicast mask, so the two CTAs of a v column fill the stage together and the issuing load (TMA queue, gather4 issue, row
+# setup) halves per SM. Every leader mbarrier still expects the stock bytes (4 x a_num_tma_load_bytes): the same rows land at the
+# same smem offsets, so the MMA operands, K order and outputs are bitwise unchanged. Every CTA's gather-A warps now wait each
+# stage's empty barrier and run the producer tail, so the MCAST IDLE skip does not apply. Marked 'K31 K1 A SPLIT'.
+# K31 K1 TOK HOIST (12-19, diagnostic only, never served): instance word k31_tok_hoist (0 = stock; D > 0 = on). Only with the
+# TMA A path. On: each gather-A warp computes its row ids lane-parallel (one token id a lane) one tile ahead into a warp-private
+# two-slot smem table: after issuing k-tile k_tile_cnt - D of tile t it waits the next tile_info entry (no release; the tile
+# loop's consume is unchanged) and loads the next tile's token ids, and at the end of tile t it writes their row ids to slot
+# (t + 1) & 1; tile t + 1 starts by reading its slot. Same row ids, rows and order as stock (bitwise). Marked 'K31 K1 TOK HOIST'.
+# K31 K1 SFA TMA (12-20, diagnostic only, never served): instance word k31_sfa_tma (0 = stock). Only with the TMA A path,
+# no B reuse, cta tile N 256. On: SFA is not gathered in the kernel. The caller passes SFA already gathered into the permuted
+# row order (row r = the stock gather's token_id_mapping[r] // topk, padding rows zero) in the block-scale atom layout
+# (32 x 4 rows x 4 scale factors, the SFB layout), and the TMA B warp loads it per k-tile as a plain TMA tile into the
+# canonical SFA smem layout, multicast along cluster N, on the same A/B stage barrier (its bytes join that barrier's
+# expect-tx). The MMA warp copies it to one SFA TMEM region by tcgen05.cp before the stage's MMAs, as it does SFB. The
+# 4 gather-SFA and 4 SFA-transform warps have no work (they only lower their registers). The 3 SFA TMEM stages this frees
+# let the accumulator take two full stages (512 columns) instead of the overlap accumulator (448). Same scale factors, same
+# MMAs and K order: valid rows are bitwise unchanged. Marked 'K31 K1 SFA TMA'.
+# K31 K1 EPI WG2 (12-20, diagnostic only, never served): instance word k31_epi_wg2 (0 = stock). Needs k31_sfa_tma. On: the
+# block has 16 warps; warps 12-15 are a second epilogue warpgroup (same TMEM lanes as warps 0-3) that takes the odd output
+# subtiles of every tile while warps 0-3 take the even ones (one subtile each at cta tile N 256). Both warpgroups wait the
+# accumulator, release it after their own last tcgen05.ld (8 arrivals a CTA), stage C in disjoint smem buffers and issue
+# their own TMA stores; their C-store barrier is one 256-thread named barrier. Warps 8-11 lower their registers so both
+# epilogue warpgroups keep the stock 168. Same per-subtile math and stores: bitwise unchanged. Marked 'K31 K1 EPI WG2'.
 
 import argparse
 import os
@@ -82,6 +141,21 @@ except ImportError:
 # ============================================================================
 # Inline utility functions
 # ============================================================================
+
+
+def _k31_is_pow2(x):  # K31 K1 SITU FOLD: x is a positive power of two (exact in float32)
+    import math
+
+    if not (x > 0.0) or math.isinf(x):
+        return False
+    m, _ = math.frexp(x)
+    return m == 0.5
+
+
+def _k31_f32(x):  # K31 K1 SITU FOLD: round a Python float to float32
+    import struct
+
+    return struct.unpack("<f", struct.pack("<f", x))[0]
 
 
 @dsl_user_op
@@ -278,6 +352,14 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
         # K31 P2C: words set by k31_p2c_act_fusion after construction (default off = stock behaviour)
         self.k31_tile_offset = False
         self.k31_plant = 0
+        self.k31_situ_fold = 0  # K31 K1 SITU FOLD
+        self.k31_split_sync = False  # K31 K1 SPLIT SYNC
+        self.k31_epi_floor = 0  # K31 K1 EPI FLOOR (diagnostic only)
+        self.k31_acc_decouple = 0  # K31 K1 ACC DECOUPLE (diagnostic only)
+        self.k31_a_split = 0  # K31 K1 A SPLIT (diagnostic only)
+        self.k31_tok_hoist = 0  # K31 K1 TOK HOIST (diagnostic only)
+        self.k31_sfa_tma = 0  # K31 K1 SFA TMA (diagnostic only)
+        self.k31_epi_wg2 = 0  # K31 K1 EPI WG2 (diagnostic only)
         # locality domain half-GEMM: two partitions write their N-half into a shared
         # full-width C/SFC buffer at a column offset (see wrapper/__call__).
         self.locality_domain_half_gemm = locality_domain_half_gemm
@@ -442,6 +524,15 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
             barrier_id=4,
             num_threads=self.threads_per_warp,
         )
+        # K31 K1 SPLIT SYNC: epilogue C buffer full (warps 1-3 arrive, warp 0 waits) and free (warp 0 arrives, 1-3 wait)
+        self.k31_c_full_barrier = pipeline.NamedBarrier(
+            barrier_id=5,
+            num_threads=32 * len(self.epilog_warp_id),
+        )
+        self.k31_c_free_barrier = pipeline.NamedBarrier(
+            barrier_id=6,
+            num_threads=32 * len(self.epilog_warp_id),
+        )
 
         self.num_smem_capacity = self.smem_capacity
         # num_tmem_alloc_cols already set in __init__
@@ -460,6 +551,44 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
         # for 4 SFA stages. Auto-on for non-breuse cta_tile_N=256.
         self.use_overlap_accum = (not self.enable_breuse) and (mma_tiler[1] == 256)
 
+    def _k31_apply_role_words(self):
+        """K31 K1 SFA TMA / K31 K1 EPI WG2: legal forms, and the warp roles, thread counts and named barriers they change.
+        Both words off: nothing here changes (the stock attributes from __init__ stay)."""
+        if self.k31_sfa_tma not in (0, 1):
+            raise ValueError(f"k31_sfa_tma={self.k31_sfa_tma!r}: expected 0 or 1")
+        if self.k31_epi_wg2 not in (0, 1):
+            raise ValueError(f"k31_epi_wg2={self.k31_epi_wg2!r}: expected 0 or 1")
+        self.sfa_tma_on = bool(self.k31_sfa_tma)
+        self.epi_wg2_on = bool(self.k31_epi_wg2)
+        if self.epi_wg2_on and not self.sfa_tma_on:
+            raise ValueError("k31_epi_wg2 needs k31_sfa_tma (its warps and registers come from the SFA warps)")
+        if not self.sfa_tma_on:
+            return
+        if self.a_path != "tma" or self.enable_breuse or self.mma_tiler[1] != 256:
+            raise ValueError("k31_sfa_tma needs the TMA A path, no B reuse and cta tile N 256")
+        if self.k31_tile_offset or self.k31_plant or self.k31_split_sync or self.k31_acc_decouple:
+            raise ValueError("k31_sfa_tma is a diagnostic of the plain K1: no P2C offset, plant, split sync or acc decouple word")
+        if self.epi_wg2_on and not self.is_gated:
+            raise ValueError("k31_epi_wg2 needs a gated activation (two output subtiles a tile)")
+        # Two full accumulator stages replace the overlap accumulator (the SFA TMEM ring shrinks from 4 stages to 1).
+        self.use_overlap_accum = False
+        self.k31_regs_idle = 24  # warps with no role: the setmaxnreg floor
+        if self.epi_wg2_on:
+            self.epilog_warp_id = (0, 1, 2, 3, 12, 13, 14, 15)
+            self.epilogue_warp_id = self.epilog_warp_id
+            self.k31_regs_mma_group_wg2 = 96  # warps 8-11 (MMA, TMA B, scheduler, idle): 2 x 128 x 168 + 128 x 80 + 128 x 96 = 64K
+            n_warps = 16
+        else:
+            n_warps = 20  # warps 12-19 stay in the block with no work (the stock register plan holds)
+        self.threads_per_cta = self.threads_per_warp * n_warps
+        self.warps_wo_sched = len(self.epilog_warp_id) + 2 + len(self.gather_a_warp_id)  # epilogue, MMA, TMA B, gather A
+        self.threads_wo_sched = self.threads_per_warp * self.warps_wo_sched
+        self.cta_sync_barrier = pipeline.NamedBarrier(barrier_id=1, num_threads=self.threads_per_cta)
+        self.epilog_sync_barrier = pipeline.NamedBarrier(barrier_id=2, num_threads=32 * len(self.epilog_warp_id))
+        self.tmem_alloc_barrier = pipeline.NamedBarrier(
+            barrier_id=3, num_threads=32 * len((self.mma_warp_id, *self.epilog_warp_id))
+        )
+
     def _setup_attributes(self):
         """Set up configurations that are dependent on GEMM inputs
 
@@ -474,6 +603,7 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
         - Computing A/B/C shared memory layout
         - Computing tensor memory allocation columns
         """
+        self._k31_apply_role_words()  # K31 K1 SFA TMA / K31 K1 EPI WG2
 
         self.mma_inst_shape_sfb = (
             self.mma_inst_shape[0] // (2 if self.use_2cta_instrs else 1),
@@ -651,6 +781,15 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
             stride=(sf_bytes_per_row, 1, sfa_bytes_per_stage),
         )
         self.sfa_smem_alloc_bytes = self.num_ab_stage * sfa_bytes_per_stage
+        if self.sfa_tma_on:
+            # K31 K1 SFA TMA: the canonical SFA smem layout is allocated (TMA writes it, tcgen05.cp reads it); same bytes a stage
+            self.sfa_smem_layout_staged = sfa_canon_smem_layout
+            self.sfa_smem_alloc_bytes = cute.cosize(sfa_canon_smem_layout)
+            if self.sfa_smem_alloc_bytes > self.num_ab_stage * sfa_bytes_per_stage:
+                raise ValueError(
+                    f"k31_sfa_tma: canonical SFA smem {self.sfa_smem_alloc_bytes} B > the stages' budget "
+                    f"{self.num_ab_stage * sfa_bytes_per_stage} B"
+                )
 
         self.c_smem_layout_staged = sm100_utils.make_smem_layout_epi(
             self.c_dtype,
@@ -684,6 +823,8 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
         # already saturated with 1-stage SFA at 32 cols). At non-breuse
         # N=256, use_overlap_accum is auto-on to free TMEM for 4 stages.
         self.num_sfa_tmem_stage = 1 if self.enable_breuse else 4
+        if self.sfa_tma_on:
+            self.num_sfa_tmem_stage = 1  # K31 K1 SFA TMA: tcgen05.cp then MMA in issue order, as SFB
         self.num_sfa_tmem_cols = self.num_sfa_tmem_cols_per_stage * self.num_sfa_tmem_stage
         self.num_sfb_tmem_cols = (
             cute.cosize(cute.recast_layout(32, self.sf_dtype.width, self.tCtSFB_layout))
@@ -700,6 +841,39 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
             self.num_accumulator_tmem_cols = (
                 self.cta_tile_shape_mnk[1] * self.num_acc_stage * (2 if self.enable_breuse else 1)
             )
+        # K31 K1 ACC DECOUPLE: barrier stages of the accumulator pipeline (stock: num_acc_stage). The TMEM columns are unchanged.
+        if self.k31_acc_decouple not in (0, 1):
+            raise ValueError(f"k31_acc_decouple={self.k31_acc_decouple!r}: expected 0 or 1")
+        if self.k31_acc_decouple and not self.use_overlap_accum:
+            raise ValueError("k31_acc_decouple needs the overlap accumulator (non-B-reuse, cta tile N 256)")
+        self.acc_decouple_on = bool(self.k31_acc_decouple) and self.use_overlap_accum
+        self.num_acc_pipe_stage = 2 if self.acc_decouple_on else self.num_acc_stage
+        if self.sfa_tma_on and (self.num_acc_stage != 2 or self.use_overlap_accum):
+            raise ValueError(f"k31_sfa_tma expects two full accumulator stages, got {self.num_acc_stage}")
+        if self.epi_wg2_on:
+            # K31 K1 EPI WG2: an even number of output subtiles a tile, and at least one C buffer a warpgroup
+            _k31_out_n = self.cta_tile_shape_mnk[1] // self.epi_tile_n // 2
+            if _k31_out_n % 2 or self.num_c_stage < 2:
+                raise ValueError(f"k31_epi_wg2 needs an even output subtile count ({_k31_out_n}) and >= 2 C stages ({self.num_c_stage})")
+        # K31 K1 A SPLIT / K31 K1 TOK HOIST: legal values and forms (both default off; off = stock code, nothing else changes)
+        if self.k31_a_split not in (0, 1):
+            raise ValueError(f"k31_a_split={self.k31_a_split!r}: expected 0 or 1")
+        if self.k31_a_split and not (self.a_path == "tma" and self.is_a_mcast):
+            raise ValueError("k31_a_split needs the TMA A path multicast along cluster N (cluster (2, 2))")
+        if type(self.k31_tok_hoist) is not int or not 0 <= self.k31_tok_hoist <= 64:
+            raise ValueError(f"k31_tok_hoist={self.k31_tok_hoist!r}: expected an int in 0..64")
+        if self.k31_tok_hoist and self.a_path != "tma":
+            raise ValueError("k31_tok_hoist needs the TMA A path")
+        self.a_split_on = bool(self.k31_a_split)
+        self.tok_hoist_on = self.k31_tok_hoist > 0
+        # K31 K1 TOK HOIST: one lane builds one row id, so a gather-A warp's rows (k31_a_rows_per_warp, set in __call__ from
+        # the same terms) must fit its 32 lanes. Checked here: a raise inside the jit __call__ is refused by the DSL.
+        if self.tok_hoist_on:
+            _k31_rows = (
+                self.cta_tile_shape_mnk[0] // (self.num_mcast_ctas_a if self.a_split_on else 1) // len(self.gather_a_warp_id)
+            )
+            if _k31_rows > 32:
+                raise ValueError(f"k31_tok_hoist needs at most 32 rows a gather-A warp (one lane a row), not {_k31_rows}")
         # SFA TMEM offset (cols, 32-bit each): right after acc.
         self.sfa_tmem_offset = self.num_accumulator_tmem_cols
         # Validation: 512 + 32 + 32 = 576 (exact fit for main target on sm_107)
@@ -1028,6 +1202,12 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
                 * atom_thr_size
             )
             self.a_num_tma_load_bytes = self.a_num_tma_load_bytes_total // self.tma_gather_num_warps
+            # K31 K1 A SPLIT: rows a gather-A warp issues (stock: M / 4; split: M / (4 x cluster N)). The expect-tx above is unchanged.
+            self.k31_a_rows_per_warp = (
+                self.cta_tile_shape_mnk[0]
+                // (self.num_mcast_ctas_a if self.a_split_on else 1)
+                // self.tma_gather_num_warps
+            )
 
         # cpasync-A SFA path is also CpAsync128.CG (no TMA). gather_sfa warps
         # issue cp.async per row; one row per thread (128 rows / 128 threads
@@ -1083,6 +1263,28 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
         sfb_copy_size = cute.size_in_bytes(self.sf_dtype, sfb_smem_layout)
         self.num_tma_load_bytes = (b_copy_size + sfb_copy_size) * atom_thr_size
 
+        # K31 K1 SFA TMA: sfa holds the pre-gathered permuted rows (c's M) in the block-scale atom layout; a TMA A-style atom
+        # (multicast along cluster N when cluster N > 1) loads it per k-tile; its bytes join the TMA B warp's expect-tx.
+        tma_atom_sfa = None
+        tma_tensor_sfa = None
+        if cutlass.const_expr(self.sfa_tma_on):
+            sfa_layout = blockscaled_utils.tile_atom_to_shape_SF((c.shape[0], a.shape[1], 1), self.sf_vec_size)
+            sfa = cute.make_tensor(sfa.iterator, sfa_layout)
+            sfa_op = sm100_utils.cluster_shape_to_tma_atom_A(self.cluster_shape_mn, tiled_mma.thr_id)
+            sfa_smem_layout = cute.slice_(self.sfa_smem_layout_staged, (None, None, None, 0))
+            tma_atom_sfa, tma_tensor_sfa = cute.nvgpu.make_tiled_tma_atom_A(
+                sfa_op,
+                sfa,
+                sfa_smem_layout,
+                self.mma_tiler,
+                tiled_mma,
+                self.cluster_layout_vmnk.shape,
+                internal_type=cutlass.Int16,
+            )
+            sfa_copy_size = cute.size_in_bytes(self.sf_dtype, sfa_smem_layout)
+            self.num_tma_load_bytes = (b_copy_size + sfb_copy_size + sfa_copy_size) * atom_thr_size
+            sfa = tma_tensor_sfa
+
         # Setup TMA store for C
         tma_atom_c = None
         tma_tensor_c = None
@@ -1119,7 +1321,7 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
             b_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_ab_stage * 2]
             sfa_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_ab_stage * 2]
             sfa_transform_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_sfa_tmem_stage * 2]
-            acc_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_acc_stage * 2]
+            acc_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_acc_pipe_stage * 2]  # K31 K1 ACC DECOUPLE
             tile_info_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_tile_stage * 2]
             tmem_dealloc_mbar_ptr: cutlass.Int64
             tmem_holding_buf: cutlass.Int32
@@ -1164,7 +1366,7 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
             sfa_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_ab_stage * 2]
             sfa_transform_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_sfa_tmem_stage * 2]
             a_sync_transform_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_ab_stage * 2]
-            acc_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_acc_stage * 2]
+            acc_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_acc_pipe_stage * 2]  # K31 K1 ACC DECOUPLE
             tile_info_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_tile_stage * 2]
             tmem_dealloc_mbar_ptr: cutlass.Int64
             tmem_holding_buf: cutlass.Int32
@@ -1205,7 +1407,7 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
             ab_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_ab_stage * 2]
             sfa_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_ab_stage * 2]
             sfa_transform_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_sfa_tmem_stage * 2]
-            acc_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_acc_stage * 2]
+            acc_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_acc_pipe_stage * 2]  # K31 K1 ACC DECOUPLE
             tile_info_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_tile_stage * 2]
             tmem_dealloc_mbar_ptr: cutlass.Int64
             tmem_holding_buf: cutlass.Int32
@@ -1241,6 +1443,10 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
             )
         else:  # "tma"
             self.shared_storage = SharedStorageTma
+            if cutlass.const_expr(self.tok_hoist_on):
+                # K31 K1 TOK HOIST: the same layout plus the row-id table (built outside this jit function: its
+                # preprocessor turns an if in a class body into a nested scope, so a conditional field never lands)
+                self.shared_storage = self._k31_tok_hoist_tma_storage()
 
         # Launch the kernel synchronously
         self.kernel(
@@ -1254,6 +1460,7 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
             tma_atom_b,
             tma_tensor_b,
             sfa,
+            tma_atom_sfa,  # K31 K1 SFA TMA (None: stock)
             tma_atom_sfb,
             tma_tensor_sfb,
             tma_atom_c,
@@ -1332,6 +1539,53 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
         return tiled_copy_s2t, tCsSF_compact_s2t, tCtSF_compact_s2t
 
     # GPU device kernel
+    def _k31_tok_hoist_tma_storage(self):
+        """K31 K1 TOK HOIST: SharedStorageTma (see __call__) with sTokIds, the gather-A warps' row ids (rows a warp, 2 slots,
+        gather-A warps), after tmem_holding_buf. Plain Python (not under cute.jit); every other field as in __call__."""
+
+        @cute.struct
+        class SharedStorageTmaTokHoist:
+            sInfo: cute.struct.Align[
+                cute.struct.MemRange[cutlass.Int32, 5 * self.num_tile_stage],
+                1,
+            ]
+            ab_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_ab_stage * 2]
+            sfa_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_ab_stage * 2]
+            sfa_transform_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_sfa_tmem_stage * 2]
+            acc_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_acc_pipe_stage * 2]
+            tile_info_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_tile_stage * 2]
+            tmem_dealloc_mbar_ptr: cutlass.Int64
+            tmem_holding_buf: cutlass.Int32
+            sTokIds: cute.struct.Align[
+                cute.struct.MemRange[cutlass.Int32, self.k31_a_rows_per_warp * 2 * self.tma_gather_num_warps],
+                16,
+            ]
+            sC: cute.struct.Align[
+                cute.struct.MemRange[
+                    self.c_dtype,
+                    cute.cosize(self.c_smem_layout_staged.outer),
+                ],
+                self.buffer_align_bytes,
+            ]
+            sSFA: cute.struct.Align[
+                cute.struct.MemRange[self.sf_dtype, self.sfa_smem_alloc_bytes],
+                self.buffer_align_bytes,
+            ]
+            sA: cute.struct.Align[
+                cute.struct.MemRange[self.a_dtype, cute.cosize(self.a_smem_layout_staged.outer)],
+                self.buffer_align_bytes,
+            ]
+            sB: cute.struct.Align[
+                cute.struct.MemRange[self.b_dtype, cute.cosize(self.b_smem_layout_staged.outer)],
+                self.buffer_align_bytes,
+            ]
+            sSFB: cute.struct.Align[
+                cute.struct.MemRange[self.sf_dtype, cute.cosize(self.sfb_smem_layout_staged)],
+                self.buffer_align_bytes,
+            ]
+
+        return SharedStorageTmaTokHoist
+
     @cute.kernel
     def kernel(
         self,
@@ -1345,6 +1599,7 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
         tma_atom_b: cute.CopyAtom,
         mB_nkl: cute.Tensor,
         mSFA_mkl: cute.Tensor,
+        tma_atom_sfa: Optional[cute.CopyAtom],  # K31 K1 SFA TMA (None: stock)
         tma_atom_sfb: cute.CopyAtom,
         mSFB_nkl: cute.Tensor,
         tma_atom_c: cute.CopyAtom,
@@ -1385,6 +1640,8 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
             cpasync.prefetch_descriptor(tma_atom_c)
             if cutlass.const_expr(self.a_path == "tma"):
                 cpasync.prefetch_descriptor(tma_atom_a)
+            if cutlass.const_expr(self.sfa_tma_on):  # K31 K1 SFA TMA
+                cpasync.prefetch_descriptor(tma_atom_sfa)
 
         use_2cta_instrs = cute.size(tiled_mma.thr_id.shape) == 2
 
@@ -1539,7 +1796,7 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
         )
         acc_pipeline = pipeline.PipelineUmmaAsync.create(
             barrier_storage=storage.acc_mbar_ptr.data_ptr(),
-            num_stages=self.num_acc_stage,
+            num_stages=self.num_acc_pipe_stage,  # K31 K1 ACC DECOUPLE (stock: num_acc_stage)
             producer_group=acc_pipeline_producer_group,
             consumer_group=acc_pipeline_consumer_group,
             cta_layout_vmnk=cluster_layout_vmnk,
@@ -1592,6 +1849,12 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
         # (bidx, bidy, bidz, valid, mn_limit)
         info_layout = cute.make_layout((5, self.num_tile_stage), stride=(1, 5))
         sInfo = storage.sInfo.get_tensor(info_layout)
+        sTokIds = None
+        if cutlass.const_expr(self.a_path == "tma" and self.tok_hoist_on):  # K31 K1 TOK HOIST: (row, slot, warp)
+            _k31_r = self.k31_a_rows_per_warp
+            sTokIds = storage.sTokIds.get_tensor(
+                cute.make_layout((_k31_r, 2, self.tma_gather_num_warps), stride=(1, _k31_r, 2 * _k31_r))
+            )
 
         #
         # Compute multicast mask for A/B buffer full
@@ -1630,11 +1893,13 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
         )
 
         # (bM, bK, RestM, RestK, RestL)
-        gSFA_mkl = cute.local_tile(
-            mSFA_mkl,
-            cute.slice_(self.cta_tile_shape_mnk_sfa, (None, 0, None)),
-            (None, None, None),
-        )
+        gSFA_mkl = None
+        if cutlass.const_expr(not self.sfa_tma_on):  # K31 K1 SFA TMA: mSFA_mkl is then the TMA tensor (tiled below)
+            gSFA_mkl = cute.local_tile(
+                mSFA_mkl,
+                cute.slice_(self.cta_tile_shape_mnk_sfa, (None, 0, None)),
+                (None, None, None),
+            )
 
         # (bN, bK, RestN, RestK, RestL)
         gSFB_nkl = cute.local_tile(
@@ -1698,6 +1963,34 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
         tBsSFB = cute.filter_zeros(tBsSFB)
         tBgSFB = cute.filter_zeros(tBgSFB)
 
+        # K31 K1 SFA TMA: SFA tiles by the MMA's A partition (this CTA's half of the M pair), TMA-partitioned across the
+        # cluster-N multicast group like a multicast A operand; the TMA B warp issues it with B and SFB.
+        tAsSFA_k31 = None
+        tAgSFA_k31 = None
+        sfa_full_mcast_mask = None
+        if cutlass.const_expr(self.sfa_tma_on):
+            # (bM, bK, RestM, RestK, RestL)
+            gSFA_mkl_k31 = cute.local_tile(
+                mSFA_mkl, cute.slice_(self.mma_tiler, (None, 0, None)), (None, None, None)
+            )
+            # (MMA, MMA_M, MMA_K, RestM, RestK, RestL)
+            tCgSFA_k31 = thr_mma.partition_A(gSFA_mkl_k31)
+            sfa_cta_layout = cute.make_layout(cute.slice_(cluster_layout_vmnk, (0, 0, None, 0)).shape)
+            # ((atom_v, rest_v), STAGE) / ((atom_v, rest_v), RestM, RestK, RestL)
+            tAsSFA_k31, tAgSFA_k31 = cpasync.tma_partition(
+                tma_atom_sfa,
+                block_in_cluster_coord_vmnk[2],
+                sfa_cta_layout,
+                cute.group_modes(sSFA, 0, 3),
+                cute.group_modes(tCgSFA_k31, 0, 3),
+            )
+            tAsSFA_k31 = cute.filter_zeros(tAsSFA_k31)
+            tAgSFA_k31 = cute.filter_zeros(tAgSFA_k31)
+            if cutlass.const_expr(self.is_a_mcast or use_2cta_instrs):  # as the finalize kernel's SFA (and B / SFB above)
+                sfa_full_mcast_mask = cpasync.create_tma_multicast_mask(
+                    cluster_layout_vmnk, block_in_cluster_coord_vmnk, mcast_mode=2
+                )
+
         #
         # Partition shared/tensor memory tensor for TiledMMA_A/B/C
         #
@@ -1737,6 +2030,14 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
         pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
 
         cute.arch.griddepcontrol_wait()
+
+        if cutlass.const_expr(self.epi_wg2_on):
+            # K31 K1 EPI WG2: warps 8-11 (MMA, TMA B, scheduler, idle) are one warpgroup, so they give up registers together, at
+            # one setmaxnreg the whole warpgroup executes before it splits into roles: setmaxnreg.sync.aligned requires every
+            # thread of the warpgroup to execute the same instruction (one decrease in each role is four instructions). Both
+            # epilogue warpgroups then get 168: 2 x 128 x 168 + 128 x 80 + 128 x 96 = 64K.
+            if warp_idx >= self.mma_warp_id and warp_idx <= self.sync_transform_warp_id:
+                cute.arch.setmaxregister_decrease(self.k31_regs_mma_group_wg2)
 
         #
         # Specialized Schedule Warp
@@ -2008,8 +2309,24 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
             # zero-fills the row. Signals merged ab_pipeline mbar (shared w/ B).
             elif cutlass.const_expr(self.a_path == "tma"):
                 warp_rel = warp_idx - self.gather_a_warp_id[0]
-                rows_per_warp = self.cta_tile_shape_mnk[0] // self.tma_gather_num_warps
+                rows_per_warp = self.k31_a_rows_per_warp  # stock: M / 4 (K31 K1 A SPLIT: M / 8)
                 n_gather_per_warp = rows_per_warp // 4
+                # This warp's first row in the M tile (only with a K31 word; the stock code below keeps its own expressions).
+                # K31 K1 A SPLIT: from this CTA's half (the N = 0 CTA no longer issues every row for the N pair).
+                if cutlass.const_expr(self.a_split_on):
+                    k31_warp_row0 = (
+                        block_in_cluster_coord_vmnk[2] * (self.cta_tile_shape_mnk[0] // self.num_mcast_ctas_a)
+                        + warp_rel * rows_per_warp
+                    )
+                elif cutlass.const_expr(self.tok_hoist_on):
+                    k31_warp_row0 = warp_rel * rows_per_warp
+                if cutlass.const_expr(self.tok_hoist_on):
+                    # K31 K1 TOK HOIST state: [0] next tile's token id (this lane), [1] its M tile, [2] its mn_limit, [3] valid;
+                    # k31_tctr[0] = tiles done (selects the table slot)
+                    k31_tok_pend = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Int32)
+                    k31_tctr = cute.make_rmem_tensor(cute.make_layout((1,)), cutlass.Int32)
+                    k31_tctr[0] = cutlass.Int32(0)
+                    k31_lane = cute.arch.lane_idx()
 
                 a_row_ids = cute.make_rmem_tensor(
                     cute.make_layout((rows_per_warp,)),
@@ -2039,21 +2356,45 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
                 tile_info_pipeline.consumer_release(tile_info_consumer_state)
                 tile_info_consumer_state.advance()
 
+                if cutlass.const_expr(self.tok_hoist_on):
+                    # K31 K1 TOK HOIST prologue: tile 0's row ids into slot 0, one lane a row (same math as the stock loop)
+                    if is_valid_tile:
+                        if k31_lane < rows_per_warp:
+                            row_global = k31_warp_row0 + k31_lane
+                            token_id = gToken_ml[(None, tile_info[0])][row_global]
+                            valid_row = (
+                                tile_info[0] * self.cta_tile_shape_mnk[0] + row_global < tile_info[4]
+                            )
+                            row_id = token_id // self.topk if valid_row else cutlass.Int32(-1)
+                            sTokIds[(k31_lane, 0, warp_rel)] = cutlass.Int32(-1) if token_id == -1 else row_id
+                    cute.arch.sync_warp()
+
                 while is_valid_tile:
                     gToken_ml_tile = gToken_ml[(None, tile_info[0])]
 
-                    # Each warp computes its own row range (1/4 of the tile).
-                    # The routing helper initializes padded mapping entries to
-                    # zero, so use mn_limit as the authoritative valid-row
-                    # predicate before passing -1 to gather4 for zero-fill.
-                    for i in range(rows_per_warp):
-                        row_global = warp_rel * rows_per_warp + i
-                        token_id = gToken_ml_tile[row_global]
-                        valid_row = (
-                            tile_info[0] * self.cta_tile_shape_mnk[0] + row_global < tile_info[4]
-                        )
-                        row_id = token_id // self.topk if valid_row else cutlass.Int32(-1)
-                        a_row_ids[i] = cutlass.Int32(-1) if token_id == -1 else row_id
+                    if cutlass.const_expr(self.tok_hoist_on):
+                        # K31 K1 TOK HOIST: this tile's row ids were written one tile ahead (slot = tiles done & 1)
+                        k31_slot = k31_tctr[0] & 1
+                        for i in range(rows_per_warp):
+                            a_row_ids[i] = sTokIds[(i, k31_slot, warp_rel)]
+                        k31_tok_pend[3] = cutlass.Int32(0)
+                    else:
+                        # Each warp computes its own row range (1/4 of the tile;
+                        # K31 K1 A SPLIT: 1/8, from this CTA's first row).
+                        # The routing helper initializes padded mapping entries to
+                        # zero, so use mn_limit as the authoritative valid-row
+                        # predicate before passing -1 to gather4 for zero-fill.
+                        for i in range(rows_per_warp):
+                            if cutlass.const_expr(self.a_split_on):
+                                row_global = k31_warp_row0 + i
+                            else:
+                                row_global = warp_rel * rows_per_warp + i
+                            token_id = gToken_ml_tile[row_global]
+                            valid_row = (
+                                tile_info[0] * self.cta_tile_shape_mnk[0] + row_global < tile_info[4]
+                            )
+                            row_id = token_id // self.topk if valid_row else cutlass.Int32(-1)
+                            a_row_ids[i] = cutlass.Int32(-1) if token_id == -1 else row_id
 
                     # A multicast leader gate: when A is N-multicast, only the N=0
                     # CTA issues the mcast PTX; HW broadcasts data + mbar tx_count
@@ -2062,13 +2403,29 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
                     is_a_mcast_leader = (not self.is_a_mcast) or (
                         block_in_cluster_coord_vmnk[2] == 0
                     )
+                    if cutlass.const_expr(self.a_split_on):  # K31 K1 A SPLIT: every CTA issues its half of the rows
+                        is_a_mcast_leader = cutlass.Boolean(True)
                     for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
                         # gather_a contributes a_num_tma_load_bytes per warp to
                         # the merged ab_pipeline mbar (4 such arrivals per stage).
-                        ab_pipeline.producer_acquire(
-                            ab_producer_state,
-                            expected_tx=self.a_num_tma_load_bytes,
-                        )
+                        if cutlass.const_expr(self.is_a_mcast and self.a_split_on):
+                            # K31 K1 A SPLIT: every CTA writes stage smem, so every CTA waits each stage's empty barrier
+                            ab_pipeline.producer_acquire(
+                                ab_producer_state,
+                                expected_tx=self.a_num_tma_load_bytes,
+                            )
+                        elif cutlass.const_expr(self.is_a_mcast):
+                            # K31 K1 MCAST IDLE: see the tail below
+                            if is_leader_cta or is_a_mcast_leader:
+                                ab_pipeline.producer_acquire(
+                                    ab_producer_state,
+                                    expected_tx=self.a_num_tma_load_bytes,
+                                )
+                        else:
+                            ab_pipeline.producer_acquire(
+                                ab_producer_state,
+                                expected_tx=self.a_num_tma_load_bytes,
+                            )
 
                         if is_a_mcast_leader:
                             with cute.arch.elect_one():
@@ -2079,9 +2436,14 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
                                     * self.cta_tile_shape_mnk[0]
                                     * self.cta_tile_shape_mnk[2]
                                 )
-                                warp_base_elements = (
-                                    warp_rel * rows_per_warp * self.cta_tile_shape_mnk[2]
-                                )
+                                if cutlass.const_expr(self.a_split_on or self.tok_hoist_on):
+                                    warp_base_elements = (
+                                        k31_warp_row0 * self.cta_tile_shape_mnk[2]
+                                    )
+                                else:
+                                    warp_base_elements = (
+                                        warp_rel * rows_per_warp * self.cta_tile_shape_mnk[2]
+                                    )
 
                                 for g in range(n_gather_per_warp):
                                     row_start = g * 4
@@ -2107,6 +2469,39 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
                         ab_pipeline.producer_commit(ab_producer_state)
                         ab_producer_state.advance()
 
+                        if cutlass.const_expr(self.tok_hoist_on):
+                            # after k-tile k_tile_cnt - D (k-tile 0 when the tile has D k-tiles or fewer)
+                            if k_tile + self.k31_tok_hoist == k_tile_cnt or (
+                                k_tile == 0 and k_tile_cnt <= self.k31_tok_hoist
+                            ):
+                                # K31 K1 TOK HOIST: wait the NEXT tile_info entry (no release: the consume after the loop
+                                # is unchanged) and start this lane's token-id load for the next tile
+                                tile_info_pipeline.consumer_wait(tile_info_consumer_state)
+                                k31_tok_pend[1] = sInfo[(0, tile_info_consumer_state.index)]
+                                k31_tok_pend[2] = sInfo[(4, tile_info_consumer_state.index)]
+                                k31_tok_pend[3] = sInfo[(3, tile_info_consumer_state.index)]
+                                k31_tok_pend[0] = cutlass.Int32(-1)
+                                if k31_tok_pend[3] == 1:
+                                    if k31_lane < rows_per_warp:
+                                        k31_tok_pend[0] = gToken_ml[(None, k31_tok_pend[1])][k31_warp_row0 + k31_lane]
+
+                    if cutlass.const_expr(self.tok_hoist_on):
+                        # K31 K1 TOK HOIST: the next tile's row ids into slot (tiles done + 1) & 1 (the slot this tile read
+                        # is not touched), then the stock consume below
+                        if k31_tok_pend[3] == 1:
+                            if k31_lane < rows_per_warp:
+                                row_global = k31_warp_row0 + k31_lane
+                                token_id = k31_tok_pend[0]
+                                valid_row = (
+                                    k31_tok_pend[1] * self.cta_tile_shape_mnk[0] + row_global < k31_tok_pend[2]
+                                )
+                                row_id = token_id // self.topk if valid_row else cutlass.Int32(-1)
+                                sTokIds[(k31_lane, (k31_tctr[0] + 1) & 1, warp_rel)] = (
+                                    cutlass.Int32(-1) if token_id == -1 else row_id
+                                )
+                        cute.arch.sync_warp()
+                        k31_tctr[0] = k31_tctr[0] + 1
+
                     tile_info_pipeline.consumer_wait(tile_info_consumer_state)
                     for idx in cutlass.range(5, unroll_full=True):
                         tile_info[idx] = sInfo[(idx, tile_info_consumer_state.index)]
@@ -2115,163 +2510,74 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
                     tile_info_pipeline.consumer_release(tile_info_consumer_state)
                     tile_info_consumer_state.advance()
 
-                ab_pipeline.producer_tail(ab_producer_state)
+                if cutlass.const_expr(self.is_a_mcast and self.a_split_on):
+                    # K31 K1 A SPLIT: every CTA's gather-A warps waited every stage, so every CTA runs the producer tail
+                    ab_pipeline.producer_tail(ab_producer_state)
+                elif cutlass.const_expr(self.is_a_mcast):
+                    # K31 K1 MCAST IDLE: with A multicast along N, a gather-A warp of a CTA that is neither the MMA pair's
+                    # leader (its producer_acquire arrives only there) nor the N=0 issuer writes no smem and gates no stage,
+                    # so nothing bounds how far it lags the empty barrier: two phases behind, its parity wait aliases and the
+                    # CTA never exits. Those warps skip the waits; the stage is still guarded by the issuer's own empty wait
+                    # (both pairs' MMAs release every CTA), and the CTA stays alive to the last release through the TMA-B
+                    # warp's producer_tail. Same class as FlashInfer #10950 / #10458 (active_gather_warps).
+                    # (is_a_mcast_leader is local to the tile loop; with A multicast it is the N=0 test.)
+                    if is_leader_cta or block_in_cluster_coord_vmnk[2] == 0:
+                        ab_pipeline.producer_tail(ab_producer_state)
+                else:
+                    ab_pipeline.producer_tail(ab_producer_state)
 
         # Gather SFA warps (warps 12-15): CpAsync128.CG per row. 4 warps × 32
         # threads, each loads one row (16B = 16 FP8 SFs). sSFA is plain linear
         # (M, tile_K_sf, stage). tiled_copy_tv for SMEM dest + manual per-thread
         # GMEM source tensor.
-        if warp_idx <= self.gather_sfa_warp_id[-1] and warp_idx >= self.gather_sfa_warp_id[0]:
-            cute.arch.setmaxregister_decrease(self.num_regs_gather_sfa_warps)
+        if cutlass.const_expr(not self.sfa_tma_on):  # K31 K1 SFA TMA: with the word, no SFA gather or transform warps
+            if warp_idx <= self.gather_sfa_warp_id[-1] and warp_idx >= self.gather_sfa_warp_id[0]:
+                cute.arch.setmaxregister_decrease(self.num_regs_gather_sfa_warps)
 
-            sfa_tile_k_sf = self.cta_tile_shape_mnk[2] // self.sf_vec_size  # 16
-            sfa_gather_threads = len(self.gather_sfa_warp_id) * self.threads_per_warp
-            # Rows per thread = cta_tile_M / gather_threads.
-            # - non-breuse cta_tile_M=128: 1 row per thread
-            # - breuse cta_tile_M=256: 2 rows per thread (outer r-loop in inner k loop)
-            sfa_rows_per_thread = self.cta_tile_shape_mnk[0] // sfa_gather_threads
+                sfa_tile_k_sf = self.cta_tile_shape_mnk[2] // self.sf_vec_size  # 16
+                sfa_gather_threads = len(self.gather_sfa_warp_id) * self.threads_per_warp
+                # Rows per thread = cta_tile_M / gather_threads.
+                # - non-breuse cta_tile_M=128: 1 row per thread
+                # - breuse cta_tile_M=256: 2 rows per thread (outer r-loop in inner k loop)
+                sfa_rows_per_thread = self.cta_tile_shape_mnk[0] // sfa_gather_threads
 
-            # One CpAsync128.CG per thread per row per k_tile.
-            sfa_atom_copy = cute.make_copy_atom(
-                cute.nvgpu.cpasync.CopyG2SOp(cache_mode=cpasync.LoadCacheMode.GLOBAL),
-                mSFA_mkl.element_type,
-                num_bits_per_copy=128,
-            )
-
-            sSFA_tiled = cute.make_tensor(
-                sSFA.iterator,
-                layout=cute.make_layout(
-                    (
-                        self.cta_tile_shape_mnk[0],
-                        sfa_tile_k_sf,
-                        self.num_ab_stage,
-                    ),
-                    stride=(
-                        sfa_tile_k_sf,
-                        1,
-                        self.cta_tile_shape_mnk[0] * sfa_tile_k_sf,
-                    ),
-                ),
-            )
-
-            tidx_in_warpgroup = tidx - self.gather_sfa_warp_id[0] * self.threads_per_warp
-
-            tile_sched = utils.StaticPersistentTileScheduler.create(
-                tile_sched_params, cute.arch.block_idx(), cute.arch.grid_dim()
-            )
-            work_tile = tile_sched.initial_work_tile_info()
-
-            sfa_producer_state = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.Producer, self.num_ab_stage
-            )
-            tile_info_consumer_state = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.Consumer, self.num_tile_stage
-            )
-
-            tile_info = cute.make_rmem_tensor((5,), cutlass.Int32)
-            tile_info_pipeline.consumer_wait(tile_info_consumer_state)
-            for idx in cutlass.range(5, unroll_full=True):
-                tile_info[idx] = sInfo[(idx, tile_info_consumer_state.index)]
-            is_valid_tile = tile_info[3] == 1
-            cute.arch.fence_proxy("async.shared", space="cta")
-            tile_info_pipeline.consumer_release(tile_info_consumer_state)
-            tile_info_consumer_state.advance()
-
-            while is_valid_tile:
-                gToken_ml_tile = gToken_ml[(None, tile_info[0])]
-
-                for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
-                    sfa_pipeline.producer_acquire(sfa_producer_state)
-
-                    # For each row this thread is responsible for
-                    # (1 row at non-breuse cta_tile_M=128; 2 rows at breuse
-                    # cta_tile_M=256). Inner r-loop fully unrolls.
-                    for r in cutlass.range_constexpr(sfa_rows_per_thread):
-                        row_in_cta = tidx_in_warpgroup + r * sfa_gather_threads
-
-                        # Per-row token id → SFA gmem row index.
-                        tok = gToken_ml_tile[row_in_cta]
-                        sfa_row_id = cutlass.Int32(-1) if tok == -1 else tok // self.topk
-
-                        # OOB predicate: rows past mn_limit do not store.
-                        sfa_pred = cute.make_rmem_tensor(cute.make_layout((1,)), cutlass.Boolean)
-                        sfa_pred[0] = (
-                            cutlass.Boolean(1)
-                            if (
-                                tile_info[0] * self.cta_tile_shape_mnk[0] + row_in_cta
-                                < tile_info[4]
-                            )
-                            else cutlass.Boolean(0)
-                        )
-
-                        # GMEM src for this row + k_tile.
-                        tAgSFA_row = gSFA_mkl[(sfa_row_id, None, 0, None, 0)]
-                        tAgSFA_ktile = tAgSFA_row[(None, k_tile)]
-                        tAgSFA_slice = cute.make_tensor(
-                            tAgSFA_ktile.iterator,
-                            layout=cute.make_layout((sfa_tile_k_sf,)),
-                        )
-
-                        # SMEM dst: direct row-indexed slice (bypass partition_D
-                        # so we naturally handle multiple rows per thread).
-                        tAsSFA_slice = cute.make_tensor(
-                            sSFA_tiled[(row_in_cta, None, sfa_producer_state.index)].iterator,
-                            cute.make_layout((sfa_tile_k_sf,)),
-                        )
-
-                        cute.copy_atom_call(
-                            sfa_atom_copy,
-                            tAgSFA_slice,
-                            tAsSFA_slice,
-                            pred=sfa_pred,
-                        )
-
-                    sfa_pipeline.producer_commit(sfa_producer_state)
-                    sfa_producer_state.advance()
-
-                tile_info_pipeline.consumer_wait(tile_info_consumer_state)
-                for idx in cutlass.range(5, unroll_full=True):
-                    tile_info[idx] = sInfo[(idx, tile_info_consumer_state.index)]
-                is_valid_tile = tile_info[3] == 1
-                cute.arch.fence_proxy("async.shared", space="cta")
-                tile_info_pipeline.consumer_release(tile_info_consumer_state)
-                tile_info_consumer_state.advance()
-
-            sfa_pipeline.producer_tail(sfa_producer_state)
-
-        #
-        # SFA Transform warps (warps 16-19) — LDS + tcgen05.st consumer
-        #
-        if warp_idx >= self.sfa_transform_warp_id[0] and warp_idx <= self.sfa_transform_warp_id[-1]:
-            cute.arch.setmaxregister_decrease(self.num_regs_sfa_transform_warps)
-
-            if cutlass.const_expr(True):
-                # Transform warps wait for TMEM alloc and compute
-                # sfa_tmem_ptr = acc_tmem_ptr + offset for tcgen05.st destination.
-                tmem.wait_for_alloc()
-                acc_tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
-                sfa_tmem_ptr = cute.recast_ptr(
-                    acc_tmem_ptr + self.sfa_tmem_offset,
-                    dtype=self.sf_dtype,
+                # One CpAsync128.CG per thread per row per k_tile.
+                sfa_atom_copy = cute.make_copy_atom(
+                    cute.nvgpu.cpasync.CopyG2SOp(cache_mode=cpasync.LoadCacheMode.GLOBAL),
+                    mSFA_mkl.element_type,
+                    num_bits_per_copy=128,
                 )
+
+                sSFA_tiled = cute.make_tensor(
+                    sSFA.iterator,
+                    layout=cute.make_layout(
+                        (
+                            self.cta_tile_shape_mnk[0],
+                            sfa_tile_k_sf,
+                            self.num_ab_stage,
+                        ),
+                        stride=(
+                            sfa_tile_k_sf,
+                            1,
+                            self.cta_tile_shape_mnk[0] * sfa_tile_k_sf,
+                        ),
+                    ),
+                )
+
+                tidx_in_warpgroup = tidx - self.gather_sfa_warp_id[0] * self.threads_per_warp
 
                 tile_sched = utils.StaticPersistentTileScheduler.create(
                     tile_sched_params, cute.arch.block_idx(), cute.arch.grid_dim()
                 )
-                _ = tile_sched.initial_work_tile_info()
+                work_tile = tile_sched.initial_work_tile_info()
 
+                sfa_producer_state = pipeline.make_pipeline_state(
+                    pipeline.PipelineUserType.Producer, self.num_ab_stage
+                )
                 tile_info_consumer_state = pipeline.make_pipeline_state(
                     pipeline.PipelineUserType.Consumer, self.num_tile_stage
                 )
-                sfa_consumer_state = pipeline.make_pipeline_state(
-                    pipeline.PipelineUserType.Consumer, self.num_ab_stage
-                )
-                # Producer state on sfa_transform_pipeline: tracks which TMEM
-                # stage (of num_sfa_tmem_stage) is being filled this iter.
-                sfa_transform_producer_state = pipeline.make_pipeline_state(
-                    pipeline.PipelineUserType.Producer,
-                    self.num_sfa_tmem_stage,
-                )
+
                 tile_info = cute.make_rmem_tensor((5,), cutlass.Int32)
                 tile_info_pipeline.consumer_wait(tile_info_consumer_state)
                 for idx in cutlass.range(5, unroll_full=True):
@@ -2281,83 +2587,78 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
                 tile_info_pipeline.consumer_release(tile_info_consumer_state)
                 tile_info_consumer_state.advance()
 
-                # All 4 transform warps run identical address logic: each does
-                # the full cta_tile_M LDS+tcgen05.st into its own per-warp TMEM lane;
-                # UMMA reads all 4 to cover M. M-blocks = cta_tile_M / 32 (4
-                # non-breuse, 8 breuse). Per warp: num_m_blocks LDS.128 + 4 tcgen05.st.
-                num_m_blocks = self.cta_tile_shape_mnk[0] // 32
-                lane_in_warp = tidx % 32
+                # K31 K1 SPLIT SYNC: per-tile row ids and predicates (registers)
+                k31_sfa_row_ids = cute.make_rmem_tensor(cute.make_layout((sfa_rows_per_thread,)), cutlass.Int32)
+                k31_sfa_valid = cute.make_rmem_tensor(cute.make_layout((sfa_rows_per_thread,)), cutlass.Boolean)
 
                 while is_valid_tile:
-                    for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
-                        sfa_pipeline.consumer_wait(sfa_consumer_state)
+                    gToken_ml_tile = gToken_ml[(None, tile_info[0])]
 
-                        # LDS.128 → RMEM Uint32. Per ci read 16 SFs = 4 u32.
-                        # Issue LDS before producer_acquire so SMEM→RMEM moves
-                        # overlap with prior MMA still holding the next TMEM
-                        # stage; tcgen05.st still gates on producer_acquire below.
-                        sfa_rmem_u32 = cute.make_rmem_tensor(
-                            cute.make_layout((num_m_blocks, 4)),  # (ci, K-group)
-                            cutlass.Uint32,
-                        )
-                        # Linear sSFA (M, K_sf, stage). Each LDS reads 16
-                        # contiguous FP8 SFs (4 u32) at row_global of the
-                        # current stage.
-                        for ci in range(num_m_blocks):
-                            row_global = 32 * ci + lane_in_warp
-                            smem_slice = sSFA[
-                                (
-                                    row_global,
-                                    None,
-                                    sfa_consumer_state.index,
-                                )
-                            ]
-                            smem_slice_u32 = cute.make_tensor(
-                                cute.recast_ptr(smem_slice.iterator, dtype=cutlass.Uint32),
-                                cute.make_layout((4,)),
+                    if cutlass.const_expr(self.k31_split_sync):
+                        # K31 K1 SPLIT SYNC: the same token id read and the same row id / predicate formulas as the k-loop
+                        # below, once per tile
+                        for r in cutlass.range_constexpr(sfa_rows_per_thread):
+                            k31_row = tidx_in_warpgroup + r * sfa_gather_threads
+                            k31_tok = gToken_ml_tile[k31_row]
+                            k31_sfa_row_ids[r] = cutlass.Int32(-1) if k31_tok == -1 else k31_tok // self.topk
+                            k31_sfa_valid[r] = (
+                                cutlass.Boolean(1)
+                                if (tile_info[0] * self.cta_tile_shape_mnk[0] + k31_row < tile_info[4])
+                                else cutlass.Boolean(0)
                             )
-                            cute.autovec_copy(smem_slice_u32, sfa_rmem_u32[ci, None])
 
-                        # Acquire SFA TMEM slot (MMA's UMMA consumer release
-                        # frees it after consuming). Done after LDS so the
-                        # SMEM→RMEM stage isn't blocked on TMEM availability.
-                        sfa_transform_pipeline.producer_acquire(sfa_transform_producer_state)
+                    for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
+                        sfa_pipeline.producer_acquire(sfa_producer_state)
 
-                        # tcgen05.st via inline PTX. tCtSFA_layout cols:
-                        #   non-breuse (M=128): 1 half, cols 0..15 = 4 K-groups
-                        #     × 4 M-blocks (gi*4 stride). 4 tcgen05.st x4.
-                        #   breuse (M=256): 2 halves at +16 col offset (keep
-                        #     ci 0..3 / reuse ci 4..7), each 4 tcgen05.st x4. 8 tcgen05.st x4 total.
-                        stage_idx_in_tmem = sfa_transform_producer_state.index
-                        sfa_tmem_addr_base = (
-                            acc_tmem_ptr
-                            + self.sfa_tmem_offset
-                            + stage_idx_in_tmem * self.num_sfa_tmem_cols_per_stage
-                        ).toint()
-                        # Number of "halves" (keep/reuse splits) and the stride
-                        # between them. non-breuse: 1 half, no second offset.
-                        # breuse: 2 halves, second at +16 cols.
-                        num_halves = num_m_blocks // 4  # 1 or 2
-                        half_col_stride = 16  # cols between keep and reuse
-                        for half in range(num_halves):
-                            half_addr_base = sfa_tmem_addr_base + half * half_col_stride
-                            ci_base = half * 4
-                            for gi in range(4):
-                                sm100_tcgen05_st_32x32b_x4(
-                                    half_addr_base + gi * 4,
-                                    sfa_rmem_u32[ci_base + 0, gi],
-                                    sfa_rmem_u32[ci_base + 1, gi],
-                                    sfa_rmem_u32[ci_base + 2, gi],
-                                    sfa_rmem_u32[ci_base + 3, gi],
+                        # For each row this thread is responsible for
+                        # (1 row at non-breuse cta_tile_M=128; 2 rows at breuse
+                        # cta_tile_M=256). Inner r-loop fully unrolls.
+                        for r in cutlass.range_constexpr(sfa_rows_per_thread):
+                            row_in_cta = tidx_in_warpgroup + r * sfa_gather_threads
+
+                            sfa_pred = cute.make_rmem_tensor(cute.make_layout((1,)), cutlass.Boolean)
+                            if cutlass.const_expr(self.k31_split_sync):
+                                sfa_row_id = k31_sfa_row_ids[r]  # K31 K1 SPLIT SYNC
+                                sfa_pred[0] = k31_sfa_valid[r]
+                            else:
+                                # Per-row token id → SFA gmem row index.
+                                tok = gToken_ml_tile[row_in_cta]
+                                sfa_row_id = cutlass.Int32(-1) if tok == -1 else tok // self.topk
+
+                                # OOB predicate: rows past mn_limit do not store.
+                                sfa_pred[0] = (
+                                    cutlass.Boolean(1)
+                                    if (
+                                        tile_info[0] * self.cta_tile_shape_mnk[0] + row_in_cta
+                                        < tile_info[4]
+                                    )
+                                    else cutlass.Boolean(0)
                                 )
-                        # Make TMEM stores visible to UMMA, then commit the
-                        # transform pipeline producer slot.
-                        cute.arch.fence_view_async_tmem_store()
-                        sfa_transform_pipeline.producer_commit(sfa_transform_producer_state)
-                        sfa_transform_producer_state.advance()
 
-                        sfa_pipeline.consumer_release(sfa_consumer_state)
-                        sfa_consumer_state.advance()
+                            # GMEM src for this row + k_tile.
+                            tAgSFA_row = gSFA_mkl[(sfa_row_id, None, 0, None, 0)]
+                            tAgSFA_ktile = tAgSFA_row[(None, k_tile)]
+                            tAgSFA_slice = cute.make_tensor(
+                                tAgSFA_ktile.iterator,
+                                layout=cute.make_layout((sfa_tile_k_sf,)),
+                            )
+
+                            # SMEM dst: direct row-indexed slice (bypass partition_D
+                            # so we naturally handle multiple rows per thread).
+                            tAsSFA_slice = cute.make_tensor(
+                                sSFA_tiled[(row_in_cta, None, sfa_producer_state.index)].iterator,
+                                cute.make_layout((sfa_tile_k_sf,)),
+                            )
+
+                            cute.copy_atom_call(
+                                sfa_atom_copy,
+                                tAgSFA_slice,
+                                tAsSFA_slice,
+                                pred=sfa_pred,
+                            )
+
+                        sfa_pipeline.producer_commit(sfa_producer_state)
+                        sfa_producer_state.advance()
 
                     tile_info_pipeline.consumer_wait(tile_info_consumer_state)
                     for idx in cutlass.range(5, unroll_full=True):
@@ -2367,8 +2668,142 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
                     tile_info_pipeline.consumer_release(tile_info_consumer_state)
                     tile_info_consumer_state.advance()
 
-                # Drain transform pipeline before exit.
-                sfa_transform_pipeline.producer_tail(sfa_transform_producer_state)
+                sfa_pipeline.producer_tail(sfa_producer_state)
+
+            #
+            # SFA Transform warps (warps 16-19) — LDS + tcgen05.st consumer
+            #
+            if warp_idx >= self.sfa_transform_warp_id[0] and warp_idx <= self.sfa_transform_warp_id[-1]:
+                cute.arch.setmaxregister_decrease(self.num_regs_sfa_transform_warps)
+
+                if cutlass.const_expr(True):
+                    # Transform warps wait for TMEM alloc and compute
+                    # sfa_tmem_ptr = acc_tmem_ptr + offset for tcgen05.st destination.
+                    tmem.wait_for_alloc()
+                    acc_tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
+                    sfa_tmem_ptr = cute.recast_ptr(
+                        acc_tmem_ptr + self.sfa_tmem_offset,
+                        dtype=self.sf_dtype,
+                    )
+
+                    tile_sched = utils.StaticPersistentTileScheduler.create(
+                        tile_sched_params, cute.arch.block_idx(), cute.arch.grid_dim()
+                    )
+                    _ = tile_sched.initial_work_tile_info()
+
+                    tile_info_consumer_state = pipeline.make_pipeline_state(
+                        pipeline.PipelineUserType.Consumer, self.num_tile_stage
+                    )
+                    sfa_consumer_state = pipeline.make_pipeline_state(
+                        pipeline.PipelineUserType.Consumer, self.num_ab_stage
+                    )
+                    # Producer state on sfa_transform_pipeline: tracks which TMEM
+                    # stage (of num_sfa_tmem_stage) is being filled this iter.
+                    sfa_transform_producer_state = pipeline.make_pipeline_state(
+                        pipeline.PipelineUserType.Producer,
+                        self.num_sfa_tmem_stage,
+                    )
+                    tile_info = cute.make_rmem_tensor((5,), cutlass.Int32)
+                    tile_info_pipeline.consumer_wait(tile_info_consumer_state)
+                    for idx in cutlass.range(5, unroll_full=True):
+                        tile_info[idx] = sInfo[(idx, tile_info_consumer_state.index)]
+                    is_valid_tile = tile_info[3] == 1
+                    cute.arch.fence_proxy("async.shared", space="cta")
+                    tile_info_pipeline.consumer_release(tile_info_consumer_state)
+                    tile_info_consumer_state.advance()
+
+                    # All 4 transform warps run identical address logic: each does
+                    # the full cta_tile_M LDS+tcgen05.st into its own per-warp TMEM lane;
+                    # UMMA reads all 4 to cover M. M-blocks = cta_tile_M / 32 (4
+                    # non-breuse, 8 breuse). Per warp: num_m_blocks LDS.128 + 4 tcgen05.st.
+                    num_m_blocks = self.cta_tile_shape_mnk[0] // 32
+                    lane_in_warp = tidx % 32
+
+                    while is_valid_tile:
+                        for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
+                            sfa_pipeline.consumer_wait(sfa_consumer_state)
+
+                            # LDS.128 → RMEM Uint32. Per ci read 16 SFs = 4 u32.
+                            # Issue LDS before producer_acquire so SMEM→RMEM moves
+                            # overlap with prior MMA still holding the next TMEM
+                            # stage; tcgen05.st still gates on producer_acquire below.
+                            sfa_rmem_u32 = cute.make_rmem_tensor(
+                                cute.make_layout((num_m_blocks, 4)),  # (ci, K-group)
+                                cutlass.Uint32,
+                            )
+                            # Linear sSFA (M, K_sf, stage). Each LDS reads 16
+                            # contiguous FP8 SFs (4 u32) at row_global of the
+                            # current stage.
+                            for ci in range(num_m_blocks):
+                                row_global = 32 * ci + lane_in_warp
+                                smem_slice = sSFA[
+                                    (
+                                        row_global,
+                                        None,
+                                        sfa_consumer_state.index,
+                                    )
+                                ]
+                                smem_slice_u32 = cute.make_tensor(
+                                    cute.recast_ptr(smem_slice.iterator, dtype=cutlass.Uint32),
+                                    cute.make_layout((4,)),
+                                )
+                                cute.autovec_copy(smem_slice_u32, sfa_rmem_u32[ci, None])
+
+                            # Acquire SFA TMEM slot (MMA's UMMA consumer release
+                            # frees it after consuming). Done after LDS so the
+                            # SMEM→RMEM stage isn't blocked on TMEM availability.
+                            sfa_transform_pipeline.producer_acquire(sfa_transform_producer_state)
+
+                            # tcgen05.st via inline PTX. tCtSFA_layout cols:
+                            #   non-breuse (M=128): 1 half, cols 0..15 = 4 K-groups
+                            #     × 4 M-blocks (gi*4 stride). 4 tcgen05.st x4.
+                            #   breuse (M=256): 2 halves at +16 col offset (keep
+                            #     ci 0..3 / reuse ci 4..7), each 4 tcgen05.st x4. 8 tcgen05.st x4 total.
+                            stage_idx_in_tmem = sfa_transform_producer_state.index
+                            sfa_tmem_addr_base = (
+                                acc_tmem_ptr
+                                + self.sfa_tmem_offset
+                                + stage_idx_in_tmem * self.num_sfa_tmem_cols_per_stage
+                            ).toint()
+                            # Number of "halves" (keep/reuse splits) and the stride
+                            # between them. non-breuse: 1 half, no second offset.
+                            # breuse: 2 halves, second at +16 cols.
+                            num_halves = num_m_blocks // 4  # 1 or 2
+                            half_col_stride = 16  # cols between keep and reuse
+                            for half in range(num_halves):
+                                half_addr_base = sfa_tmem_addr_base + half * half_col_stride
+                                ci_base = half * 4
+                                for gi in range(4):
+                                    sm100_tcgen05_st_32x32b_x4(
+                                        half_addr_base + gi * 4,
+                                        sfa_rmem_u32[ci_base + 0, gi],
+                                        sfa_rmem_u32[ci_base + 1, gi],
+                                        sfa_rmem_u32[ci_base + 2, gi],
+                                        sfa_rmem_u32[ci_base + 3, gi],
+                                    )
+                            # Make TMEM stores visible to UMMA, then commit the
+                            # transform pipeline producer slot.
+                            cute.arch.fence_view_async_tmem_store()
+                            sfa_transform_pipeline.producer_commit(sfa_transform_producer_state)
+                            sfa_transform_producer_state.advance()
+
+                            sfa_pipeline.consumer_release(sfa_consumer_state)
+                            sfa_consumer_state.advance()
+
+                        tile_info_pipeline.consumer_wait(tile_info_consumer_state)
+                        for idx in cutlass.range(5, unroll_full=True):
+                            tile_info[idx] = sInfo[(idx, tile_info_consumer_state.index)]
+                        is_valid_tile = tile_info[3] == 1
+                        cute.arch.fence_proxy("async.shared", space="cta")
+                        tile_info_pipeline.consumer_release(tile_info_consumer_state)
+                        tile_info_consumer_state.advance()
+
+                    # Drain transform pipeline before exit.
+                    sfa_transform_pipeline.producer_tail(sfa_transform_producer_state)
+        elif cutlass.const_expr(not self.epi_wg2_on):
+            # K31 K1 SFA TMA: warps 12-19 have no role; they keep only the setmaxnreg floor
+            if warp_idx >= self.gather_sfa_warp_id[0]:
+                cute.arch.setmaxregister_decrease(self.k31_regs_idle)
 
         # A Sync-Transform Warp (warp 11). Active only on cpasync 2CTA.
         # Consumes per-CTA `a_pipeline` and re-produces cluster-wide
@@ -2537,6 +2972,16 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
                         mcast_mask=sfb_full_mcast_mask,
                     )
 
+                    if cutlass.const_expr(self.sfa_tma_on):
+                        # K31 K1 SFA TMA: this CTA's share of the pre-gathered SFA tile, multicast along cluster N
+                        cute.copy(
+                            tma_atom_sfa,
+                            tAgSFA_k31[(None, mma_tile_coord_mnl[0], b_producer_state.count, 0)],
+                            tAsSFA_k31[(None, b_producer_state.index)],
+                            tma_bar_ptr=tma_bar,
+                            mcast_mask=sfa_full_mcast_mask,
+                        )
+
                     # Peek (try_wait) B buffer empty for k_tile + 1
                     b_producer_state.advance()
                     peek_b_empty_status = cutlass.Boolean(1)
@@ -2594,6 +3039,12 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
             # SFA TMEM is filled by transform warps via LDS+tcgen05.st (no UTCCP).
             # Only SFB uses UTCCP.
             sfb_s2t_bundle = self._mainloop_s2t_copy_and_partition(sSFB, tCtSFB)
+            tCtSFA_k31 = None
+            sfa_s2t_bundle_k31 = None
+            if cutlass.const_expr(self.sfa_tma_on):
+                # K31 K1 SFA TMA: one SFA TMEM region, filled from smem by tcgen05.cp (as SFB) before each stage's MMAs
+                tCtSFA_k31 = cute.make_tensor(sfa_tmem_ptr, tCtSFA_layout)
+                sfa_s2t_bundle_k31 = self._mainloop_s2t_copy_and_partition(sSFA, tCtSFA_k31)
 
             #
             # Persistent tile scheduling loop
@@ -2631,7 +3082,7 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
                 pipeline.PipelineUserType.Consumer, self.num_sfa_tmem_stage
             )
             acc_producer_state = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.Producer, self.num_acc_stage
+                pipeline.PipelineUserType.Producer, self.num_acc_pipe_stage  # K31 K1 ACC DECOUPLE
             )
 
             tile_info_consumer_state = pipeline.make_pipeline_state(
@@ -2681,12 +3132,14 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
                     peek_ab_full_status = cutlass.Boolean(1)
                     if ab_consumer_state.count < k_tile_cnt and is_leader_cta:
                         peek_ab_full_status = ab_pipeline.consumer_try_wait(ab_consumer_state)
-                sfa_transform_consumer_state.reset_count()
+                if cutlass.const_expr(not self.sfa_tma_on):  # K31 K1 SFA TMA: no SFA transform pipeline
+                    sfa_transform_consumer_state.reset_count()
                 peek_sfa_full_status = cutlass.Boolean(1)
-                if sfa_transform_consumer_state.count < k_tile_cnt and is_leader_cta:
-                    peek_sfa_full_status = sfa_transform_pipeline.consumer_try_wait(
-                        sfa_transform_consumer_state
-                    )
+                if cutlass.const_expr(not self.sfa_tma_on):
+                    if sfa_transform_consumer_state.count < k_tile_cnt and is_leader_cta:
+                        peek_sfa_full_status = sfa_transform_pipeline.consumer_try_wait(
+                            sfa_transform_consumer_state
+                        )
 
                 mma_tile_coord_mnl = (
                     tile_info[0] // cute.size(tiled_mma.thr_id.shape),
@@ -2698,7 +3151,10 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
                 # but TMEM has 2 regions (acc[0] cols 0..255, acc[1] 192..447);
                 # use phase to pick. producer_state.phase starts at 1, so XOR
                 # with 1 to align with TMEM slot 0 on tile 0.
-                if cutlass.const_expr(self.use_overlap_accum):
+                if cutlass.const_expr(self.acc_decouple_on):
+                    # K31 K1 ACC DECOUPLE: two barrier stages; the stage index alternates 0, 1 from tile 0 (= the stock slot)
+                    acc_stage_index = acc_producer_state.index
+                elif cutlass.const_expr(self.use_overlap_accum):
                     acc_stage_index = acc_producer_state.phase ^ 1
                 else:
                     acc_stage_index = acc_producer_state.index
@@ -2771,20 +3227,29 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
                             # so aliased reads go stale after ab.advance().
                             a_stage_idx = ab_consumer_state.index
                             b_stage_idx = ab_consumer_state.index
-                        sfa_transform_pipeline.consumer_wait(
-                            sfa_transform_consumer_state, peek_sfa_full_status
-                        )
+                        if cutlass.const_expr(self.sfa_tma_on):
+                            # K31 K1 SFA TMA: SFA arrived with A/B on this stage's barrier; tcgen05.cp it, then SFB
+                            tCtSFA = tCtSFA_k31
+                            cute.copy(
+                                sfa_s2t_bundle_k31.tiled_copy,
+                                sfa_s2t_bundle_k31.sSF_compact[(None, None, None, None, a_stage_idx)],
+                                sfa_s2t_bundle_k31.tSF_compact,
+                            )
+                        else:
+                            sfa_transform_pipeline.consumer_wait(
+                                sfa_transform_consumer_state, peek_sfa_full_status
+                            )
 
-                        # Rebuild tCtSFA pointing at the current SFA TMEM
-                        # stage (transform warps rotate through stages;
-                        # sfa_transform_consumer_state.index tracks which to read).
-                        tCtSFA = cute.make_tensor(
-                            sfa_tmem_ptr
-                            + sfa_transform_consumer_state.index
-                            * self.num_sfa_tmem_cols_per_stage
-                            * 4,
-                            tCtSFA_layout,
-                        )
+                            # Rebuild tCtSFA pointing at the current SFA TMEM
+                            # stage (transform warps rotate through stages;
+                            # sfa_transform_consumer_state.index tracks which to read).
+                            tCtSFA = cute.make_tensor(
+                                sfa_tmem_ptr
+                                + sfa_transform_consumer_state.index
+                                * self.num_sfa_tmem_cols_per_stage
+                                * 4,
+                                tCtSFA_layout,
+                            )
 
                         # SFB UTCCP (SFA is already in TMEM from transform warps).
                         self._mainloop_s2t_copies(b_stage_idx, sfb_s2t_bundle)
@@ -2864,7 +3329,8 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
                             b_pipeline.consumer_release(b_consumer_state)
                         else:  # "tma"
                             ab_pipeline.consumer_release(ab_consumer_state)
-                        sfa_transform_pipeline.consumer_release(sfa_transform_consumer_state)
+                        if cutlass.const_expr(not self.sfa_tma_on):  # K31 K1 SFA TMA
+                            sfa_transform_pipeline.consumer_release(sfa_transform_consumer_state)
 
                     # Peek (try_wait) A / B / SFA buffer full for k_tile + 1.
                     if cutlass.const_expr(self.a_path == "cpasync"):
@@ -2892,12 +3358,14 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
                         peek_ab_full_status = cutlass.Boolean(1)
                         if ab_consumer_state.count < k_tile_cnt and is_leader_cta:
                             peek_ab_full_status = ab_pipeline.consumer_try_wait(ab_consumer_state)
-                    sfa_transform_consumer_state.advance()
+                    if cutlass.const_expr(not self.sfa_tma_on):  # K31 K1 SFA TMA
+                        sfa_transform_consumer_state.advance()
                     peek_sfa_full_status = cutlass.Boolean(1)
-                    if sfa_transform_consumer_state.count < k_tile_cnt and is_leader_cta:
-                        peek_sfa_full_status = sfa_transform_pipeline.consumer_try_wait(
-                            sfa_transform_consumer_state
-                        )
+                    if cutlass.const_expr(not self.sfa_tma_on):
+                        if sfa_transform_consumer_state.count < k_tile_cnt and is_leader_cta:
+                            peek_sfa_full_status = sfa_transform_pipeline.consumer_try_wait(
+                                sfa_transform_consumer_state
+                            )
 
                 #
                 # Async arrive accumulator buffer full(each kblock)
@@ -2929,7 +3397,12 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
         #
         # Specialized epilogue warps
         #
-        if warp_idx <= self.epilog_warp_id[-1]:
+        if cutlass.const_expr(self.epi_wg2_on):
+            # K31 K1 EPI WG2: the epilogue is warps 0-3 and 12-15 ((w + 4) % 16 < 8 picks exactly those of the 16 warps)
+            k31_epi_section = (warp_idx + 4) % 16 < 8
+        else:
+            k31_epi_section = warp_idx <= self.epilog_warp_id[-1]
+        if k31_epi_section:
             # Register reconfig: epilogue needs many regs for SwiGLU
             cute.arch.setmaxregister_increase(self.num_regs_epilogue_warps)
             #
@@ -2987,7 +3460,10 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
                 # (EPI_TILE_M, EPI_TILE_N, RestM, RestN, RestL)
                 gSFC_mnl = cute.local_tile(mSFC_mnl, epi_tile, (None, None, None))
 
-                thr_copy_t2r = tiled_copy_t2r.get_slice(tidx)
+                if cutlass.const_expr(self.epi_wg2_on):
+                    thr_copy_t2r = tiled_copy_t2r.get_slice(epi_tidx)  # K31 K1 EPI WG2: warps 12-15 take lanes 0-127 too
+                else:
+                    thr_copy_t2r = tiled_copy_t2r.get_slice(tidx)
                 # (T2R, T2R_M, T2R_N, RestM, RestN, RestL)
                 tCgSFC_mnl = thr_copy_t2r.partition_D(gSFC_mnl)
                 tCgSFC_mnl = cute.filter_zeros(tCgSFC_mnl)
@@ -3006,7 +3482,7 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
             work_tile = tile_sched.initial_work_tile_info()
 
             acc_consumer_state = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.Consumer, self.num_acc_stage
+                pipeline.PipelineUserType.Consumer, self.num_acc_pipe_stage  # K31 K1 ACC DECOUPLE
             )
 
             c_pipeline = None
@@ -3015,8 +3491,14 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
                 pipeline.Agent.Thread,
                 32 * len(self.epilog_warp_id),
             )
+            k31_wg = None
+            k31_c_stage = self.num_c_stage
+            if cutlass.const_expr(self.epi_wg2_on):
+                # K31 K1 EPI WG2: each warpgroup owns num_c_stage // 2 C buffers and its leader's bulk store groups
+                k31_wg = warp_idx // self.epilog_warp_id[4]
+                k31_c_stage = self.num_c_stage // 2
             c_pipeline = pipeline.PipelineTmaStore.create(
-                num_stages=self.num_c_stage,
+                num_stages=k31_c_stage,
                 producer_group=c_producer_group,
             )
 
@@ -3039,6 +3521,10 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
             tile_info_consumer_state.advance()
 
             num_prev_subtiles = cutlass.Int32(0)
+            if cutlass.const_expr(self.k31_split_sync):
+                # K31 K1 SPLIT SYNC: both C buffers start free
+                if warp_idx == self.epilog_warp_id[0]:
+                    self.k31_c_free_barrier.arrive()
             while is_valid_tile:
                 mma_tile_coord_mnl = (
                     tile_info[0] // cute.size(tiled_mma.thr_id.shape),
@@ -3072,7 +3558,13 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
                 # (alternates 0/1) and reverse-iterates acc[0]'s subtiles so
                 # the overlap region (high cols of acc[0]) is consumed first
                 # → early-release lets MMA write acc[1] in those cols.
-                if cutlass.const_expr(self.use_overlap_accum):
+                if cutlass.const_expr(self.acc_decouple_on):
+                    # K31 K1 ACC DECOUPLE: two barrier stages; the stage index is the slot (0, 1, 0, ... = the stock phase)
+                    acc_stage_index = acc_consumer_state.index
+                    reverse_subtile = (
+                        cutlass.Boolean(True) if acc_stage_index == 0 else cutlass.Boolean(False)
+                    )
+                elif cutlass.const_expr(self.use_overlap_accum):
                     # Consumer state starts at phase=0 (per make_pipeline_state)
                     # so phase directly maps to TMEM slot index.
                     acc_stage_index = acc_consumer_state.phase
@@ -3113,8 +3605,14 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
                 acc_n_subtile_cnt = cute.size(tTR_tAcc.shape, mode=[4])
                 out_n_subtile_cnt = acc_n_subtile_cnt // 2 if self.is_gated else acc_n_subtile_cnt
 
+                # K31 K1 EPI WG2: each warpgroup takes every other output subtile (warps 0-3 even, 12-15 odd)
+                k31_n_cnt = out_n_subtile_cnt // 2 if self.epi_wg2_on else out_n_subtile_cnt
                 for epi_m_idx in cutlass.range(epi_m_cnt):
-                    for out_n_idx in cutlass.range(out_n_subtile_cnt):
+                    for k31_n_iter in cutlass.range(k31_n_cnt):
+                        if cutlass.const_expr(self.epi_wg2_on):
+                            out_n_idx = k31_n_iter * 2 + k31_wg
+                        else:
+                            out_n_idx = k31_n_iter
                         # Map output N subtile → acc N subtile. Each
                         # interleave block of 2*gate_offset subtiles is
                         # [up*gate_offset, gate*gate_offset]. acc[0] in
@@ -3160,179 +3658,220 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
                                     acc_pipeline.consumer_release(acc_consumer_state)
                                 acc_consumer_state.advance()
 
-                        acc_vec_up = tTR_rAcc_up.load()
-                        tCompute = cute.make_rmem_tensor(acc_vec_up.shape, self.acc_dtype)
-                        if cutlass.const_expr(self.activation_type == ActivationType.Swiglu):
-                            acc_vec_gate = tTR_rAcc_gate.load()
-                            self._apply_swiglu_epilogue(
-                                acc_vec_up, acc_vec_gate, alpha_val, tCompute
-                            )
-                        elif cutlass.const_expr(self.activation_type == ActivationType.Situ):
-                            acc_vec_gate = tTR_rAcc_gate.load()
-                            self._apply_situ_epilogue(acc_vec_up, acc_vec_gate, alpha_val, tCompute)
-                        elif cutlass.const_expr(self.activation_type == ActivationType.Relu2):
-                            self._apply_relu2_epilogue(acc_vec_up, alpha_val, tCompute)
-
-                        if cutlass.const_expr(self.generate_sfc):
-                            # Float4E2M1FN quantization: per-vector absmax →
-                            # SFC → store SFC to gmem → quantize output by
-                            # reciprocal of SFC. (Subtile is partitioned on N.)
-                            # locality domain: shift the SFC N-subtile by c_sf_n_tile_offset
-                            # so this partition writes into the shared full-width
-                            # SF buffer at the correct N tile (0 in non-locality domain).
-                            sfc_subtile_idx_mn = (
-                                tile_info[0] * self.epi_tile_cnt[0] + epi_m_idx,
-                                c_sf_n_tile_offset
-                                + tile_info[1] * self.epi_tile_cnt[1]
-                                + real_out_n_idx,
-                            )
-                            tCgSFC = tCgSFC_mn[
-                                (
-                                    None,
-                                    None,
-                                    None,
-                                    *sfc_subtile_idx_mn,
+                        if cutlass.const_expr(self.k31_epi_floor):
+                            # K31 K1 EPI FLOOR: wait for this subtile's tcgen05.ld; no activation, quantization or store
+                            cute.arch.fence_view_async_tmem_load()
+                            k31_sink = tTR_rAcc_up.load().reduce(cute.ReductionOp.MAX, cutlass.Float32(-3.4e38), 0)
+                            if cutlass.const_expr(self.is_gated):
+                                k31_sink = k31_sink + tTR_rAcc_gate.load().reduce(
+                                    cute.ReductionOp.MAX, cutlass.Float32(-3.4e38), 0
                                 )
-                            ]
+                            if k31_sink == cutlass.Float32(-3.0e38):
+                                alpha[expert_idx] = k31_sink
+                        else:
+                            acc_vec_up = tTR_rAcc_up.load()
+                            tCompute = cute.make_rmem_tensor(acc_vec_up.shape, self.acc_dtype)
+                            if cutlass.const_expr(self.activation_type == ActivationType.Swiglu):
+                                acc_vec_gate = tTR_rAcc_gate.load()
+                                self._apply_swiglu_epilogue(
+                                    acc_vec_up, acc_vec_gate, alpha_val, tCompute
+                                )
+                            elif cutlass.const_expr(self.activation_type == ActivationType.Situ):
+                                acc_vec_gate = tTR_rAcc_gate.load()
+                                self._apply_situ_epilogue(acc_vec_up, acc_vec_gate, alpha_val, tCompute)
+                            elif cutlass.const_expr(self.activation_type == ActivationType.Relu2):
+                                self._apply_relu2_epilogue(acc_vec_up, alpha_val, tCompute)
 
-                            #
-                            # Get absolute max across a vector and Compute SFC
-                            #
-                            tTR_rAcc_frg = cute.logical_divide(
-                                tCompute, cute.make_layout(self.sf_vec_size)
-                            )
-                            acc_frg = tTR_rAcc_frg.load()
-                            acc_frg = epilogue_op(acc_frg)
+                            if cutlass.const_expr(self.generate_sfc):
+                                # Float4E2M1FN quantization: per-vector absmax →
+                                # SFC → store SFC to gmem → quantize output by
+                                # reciprocal of SFC. (Subtile is partitioned on N.)
+                                # locality domain: shift the SFC N-subtile by c_sf_n_tile_offset
+                                # so this partition writes into the shared full-width
+                                # SF buffer at the correct N tile (0 in non-locality domain).
+                                sfc_subtile_idx_mn = (
+                                    tile_info[0] * self.epi_tile_cnt[0] + epi_m_idx,
+                                    c_sf_n_tile_offset
+                                    + tile_info[1] * self.epi_tile_cnt[1]
+                                    + real_out_n_idx,
+                                )
+                                tCgSFC = tCgSFC_mn[
+                                    (
+                                        None,
+                                        None,
+                                        None,
+                                        *sfc_subtile_idx_mn,
+                                    )
+                                ]
 
-                            # Apply element-wise absolute value using math.absf (supports vectors)
-                            abs_acc_frg_ir = math.absf(acc_frg.ir_value())
-                            abs_acc_frg = type(acc_frg)(
-                                abs_acc_frg_ir, acc_frg.shape, acc_frg.dtype
-                            )
+                                #
+                                # Get absolute max across a vector and Compute SFC
+                                #
+                                tTR_rAcc_frg = cute.logical_divide(
+                                    tCompute, cute.make_layout(self.sf_vec_size)
+                                )
+                                acc_frg = tTR_rAcc_frg.load()
+                                acc_frg = epilogue_op(acc_frg)
 
-                            if cutlass.const_expr(self.vectorized_f32):
-                                for vi in cutlass.range_constexpr(abs_acc_frg.shape[1]):
-                                    tCrSFC_pvscale[vi] = abs_acc_frg[None, vi].reduce(
-                                        cute.ReductionOp.MAX,
-                                        cutlass.Float32(0.0),
-                                        0,  # Use 0.0 as init for abs values
-                                    )
-                                for vi in cutlass.range_constexpr(0, abs_acc_frg.shape[1], 2):
-                                    tCrSFC_pvscale[vi], tCrSFC_pvscale[vi + 1] = (
-                                        cute.arch.mul_packed_f32x2(
-                                            (
-                                                tCrSFC_pvscale[vi],
-                                                tCrSFC_pvscale[vi + 1],
-                                            ),
-                                            (
-                                                self.get_dtype_rcp_limits(self.c_dtype),
-                                                self.get_dtype_rcp_limits(self.c_dtype),
-                                            ),
-                                        )
-                                    )
-                                    tCrSFC_pvscale[vi], tCrSFC_pvscale[vi + 1] = (
-                                        cute.arch.mul_packed_f32x2(
-                                            (
-                                                tCrSFC_pvscale[vi],
-                                                tCrSFC_pvscale[vi + 1],
-                                            ),
-                                            (norm_const, norm_const),
-                                        )
-                                    )
-                            else:
-                                for vi in cutlass.range_constexpr(abs_acc_frg.shape[1]):
-                                    tCrSFC_pvscale[vi] = (
-                                        abs_acc_frg[None, vi].reduce(
+                                # Apply element-wise absolute value using math.absf (supports vectors)
+                                abs_acc_frg_ir = math.absf(acc_frg.ir_value())
+                                abs_acc_frg = type(acc_frg)(
+                                    abs_acc_frg_ir, acc_frg.shape, acc_frg.dtype
+                                )
+
+                                if cutlass.const_expr(self.vectorized_f32):
+                                    for vi in cutlass.range_constexpr(abs_acc_frg.shape[1]):
+                                        tCrSFC_pvscale[vi] = abs_acc_frg[None, vi].reduce(
                                             cute.ReductionOp.MAX,
                                             cutlass.Float32(0.0),
                                             0,  # Use 0.0 as init for abs values
                                         )
-                                        * self.get_dtype_rcp_limits(self.c_dtype)
-                                        * norm_const
-                                    )
-
-                            # TODO: f32x2 -> f8x2 conversion
-                            tCrSFC.store(tCrSFC_pvscale.load().to(self.sf_dtype))
-
-                            # Store SFC to gmem.
-                            # TODO: predicate (cute.elem_less)
-                            cute.autovec_copy(tCrSFC, tCgSFC)
-
-                            # Quantize output and convert to c_dtype.
-                            # TODO: need to add f8x2 -> f32x2 conversion
-                            tCrSFC_qpvscale_up = tCrSFC.load().to(cutlass.Float32)
-                            fp32_max = cutlass.Float32(3.40282346638528859812e38)
-                            if cutlass.const_expr(self.vectorized_f32):
-                                for vi in cutlass.range_constexpr(0, cute.size(tCrSFC), 2):
-                                    acc_scale = cute.arch.mul_packed_f32x2(
-                                        (
-                                            cute.arch.rcp_approx(tCrSFC_qpvscale_up[vi]),
-                                            cute.arch.rcp_approx(tCrSFC_qpvscale_up[vi + 1]),
-                                        ),
-                                        (norm_const, norm_const),
-                                    )
-                                    acc_scale_min0 = fmin(acc_scale[0], fp32_max, nan=True)
-                                    acc_scale_min1 = fmin(acc_scale[1], fp32_max, nan=True)
-
-                                    vec0 = tTR_rAcc_frg[None, vi]
-                                    vec1 = tTR_rAcc_frg[None, vi + 1]
-                                    for ei in cutlass.range_constexpr(self.sf_vec_size):
-                                        vec0[ei], vec1[ei] = cute.arch.mul_packed_f32x2(
-                                            (vec0[ei], vec1[ei]),
-                                            (acc_scale_min0, acc_scale_min1),
+                                    for vi in cutlass.range_constexpr(0, abs_acc_frg.shape[1], 2):
+                                        tCrSFC_pvscale[vi], tCrSFC_pvscale[vi + 1] = (
+                                            cute.arch.mul_packed_f32x2(
+                                                (
+                                                    tCrSFC_pvscale[vi],
+                                                    tCrSFC_pvscale[vi + 1],
+                                                ),
+                                                (
+                                                    self.get_dtype_rcp_limits(self.c_dtype),
+                                                    self.get_dtype_rcp_limits(self.c_dtype),
+                                                ),
+                                            )
                                         )
+                                        tCrSFC_pvscale[vi], tCrSFC_pvscale[vi + 1] = (
+                                            cute.arch.mul_packed_f32x2(
+                                                (
+                                                    tCrSFC_pvscale[vi],
+                                                    tCrSFC_pvscale[vi + 1],
+                                                ),
+                                                (norm_const, norm_const),
+                                            )
+                                        )
+                                else:
+                                    for vi in cutlass.range_constexpr(abs_acc_frg.shape[1]):
+                                        tCrSFC_pvscale[vi] = (
+                                            abs_acc_frg[None, vi].reduce(
+                                                cute.ReductionOp.MAX,
+                                                cutlass.Float32(0.0),
+                                                0,  # Use 0.0 as init for abs values
+                                            )
+                                            * self.get_dtype_rcp_limits(self.c_dtype)
+                                            * norm_const
+                                        )
+
+                                # TODO: f32x2 -> f8x2 conversion
+                                tCrSFC.store(tCrSFC_pvscale.load().to(self.sf_dtype))
+
+                                # Store SFC to gmem.
+                                # TODO: predicate (cute.elem_less)
+                                cute.autovec_copy(tCrSFC, tCgSFC)
+
+                                # Quantize output and convert to c_dtype.
+                                # TODO: need to add f8x2 -> f32x2 conversion
+                                tCrSFC_qpvscale_up = tCrSFC.load().to(cutlass.Float32)
+                                fp32_max = cutlass.Float32(3.40282346638528859812e38)
+                                if cutlass.const_expr(self.vectorized_f32):
+                                    for vi in cutlass.range_constexpr(0, cute.size(tCrSFC), 2):
+                                        acc_scale = cute.arch.mul_packed_f32x2(
+                                            (
+                                                cute.arch.rcp_approx(tCrSFC_qpvscale_up[vi]),
+                                                cute.arch.rcp_approx(tCrSFC_qpvscale_up[vi + 1]),
+                                            ),
+                                            (norm_const, norm_const),
+                                        )
+                                        acc_scale_min0 = fmin(acc_scale[0], fp32_max, nan=True)
+                                        acc_scale_min1 = fmin(acc_scale[1], fp32_max, nan=True)
+
+                                        vec0 = tTR_rAcc_frg[None, vi]
+                                        vec1 = tTR_rAcc_frg[None, vi + 1]
+                                        for ei in cutlass.range_constexpr(self.sf_vec_size):
+                                            vec0[ei], vec1[ei] = cute.arch.mul_packed_f32x2(
+                                                (vec0[ei], vec1[ei]),
+                                                (acc_scale_min0, acc_scale_min1),
+                                            )
+                                else:
+                                    for vi in cutlass.range_constexpr(cute.size(tCrSFC)):
+                                        # TODO:Need to add E8M0 rcp approximation
+                                        acc_scale = norm_const * cute.arch.rcp_approx(
+                                            tCrSFC_qpvscale_up[vi]
+                                        )
+                                        acc_scale = fmin(acc_scale, fp32_max, nan=True)
+
+                                        vec = tTR_rAcc_frg[None, vi]
+                                        for ei in cutlass.range_constexpr(self.sf_vec_size):
+                                            vec[ei] = vec[ei] * acc_scale
+
+                                acc_vec = tiled_copy_r2s.retile(tCompute).load()
+                                tRS_rC.store(acc_vec.to(self.c_dtype))
                             else:
-                                for vi in cutlass.range_constexpr(cute.size(tCrSFC)):
-                                    # TODO:Need to add E8M0 rcp approximation
-                                    acc_scale = norm_const * cute.arch.rcp_approx(
-                                        tCrSFC_qpvscale_up[vi]
-                                    )
-                                    acc_scale = fmin(acc_scale, fp32_max, nan=True)
+                                #
+                                # Convert to C type
+                                #
+                                acc_vec = tiled_copy_r2s.retile(tCompute).load()
+                                acc_vec = epilogue_op(acc_vec.to(self.c_dtype))
+                                tRS_rC.store(acc_vec)
 
-                                    vec = tTR_rAcc_frg[None, vi]
-                                    for ei in cutlass.range_constexpr(self.sf_vec_size):
-                                        vec[ei] = vec[ei] * acc_scale
-
-                            acc_vec = tiled_copy_r2s.retile(tCompute).load()
-                            tRS_rC.store(acc_vec.to(self.c_dtype))
-                        else:
                             #
-                            # Convert to C type
+                            # Store C to shared memory
                             #
-                            acc_vec = tiled_copy_r2s.retile(tCompute).load()
-                            acc_vec = epilogue_op(acc_vec.to(self.c_dtype))
-                            tRS_rC.store(acc_vec)
+                            num_prev_subtiles = num_prev_subtiles + 1
+                            if cutlass.const_expr(self.epi_wg2_on):
+                                # K31 K1 EPI WG2: disjoint C buffers a warpgroup
+                                c_buffer = k31_wg * k31_c_stage + num_prev_subtiles % k31_c_stage
+                            else:
+                                c_buffer = num_prev_subtiles % self.num_c_stage
 
-                        #
-                        # Store C to shared memory
-                        #
-                        num_prev_subtiles = num_prev_subtiles + 1
-                        c_buffer = num_prev_subtiles % self.num_c_stage
-
-                        cute.copy(
-                            tiled_copy_r2s,
-                            tRS_rC,
-                            tRS_sC[(None, None, None, c_buffer)],
-                        )
-                        # Fence and barrier to make sure shared memory store is visible to TMA store
-                        cute.arch.fence_proxy(
-                            "async.shared",
-                            space="cta",
-                        )
-                        self.epilog_sync_barrier.arrive_and_wait()
-                        #
-                        # TMA store C to global memory
-                        #
-                        if warp_idx == self.epilog_warp_id[0]:
+                            if cutlass.const_expr(self.k31_split_sync):
+                                # K31 K1 SPLIT SYNC: warps 1-3 wait here (not after the store) until warp 0 has seen the
+                                # previous store from this C buffer read out
+                                if warp_idx != self.epilog_warp_id[0]:
+                                    self.k31_c_free_barrier.arrive_and_wait()
                             cute.copy(
-                                tma_atom_c,
-                                bSG_sC[(None, c_buffer)],
-                                bSG_gC[(None, epi_m_idx, real_out_n_idx)],
+                                tiled_copy_r2s,
+                                tRS_rC,
+                                tRS_sC[(None, None, None, c_buffer)],
                             )
                             # Fence and barrier to make sure shared memory store is visible to TMA store
-                            c_pipeline.producer_commit()
-                            c_pipeline.producer_acquire()
-                        self.epilog_sync_barrier.arrive_and_wait()
+                            cute.arch.fence_proxy(
+                                "async.shared",
+                                space="cta",
+                            )
+                            if cutlass.const_expr(self.k31_split_sync):
+                                # K31 K1 SPLIT SYNC: warp 0 waits for the other three warps' smem writes, stores, waits for
+                                # the previous store's smem read (as stock) and frees the next buffer; warps 1-3 only arrive
+                                if warp_idx == self.epilog_warp_id[0]:
+                                    self.k31_c_full_barrier.arrive_and_wait()
+                                    cute.copy(
+                                        tma_atom_c,
+                                        bSG_sC[(None, c_buffer)],
+                                        bSG_gC[(None, epi_m_idx, real_out_n_idx)],
+                                    )
+                                    c_pipeline.producer_commit()
+                                    c_pipeline.producer_acquire()
+                                    self.k31_c_free_barrier.arrive()
+                                else:
+                                    self.k31_c_full_barrier.arrive()
+                            else:
+                                self.epilog_sync_barrier.arrive_and_wait()
+                                #
+                                # TMA store C to global memory
+                                #
+                                if cutlass.const_expr(self.epi_wg2_on):
+                                    # K31 K1 EPI WG2: each warpgroup's first warp (0, 12) stores its own subtile
+                                    k31_c_leader = warp_idx % self.epilog_warp_id[4] == 0
+                                else:
+                                    k31_c_leader = warp_idx == self.epilog_warp_id[0]
+                                if k31_c_leader:
+                                    cute.copy(
+                                        tma_atom_c,
+                                        bSG_sC[(None, c_buffer)],
+                                        bSG_gC[(None, epi_m_idx, real_out_n_idx)],
+                                    )
+                                    # Fence and barrier to make sure shared memory store is visible to TMA store
+                                    c_pipeline.producer_commit()
+                                    c_pipeline.producer_acquire()
+                                self.epilog_sync_barrier.arrive_and_wait()
 
                 #
                 # Async arrive accumulator buffer empty. Overlap mode already
@@ -3359,6 +3898,10 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
             #
             # Dealloc the tensor memory buffer
             #
+            if cutlass.const_expr(self.k31_split_sync):
+                # K31 K1 SPLIT SYNC: consume warp 0's last "C free" arrival so the barrier ends balanced
+                if warp_idx != self.epilog_warp_id[0]:
+                    self.k31_c_free_barrier.arrive_and_wait()
             tmem.relinquish_alloc_permit()
             self.epilog_sync_barrier.arrive_and_wait()
             tmem.free(tmem_ptr)
@@ -3488,14 +4031,24 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
                 neg_lbeta = cutlass.Float32(-linear_beta)
 
             # sigmoid(x) = rcp(1 + exp2(-x * log2e)), shared by both cores.
-            def _sigmoid(p0, p1):
-                neg = cute.arch.mul_packed_f32x2((p0, p1), neg_log2e_pair)
+            def _sigmoid_of_neg(neg):  # K31 K1 SITU FOLD: the stock tail, from the exponent -x * log2e
                 e = (
                     cute.math.exp2(neg[0], fastmath=True),
                     cute.math.exp2(neg[1], fastmath=True),
                 )
                 d = cute.arch.add_packed_f32x2(e, one_pair)
                 return (cute.arch.rcp_approx(d[0]), cute.arch.rcp_approx(d[1]))
+
+            def _sigmoid(p0, p1):
+                return _sigmoid_of_neg(cute.arch.mul_packed_f32x2((p0, p1), neg_log2e_pair))
+
+            # K31 K1 SITU FOLD: which folds apply is decided at trace time from the const betas (stock when neither holds)
+            fold_fma = self.k31_situ_fold >= 1 and _k31_is_pow2(2.0 * beta)
+            fold_exp = self.k31_situ_fold >= 2 and _k31_is_pow2(2.0 / beta)
+            if cutlass.const_expr(fold_exp):
+                # (2 / beta) * (-log2e) in float32: exact, since 2 / beta is a power of two
+                neg_log2e_2beta = cutlass.Float32(_k31_f32(-_k31_f32(1.4426950408889634)) * (2.0 / beta))
+                neg_log2e_2beta_pair = (neg_log2e_2beta, neg_log2e_2beta)
 
             alpha_pair = (cutlass.Float32(alpha_val), cutlass.Float32(alpha_val))
             for i in cutlass.range_constexpr(0, cute.size(acc_vec_up.shape), 2):
@@ -3504,10 +4057,18 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
 
                 sigmoid_g = _sigmoid(g[0], g[1])
 
-                gs = _sigmoid(*cute.arch.mul_packed_f32x2(g, (inv_2beta, inv_2beta)))
-                tanh_g = cute.arch.add_packed_f32x2(
-                    cute.arch.mul_packed_f32x2(gs, (two_beta, two_beta)), (neg_beta, neg_beta)
-                )
+                if cutlass.const_expr(fold_exp):  # K31 K1 SITU FOLD 2
+                    gs = _sigmoid_of_neg(cute.arch.mul_packed_f32x2(g, neg_log2e_2beta_pair))
+                else:
+                    gs = _sigmoid(*cute.arch.mul_packed_f32x2(g, (inv_2beta, inv_2beta)))
+                if cutlass.const_expr(fold_fma):  # K31 K1 SITU FOLD 1
+                    tanh_g = cute.arch.fma_packed_f32x2(
+                        src_a=gs, src_b=(two_beta, two_beta), src_c=(neg_beta, neg_beta)
+                    )
+                else:
+                    tanh_g = cute.arch.add_packed_f32x2(
+                        cute.arch.mul_packed_f32x2(gs, (two_beta, two_beta)), (neg_beta, neg_beta)
+                    )
 
                 if cutlass.const_expr(linear_beta is not None):
                     us = _sigmoid(*cute.arch.mul_packed_f32x2(u, (inv_2lbeta, inv_2lbeta)))

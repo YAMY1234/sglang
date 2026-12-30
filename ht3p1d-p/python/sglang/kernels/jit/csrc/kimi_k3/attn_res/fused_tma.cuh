@@ -41,6 +41,26 @@
 #define f2p_mx_epilogue k31pf_aux_f2p_mx_epilogue
 // K31PF<<<
 #endif  // K31PF_SRC_ATTNRES_AUX
+#ifdef K31PF_SRC_ARMX8
+// K31PF>>> ARMX8 (gfwd8-1227, default off): a renamed instance of the file, like ATTNRES_AUX above. Adds the kMx 4 epilogue
+// (F2''s MXFP8 bytes stored to this GPU's memory, no BF16 out) and host run_mx over the plain / fold / fold3 kernels.
+#ifdef K31PF_SRC_ATTNRES_AUX
+#error "K31PF_SRC_ARMX8 and K31PF_SRC_ATTNRES_AUX are separate instances"
+#endif
+#define AttnResTMAParams K31PfArmx8AttnResTMAParams
+#define KimiK3AttnResTrait K31PfArmx8KimiK3AttnResTrait
+#define attn_res_fused_tma_kernel k31pf_armx8_attn_res_fused_tma_kernel
+#define attn_res_fused_pull_rs_kernel k31pf_armx8_attn_res_fused_pull_rs_kernel
+#define attn_res_fused_direct_ag_kernel k31pf_armx8_attn_res_fused_direct_ag_kernel
+#define attn_res_fused_direct_ag_mx_kernel k31pf_armx8_attn_res_fused_direct_ag_mx_kernel
+#define AttnResFusedTmaKernel K31PfArmx8AttnResFusedTmaKernel
+#define attn_res_chunk_fence k31pf_armx8_attn_res_chunk_fence
+#define fma_f32x2 k31pf_armx8_fma_f32x2
+#define add_rn_f32x2 k31pf_armx8_add_rn_f32x2
+#define mul_f32x2 k31pf_armx8_mul_f32x2
+#define f2p_mx_epilogue k31pf_armx8_f2p_mx_epilogue
+// K31PF<<<
+#endif  // K31PF_SRC_ARMX8
 
 // Local PTX primitives (mbarrier / bulk TMA / tcgen05 / warp-group sync)
 
@@ -345,7 +365,8 @@ struct KimiK3AttnResTrait {
     alignas(128) bf16_t buf[kNumStages][kSlotRows][kDim];
   };
 
-  // kMx 0 = stock epilogue; 1 = F2' MXFP8 epilogue; 2 / 3 = unit-only mutants (no ceil on the scale / swizzle strides swapped).
+  // kMx 0 = stock epilogue; 1 = F2' MXFP8 epilogue; 2 / 3 = unit-only mutants (no ceil on the scale / swizzle strides swapped);
+  // 4 = K31PF ARMX8: F2''s bytes stored locally (rank 0), no BF16 out.
   template <uint32_t kMx = 0>
   static SGL_DEVICE void forward(const AttnResTMAParams& params, Smem* smem);
 };
@@ -463,7 +484,14 @@ SGL_DEVICE void f2p_mx_epilogue(const Vec& out_vec, const AttnResTMAParams& para
   const int64_t m = static_cast<int64_t>(params.rank) * params.num_tokens + token;  // global row
   if ((lane & 1u) == 0) {  // even lane: its 8 FP8 bytes + its odd neighbour's = one 16 B multicast store
     const uint4 v = make_uint4(lo, hi, olo, ohi);
-    device::ptx::st_multimem_16B(v, params.output_mc, m * (kDim / 16) + (row_vid >> 1));
+#ifdef K31PF_SRC_ARMX8
+    if constexpr (kMx == 4) {  // K31PF ARMX8: output_mc / sf_mc are this GPU's own buffers
+      reinterpret_cast<uint4*>(params.output_mc)[m * (kDim / 16) + (row_vid >> 1)] = v;
+    } else
+#endif
+    {
+      device::ptx::st_multimem_16B(v, params.output_mc, m * (kDim / 16) + (row_vid >> 1));
+    }
   }
   uint32_t word = s << (8u * ((lane >> 2) & 3u));
   word |= __shfl_xor_sync(0xFFFFFFFFu, word, 4);
@@ -476,7 +504,14 @@ SGL_DEVICE void f2p_mx_epilogue(const Vec& out_vec, const AttnResTMAParams& para
     } else {
       off += (m & 31) * 16 + ((m & 127) >> 5) * 4;
     }
-    f2p_mx::st_multimem_b32(params.sf_mc + off, word);
+#ifdef K31PF_SRC_ARMX8
+    if constexpr (kMx == 4) {
+      *reinterpret_cast<uint32_t*>(params.sf_mc + off) = word;
+    } else
+#endif
+    {
+      f2p_mx::st_multimem_b32(params.sf_mc + off, word);
+    }
   }
 }
 
@@ -876,6 +911,15 @@ __global__ void __launch_bounds__(Trait::kNumThreads, kOccupancy)
   extern __shared__ char smem_raw[];
   Trait::forward(params, reinterpret_cast<typename Trait::Smem*>(smem_raw));
 }
+#ifdef K31PF_SRC_ARMX8
+// K31PF ARMX8: the local kernel (plain, fold or fold3 trait) with the kMx 4 epilogue.
+template <typename Trait, uint32_t kOccupancy>
+__global__ void __launch_bounds__(Trait::kNumThreads, kOccupancy)
+    k31pf_armx8_mx_kernel(const __grid_constant__ AttnResTMAParams params) {
+  extern __shared__ char smem_raw[];
+  Trait::template forward<4>(params, reinterpret_cast<typename Trait::Smem*>(smem_raw));
+}
+#endif
 
 // Fused NVLS pull RS + local residual + attention-residual aggregation.
 // The entry/exit barriers make local o_proj writes visible before the
@@ -1681,6 +1725,121 @@ struct AttnResFusedTmaKernel {
     LaunchKernel(grid, kNumThreads, device.unwrap(), kSmemBytes).enable_pdl(true)(kTable[nvb], params);
   }
 #endif  // K31PF_SRC_ATTNRES_AUX
+#ifdef K31PF_SRC_ARMX8
+  // K31PF ARMX8: run / run_fold / run_fold3 with the normed output written as MXFP8 instead of BF16: out_q [T, kDim]
+  // uint8 (E4M3 bytes) and out_sf [ceil(T / 128) * 128 * kDim / 32] uint8 (E8M0, 128x4 swizzle), the bytes of flashinfer
+  // mxfp8_quantize(cute-dsl, alignment 32) on run()'s BF16 output; scale padding rows are not written. addend_ptr /
+  // addend2_ptr 0 = plain, addend_ptr only = fold, both = fold3; prefix_out_ptr gets the folded prefix (fold / fold3 only).
+  // The Python caller checks the addend and prefix_out views ([T, kDim] BF16, contiguous, 16-B aligned, no aliasing).
+  template <std::size_t... I>
+  static constexpr auto make_mx_table(std::index_sequence<I...>) {
+    return std::array<KernelFn, kMaxBankRows + 1>{nullptr, k31pf_armx8_mx_kernel<Trait<I + 1>, kOccupancy>...};
+  }
+  static constexpr auto kMxTable = make_mx_table(std::make_index_sequence<kMaxBankRows>{});
+  template <std::size_t... I>
+  static constexpr auto make_fold_mx_table(std::index_sequence<I...>) {
+    return std::array<KernelFn, kMaxBankRows + 1>{nullptr, k31pf_armx8_mx_kernel<FoldTrait<I + 1>, kOccupancy>...};
+  }
+  static constexpr auto kFoldMxTable = make_fold_mx_table(std::make_index_sequence<kMaxBankRows>{});
+  template <std::size_t... I>
+  static constexpr auto make_fold3_mx_table(std::index_sequence<I...>) {
+    return std::array<KernelFn, kMaxBankRows + 1>{nullptr, k31pf_armx8_mx_kernel<Fold3Trait<I + 1>, kOccupancy>...};
+  }
+  static constexpr auto kFold3MxTable = make_fold3_mx_table(std::make_index_sequence<kMaxBankRows>{});
+
+  static void run_mx(
+      const tvm::ffi::TensorView prefix_sum,
+      const tvm::ffi::TensorView bank,
+      const tvm::ffi::TensorView cw,
+      const tvm::ffi::TensorView ow,
+      const tvm::ffi::TensorView out_q,
+      const tvm::ffi::TensorView out_sf,
+      int64_t addend_ptr,
+      int64_t addend2_ptr,
+      int64_t prefix_out_ptr,
+      int64_t nvb,
+      double eps,
+      bool write_prefix) {
+    using namespace host;
+
+    auto T_ = SymbolicSize{"num_tokens"};
+    auto H_ = SymbolicSize{"hidden_size"};
+    auto NB_ = SymbolicSize{"num_bank_slots"};
+    auto SF_ = SymbolicSize{"scale_bytes"};
+    auto device = SymbolicDevice{};
+    device.set_options<kDLCUDA>();
+
+    TensorMatcher({T_, H_}).with_dtype<bf16_t>().with_device(device).verify(prefix_sum);
+    TensorMatcher({T_, NB_, H_}).with_dtype<bf16_t>().with_device(device).verify(bank);
+    TensorMatcher({H_}).with_dtype<bf16_t>().with_device(device).verify(cw).verify(ow);
+    TensorMatcher({T_, H_}).with_dtype<uint8_t>().with_device(device).verify(out_q);
+    TensorMatcher({SF_}).with_dtype<uint8_t>().with_device(device).verify(out_sf);
+
+    const auto num_tokens = static_cast<int64_t>(T_.unwrap());
+    const auto H = static_cast<int64_t>(H_.unwrap());
+    const auto NB = static_cast<int64_t>(NB_.unwrap());
+    const int fold = addend_ptr == 0 ? 0 : (addend2_ptr == 0 ? 1 : 2);
+    RuntimeCheck(H == kDim, "armx8 run_mx: H must be ", kDim, ", got ", H);
+    RuntimeCheck(static_cast<int64_t>(SF_.unwrap()) == (num_tokens + 127) / 128 * 128 * (kDim / 32),
+                 "armx8 run_mx: out_sf must hold the padded 128x4 scale layout");
+    RuntimeCheck(1 <= nvb && nvb <= kMaxBankRows && nvb <= NB, "armx8 run_mx: invalid nvb=", nvb, " NB=", NB);
+    RuntimeCheck(!write_prefix || nvb < NB, "armx8 run_mx: write_prefix targets bank row nvb, needs nvb < NB");
+    RuntimeCheck(addend_ptr != 0 || addend2_ptr == 0, "armx8 run_mx: addend2 needs addend");
+    RuntimeCheck((fold == 0) == (prefix_out_ptr == 0), "armx8 run_mx: prefix_out goes with a fold");
+    RuntimeCheck(addend_ptr % 16 == 0 && addend2_ptr % 16 == 0 && prefix_out_ptr % 16 == 0,
+                 "armx8 run_mx: addends and prefix_out must be 16-byte aligned");
+    RuntimeCheck(reinterpret_cast<uintptr_t>(out_q.data_ptr()) % 16 == 0 &&
+                     reinterpret_cast<uintptr_t>(out_sf.data_ptr()) % 16 == 0,
+                 "armx8 run_mx: out_q / out_sf must be 16-byte aligned");
+    if (num_tokens == 0) return;
+
+    [[maybe_unused]] static const bool attrs_set = [] {
+      for (uint32_t i = 1; i <= kMaxBankRows; ++i) {
+        RuntimeDeviceCheck(cudaFuncSetAttribute(kMxTable[i], cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes));
+        RuntimeDeviceCheck(
+            cudaFuncSetAttribute(kFoldMxTable[i], cudaFuncAttributeMaxDynamicSharedMemorySize, kFoldSmemBytes));
+        RuntimeDeviceCheck(
+            cudaFuncSetAttribute(kFold3MxTable[i], cudaFuncAttributeMaxDynamicSharedMemorySize, kFold3SmemBytes));
+      }
+      return true;
+    }();
+
+    const auto num_sm = runtime::get_sm_count(device.unwrap().device_id);
+    const auto grid = std::min<int64_t>((int64_t)num_sm * kOccupancy, num_tokens);
+    const auto params = AttnResTMAParams{
+        .prefix_sum = static_cast<const bf16_t*>(prefix_sum.data_ptr()),
+        .bank = static_cast<const bf16_t*>(bank.data_ptr()),
+        .cw = static_cast<const bf16_t*>(cw.data_ptr()),
+        .ow = static_cast<const bf16_t*>(ow.data_ptr()),
+        .out = nullptr,
+        .prefix_dst = write_prefix ? static_cast<bf16_t*>(bank.data_ptr()) + nvb * H : nullptr,
+        .input_mc = nullptr,
+        .residual = nullptr,
+        .prefix_out = nullptr,
+        .sem_local = nullptr,
+        .sem_mc = nullptr,
+        .output_mc = static_cast<uint8_t*>(out_q.data_ptr()),
+        .world_size = 0,
+        .rank = 0,
+        .stride_bm = NB * H,
+        .eps = static_cast<float>(eps),
+        .num_tokens = static_cast<uint32_t>(num_tokens),
+        .sf_mc = static_cast<uint8_t*>(out_sf.data_ptr()),
+        .sem_peer = {},
+        .addend = reinterpret_cast<const bf16_t*>(static_cast<uintptr_t>(addend_ptr)),
+        .fold_prefix_out = reinterpret_cast<bf16_t*>(static_cast<uintptr_t>(prefix_out_ptr)),
+        .addend2 = reinterpret_cast<const bf16_t*>(static_cast<uintptr_t>(addend2_ptr)),
+        .chunk_fence = attn_res_chunk_fence(),
+    };
+    if (fold == 0) {
+      LaunchKernel(grid, kNumThreads, device.unwrap(), kSmemBytes).enable_pdl(true)(kMxTable[nvb], params);
+    } else if (fold == 1) {
+      LaunchKernel(grid, kNumThreads, device.unwrap(), kFoldSmemBytes).enable_pdl(true)(kFoldMxTable[nvb], params);
+    } else {
+      LaunchKernel(grid, kNumThreads, device.unwrap(), kFold3SmemBytes).enable_pdl(true)(kFold3MxTable[nvb], params);
+    }
+  }
+#endif  // K31PF_SRC_ARMX8
 };
 
 }  // namespace sglang

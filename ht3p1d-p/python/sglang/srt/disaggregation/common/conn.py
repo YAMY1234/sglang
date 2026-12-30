@@ -119,6 +119,18 @@ def unpack_bootstrap_frames(msg: List[bytes]) -> Tuple[List[bytes], Optional[flo
 _bootstrap_sessions = threading.local()
 
 
+def _srcpfx_frame(rid: Optional[str]) -> Optional[bytes]:
+    """SGLANG_PD_SRC_PREFIX, the stage that sends readiness: Atrium's SRCPFX frame of
+    request ``rid`` (where its cached prefix is at rest), or None."""
+    if rid is None:
+        return None
+    try:
+        from atrium.adapters.sglang import prefill as atrium_prefill
+    except ImportError:
+        return None
+    return atrium_prefill.srcpfx_frame(rid)
+
+
 def _get_bootstrap_session(bootstrap_addr: str) -> requests.Session:
     sessions = getattr(_bootstrap_sessions, "by_addr", None)
     if sessions is None:
@@ -365,6 +377,8 @@ class CommonKVManager(BaseKVManager):
     # With ready_at_admit: the last stage sends it when it launches the request's last
     # chunk instead (SGLANG_PP_PD_READY_AT_LAST_LAUNCH), so decode reserves just in time.
     ready_at_last_launch: bool = False
+    # ... or stage ready_stage of the pipeline instead of the last (SGLANG_PP_PD_READY_STAGE).
+    ready_stage: int = 0
     # Prefill: decode DP -> (sequence, KV tokens, request slots it can still allocate,
     # then bootstrap room, tokens of each grant bound to a request)
     # (SGLANG_PD_DECODE_HEADROOM).
@@ -567,6 +581,10 @@ class CommonKVManager(BaseKVManager):
             self.register_to_bootstrap()
             self.transfer_infos = {}
             self.req_to_decode_prefix_len: Dict[int, int] = {}
+            # SGLANG_PD_SRC_PREFIX: room -> the SRCPFX frame its readiness carries
+            self.srcpfx_frames: Optional[Dict[int, bytes]] = (
+                {} if envs.SGLANG_PD_SRC_PREFIX.get() else None
+            )
             self.decode_kv_args_table = {}
             self.pp_group = get_parallel().pp_group
             if self.pp_size > 1:
@@ -809,12 +827,15 @@ class CommonKVManager(BaseKVManager):
     def _notify_bootstrap(self, room: int, notification: BootstrapNotification) -> None:
         # Use the normal status channel; readiness does not authorize writes.
         # No room-table lock is held while sending to a potentially dead peer.
+        srcpfx_frames = getattr(self, "srcpfx_frames", None)
+        srcpfx_frame = srcpfx_frames.get(room) if srcpfx_frames else None
         for endpoint, failed in notification:
             self.send_kv_status_message(
                 targets=[endpoint],
                 bootstrap_room=room,
                 status=KVPoll.Failed if failed else KVPoll.WaitingForInput,
                 failure_reason="Prefill bootstrap failed" if failed else None,
+                srcpfx_frame=None if failed else srcpfx_frame,
             )
 
     def decode_headroom_peers(self) -> Dict[Tuple[str, int], dict]:
@@ -954,14 +975,18 @@ class CommonKVManager(BaseKVManager):
         bootstrap_room: int,
         status: KVPoll,
         failure_reason: Optional[str],
+        srcpfx_frame: Optional[bytes] = None,
     ) -> List[bytes]:
         parts = [
             str(bootstrap_room).encode("ascii"),
             str(int(status)).encode("ascii"),
             str(self._prefill_unique_rank()).encode("ascii"),
         ]
-        if self.kv_status_msg_carries_reason:
+        if self.kv_status_msg_carries_reason or srcpfx_frame is not None:
             parts.append((failure_reason or "").encode("utf-8"))
+        if srcpfx_frame is not None:
+            # (after the reason: a decode that does not read it ignores the part)
+            parts.append(srcpfx_frame)
         if self.kv_status_msg_tag is not None:
             parts.insert(0, self.kv_status_msg_tag)
         return parts
@@ -1000,6 +1025,7 @@ class CommonKVManager(BaseKVManager):
         bootstrap_room: int,
         status: KVPoll,
         failure_reason: Optional[str] = None,
+        srcpfx_frame: Optional[bytes] = None,
     ) -> None:
         """Push bootstrap readiness or transfer status to decode endpoints."""
         if not targets:
@@ -1008,6 +1034,7 @@ class CommonKVManager(BaseKVManager):
             bootstrap_room=bootstrap_room,
             status=status,
             failure_reason=failure_reason,
+            srcpfx_frame=srcpfx_frame,
         )
         for endpoint, dst_port in targets:
             na = NetworkAddress(endpoint, dst_port)
@@ -1903,8 +1930,10 @@ class CommonKVManager(BaseKVManager):
             "enable_kv_cache_sharding": get_parallel().enable_kv_cache_sharding,
             # Self-register the HTTP API port so the decode can derive the PD
             # retract rebootstrap /generate URL from bootstrap info instead of a
-            # router-injected pd_rebootstrap_prefill_url.
-            "prefill_http_port": get_serving().port,
+            # router-injected pd_rebootstrap_prefill_url. Only node 0 serves it.
+            "prefill_http_port": (
+                get_serving().port if get_parallel().node_rank == 0 else None
+            ),
         }
 
         payload["decode_allocation_policy"] = (
@@ -2546,10 +2575,14 @@ class CommonKVSender(BaseKVSender):
                 0
                 if self.kv_mgr.ready_at_admit
                 and (self._ready_now or not self.kv_mgr.ready_at_last_launch)
-                else self.kv_mgr.pp_size - 1
+                else self.kv_mgr.ready_stage or self.kv_mgr.pp_size - 1
             )
             if self.kv_mgr.pp_rank != notify_rank:
                 return
+            if self.kv_mgr.srcpfx_frames is not None:
+                srcpfx_frame = _srcpfx_frame(getattr(self, "srcpfx_rid", None))
+                if srcpfx_frame is not None:
+                    self.kv_mgr.srcpfx_frames[self.bootstrap_room] = srcpfx_frame
             self.kv_mgr._notify_bootstrap(
                 self.bootstrap_room,
                 self.kv_mgr.deferred_bootstrap.complete(self.bootstrap_room, self),
@@ -2822,6 +2855,8 @@ class CommonKVSender(BaseKVSender):
                 self.conclude_state = status
         self.kv_mgr.request_status.pop(self.bootstrap_room, None)
         self.kv_mgr.req_to_decode_prefix_len.pop(self.bootstrap_room, None)
+        if self.kv_mgr.srcpfx_frames is not None:
+            self.kv_mgr.srcpfx_frames.pop(self.bootstrap_room, None)
         self.kv_mgr.transfer_infos.pop(self.bootstrap_room, None)
         # A sender can be cleared while a counted transfer is still writing:
         # keep the target for the worker, or ACK now if nothing is in flight.

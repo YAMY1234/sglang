@@ -609,11 +609,13 @@ class AttnResidual:
         out_norm: RMSNorm,
         rows: Optional[slice] = None,
         write: bool = False,
+        mxfp8: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Aggregate; with write=True also snapshot the aggregated prefix
         (the second return value) into the next bank row — fused into the
         fast kernel (the row streams through its score pass anyway), a
-        standalone .write() copy on every other path."""
+        standalone .write() copy on every other path. With mxfp8 (K31PF_ARMX8)
+        the normed output may come back as Mxfp8SwizzledInput instead."""
         if rows is None and self.written_on_slice:
             raise RuntimeError(
                 "a read of every row after a write of this rank's slice of "
@@ -626,6 +628,12 @@ class AttnResidual:
             if write:
                 self.write(hidden_states, rows)
             return out_norm(hidden_states), hidden_states
+        if mxfp8 and rows is None:
+            read = _k31pf_armx8_forward(
+                self, hidden_states, prefix_sum, score_proj, score_norm, out_norm, write
+            )
+            if read is not None:
+                return read
 
         # SP-MoE: the caller holds only its token shard; align the banked
         # residual rows to it (dim-0 slice of a contiguous buffer stays
@@ -1086,9 +1094,10 @@ def _k31pf_a3_defer(a, b, c):
     return p
 
 
-def _k31pf_a3_consume(res, pend, hidden_states, score_proj, score_norm, out_norm, write, rows=None):
+def _k31pf_a3_consume(res, pend, hidden_states, score_proj, score_norm, out_norm, write, rows=None, mxfp8=False):
     """AttnResidual.forward(p, None, rows, write) for a deferred p: (normed, hidden_states), or None = the caller flushes and runs the
-    original. Returns the caller's own hidden_states object as the head, as the original forward does (the stream checks identity)."""
+    original. Returns the caller's own hidden_states object as the head, as the original forward does (the stream checks identity).
+    With mxfp8 (K31PF_ARMX8) the fold3 may write normed as Mxfp8SwizzledInput."""
     st = _k31pf_a3_state
     try:
         if rows is None and res.written_on_slice:
@@ -1111,6 +1120,16 @@ def _k31pf_a3_consume(res, pend, hidden_states, score_proj, score_norm, out_norm
             return _k31pf_a3_decline("dtype")
     except Exception as e:  # noqa: BLE001
         return _k31pf_a3_decline("setup_error:" + type(e).__name__ + ":" + str(e)[:160])
+    if mxfp8 and rows is None:
+        mx = _k31pf_armx8_run(pend["a"], pend["b"], pend["c"], res.block_residual, nvb, score_proj, score_norm, out_norm,
+                              bool(write), prefix_out=pend["p"])  # fmt: skip
+        if mx is not None:
+            st["pending"] = None
+            _k31pf_a3_release(pend)
+            st["consumed"] += 1
+            if write:
+                res._count_write(None)
+            return mx, hidden_states
     cw = get_cw(score_proj, score_norm, dtype=torch.bfloat16)
     fused_write = bool(write)  # the fast path fuses the bank write (AttnResidual.forward)
     chk = st["checked"] < st["check"] and not torch.cuda.is_current_stream_capturing()
@@ -1324,17 +1343,17 @@ def _k31pf_a3_install(cls):
     orig = cls.forward
     cls._k31pf_a3_orig_forward = orig
 
-    def forward(self, hidden_states, prefix_sum, score_proj, score_norm, out_norm, rows=None, write=False):
+    def forward(self, hidden_states, prefix_sum, score_proj, score_norm, out_norm, rows=None, write=False, mxfp8=False):
         pend = _k31pf_a3_state["pending"]
         if pend is not None:
             if prefix_sum is None and _k31pf_a3_rows_ok(rows) and _k31pf_a3_matches(pend, hidden_states):
-                r = _k31pf_a3_consume(self, pend, hidden_states, score_proj, score_norm, out_norm, write, rows)
+                r = _k31pf_a3_consume(self, pend, hidden_states, score_proj, score_norm, out_norm, write, rows, mxfp8=mxfp8)
                 if r is not None:
                     return r
                 _k31pf_a3_flush("consume_declined")
             else:
                 _k31pf_a3_flush("forward_other")
-        return orig(self, hidden_states, prefix_sum, score_proj, score_norm, out_norm, rows=rows, write=write)
+        return orig(self, hidden_states, prefix_sum, score_proj, score_norm, out_norm, rows=rows, write=write, mxfp8=mxfp8)
 
     forward.__doc__ = orig.__doc__
     forward.__qualname__ = orig.__qualname__
@@ -1356,3 +1375,204 @@ def _k31pf_a3_maybe_install():
 
 _k31pf_a3_maybe_install()
 # K31PF<<< A3FOLD339
+
+
+# K31PF>>> ARMX8 v0.1 (gfwd8-1227; default off; P only; bitwise class).
+# K31PF_ARMX8=1: a KDA layer's attention-side read (AttnBankState.reads_mxfp8, set where MXQ1's predicate holds) runs the
+# aggregation kernel with F2''s MXFP8 epilogue stored to this GPU (fused_tma.cuh built with -DK31PF_SRC_ARMX8=1, run_mx) and
+# hands the in-proj linears Mxfp8SwizzledInput: the BF16 normed write and MXQ1's quantise kernel do not run. Same bytes as
+# flashinfer mxfp8_quantize(cute-dsl, alignment 32) on the BF16 output (F2' unit). Plain, ARFOLD fold and A3FOLD fold3 forms.
+# Declines (logged once each; the BF16 read runs): capture or a graph scope, attention CP or TP, rows on a slice, a pending
+# add without ARFOLD, shapes / dtypes / layouts the kernel does not take, a build failure.
+# K31PF_ARMX8_CHECK=N (smoke only; syncs): the first N engaged calls also run the stock kernel + flashinfer quantise into
+# scratch and compare data, scales, prefix and the bank row bytewise ('check ... PASS|FAIL').
+_K31PF_ARMX8_TAG = "K31PF_ARMX8"
+_k31pf_armx8_state = {"on": None, "check": 0, "checked": 0, "check_fail": 0, "calls": 0, "declined": set(), "mods": {}}
+
+
+def _k31pf_armx8_log(msg):
+    print(f"{_K31PF_ARMX8_TAG} {msg} pid={os.getpid()}", flush=True)
+
+
+def k31pf_armx8_on() -> bool:
+    st = _k31pf_armx8_state
+    if st["on"] is None:
+        v = os.environ.get(_K31PF_ARMX8_TAG, "0").strip()
+        if v not in ("", "0", "1"):
+            raise RuntimeError(f"{_K31PF_ARMX8_TAG} must be 0 or 1, got {v!r}")
+        st["on"] = v == "1"
+        st["check"] = int(os.environ.get(_K31PF_ARMX8_TAG + "_CHECK", "0") or 0)
+        if st["on"]:
+            _k31pf_armx8_log(f"on v0.1 check={st['check']}")
+    return st["on"]
+
+
+def _k31pf_armx8_decline(reason):
+    st = _k31pf_armx8_state
+    if reason not in st["declined"]:
+        st["declined"].add(reason)
+        _k31pf_armx8_log(f"decline reason={reason}")
+    return None
+
+
+def _k31pf_armx8_module(chunk_rows, occupancy, consumer_regs):
+    key = (chunk_rows, occupancy, consumer_regs)
+    mods = _k31pf_armx8_state["mods"]
+    m = mods.get(key)
+    if m is False:  # a failed build is not retried per call
+        raise RuntimeError("k31pf_armx8 build failed earlier")
+    if m is None:
+        mods[key] = False
+        from sglang.kernels.jit.utils import load_jit, make_cpp_args, override_jit_cuda_arch
+        from sglang.kernels.ops.attention.attn_res import _DIM, _MAX_BANK_ROWS
+
+        major, minor = torch.cuda.get_device_capability()
+        args = make_cpp_args(_DIM, _MAX_BANK_ROWS, chunk_rows, occupancy, consumer_regs)
+        with override_jit_cuda_arch(major, minor, suffix="a"):
+            m = load_jit(
+                "k31pf_armx8_attn_res_" + "_".join(str(a) for a in key),
+                *args,
+                cuda_files=["kimi_k3/attn_res/fused_tma.cuh"],
+                cuda_wrappers=[("run_mx", f"K31PfArmx8AttnResFusedTmaKernel<{args}>::run_mx")],
+                extra_cuda_cflags=["-O3", "--use_fast_math", "-DK31PF_SRC_ARMX8=1"],
+            )
+        mods[key] = m
+        _k31pf_armx8_log(f"module built key={key} cc={major}.{minor}")
+    return m
+
+
+def _k31pf_armx8_scope():
+    """None when an eager read may hand MXFP8 on, else the decline reason."""
+    if torch.cuda.is_current_stream_capturing():
+        return "capture"
+    g = _k31pf_a3_graph_ctx()
+    if g is not None:
+        return g
+    cp = _k31pf_a3_cp_size()
+    if cp != 1:
+        return "cp" if cp is not None else "cp_unknown"
+    try:
+        from sglang.srt.runtime_context import get_parallel
+
+        if int(get_parallel().attn_tp_size) != 1:
+            return "attn_tp"
+    except Exception:  # noqa: BLE001
+        return "attn_tp_unknown"
+    return None
+
+
+def _k31pf_armx8_run(a, b, c, bank, nvb, score_proj, score_norm, out_norm, write, prefix_out=None):
+    """The attention read's aggregation of prefix a (+ b (+ c)), normed output as Mxfp8SwizzledInput; with b, the folded prefix
+    goes to prefix_out; with write, the prefix also goes to bank row nvb. None = declined (nothing written; the caller runs BF16)."""
+    st = _k31pf_armx8_state
+    try:
+        if not k31pf_armx8_on():
+            return None
+        why = _k31pf_armx8_scope()
+        if why is not None:
+            return _k31pf_armx8_decline(why)
+        if a.dim() != 2 or a.shape[0] == 0 or not a.is_cuda:
+            return _k31pf_armx8_decline("shape")
+        T, H = a.shape
+        if not _use_fast(H):
+            return _k31pf_armx8_decline("not_fast_path")
+        addends = [t for t in (b, c) if t is not None]
+        if c is not None and b is None or (prefix_out is None) != (b is None):
+            return _k31pf_armx8_decline("fold_args")
+        same = [a, *addends] + ([prefix_out] if prefix_out is not None else [])
+        if not all(t.dtype == torch.bfloat16 and t.is_contiguous() and tuple(t.shape) == (T, H) and t.device == a.device
+                   for t in same):  # fmt: skip
+            return _k31pf_armx8_decline("layout")
+        if prefix_out is not None and prefix_out.data_ptr() in {t.data_ptr() for t in (a, *addends)}:
+            return _k31pf_armx8_decline("alias")
+        if not (isinstance(nvb, int) and 1 <= nvb <= 8):
+            return _k31pf_armx8_decline("nvb")
+        if (bank.dim() != 3 or bank.shape[0] != T or bank.shape[2] != H or bank.dtype != torch.bfloat16
+                or not bank.is_contiguous() or nvb > bank.shape[1] or (write and nvb >= bank.shape[1])):  # fmt: skip
+            return _k31pf_armx8_decline("bank")
+        if score_norm.variance_epsilon != out_norm.variance_epsilon or out_norm.weight.dtype != torch.bfloat16:
+            return _k31pf_armx8_decline("norm")
+        from sglang.kernels.ops.attention.attn_res import _tuning
+
+        m = _k31pf_armx8_module(*_tuning(nvb, T))
+    except Exception as e:  # noqa: BLE001  (build / import failure: the BF16 read runs)
+        return _k31pf_armx8_decline("setup_error:" + type(e).__name__ + ":" + str(e)[:160])
+    from sglang.srt.layers.quantization.mxfp8_input import Mxfp8SwizzledInput
+
+    cw = get_cw(score_proj, score_norm, dtype=torch.bfloat16)
+    q = torch.empty((T, H), dtype=torch.uint8, device=a.device)
+    sf = torch.empty(((T + 127) // 128) * 128 * (H // 32), dtype=torch.uint8, device=a.device)
+    if T % 128:
+        sf[(T // 128) * 128 * (H // 32) :].zero_()  # the kernel leaves the last tile's padding rows unwritten
+    m.run_mx(a, bank, cw, out_norm.weight, q, sf, 0 if b is None else b.data_ptr(), 0 if c is None else c.data_ptr(),
+             0 if prefix_out is None else prefix_out.data_ptr(), nvb, score_norm.variance_epsilon, bool(write))  # fmt: skip
+    st["calls"] += 1
+    n = st["calls"]
+    if st["checked"] < st["check"]:
+        st["checked"] += 1
+        _k31pf_armx8_check(n, a, b, c, bank, nvb, cw, out_norm, score_norm.variance_epsilon, write, prefix_out, q, sf)
+    if n in (1, 10, 100, 1000, 10000):
+        _k31pf_armx8_log(f"run engaged=1 rows={T} nvb={nvb} fold={len(addends)} write={int(bool(write))} calls={n}")
+    return Mxfp8SwizzledInput(q.view(torch.float8_e4m3fn), sf)
+
+
+def _k31pf_armx8_check(n, a, b, c, bank, nvb, cw, out_norm, eps, write, prefix_out, q, sf):
+    """K31PF_ARMX8_CHECK: the stock kernel (no bank write; it reads rows < nvb only) + flashinfer quantise into scratch."""
+    from sglang.kernels.ops.attention import attn_res as _ar
+    from sglang.srt.layers.quantization.fp8_utils import flashinfer_mxfp8_quantize
+
+    st = _k31pf_armx8_state
+    T, H = a.shape
+    out = torch.empty_like(a)
+    if b is None:
+        _ar.attn_res_fused_tma(a, bank, cw, out_norm.weight, out, nvb, eps, write_prefix=False)
+        pre = a
+    elif c is None:
+        pre = torch.empty_like(a)
+        _ar.attn_res_fused_tma_fold(a, b, bank, cw, out_norm.weight, out, pre, nvb, eps, write_prefix=False)
+    else:
+        pre = torch.empty_like(a)
+        _ar.attn_res_fused_tma_fold3(a, b, c, bank, cw, out_norm.weight, out, pre, nvb, eps, write_prefix=False)
+    rq, rs = flashinfer_mxfp8_quantize(out, is_sf_swizzled_layout=True, alignment=32)
+    rs = rs.view(torch.uint8).reshape(-1)
+    valid = (T // 128) * 128 * (H // 32)  # whole 128-row tiles; the last partial tile is compared on its own below
+    eq = {
+        "data": bool(torch.equal(q, rq.view(torch.uint8))),
+        "sf_tiles": rs.numel() == sf.numel() and bool(torch.equal(sf[:valid], rs[:valid])),
+        "sf_all": rs.numel() == sf.numel() and bool(torch.equal(sf, rs)),
+        "prefix": prefix_out is None or bool(torch.equal(prefix_out.view(torch.int16), pre.view(torch.int16))),
+        "bank_row": not write or bool(torch.equal(bank[:, nvb].view(torch.int16), pre.view(torch.int16))),
+    }
+    if T % 128:  # rows of the last tile that exist
+        idx = torch.arange((T // 128) * 128, T, device=a.device)
+        kb = torch.arange(H // 32, device=a.device)
+        off = (idx[:, None] >> 7) * (128 * (H // 32)) + (kb[None, :] >> 2) * 512 + (idx[:, None] & 31) * 16 \
+            + ((idx[:, None] & 127) >> 5) * 4 + (kb[None, :] & 3)  # fmt: skip
+        eq["sf_tiles"] = eq["sf_tiles"] and rs.numel() == sf.numel() and bool(torch.equal(sf[off], rs[off]))
+    ok = eq["data"] and eq["sf_tiles"] and eq["prefix"] and eq["bank_row"]
+    st["check_fail"] += 0 if ok else 1
+    _k31pf_armx8_log(f"check call={n} rows={T} nvb={nvb} fold={int(b is not None) + int(c is not None)} write={int(bool(write))} "
+                     + " ".join(f"{k}={int(v)}" for k, v in eq.items()) + f" sf_shape={tuple(rs.shape)} {'PASS' if ok else 'FAIL'}")
+
+
+def _k31pf_armx8_forward(res, hidden_states, prefix_sum, score_proj, score_norm, out_norm, write):
+    """AttnResidual.forward(..., mxfp8=True) on every row: (Mxfp8SwizzledInput, prefix) or None (the BF16 read runs)."""
+    nvb = res.num_valid_blocks
+    why = _k31pf_armx8_scope()
+    if why is not None:
+        return _k31pf_armx8_decline(why)
+    if prefix_sum is None:
+        mx = _k31pf_armx8_run(hidden_states, None, None, res.block_residual, nvb, score_proj, score_norm, out_norm, write)
+        prefix = hidden_states
+    else:
+        if not _arfold_on():
+            return _k31pf_armx8_decline("pending_add_without_arfold")
+        prefix = torch.empty_like(prefix_sum)
+        mx = _k31pf_armx8_run(prefix_sum, hidden_states, None, res.block_residual, nvb, score_proj, score_norm, out_norm, write,
+                              prefix_out=prefix)  # fmt: skip
+    if mx is None:
+        return None
+    if write:
+        res._count_write(None)
+    return mx, prefix
+# K31PF<<< ARMX8

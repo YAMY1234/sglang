@@ -50,6 +50,18 @@ The finalize fusion performs:
 # and k31_plant (unit plant only); both default off, marked 'K31 G2V'.
 # PMOE125.4 G2VBW (12-01): FlashInfer #6307 ported (bulk commit + wait_group.read 0 before the epilogue barrier, as v0.7.3);
 # k31_plant 9 = RIG ONLY: the pre-fix epilogue (no wait), for the unit's must-fail PTX leg and the same-GPU price. Marked 'K31 G2VBW'.
+# K31 G2V NPASS (12-13): instance word k31_npass = W >= 1 (default 0 = off, stock order). The scheduler warp keeps the stock
+# persistent schedule (raster along N, linear unit L = m * num_n_tiles + n, m over the valid tiles) and remaps L so that the
+# grid walks the output in column passes of W N-tiles: pass p = L // (valid * W) covers N-tiles [p W, min(p W + W, N)),
+# inside it m runs slow and the pass's N-tiles fast. The map is a bijection on [0, valid * num_n_tiles), so every unit is
+# computed once, and the bound test and early exit stay on the stock m. While a pass runs, the atomic finalize adds into
+# a window of rows x (W x 256) BF16 columns (W 4: 67 MB at 32K rows) instead of the whole output, so the window stays in L2.
+# Same products, same adds; only the order of the BF16 atomic adds into an output element changes (already unordered).
+# Needs k31_visit (cta_group::1, tile 128) and raster along N. Marked 'K31 G2V NPASS'.
+# K31 G2V EPF (12-13): instance word k31_epf (default False = stock epilogue). Each epilogue thread keeps its row's token and
+# router weight in registers and loads the next unit's while the current unit's bulk reductions drain, instead of two dependent
+# global loads after the accumulator wait plus a third before the reduction. Same values and operations, so outputs equal the
+# stock epilogue's up to the (already unordered) order of the BF16 atomic adds. Needs k31_visit. Marked 'K31 G2V EPF'.
 
 from typing import NamedTuple, Optional, Tuple, Type
 
@@ -182,6 +194,8 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         # K31 G2V: words set by k31_g2v_finalize_fusion after construction (default off = stock behaviour)
         self.k31_visit = False
         self.k31_plant = 0
+        self.k31_npass = 0  # K31 G2V NPASS: N-tiles per output column pass (0 = stock order)
+        self.k31_epf = False  # K31 G2V EPF: epilogue row metadata off the critical path (False = stock epilogue)
 
         self.use_2cta_instrs = mma_inst_shape[0] == 256
         self.cta_group = tcgen05.CtaGroup.TWO if self.use_2cta_instrs else tcgen05.CtaGroup.ONE
@@ -1177,13 +1191,28 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                     tile_idx = mma_tile_coord_m
 
                     if tile_idx < num_valid_tiles:
+                        # K31 G2V NPASS: remap the stock unit (tile_idx, n) to the column-pass order (header). Off: unchanged.
+                        k31_m = tile_idx
+                        k31_n = cur_tile_coord[1]
+                        if cutlass.const_expr(self.k31_npass > 0):
+                            k31_nt = (cutlass.Int32(cute.size(c, mode=[1])) + (self.cta_tile_shape_mnk[1] - 1)) // self.cta_tile_shape_mnk[1]
+                            k31_lin = tile_idx * k31_nt + cur_tile_coord[1]
+                            k31_span = num_valid_tiles * self.k31_npass
+                            k31_p = k31_lin // k31_span
+                            k31_n0 = k31_p * self.k31_npass
+                            k31_w = k31_nt - k31_n0
+                            if k31_w > self.k31_npass:
+                                k31_w = cutlass.Int32(self.k31_npass)
+                            k31_loc = k31_lin - k31_p * k31_span
+                            k31_m = k31_loc // k31_w
+                            k31_n = k31_n0 + k31_loc % k31_w
                         # K31 G2V: linear tile tile_idx visits joint tile visit[tile_idx] (device data written by p2c_maps, a
                         # plain stream-ordered launch before this grid; this kernel has no PDL path). Bound test stays linear.
-                        k31_vt = tile_idx
+                        k31_vt = k31_m
                         k31_t0 = cur_tile_coord[0]
-                        k31_ve = tile_idx
+                        k31_ve = k31_m
                         if cutlass.const_expr(self.k31_visit):
-                            k31_vt = tile_idx_to_mn_limit[cute.size(tile_idx_to_mn_limit) // 2 + tile_idx]
+                            k31_vt = tile_idx_to_mn_limit[cute.size(tile_idx_to_mn_limit) // 2 + k31_m]
                             k31_t0 = k31_vt
                             if cutlass.const_expr(self.k31_plant != 1):
                                 k31_ve = k31_vt
@@ -1192,7 +1221,7 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                         tile_info_pipeline.producer_acquire(tile_info_producer_state)
                         with cute.arch.elect_one():
                             sInfo[(0, tile_info_producer_state.index)] = k31_t0
-                            sInfo[(1, tile_info_producer_state.index)] = cur_tile_coord[1]
+                            sInfo[(1, tile_info_producer_state.index)] = k31_n
                             sInfo[(2, tile_info_producer_state.index)] = expert_idx
                             sInfo[(3, tile_info_producer_state.index)] = cutlass.Int32(
                                 work_tile.is_valid_tile
@@ -1562,6 +1591,81 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             cute.arch.fence_proxy("async.shared", space="cta")
             tile_info_pipeline.consumer_release(tile_info_consumer_state)
             tile_info_consumer_state.advance()
+
+            # K31 G2V EPF (k31_epf, cta_group::1 tile 128: one 128-row m-iteration, a row per epilogue thread): the same
+            # epilogue with its row metadata moved off the critical path. The stock loop below loads permuted -> expanded
+            # index and then the router weight (two dependent global loads) after the accumulator wait, and loads the
+            # expanded index again before the bulk reduction. Here each thread keeps its row's token and weight in
+            # registers and loads the next unit's while this unit's bulk reductions drain (before wait_group.read and the
+            # epilogue barrier). Same values, same multiplies, same reductions. This loop ends with is_valid_tile false,
+            # so the stock loop below runs no iteration when the word is on.
+            if cutlass.const_expr(self.k31_epf):
+                k31_tok = cutlass.Int32(0)
+                k31_sc = self.final_scale_dtype(0.0)
+                k31_ok = cutlass.Int32(0)
+                if is_valid_tile:
+                    k31_row = tile_info[0] * self.cta_tile_shape_mnk[0] + epi_tidx
+                    if k31_row < tile_info[4]:
+                        k31_ex = permuted_idx_to_expanded_idx[k31_row]
+                        k31_tok = k31_ex // self.topK
+                        k31_sc = token_final_scales[(k31_tok, k31_ex % self.topK)]
+                        k31_ok = cutlass.Int32(1)
+                while is_valid_tile:
+                    k31_mn = (
+                        tile_info[0] // cute.size(tiled_mma.thr_id.shape),
+                        tile_info[1],
+                        tile_info[2],
+                    )
+                    k31_alpha = alpha[k31_mn[2]]
+                    k31_tAcc = tTR_tAcc_base[(None, None, None, None, None, acc_consumer_state.index)]
+                    acc_pipeline.consumer_wait(acc_consumer_state)
+                    k31_tAcc = cute.group_modes(k31_tAcc, 3, cute.rank(k31_tAcc))
+                    k31_sCg = cute.group_modes(tRS_sC, 1, 3)
+                    k31_nsub = cute.size(k31_tAcc.shape[3], mode=[1])
+                    k31_alpha_row = k31_alpha
+                    if k31_ok == 1:
+                        k31_alpha_row = k31_alpha * k31_sc
+                    for n_iter_idx in cutlass.range(k31_nsub):
+                        cute.copy(tiled_copy_t2r, k31_tAcc[(None, None, None, (0, n_iter_idx))], tTR_rAcc)
+                        k31_acc = tiled_copy_r2s.retile(tTR_rAcc).load()
+                        tRS_rC.store((k31_alpha_row * k31_acc).to(self.c_dtype))
+                        if k31_ok == 1:
+                            cute.copy(tiled_copy_r2s, tRS_rC[None, 0, 0], k31_sCg[(None, (0, n_iter_idx), 0)])
+                        cute.arch.fence_proxy("async.shared", space="cta")
+                    with cute.arch.elect_one():
+                        acc_pipeline.consumer_release(acc_consumer_state)
+                    acc_consumer_state.advance()
+                    if k31_ok == 1:
+                        k31_dst = cute.domain_offset((k31_tok, k31_mn[1] * self.cta_tile_shape_mnk[1], 0), c)
+                        if cutlass.const_expr(self.c_dtype == cutlass.BFloat16):
+                            blk_reduce_bf16(k31_dst, sC[epi_tidx, None, 0], cutlass.Int32(self.copy_size))
+                        elif cutlass.const_expr(self.c_dtype == cutlass.Float32):
+                            blk_reduce_fp32(k31_dst, sC[epi_tidx, None, 0], cutlass.Int32(self.copy_size))
+                        elif cutlass.const_expr(self.c_dtype == cutlass.Float16):
+                            blk_reduce_fp16(k31_dst, sC[epi_tidx, None, 0], cutlass.Int32(self.copy_size))
+                    # the next unit: tile info, then its row metadata, while the reductions above drain
+                    tile_info_pipeline.consumer_wait(tile_info_consumer_state)
+                    for idx in cutlass.range(5, unroll_full=True):
+                        tile_info[idx] = sInfo[(idx, tile_info_consumer_state.index)]
+                    is_valid_tile = tile_info[3] == 1
+                    cute.arch.fence_proxy("async.shared", space="cta")
+                    tile_info_pipeline.consumer_release(tile_info_consumer_state)
+                    tile_info_consumer_state.advance()
+                    k31_tok = cutlass.Int32(0)
+                    k31_sc = self.final_scale_dtype(0.0)
+                    k31_ok = cutlass.Int32(0)
+                    if is_valid_tile:
+                        k31_row = tile_info[0] * self.cta_tile_shape_mnk[0] + epi_tidx
+                        if k31_row < tile_info[4]:
+                            k31_ex = permuted_idx_to_expanded_idx[k31_row]
+                            k31_tok = k31_ex // self.topK
+                            k31_sc = token_final_scales[(k31_tok, k31_ex % self.topK)]
+                            k31_ok = cutlass.Int32(1)
+                    # K31 G2VBW (FlashInfer #6307): finish the reductions' shared reads before the next unit rewrites sC
+                    if cutlass.const_expr(self.k31_plant != 9):
+                        cute.arch.cp_async_bulk_commit_group()
+                        cute.arch.cp_async_bulk_wait_group(0, read=True)
+                    self.epilog_sync_barrier.arrive_and_wait()
 
             while is_valid_tile:
                 mma_tile_coord_mnl = (

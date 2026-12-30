@@ -327,6 +327,7 @@ class PPBubbleDiag:
         self._logged_at = time.monotonic()
         self._pending: deque = deque()
         self._prev_end = None
+        self._admit_lead = ()
         self._pass_queue = 0
         self._pass_skips = 0
         self._pass_relay0 = (0, 0, 0)
@@ -382,6 +383,8 @@ class PPBubbleDiag:
         self.admit_stop: dict[str, int] = defaultdict(int)
         self.admit_nobatch: dict[str, int] = defaultdict(int)
         self.admitted_tokens = 0
+        self.admit_to_launch_ms = 0.0
+        self.admit_credit_ms = 0.0
         self.fwd_n = 0
         self.fwd_ms = 0.0
         self.gap_n = 0
@@ -619,6 +622,18 @@ class PPBubbleDiag:
         if self._pass_skips:
             self.skip_passes += 1
 
+    def mark_admitted(self) -> None:
+        self._admitted_ns = time.perf_counter_ns()
+        self._credit_ns = self.ns.get("wait.launch_credit", 0)
+
+    def mark_launch(self) -> None:
+        # Reuse the exclusive credit span. Empty passes never reach this point.
+        elapsed = time.perf_counter_ns() - self._admitted_ns
+        credit = self.ns.get("wait.launch_credit", 0) - self._credit_ns
+        self._admit_lead = (elapsed / 1e6, credit / 1e6)
+        self.admit_to_launch_ms += self._admit_lead[0]
+        self.admit_credit_ms += self._admit_lead[1]
+
     # ---- GPU forward timing ----
 
     def forward_event(self):
@@ -654,7 +669,7 @@ class PPBubbleDiag:
                 has_load,
                 time.time(),
             )
-            + k31
+            + (k31 + self._admit_lead)
         )
         self._prev_end = end
         self._drain_events()
@@ -746,6 +761,10 @@ class PPBubbleDiag:
             "bin_vote_calls": self.bin_vote_calls,
             "bin_ticket_ms": [r(x) for x in self.bin_ticket_ms],
         }
+        if self._admit_lead and self.lead_n:
+            # lead_n counts launches here, fwd_n counts asynchronously drained events.
+            stats["admit_to_launch_ms"] = r(self.admit_to_launch_ms / self.lead_n)
+            stats["admit_credit_ms"] = r(self.admit_credit_ms / self.lead_n)
         if self._cpu_on:
             # Per phase, host work only (the phase's waits are apart): wall, thread CPU and
             # wall minus CPU (off CPU: GIL waits, preemption, faults); per wait label its CPU.
@@ -838,7 +857,9 @@ class PPBubbleDiag:
 _diag: Optional[PPBubbleDiag] = None
 
 
-def init(pp_rank: int, event_factory, chunk_budget: int) -> Optional[PPBubbleDiag]:
+def init(
+    pp_rank: int, event_factory, chunk_budget: int, admit_before_credit: bool = False
+) -> Optional[PPBubbleDiag]:
     """Create this process's diag when SGLANG_PP_BUBBLE_DIAG is on."""
     global _diag
     if envs.SGLANG_PP_BUBBLE_DIAG.get():
@@ -848,9 +869,12 @@ def init(pp_rank: int, event_factory, chunk_budget: int) -> Optional[PPBubbleDia
             os.makedirs(fwd_dir, exist_ok=True)
             path = os.path.join(fwd_dir, f"fwd-pp{pp_rank}-{os.getpid()}.csv")
             fwd_file = open(path, "a", buffering=1 << 20)
-            fwd_file.write(
-                FWD_CSV_HEADER[:-1] + _K31_ONCPU_CSV + "\n" if _K31_ONCPU else FWD_CSV_HEADER
-            )
+            header = FWD_CSV_HEADER[:-1]
+            if _K31_ONCPU:
+                header += _K31_ONCPU_CSV
+            if admit_before_credit:
+                header += ",admit_to_launch_ms,admit_credit_ms"
+            fwd_file.write(header + "\n")
         _diag = PPBubbleDiag(
             pp_rank,
             event_factory,

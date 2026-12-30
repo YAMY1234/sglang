@@ -846,6 +846,10 @@ class Envs:
     # P stages 0..n-2 has landed and then sends STATE_DST; each P stage holds its final
     # mamba state in its own slot until then. Rows, KV and metadata are taken as today.
     SGLANG_PD_MAMBA_STATE_LAST = EnvBool(False)
+    # PD source prefix (set on P and D, Atrium srcpfx-1228): P's readiness carries the SRCPFX frame (where the
+    # request's cached prefix [K_lend, K_read) is at rest); D allocates the tail at readiness, the prefix late, and
+    # reads it itself; P sends only [K_read, L). A D without it ignores the frame.
+    SGLANG_PD_SRC_PREFIX = EnvBool(False)
     # Decode mamba slots beyond the running cap under SGLANG_PD_MAMBA_STATE_LAST.
     SGLANG_PD_MAMBA_STATE_LAST_EXTRA_SLOTS = EnvInt(10)
     # A wedged RDMA stack fails startup here instead of at the scheduler watchdog.
@@ -975,6 +979,8 @@ class Envs:
     # not the slowest, admission then waits at the head instead of admitted requests queueing inside the pipeline.
     # (Ported from ym1203g by prefill-k PFKG357.24.)
     SGLANG_PP_LAUNCH_CREDIT = EnvInt(0)
+    # PP PD prefill, all stages: relay the admitted batch before PP0 waits for launch credit.
+    SGLANG_PP_ADMIT_BEFORE_CREDIT = EnvBool(False)
     # MiB per slot of a stage's CE input ring: one value for every stage, one per stage (indexed
     # by the receiving stage; PP0's entry is unused), or "auto" (each stage's previous stage's
     # largest proxy at the prefill token budget). A larger message goes over NCCL.
@@ -983,6 +989,13 @@ class Envs:
     SGLANG_PP_CE_PUSH_LOG_INTERVAL = EnvFloat(0.0)
     # PP layer split: comma list of layers per stage (read by distributed.utils.get_pp_indices).
     SGLANG_PP_LAYER_PARTITION = EnvStr(None)
+    # PP half-layer split (distributed.pp_half_split): SGLANG_PP_LAYER_PARTITION may hold .5 stages. A boundary at L + 0.5
+    # keeps layer L's attention (its KV and state) on the earlier stage and runs only its FFN on the next one, so each
+    # stage's KV layers stay whole. Off: the partition is parsed as whole layers, as without this word.
+    SGLANG_PP_HALF_SPLIT = EnvBool(False)
+    # With SGLANG_PP_HALF_SPLIT: a JSON object host -> partition, for prefill groups whose cards want different cuts; all
+    # of them must give the same KV layers per stage (pp_half_split.partition_for_host). Unset: SGLANG_PP_LAYER_PARTITION.
+    SGLANG_PP_LAYER_PARTITION_BY_HOST = EnvStr(None)
     # PP: choose the layer split at boot from each GPU's measured speed (distributed.pp_partition_auto); the speed
     # comes from a concurrent burn of BURN_S seconds, or from SPEED (one factor per stage, for rigs and tests).
     SGLANG_PP_PARTITION_AUTO = EnvBool(False)
@@ -1038,6 +1051,9 @@ class Envs:
     # With SGLANG_PP_PD_READY_AT_ADMIT: the last stage tells decode when it launches the
     # request's last chunk, not PP0 at admission; earlier stages keep their KV stashed.
     SGLANG_PP_PD_READY_AT_LAST_LAUNCH = EnvBool(False)
+    # With it: the pipeline stage that tells decode, at its own launch of the last chunk
+    # (1 .. pp_size - 1; 0: the last stage). Earlier: decode reserves longer, prefill holds less.
+    SGLANG_PP_PD_READY_STAGE = EnvInt(0)
     # With it and SGLANG_PD_DECODE_CREDIT_SOL: PP0 still tells decode at admission a request its
     # decode DP's published room covers without the release forecast; only the others wait.
     SGLANG_PP_PD_READY_ON_ROOM = EnvBool(False)
