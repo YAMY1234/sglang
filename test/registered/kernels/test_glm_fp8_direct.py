@@ -119,7 +119,10 @@ def test_value_run_feeds_o_proj():
     assert not hasattr(carrier, "_glm_fp8_operand"), "the operand must be consumed once"
     out = a.new_empty((rows, V.WIDTH))
     torch.bmm(a.transpose(0, 1), w, out=out.view(-1, V.M_HEADS, V.N_DIM).transpose(0, 1))
-    assert torch.equal(got, linear.apply(layer, out))
+    ref = linear.apply(layer, out)
+    # Rows whose operand saturated to inf give NaN outputs: compare bytes, and check that most rows are finite.
+    assert torch.equal(got.view(torch.int16), ref.view(torch.int16))
+    assert ref.isfinite().all(dim=1).float().mean() > 0.5
 
 
 # ---- B: q_a_layernorm 2048 -------------------------------------------------------------------------------------
