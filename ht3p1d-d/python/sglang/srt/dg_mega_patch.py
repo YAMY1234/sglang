@@ -5,9 +5,12 @@ package directory at import time). With ``SGLANG_K31_DG_MEGA_PATCH=<set>`` this 
 builds a node-local mirror of the installed ``deep_gemm`` package: symlinks to every
 installed file except the headers in ``dg_mega_patch_data/<set>/include``, which are
 real copies, and puts the mirror first on ``sys.path`` before anything imports
-``deep_gemm``. The installed files the set replaces must match ``_BASES`` (the base
-release the set was made against); otherwise nothing changes. Compiled kernels go to
-their own JIT cache subdirectory, so no kernel built from the stock headers is reused.
+``deep_gemm``. A set may also replace compiled files at the top of the package
+(``_PACKAGE_BASES``, from ``dg_mega_patch_data/<set>/package``; the mirror links to
+them). The installed files the set replaces must match ``_BASES`` and
+``_PACKAGE_BASES`` (the base release the set was made against); otherwise nothing
+changes. Compiled kernels go to their own JIT cache subdirectory, so no kernel built
+from the stock headers is reused.
 """
 
 import fcntl
@@ -39,6 +42,33 @@ _BASES["p157_156_c2"] = dict(_BASES["p157_156"])
 # output bitwise equal to p157_156_c2. The MegaMoE headers are p157_156_c2's.
 _BASES["p157_156_c2_spc8"] = dict(_BASES["p157_156_c2"])
 _BASES["p157_156_c2_spc8"]["deep_gemm/impls/sm100_mqa_logits.cuh"] = "a6e24818f3329aca5e1dc579e39367af07d70ddc0fdfd7ba88eabe0cc4541e55"
+# p157_156_c2_spc8 + wattn MP + MPF (handoff dgpf_v0_1, 12-12; selected only by SGLANG_K31_DG_MEGA_PATCH=p157_156_c2_spc8_mpf; the
+# other sets and "" are unchanged), same installed base plus the stock scheduler/sm100_paged_mqa_logits.cuh. Scheduler header = dgmp_v0_1's
+# MP form; logits header = spc8 plus L2 prefetch hints of the paged scheduler inputs at kernel entry (no value read before the grid
+# wait is used). Output bitwise equal to p157_156_c2_spc8. MegaMoE headers are spc8's.
+_BASES["p157_156_c2_spc8_mpf"] = dict(_BASES["p157_156_c2_spc8"])
+_BASES["p157_156_c2_spc8_mpf"]["deep_gemm/scheduler/sm100_paged_mqa_logits.cuh"] = "c2a172d8893b5327b0b6a752303f09803e808edbed68ad602b63fb2702ae3a85"
+# p157_156_c2_spc8 + wattn MP (handoff dgmp_v0_1, 12-12; selected only by SGLANG_K31_DG_MEGA_PATCH=p157_156_c2_spc8_mp; the other
+# sets and "" are unchanged), same installed base plus the stock scheduler/sm100_paged_mqa_logits.cuh. That header's metadata kernel
+# charges each request 2 split costs at its start when it places the per-SM ranges (an SM boundary inside that charge starts the
+# request at split 0), and RequestInfo::from_q_token probes 8 rows with independent loads. Only the per-SM split of the work moves;
+# every logit is computed by one task with the same math: output bitwise equal to p157_156_c2_spc8. Logits and MegaMoE headers are spc8's.
+_BASES["p157_156_c2_spc8_mp"] = dict(_BASES["p157_156_c2_spc8"])
+_BASES["p157_156_c2_spc8_mp"]["deep_gemm/scheduler/sm100_paged_mqa_logits.cuh"] = "c2a172d8893b5327b0b6a752303f09803e808edbed68ad602b63fb2702ae3a85"
+
+# set -> {file at the top of the installed package -> sha256 of the installed file it replaces}: compiled pieces a set
+# carries in dg_mega_patch_data/<set>/package/ beside its headers. The mirror links to them (not a copy: the node-local
+# mirror directory may not allow mapping code).
+# p157_156_c2_spc8_mp: _C.so built with the wheel's own build from sgl-deep-gemm 0.2.8 plus the host hunk of
+# sgl-project/DeepGEMM #158 (closed unmerged): DG_MQA_PAGED_BLOCK_Q (0-32, read at every call) sets the paged MQA logits
+# Q block; unset or 0 gives the stock host's kernel arguments. This set's logits headers carry #158's scheduler hunk, and
+# a 6-token paged FP4 Q block reduces as two groups of 3 (the grouped 3-token epilogue): each logit's math is unchanged,
+# output bitwise equal with the variable set or unset.
+_PACKAGE_BASES = {
+    "p157_156_c2_spc8_mp": {"_C.so": "cccb58731e12e3aed3b99906ded8167a44268866e49be7265ca52f74bea98d52"},
+}
+# set -> environment variables its compiled pieces read, reported in the engaged line
+_PACKAGE_WORDS = {"p157_156_c2_spc8_mp": ("DG_MQA_PAGED_BLOCK_Q",)}
 
 
 def _sha256(path: str) -> str:
@@ -50,14 +80,14 @@ def _say(msg: str) -> None:
     print(f"[sglang dg_mega_patch pid {os.getpid()}] {msg}", file=sys.stderr, flush=True)
 
 
-def _build_mirror(installed: str, patch_inc: str, files, mirror_pkg: str) -> None:
+def _build_mirror(installed: str, patch_inc: str, files, mirror_pkg: str, patch_pkg: str = "", pkg_files=()) -> None:
     os.makedirs(mirror_pkg, exist_ok=True)
     for name in os.listdir(installed):
         if name in ("include", "__pycache__"):
             continue
         dst = os.path.join(mirror_pkg, name)
         if not os.path.lexists(dst):
-            os.symlink(os.path.join(installed, name), dst)
+            os.symlink(os.path.join(patch_pkg if name in pkg_files else installed, name), dst)
     src_inc = os.path.join(installed, "include")
     for root, _, names in os.walk(src_inc):
         rel = os.path.relpath(root, src_inc)
@@ -93,12 +123,21 @@ def apply() -> None:
     installed = os.path.dirname(os.path.realpath(spec.origin))
     files = _BASES[tag]
     patch_inc = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dg_mega_patch_data", tag, "include")
+    if not os.path.isdir(patch_inc):  # module served from an overlay: the set's data stays under the sglang root
+        patch_inc = os.path.join(os.path.dirname(os.path.abspath(sys.modules["sglang"].__file__)), "srt", "dg_mega_patch_data", tag, "include")
     bad = [f for f, want in files.items() if _sha256(os.path.join(installed, "include", f)) != want]
     if bad:
         _say(f"set {tag} NOT engaged: installed headers differ from the set's base: {bad}")
         return
+    pkg_files = _PACKAGE_BASES.get(tag, {})
+    patch_pkg = os.path.join(os.path.dirname(patch_inc), "package")
+    bad = [f for f, want in pkg_files.items() if _sha256(os.path.join(installed, f)) != want]
+    if bad:
+        _say(f"set {tag} NOT engaged: installed package files differ from the set's base: {bad}")
+        return
     key = hashlib.sha256(
-        (installed + "".join(_sha256(os.path.join(patch_inc, f)) for f in sorted(files))).encode()
+        (installed + "".join(_sha256(os.path.join(patch_inc, f)) for f in sorted(files))
+         + "".join(_sha256(os.path.join(patch_pkg, f)) for f in sorted(pkg_files))).encode()
     ).hexdigest()[:12]
     root = os.path.join(envs.SGLANG_DG_MEGA_PATCH_ROOT.get(), f"{tag}-{key}")
     mirror_pkg = os.path.join(root, "deep_gemm")
@@ -108,7 +147,7 @@ def apply() -> None:
         with open(os.path.join(root, ".lock"), "w") as lk:  # one builder per node; the others wait here
             fcntl.flock(lk, fcntl.LOCK_EX)
             if not os.path.exists(done):
-                _build_mirror(installed, patch_inc, files, mirror_pkg)
+                _build_mirror(installed, patch_inc, files, mirror_pkg, patch_pkg, pkg_files)
                 open(done, "w").close()
     if root in sys.path:
         return
@@ -119,5 +158,7 @@ def apply() -> None:
     cache = envs.SGLANG_DG_CACHE_DIR.get().rstrip("/")
     if not cache.endswith(f"dgpatch-{tag}-{key}"):
         os.environ["SGLANG_DG_CACHE_DIR"] = os.path.join(cache, f"dgpatch-{tag}-{key}")
-    _say(f"set {tag} engaged: deep_gemm from {mirror_pkg} (base {installed}), patched "
-         + ", ".join(f"{f}={_sha256(os.path.join(mirror_pkg, 'include', f))[:12]}" for f in sorted(files)))
+    patched = [f"{f}={_sha256(os.path.join(mirror_pkg, 'include', f))[:12]}" for f in sorted(files)]
+    patched += [f"{f}={_sha256(os.path.join(mirror_pkg, f))[:12]}" for f in sorted(pkg_files)]
+    words = "".join(f"; {w}={os.environ.get(w, 'unset')}" for w in _PACKAGE_WORDS.get(tag, ()))
+    _say(f"set {tag} engaged: deep_gemm from {mirror_pkg} (base {installed}), patched " + ", ".join(patched) + words)
