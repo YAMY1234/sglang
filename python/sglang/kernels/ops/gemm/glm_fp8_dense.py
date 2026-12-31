@@ -23,9 +23,10 @@ _SM107 = {
 }
 
 
-# Rows per block of the separate conversion and of the SiLU-and-multiply conversion; the unit rig times 1 / 4 / 8 / 16.
+# Rows per block of the separate conversion and of the SiLU-and-multiply conversion. GB300, 16,384 rows, back to back:
+# SiLU 26.4 us at 1 row, 28.4 at 4, 31.5 at 8, 32.8 at 16; the separate conversion is equal at 1 and 4.
 QUANT_ROWS = 1
-SILU_ROWS = 4
+SILU_ROWS = 1
 _ROW_VARIANTS = (1, 4, 8, 16)
 _FILES = ["elementwise/rmsnorm.cuh", "elementwise/activation.cuh", "gemm/glm_fp8_dense.cuh"]
 
