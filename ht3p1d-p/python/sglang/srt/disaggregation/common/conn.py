@@ -7,7 +7,7 @@ import logging
 import struct
 import threading
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from contextlib import nullcontext
 from typing import (
     Dict,
@@ -372,6 +372,10 @@ class CommonKVManager(BaseKVManager):
     transfer_timeout_any_state: bool = False
     mamba_state_last: bool = False
     deferred_bootstrap: Optional[DeferredBootstrap] = None
+    # PP0's first rank under prefill_complete (set by event_loop_pp_disagg_prefill): rooms
+    # decode cancelled (ABORT) while this rank held their sender, for ingest_requests. A
+    # sender opened later fails at creation on the room the table keeps failed.
+    cancelled_rooms: Optional[deque] = None
     # PP0 sends readiness at admission (SGLANG_PP_PD_READY_AT_ADMIT; the prefill loop confirms).
     ready_at_admit: bool = False
     # With ready_at_admit: the last stage sends it when it launches the request's last
@@ -936,6 +940,8 @@ class CommonKVManager(BaseKVManager):
         self.deferred_bootstrap.fail(room)
         if room in self.request_status and self.request_status[room] != KVPoll.Success:
             self.update_status(room, KVPoll.Failed)
+            if self.cancelled_rooms is not None:
+                self.cancelled_rooms.append(room)
         return False
 
     def kv_send_ended(self, bootstrap_room: int) -> bool:

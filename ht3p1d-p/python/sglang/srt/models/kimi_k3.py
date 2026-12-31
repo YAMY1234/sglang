@@ -6,6 +6,8 @@
 #   - MLA output gate (mla_use_output_gate)
 #   - Full-rank KDA gate (use_full_rank_gate)
 
+import copy
+import dataclasses
 import json
 import logging
 import os
@@ -99,7 +101,7 @@ from sglang.srt.layers.linear import (
     RowParallelLinear,
     resolve_linear_parallel_group,
 )
-from sglang.srt.layers.logits_processor import LogitsProcessor
+from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
 from sglang.srt.layers.moe import route_quant_handoff
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
@@ -133,7 +135,11 @@ from sglang.srt.managers.schedule_batch import (
     MultimodalDataItem,
     MultimodalInputs,
 )
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.model_executor.forward_batch_info import (
+    ForwardBatch,
+    ForwardMode,
+    PPProxyTensors,
+)
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
     is_in_breakable_cuda_graph,
@@ -187,6 +193,7 @@ from sglang.srt.runtime_context import (
     linear_attn_tp_rank,
     linear_attn_tp_size,
 )
+from sglang.srt.speculative.dflash_draft_ring import draft_tap_rows, pack_tap_rows
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import is_hip, is_npu, make_pp_layers
 from sglang.srt.utils.common import (
@@ -421,6 +428,16 @@ def _k3_bfa_side_gemm(
 
 def _cdiv(a: int, b: int) -> int:
     return (a + b - 1) // b
+
+
+def _k31_rows_logits_metadata(forward_batch: ForwardBatch) -> LogitsMetadata:
+    """Logits metadata for final hidden states cut to one row per request (SGLANG_K31_LAST_LAYER_ROWS)."""
+    n = forward_batch.extend_seq_lens.shape[0]
+    return dataclasses.replace(
+        LogitsMetadata.from_forward_batch(forward_batch),
+        extend_seq_lens=forward_batch.extend_seq_lens.new_ones(n),
+        extend_seq_lens_cpu=[1] * n,
+    )
 
 
 def _cat_last(tensors, out: Optional[torch.Tensor]) -> torch.Tensor:
@@ -5405,6 +5422,9 @@ class KimiK3LinearModel(nn.Module):
         self.config = config
         self.pp_group = get_parallel().pp_group
         self.dspark_layers_to_capture: Optional[list[int]] = None
+        # This forward's last layer ran its FFN on the sampled rows only (SGLANG_K31_LAST_LAYER_ROWS).
+        self._k31_rows_cut = False
+        self._k31_rows_engaged = 0
         self._dp_attention = is_dp_attention_enabled()
         # Whether K3's SP collective is enabled on this rank, which the layers'
         # stage declarations depend on: settled once, before any is built.
@@ -5628,7 +5648,13 @@ class KimiK3LinearModel(nn.Module):
             if self._pp_half is not None and self._pp_half.tail_attn
             else None
         )
-        for i in range(self.start_layer, self.end_layer):
+        last_rows = (
+            self._k31_last_rows(forward_batch, captures, attn_half_layer)
+            if envs.SGLANG_K31_LAST_LAYER_ROWS.get()
+            else None
+        )
+        self._k31_rows_cut = last_rows is not None
+        for i in range(self.start_layer, self.end_layer - self._k31_rows_cut):
             with get_global_expert_distribution_recorder().with_current_layer(i):
                 hidden_states = (
                     self.layers[i].forward_attn_half
@@ -5653,6 +5679,21 @@ class KimiK3LinearModel(nn.Module):
                 aux_hidden_states.append(
                     self._dspark_capture_stream(i, hidden_states, forward_batch)
                 )
+        if last_rows is not None:
+            with get_global_expert_distribution_recorder().with_current_layer(
+                self.end_layer - 1
+            ):
+                hidden_states = self._k31_last_layer_rows(
+                    positions, hidden_states, forward_batch, zero_allocator, last_rows
+                )
+            if self._k31_rows_cut:
+                self._k31_rows_engaged += 1
+                n = self._k31_rows_engaged
+                if n & (n - 1) == 0 or n % 1000 == 0:
+                    logger.info(
+                        f"K31_LAST_LAYER_ROWS ENGAGED pid={os.getpid()} layer={self.end_layer - 1} "
+                        f"rows={len(last_rows)} tokens={positions.shape[0]} count={n}"
+                    )
         k3_sp_rs_overlap.check_consumed()
 
         if not self.pp_group.is_last_rank:
@@ -5677,17 +5718,18 @@ class KimiK3LinearModel(nn.Module):
                 )
             return proxy_tensors
 
-        hidden_states = residual_batch.final_norm(
-            hidden_states,
-            forward_batch,
-            self._final_read,
-            capture=(
-                aux_hidden_states.capture
-                if captures_at_input and self.end_layer - 1 in captures
-                else None
-            ),
-            skip_empty=True,
-        )
+        if last_rows is None or len(last_rows):
+            hidden_states = residual_batch.final_norm(
+                hidden_states,
+                forward_batch,
+                self._final_read,
+                capture=(
+                    aux_hidden_states.capture
+                    if captures_at_input and self.end_layer - 1 in captures
+                    else None
+                ),
+                skip_empty=True,
+            )
         if self.attn_bank is not None:
             self.attn_bank.close()
 
@@ -5696,6 +5738,76 @@ class KimiK3LinearModel(nn.Module):
         if self.dspark_layers_to_capture is not None:
             return hidden_states, aux_hidden_states
         return hidden_states
+
+    def _k31_last_rows(self, forward_batch, captures, attn_half_layer):
+        """SGLANG_K31_LAST_LAYER_ROWS: the rows read after the model's last layer when this forward may run that
+        layer's FFN and the final read on them alone: each request's last row (the logits processor's), on the device
+        and without a sync; () for a middle chunk of one prompt, which samples nothing. None: every row, as today."""
+        fb, last = forward_batch, self.config.num_hidden_layers - 1
+        mlp = self.layers[last].mlp if self.end_layer - 1 == last else None
+        if (
+            not self.pp_group.is_last_rank
+            or self.attn_bank is None
+            or mlp is None
+            or last in captures
+            or attn_half_layer is not None
+            or fb.forward_mode != ForwardMode.EXTEND
+            or fb.return_logprob
+            or fb.return_hidden_states_before_norm
+            or fb.multi_item_delimiter_indices is not None
+            or fb.token_indices_to_pool is not None
+            # FULL capture without taps stores the final hidden state of every row.
+            or (
+                fb.capture_hidden_mode is not None
+                and fb.capture_hidden_mode.is_full()
+                and not captures
+            )
+            or is_cp_active(fb)
+            or get_parallel().attn_tp_size != 1
+            or (isinstance(mlp, KimiK3MoE) and mlp._use_mega_moe)
+            or torch.cuda.is_current_stream_capturing()
+            or is_in_breakable_cuda_graph()
+        ):
+            return None
+        if fb.batch_size == 1 and not fb.contains_last_prefill_chunk:
+            return ()
+        return torch.cumsum(fb.extend_seq_lens, dim=0) - 1
+
+    def _k31_last_layer_rows(
+        self, positions, hidden_states, forward_batch, zero_allocator, rows
+    ):
+        """The last layer under SGLANG_K31_LAST_LAYER_ROWS: the attention on every row as today, which writes the KV
+        and index keys of every token; then its output, the written residual and the bank are cut to ``rows`` and the
+        FFN runs on those. With no row, nothing runs after the KV write and the logits read zeros."""
+        layer = self.layers[self.end_layer - 1]
+        hidden_states = layer.attn_boundary.prepare(hidden_states, forward_batch)
+        hidden_states = layer._run_self_attn(
+            hidden_states, positions, forward_batch, zero_allocator
+        )
+        stream = residual_batch.stream_of(forward_batch)
+        if not len(rows):
+            residual_batch.clear(forward_batch)
+            return hidden_states.new_zeros(
+                (forward_batch.batch_size, hidden_states.shape[-1])
+            )
+        if (
+            isinstance(hidden_states, torch.Tensor)
+            and stream.pending is None
+            and stream.transport is None
+        ):
+            bank = self.attn_bank.require()
+            cut = copy.copy(bank)
+            cut.block_residual = bank.block_residual.index_select(0, rows)
+            self.attn_bank.current = cut
+            if stream.residual is not None:
+                stream.residual = stream.residual.index_select(0, rows)
+            hidden_states = hidden_states.index_select(0, rows)
+        else:
+            self._k31_rows_cut = False  # a deferred attention output: every row
+        hidden_states = layer.attn_boundary.finish(hidden_states, forward_batch)
+        hidden_states = layer.ffn_boundary.prepare(hidden_states, forward_batch)
+        hidden_states = layer._run_mlp(hidden_states, forward_batch)
+        return layer.ffn_boundary.finish(hidden_states, forward_batch)
 
     def pp_proxy_bytes_per_token(
         self, itemsize: int, capture_layers: Optional[list[int]] = None
@@ -5910,14 +6022,45 @@ class KimiK3LinearForCausalLM(nn.Module):
             aux_hidden_states = None
             if self.capture_aux_hidden_states:
                 hidden_states, aux_hidden_states = hidden_states
-            return self.logits_processor(
+            keep = self._k31_tap_rows(forward_batch, aux_hidden_states)
+            if keep is not None:
+                # Packed where the processor would pack every row, before the logits.
+                taps = pack_tap_rows(
+                    aux_hidden_states, forward_batch.extend_seq_lens_cpu, keep
+                )
+                aux_hidden_states = None
+            out = self.logits_processor(
                 input_ids,
                 hidden_states,
                 self.lm_head,
-                forward_batch,
+                (
+                    _k31_rows_logits_metadata(forward_batch)
+                    if self.model._k31_rows_cut
+                    else forward_batch
+                ),
                 aux_hidden_states,
             )
+            if keep is not None:
+                out.hidden_states = taps
+            return out
         return hidden_states
+
+    def _k31_tap_rows(self, forward_batch, aux_hidden_states):
+        """SGLANG_DFLASH_DRAFT_TAP_ROWS: the rows of each request the DFLASH prefill keeps, when the taps can be cut
+        before they are packed (eager plain extend, FULL capture); the worker cuts them otherwise. None: every row."""
+        fb = forward_batch
+        if (
+            aux_hidden_states is None
+            or fb.forward_mode != ForwardMode.EXTEND
+            or fb.capture_hidden_mode is None
+            or not fb.capture_hidden_mode.is_full()
+            or self.logits_processor.keep_last_hidden_states
+            or is_cp_active(fb)
+            or torch.cuda.is_current_stream_capturing()
+            or is_in_breakable_cuda_graph()
+        ):
+            return None
+        return draft_tap_rows(fb.extend_seq_lens_cpu)
 
     def _forward_cp(
         self,

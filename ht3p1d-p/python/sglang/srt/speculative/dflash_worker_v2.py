@@ -94,7 +94,10 @@ from sglang.srt.speculative.dflash_draft_ring import (
     draft_kv_ring_enabled,
     draft_kv_ring_rows_per_req,
     draft_kv_ring_window_left,
+    draft_tap_rows,
+    pack_tap_rows,
     set_draft_kv_ring,
+    set_draft_tap_span,
 )
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
@@ -1314,6 +1317,16 @@ class DFlashWorkerV2(BaseSpecWorker):
                 self.corrector,
                 pool=self.draft_model_runner.token_to_kv_pool,
                 req_pool_rows=self.model_runner.req_to_token_pool.req_to_token.shape[0],
+            )
+        if envs.SGLANG_DFLASH_DRAFT_TAP_ROWS.get() and self.draft_kv_ring is not None:
+            # Prefill keeps the positions the longest ring it writes still holds.
+            set_draft_tap_span(
+                max(
+                    self.draft_kv_ring.span,
+                    0
+                    if self.corrector_context is None
+                    else self.corrector_context.ring.span,
+                )
             )
 
     def _k31ht_setup_ctxkv(self) -> Optional[K31HTCtxKvFuse]:
@@ -4254,12 +4267,20 @@ class DFlashWorkerV2(BaseSpecWorker):
             # Materialize prompt tokens into the draft KV cache immediately. This is required
             # for radix cache safety (the scheduler may update radix after prefill returns).
             device = next_token_ids.device
+            target_hidden = logits_output.hidden_states
+            extend_lens, starts = batch.extend_lens, batch.prefix_lens
+            keep = draft_tap_rows(extend_lens)
+            if keep is not None:
+                # Only each request's last ring span (SGLANG_DFLASH_DRAFT_TAP_ROWS); the
+                # target cut the taps before packing them unless it ran every row.
+                if target_hidden.shape[0] != sum(keep):
+                    target_hidden = pack_tap_rows(target_hidden, extend_lens, keep)
+                starts = [p + n - k for p, n, k in zip(starts, extend_lens, keep)]
+                extend_lens = keep
             # Enqueue metadata copies without waiting for the target prefill's
             # outstanding GPU work; the same stream orders their consumers.
-            ctx_lens = async_h2d(batch.extend_lens, dtype=torch.int32, device=device)
-            draft_seq_lens = async_h2d(
-                batch.prefix_lens, dtype=torch.int32, device=device
-            )
+            ctx_lens = async_h2d(extend_lens, dtype=torch.int32, device=device)
+            draft_seq_lens = async_h2d(starts, dtype=torch.int32, device=device)
 
             if batch.out_cache_loc is None:
                 raise RuntimeError(
@@ -4269,7 +4290,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 self.model_runner.prefill_attention_backend_str,
                 draft_seq_lens,
                 ctx_lens,
-                int(sum(batch.extend_lens)),
+                int(sum(extend_lens)),
             )
             if self.draft_kv_ring is not None:
                 self.draft_kv_ring.record_floors(batch.reqs, batch.prefix_lens)
@@ -4283,7 +4304,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 # The draft KV goes to the slots the target prefill just wrote.
                 draft_cache_loc = self._draft_write_ids(kv_loc_plan)
             self._append_target_hidden_to_draft_kv_by_loc(
-                target_hidden=logits_output.hidden_states,
+                target_hidden=target_hidden,
                 cache_loc=draft_cache_loc,
                 positions=positions,
                 extend_lens=ctx_lens,

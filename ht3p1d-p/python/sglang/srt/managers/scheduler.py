@@ -3014,6 +3014,8 @@ class Scheduler(
             and get_parallel().attn_cp_rank == 0
         ):
             local_reqs = self._poll_timeout_aborts()
+            if self._pp_cancelled_rooms:
+                local_reqs += self._pp_pd_cancel_aborts()
             if self._pp_headroom_gate:
                 local_reqs += self._pp_pd_headroom_snapshot()
         recv_start_ns = time.monotonic_ns()

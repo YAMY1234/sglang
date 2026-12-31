@@ -562,6 +562,9 @@ class DFlashDraftKVRing:
 
 
 _active_ring: Optional[DFlashDraftKVRing] = None
+# SGLANG_DFLASH_DRAFT_TAP_ROWS: positions before a request's last ``_tap_span`` reach
+# no ring row (every ring's extend_locs sends them to the sink), so prefill drops them.
+_tap_span: Optional[int] = None
 
 
 def set_draft_kv_ring(ring: Optional[DFlashDraftKVRing]) -> None:
@@ -572,3 +575,30 @@ def set_draft_kv_ring(ring: Optional[DFlashDraftKVRing]) -> None:
 def get_draft_kv_ring() -> Optional[DFlashDraftKVRing]:
     """This process's draft KV ring, for PD state registration and payloads."""
     return _active_ring
+
+
+def set_draft_tap_span(span: Optional[int]) -> None:
+    global _tap_span
+    _tap_span = span
+
+
+def draft_tap_rows(extend_lens) -> Optional[List[int]]:
+    """Rows a prefill keeps of each request's extend for the draft KV writers: its
+    last ``min(extend_len, span)``. None when off or when that is every row."""
+    if _tap_span is None:
+        return None
+    keep = [min(int(n), _tap_span) for n in extend_lens]
+    return keep if sum(keep) < sum(int(n) for n in extend_lens) else None
+
+
+def pack_tap_rows(taps, extend_lens, keep: List[int]) -> torch.Tensor:
+    """The kept rows of request-major taps (one tensor or a list to concatenate on the
+    last dim), packed; one cat per request reads only its kept rows."""
+    taps = [taps] if isinstance(taps, torch.Tensor) else list(taps)
+    out = taps[0].new_empty((sum(keep), sum(t.shape[-1] for t in taps)))
+    end = row = 0
+    for n, k in zip(extend_lens, keep):
+        end += int(n)
+        torch.cat([t[end - k : end] for t in taps], dim=-1, out=out[row : row + k])
+        row += k
+    return out

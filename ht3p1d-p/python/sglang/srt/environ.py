@@ -790,6 +790,10 @@ class Envs:
     # Diagnostics: the recording rank follows each stored KDA / Mamba resume state (insert tip) and logs every N
     # seconds which admissions found KV past their served prefix with the state gone, and which path freed it; 0 = off.
     SGLANG_K31_STATE_FATE_RIDER_S = EnvInt(0)
+    # Last pipeline stage, last layer, a plain extend that only samples each request's last row: 1 = that layer's
+    # attention runs (and writes KV) on every row, its FFN and the final read only on the sampled rows; a middle chunk
+    # of one prompt stops after the KV write. 2 = reserved for the attention query side too (runs as 1). 0 = off.
+    SGLANG_K31_LAST_LAYER_ROWS = EnvInt(0)
     # Keep live sessions' resume states (the KDA / Mamba state at each request-end insert's tip) in
     # the tree: A = the per-path cap walk skips the newest such tip below its tail; B = a tip's host
     # copy is host-locked (one per root path, at most PIN_FRAC of the host Mamba slots). See
@@ -2157,6 +2161,9 @@ class Envs:
     # Under DCP, give every rank the whole draft KV ring and attend its own TP
     # heads locally (no DCP exchange in the draft). Needs the ring and a DCP-1 prefill.
     SGLANG_K31_DRAFT_NO_DCP = EnvBool(False)
+    # With the ring, prefill projects and writes the draft KV of each request's last
+    # ring span of rows only (the rest went to the sink row); off by default.
+    SGLANG_DFLASH_DRAFT_TAP_ROWS = EnvBool(False)
     # Gather DFLASH candidate top-k in one multicast all-gather.
     SGLANG_OPT_DFLASH_FUSED_CANDIDATE_AG = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get

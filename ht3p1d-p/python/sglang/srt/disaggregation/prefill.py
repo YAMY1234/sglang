@@ -82,7 +82,7 @@ from sglang.srt.disaggregation.utils import (
     setup_state_kv_args,
 )
 from sglang.srt.environ import PPEarlySendLinkerLevel, envs
-from sglang.srt.managers.io_struct import DecodeHeadroomReq, PPLoadVerdictReq
+from sglang.srt.managers.io_struct import AbortReq, DecodeHeadroomReq, PPLoadVerdictReq
 from sglang.srt.speculative.dflash_draft_ring import get_draft_kv_ring
 from sglang.srt.managers.schedule_batch import (
     FINISH_ABORT,
@@ -819,6 +819,9 @@ class SchedulerDisaggregationPrefillMixin:
     # SGLANG_PD_DECODE_HEADROOM with SGLANG_PP_PD_READY_AT_ADMIT (set by
     # event_loop_pp_disagg_prefill): admission skips a decode DP whose relayed credit is spent.
     _pp_headroom_gate: bool = False
+    # PP0's first rank under prefill_complete (set by event_loop_pp_disagg_prefill): the
+    # KV manager's cancelled_rooms, drained by _pp_pd_cancel_aborts.
+    _pp_cancelled_rooms: Optional[deque] = None
     # SGLANG_PD_DECODE_CREDIT_SOL with the gate (set there): PP0 adds to each decode DP's
     # relayed credit its share of the DP's release rate times L, PP0's average time from
     # admission to readiness (the last stage's launch of the last chunk), measured at each
@@ -938,6 +941,8 @@ class SchedulerDisaggregationPrefillMixin:
         sender = getattr(req, "disagg_kv_sender", None)
         if sender is not None and hasattr(sender, "abort"):
             sender.abort()
+            # Only clear() closes the room's bootstrap record (owner) and status.
+            sender.clear()
         maybe_release_metadata_buffer(req, self.req_to_metadata_buffer_idx_allocator)
         if req.kv.holds_kv or req.kv.holds_mamba:
             release_kv_cache(req, self.tree_cache, checkpoint=False)
@@ -2460,6 +2465,57 @@ class SchedulerDisaggregationPrefillMixin:
             )
         ]
 
+    def _pp_pd_cancel_aborts(self: Scheduler) -> List[AbortReq]:
+        """PP0's first rank: an AbortReq for each waiting request decode cancelled before
+        its admission, relayed with the requests so every stage drops it in the same pass
+        (abort_request). A room whose request is still in the bootstrap queue is kept for
+        the next pass (its relayed poll may still move it here); any other is done: an
+        admitted request keeps today's path."""
+        cancelled = self._pp_cancelled_rooms
+        rooms = {cancelled.popleft() for _ in range(len(cancelled))}
+        queue = self.disagg_prefill_bootstrap_queue
+        table = queue.kv_manager.deferred_bootstrap.rooms
+        found = [req for req in self.waiting_queue if req.bootstrap_room in rooms]
+        aborts, tokens, live = [], 0, None
+        for req in found:
+            state = table.get(req.bootstrap_room)
+            # (the room's state, not the rid: a later round of the rid is not cancelled)
+            if (
+                req.disagg_admit_noted
+                or not req.pending_bootstrap
+                or state is None
+                or not state.failed
+            ):
+                continue
+            if live is None:
+                live = set(
+                    chain(
+                        self.waiting_queue,
+                        queue.queue,
+                        self.disagg_prefill_inflight_queue,
+                        self.collect_inflight_reqs(),
+                        (self.chunked_req,) if self.chunked_req is not None else (),
+                    )
+                )
+            # abort_request matches rid prefixes: wait while another rid starts with it.
+            if any(r is not req and r.rid.startswith(req.rid) for r in live):
+                cancelled.append(req.bootstrap_room)
+                continue
+            aborts.append(AbortReq(rid=req.rid))
+            tokens += admission_tokens(req)
+        rooms.difference_update(req.bootstrap_room for req in found)
+        cancelled.extend(
+            req.bootstrap_room for req in queue.queue if req.bootstrap_room in rooms
+        )
+        if aborts:
+            logger.info(
+                "PP PD prefill: %d waiting requests (%d tokens) decode cancelled before "
+                "admission leave the queue on every stage.",
+                len(aborts),
+                tokens,
+            )
+        return aborts
+
     def _pp_pd_new_decode_dsts(
         self: Scheduler, credits: Dict[str, Tuple[int, int]]
     ) -> Dict[str, str]:
@@ -2708,6 +2764,13 @@ class SchedulerDisaggregationPrefillMixin:
             if not 0 <= stage <= last:
                 raise ValueError(f"SGLANG_PP_PD_READY_STAGE={stage}: 0 .. {last}")
             kv_mgr.ready_stage = stage
+            parallel = get_parallel()
+            if (
+                parallel.pp_rank == 0
+                and parallel.attn_tp_rank == 0
+                and parallel.attn_cp_rank == 0
+            ):
+                kv_mgr.cancelled_rooms = self._pp_cancelled_rooms = deque()
         self._pp_headroom_gate = (
             self._pp_ready_at_admit
             and envs.SGLANG_PD_DECODE_HEADROOM.get()
