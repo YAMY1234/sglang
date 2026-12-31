@@ -1301,6 +1301,23 @@ class GlmMoeDsaForCausalLM(DeepseekV2ForCausalLM):
             from sglang.srt.models.deepseek_common.glm_fp8_dense import install
 
             install(self.model, _GLM_P_FP8_DENSE, logger)
+        for layers, held in (
+            (self.model.pp_ffn_to, "attention only"),
+            (self.model.pp_ffn_from, "ffn only"),
+        ):
+            for i in layers:
+                layer = self.model.layers[i]
+                storages = {
+                    t.untyped_storage().data_ptr(): t.untyped_storage().nbytes()
+                    for t in (*layer.parameters(), *layer.buffers())
+                }
+                logger.info(
+                    "PP FFN handoff: stage %d layer %d %s, weights %.2f GB",
+                    self.model.pp_group.rank_in_group,
+                    i,
+                    held,
+                    sum(storages.values()) / 1e9,
+                )
         if precompile_sm107_splitk_tactics():
             logger.info("Precompiled SM107 BF16 split-K GEMM tactics for GLM-5")
 

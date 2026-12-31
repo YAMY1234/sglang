@@ -45,9 +45,14 @@ def install(model, selection, logger):
     names = {name.strip() for name in selection.split(",")}
     methods = {}
     before = after = count = 0
-    for i in range(model.start_layer, min(model.end_layer, 78)):
+    # A stage may hold a layer's attention or FFN only (SGLANG_PP_FFN_HANDOFF_STAGES).
+    attn, ffn = range(model.start_layer, model.end_layer), model.ffn_layers
+    for i in range(min(attn.start, ffn.start), min(max(attn.stop, ffn.stop), 78)):
         block = model.layers[i]
-        for name, path in (_ATTN | (_DENSE if i < 3 else _SHARED)).items():
+        modules = (_ATTN if i in attn else {}) | (
+            (_DENSE if i < 3 else _SHARED) if i in ffn else {}
+        )
+        for name, path in modules.items():
             if name not in names and "all" not in names:
                 continue
             layer = block.get_submodule(path)

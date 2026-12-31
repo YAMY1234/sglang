@@ -2319,6 +2319,9 @@ class Envs:
     # Autotuned and byte-checked against today's path at start-up; logs MLA_Q_FP8_GEMM ENGAGED / OFF.
     SGLANG_MLA_Q_FP8_GEMM = EnvBool(False)
     SGLANG_GLM_P_FP8_DENSE = EnvStr("")
+    # PP prefill (GLM-5.2): comma-separated stage ranks whose last layer's FFN (post-attention norm, router,
+    # experts) runs on the next stage, which receives the attention output and residual instead of the layer output.
+    SGLANG_PP_FFN_HANDOFF_STAGES = EnvStr("")
     # NVFP4 P prefill: convert each request's whole context into the FP8 scratch in logical order
     # (pick -> request offset + position) instead of the slot compaction, when the batch's context
     # (sum of seq_lens) is <= SGLANG_DSA_P_LOGICAL_GATHER_MAX_ROWS; above it, the compaction runs.

@@ -139,6 +139,17 @@ def expert_input_scale_has_destination(
 NVFP4_CKPT_FP8_ATTN_QUANT_MODULES = ["q_b_proj"]
 
 
+_FFN_PART_RE = re.compile(r"\.layers\.\d+\.(mlp|post_attention_layernorm)\.")
+
+
+def _holds_layer_part(model, layer_id: int, name: str) -> bool:
+    """Whether this pipeline stage holds the part of the layer ``name`` is in:
+    with SGLANG_PP_FFN_HANDOFF_STAGES a stage's last FFN is on the next stage."""
+    if hasattr(model, "ffn_layers") and _FFN_PART_RE.search(name):
+        return layer_id in model.ffn_layers
+    return model.start_layer <= layer_id < model.end_layer
+
+
 def _clone_if_runai_streamed_tensor(tensor: torch.Tensor) -> torch.Tensor:
     if getattr(tensor, RUNAI_STREAMER_TENSOR_ATTR, False):
         return tensor.clone().detach()
@@ -376,10 +387,7 @@ class DeepseekV2WeightLoaderMixin:
                 if (
                     layer_id is not None
                     and hasattr(self.model, "start_layer")
-                    and (
-                        layer_id < self.model.start_layer
-                        or layer_id >= self.model.end_layer
-                    )
+                    and not _holds_layer_part(self.model, layer_id, name)
                 ):
                     continue
                 if self.num_fused_shared_experts > 0 and "mlp.shared_experts" in name:

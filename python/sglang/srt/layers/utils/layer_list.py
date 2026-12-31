@@ -16,7 +16,7 @@
 from __future__ import annotations
 
 import functools
-from typing import Any, Callable, Dict, Optional, Protocol, Sequence, Tuple
+from typing import Any, Callable, Dict, NamedTuple, Optional, Protocol, Sequence, Tuple
 
 import torch
 
@@ -26,6 +26,16 @@ from sglang.srt.runtime_context import get_parallel
 
 class LayerFn(Protocol):
     def __call__(self, idx: int, prefix: str) -> torch.nn.Module: ...
+
+
+class SplitLayer(NamedTuple):
+    """A layer whose first ``stages`` declared stages run on the pipeline rank
+    whose last layer it is, and the rest first thing on the next rank.
+    ``part_fn(idx, prefix, first)`` builds the part a rank holds."""
+
+    index: int
+    stages: int
+    part_fn: Callable[..., torch.nn.Module]
 
 
 def make_layers(
@@ -38,6 +48,7 @@ def make_layers(
     offloader_kwargs: Optional[Dict[str, Any]] = None,
     final_read: Optional[Any] = None,
     stage_facts: Optional[Callable[[int], Sequence[Any]]] = None,
+    split_layers: Sequence[SplitLayer] = (),
 ) -> Tuple[torch.nn.Module, int, int]:
     """Make a list of layers with the given layer function.
 
@@ -50,6 +61,8 @@ def make_layers(
     for its own declarations. A model whose layers declare stages must give
     it to run under pipeline parallelism. ``final_read`` is the stack's
     terminal read when it is not a plain final norm (see layer_stack).
+    A rank that receives a ``split_layers`` entry's second part holds it at
+    the layer's index, below ``start_layer``.
     """
     # circular imports
     from sglang.srt.distributed import get_pp_indices
@@ -76,23 +89,47 @@ def make_layers(
             return functools.partial(stage_facts, idx)
         return functools.partial(_no_stage_facts, layer_fn)
 
+    head = next((s for s in split_layers if s.index == start_layer - 1), None)
+    tail = next((s for s in split_layers if s.index == end_layer - 1), None)
+
+    def part(split, first):
+        def facts():
+            declared = tuple(stage_facts(split.index))
+            return declared[: split.stages] if first else declared[split.stages :]
+
+        return facts
+
     def build(stack, idx):
         appended = len(stack.appends)
-        layer = layer_fn(idx=idx, prefix=add_prefix(idx, prefix))
+        prefixed = add_prefix(idx, prefix)
+        if head is not None and idx == head.index:
+            layer, expected = head.part_fn(idx, prefixed, False), part(head, False)
+        elif tail is not None and idx == tail.index:
+            layer, expected = tail.part_fn(idx, prefixed, True), part(tail, True)
+        else:
+            layer = layer_fn(idx=idx, prefix=prefixed)
+            expected = lambda: stage_facts(idx)
         if stage_facts is not None and (pp_size or 1) > 1:
             # Another rank binds this layer's stages from stage_facts alone.
-            check_declared_stages(stack, appended, stage_facts(idx), f"layer {idx}")
+            check_declared_stages(stack, appended, expected(), f"layer {idx}")
         return layer
 
+    previous_layers = [neighbour(idx) for idx in reversed(range(start_layer))]
+    next_layers = [neighbour(idx) for idx in range(end_layer, num_hidden_layers)]
+    if head is not None:
+        previous_layers[0] = part(head, True)
+    if tail is not None:
+        next_layers.insert(0, part(tail, False))
+    first_built = start_layer - (head is not None)
     with layer_stack(
-        previous_layers=[neighbour(idx) for idx in reversed(range(start_layer))],
-        next_layers=[neighbour(idx) for idx in range(end_layer, num_hidden_layers)],
+        previous_layers=previous_layers,
+        next_layers=next_layers,
         final_read=final_read,
     ) as stack:
         modules = torch.nn.ModuleList(
-            [PPMissingLayer(return_tuple=return_tuple) for _ in range(start_layer)]
+            [PPMissingLayer(return_tuple=return_tuple) for _ in range(first_built)]
             + get_offloader().wrap_modules(
-                (build(stack, idx) for idx in range(start_layer, end_layer)),
+                (build(stack, idx) for idx in range(first_built, end_layer)),
                 **(offloader_kwargs or {}),
             )
             + [
@@ -113,6 +150,7 @@ def make_pp_layers(
     offloader_kwargs: Optional[Dict[str, Any]] = None,
     final_read: Optional[Any] = None,
     stage_facts: Optional[Callable[[int], Sequence[Any]]] = None,
+    split_layers: Sequence[SplitLayer] = (),
 ) -> Tuple[torch.nn.Module, int, int]:
     """Make this pipeline stage's layers, and return them with the stage's range.
 
@@ -130,6 +168,7 @@ def make_pp_layers(
         offloader_kwargs=offloader_kwargs,
         final_read=final_read,
         stage_facts=stage_facts,
+        split_layers=split_layers,
     )
 
 

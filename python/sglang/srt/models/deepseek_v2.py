@@ -84,7 +84,7 @@ from sglang.srt.configs.model_config import (
     is_glm_moe_dsa,
     mla_attention_dcp_size,
 )
-from sglang.srt.distributed import divide
+from sglang.srt.distributed import divide, get_pp_indices
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
@@ -187,7 +187,7 @@ from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope_wrapper
 from sglang.srt.layers.utils import PPMissingLayer
 from sglang.srt.layers.utils.common import add_prefix
-from sglang.srt.layers.utils.layer_list import make_pp_layers
+from sglang.srt.layers.utils.layer_list import SplitLayer, make_pp_layers
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -2827,6 +2827,10 @@ def _use_megamoe_epilogue_fusion() -> bool:
 
 
 class DeepseekV2DecoderLayer(nn.Module):
+    # The half of the layer this module holds under SGLANG_PP_FFN_HANDOFF_STAGES
+    # ("attn" or "ffn", see DeepseekV2AttentionHalf); None: the whole layer.
+    part: Optional[str] = None
+
     def __init__(
         self,
         config: PretrainedConfig,
@@ -2860,28 +2864,29 @@ class DeepseekV2DecoderLayer(nn.Module):
             # The NextN draft must match the NoPE target layers, or its Q/K
             # and the KV it verifies against live in different spaces.
             skip_rope = True
-        self.self_attn = DeepseekV2AttentionMLA(
-            config=config,
-            hidden_size=self.hidden_size,
-            num_heads=config.num_attention_heads,
-            qk_nope_head_dim=config.qk_nope_head_dim,
-            qk_rope_head_dim=config.qk_rope_head_dim,
-            v_head_dim=config.v_head_dim,
-            q_lora_rank=(
-                config.q_lora_rank if hasattr(config, "q_lora_rank") else None
-            ),
-            kv_lora_rank=config.kv_lora_rank,
-            rope_theta=rope_theta,
-            rope_scaling=rope_scaling,
-            max_position_embeddings=max_position_embeddings,
-            quant_config=quant_config,
-            layer_id=layer_id,
-            reduce_results=False,
-            prefix=add_prefix("self_attn", prefix),
-            alt_stream=alt_stream,
-            skip_rope=skip_rope,
-            is_nextn=is_nextn,
-        )
+        if self.part != "ffn":
+            self.self_attn = DeepseekV2AttentionMLA(
+                config=config,
+                hidden_size=self.hidden_size,
+                num_heads=config.num_attention_heads,
+                qk_nope_head_dim=config.qk_nope_head_dim,
+                qk_rope_head_dim=config.qk_rope_head_dim,
+                v_head_dim=config.v_head_dim,
+                q_lora_rank=(
+                    config.q_lora_rank if hasattr(config, "q_lora_rank") else None
+                ),
+                kv_lora_rank=config.kv_lora_rank,
+                rope_theta=rope_theta,
+                rope_scaling=rope_scaling,
+                max_position_embeddings=max_position_embeddings,
+                quant_config=quant_config,
+                layer_id=layer_id,
+                reduce_results=False,
+                prefix=add_prefix("self_attn", prefix),
+                alt_stream=alt_stream,
+                skip_rope=skip_rope,
+                is_nextn=is_nextn,
+            )
         if not hasattr(config, "q_lora_rank") and envs.SGLANG_USE_AG_AFTER_QLORA.get():
             raise ValueError(
                 "SGLANG_USE_AG_AFTER_QLORA only supports the model with q_lora_rank"
@@ -2891,43 +2896,52 @@ class DeepseekV2DecoderLayer(nn.Module):
             config, layer_id, is_nextn=is_nextn
         )
 
-        if self.is_layer_sparse:
-            self.mlp = DeepseekV2MoE(
-                config=config,
-                quant_config=moe_quant_config_override or quant_config,
-                prefix=add_prefix("mlp", prefix),
-                layer_id=self.layer_id,
-                alt_stream=alt_stream,
-                is_nextn=is_nextn,
-                reduce_results=False,
-            )
-        else:
-            mlp_parallel_group = "replicated" if is_dense_ffn_fully_dp() else "tp"
-            self.mlp = DeepseekV2MLP(
-                hidden_size=config.hidden_size,
-                intermediate_size=config.intermediate_size,
-                hidden_act=config.hidden_act,
-                quant_config=quant_config,
-                prefix=add_prefix("mlp", prefix),
-                parallel_group=mlp_parallel_group,
-                swiglu_limit=getattr(config, "swiglu_limit", None),
-                reduce_results=False,
-                allow_fused_down=False,
+        if self.part != "attn":
+            if self.is_layer_sparse:
+                self.mlp = DeepseekV2MoE(
+                    config=config,
+                    quant_config=moe_quant_config_override or quant_config,
+                    prefix=add_prefix("mlp", prefix),
+                    layer_id=self.layer_id,
+                    alt_stream=alt_stream,
+                    is_nextn=is_nextn,
+                    reduce_results=False,
+                )
+            else:
+                mlp_parallel_group = "replicated" if is_dense_ffn_fully_dp() else "tp"
+                self.mlp = DeepseekV2MLP(
+                    hidden_size=config.hidden_size,
+                    intermediate_size=config.intermediate_size,
+                    hidden_act=config.hidden_act,
+                    quant_config=quant_config,
+                    prefix=add_prefix("mlp", prefix),
+                    parallel_group=mlp_parallel_group,
+                    swiglu_limit=getattr(config, "swiglu_limit", None),
+                    reduce_results=False,
+                    allow_fused_down=False,
+                )
+
+        if self.part != "ffn":
+            self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        if self.part != "attn":
+            self.post_attention_layernorm = RMSNorm(
+                config.hidden_size, eps=config.rms_norm_eps
             )
 
-        self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.post_attention_layernorm = RMSNorm(
-            config.hidden_size, eps=config.rms_norm_eps
+        self._gfx95_quant_format = (
+            self._detect_gfx95_quant_format() if self.part != "ffn" else ""
         )
-
-        self._gfx95_quant_format = self._detect_gfx95_quant_format()
 
         # A subclass that brings its own norms builds the stages after them.
         if build_stages:
             self.attn_boundary, self.ffn_boundary = self._build_stages(
-                input_layernorm=self.input_layernorm,
-                post_attention_layernorm=self.post_attention_layernorm,
-                qkv_latent_func=self.self_attn.prepare_qkv_latent,
+                input_layernorm=getattr(self, "input_layernorm", None),
+                post_attention_layernorm=getattr(
+                    self, "post_attention_layernorm", None
+                ),
+                qkv_latent_func=(
+                    self.self_attn.prepare_qkv_latent if self.part != "ffn" else None
+                ),
             )
 
     @classmethod
@@ -2994,6 +3008,14 @@ class DeepseekV2DecoderLayer(nn.Module):
         attn, ffn = self.stage_facts(
             self.config, self.layer_id, is_nextn=self.is_nextn, **modules
         )
+        attn_stage = (
+            attn,
+            input_layernorm,
+            {"qkv_latent_func": qkv_latent_func, "fusions": fusions},
+        )
+        ffn_stage = (ffn, post_attention_layernorm, {"fusions": fusions})
+        if self.part == "ffn":
+            return None, append_stages(ffn_stage)[0]
         defer_decode_sum = getattr(self.self_attn, "defer_cp_decode_attn_tp", False)
         if (attn.ordinary_tp_group is not None) != defer_decode_sum:
             raise ValueError(
@@ -3001,14 +3023,9 @@ class DeepseekV2DecoderLayer(nn.Module):
             )
         if defer_decode_sum:
             configure_cp_decode_attn_tp(self.self_attn.o_proj, defer_all_reduce=True)
-        attn_boundary, ffn_boundary = append_stages(
-            (
-                attn,
-                input_layernorm,
-                {"qkv_latent_func": qkv_latent_func, "fusions": fusions},
-            ),
-            (ffn, post_attention_layernorm, {"fusions": fusions}),
-        )
+        if self.part == "attn":
+            return append_stages(attn_stage)[0], None
+        attn_boundary, ffn_boundary = append_stages(attn_stage, ffn_stage)
         return attn_boundary, ffn_boundary
 
     def _detect_gfx95_quant_format(self) -> str:
@@ -3066,6 +3083,34 @@ class DeepseekV2DecoderLayer(nn.Module):
         next_full_attention_layer_id: Optional[int] = None,
     ) -> torch.Tensor:
         hidden_states_orig = residual_access.buffer(hidden_states)
+        hidden_states, topk_indices = self.forward_attn(
+            positions,
+            hidden_states,
+            forward_batch,
+            zero_allocator,
+            llama_4_scaling=llama_4_scaling,
+            prev_topk_indices=prev_topk_indices,
+            captured_last_layer_outputs=captured_last_layer_outputs,
+            next_full_attention_layer_id=next_full_attention_layer_id,
+        )
+        hidden_states = self.forward_ffn(
+            hidden_states, forward_batch, gemm_output_zero_allocator, hidden_states_orig
+        )
+        return (hidden_states, topk_indices)
+
+    def forward_attn(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        zero_allocator: BumpAllocator,
+        gemm_output_zero_allocator: BumpAllocator = None,
+        llama_4_scaling: Optional[torch.Tensor] = None,
+        prev_topk_indices: Optional[torch.Tensor] = None,
+        captured_last_layer_outputs: Optional[AuxHiddenStateAccumulator] = None,
+        next_full_attention_layer_id: Optional[int] = None,
+    ):
+        """The attention half, through attn_boundary.finish; forward()'s signature."""
         hidden_states = self.attn_boundary.prepare(
             hidden_states,
             forward_batch,
@@ -3099,6 +3144,17 @@ class DeepseekV2DecoderLayer(nn.Module):
         )
 
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
+        return (hidden_states, topk_indices)
+
+    def forward_ffn(
+        self,
+        hidden_states,
+        forward_batch: ForwardBatch,
+        gemm_output_zero_allocator: BumpAllocator = None,
+        hidden_states_orig: Optional[torch.Tensor] = None,
+    ):
+        """The FFN half, from the attention's finished output. ``hidden_states_orig``:
+        the layer input's storage, which the MoE may write its output into."""
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
 
         if isinstance(self.mlp, DeepseekV2MLP):
@@ -3123,9 +3179,7 @@ class DeepseekV2DecoderLayer(nn.Module):
                 forward_batch,
                 gemm_output_zero_allocator,
             )
-        hidden_states = ffn_exit.finish(hidden_states)
-
-        return (hidden_states, topk_indices)
+        return ffn_exit.finish(hidden_states)
 
     def forward_kv_only(
         self,
@@ -3200,6 +3254,61 @@ class DeepseekV2DecoderLayer(nn.Module):
         return output
 
 
+class DeepseekV2AttentionHalf(DeepseekV2DecoderLayer):
+    """The last layer of a stage listed in SGLANG_PP_FFN_HANDOFF_STAGES: its
+    attention only. The stage sends the attention output and the residual."""
+
+    part = "attn"
+    forward = DeepseekV2DecoderLayer.forward_attn
+
+
+class DeepseekV2FfnHalf(DeepseekV2DecoderLayer):
+    """The previous stage's last layer's FFN, run before this stage's layers."""
+
+    part = "ffn"
+    forward = DeepseekV2DecoderLayer.forward_ffn
+
+
+def pp_ffn_handoff_layers(config) -> Tuple[int, ...]:
+    """The layers whose FFN runs on the stage after their attention's: the last
+    layer of each stage in SGLANG_PP_FFN_HANDOFF_STAGES."""
+    value = envs.SGLANG_PP_FFN_HANDOFF_STAGES.get()
+    if not value:
+        return ()
+    pp_size = get_parallel().pp_size
+    stages = sorted({int(stage) for stage in value.split(",")})
+    if pp_size == 1:
+        raise ValueError("SGLANG_PP_FFN_HANDOFF_STAGES needs pipeline parallelism")
+    outside = [stage for stage in stages if not 0 <= stage < pp_size - 1]
+    if outside:
+        raise ValueError(
+            f"SGLANG_PP_FFN_HANDOFF_STAGES={value}: stages {outside} have no next "
+            f"stage; with --pipeline-parallel-size {pp_size} use 0..{pp_size - 2}"
+        )
+    if get_exec().overlap.enable_two_batch_overlap:
+        raise ValueError("SGLANG_PP_FFN_HANDOFF_STAGES does not run two-batch overlap")
+    if _use_mnnvl_cutedsl_fusion() or _use_megamoe_epilogue_fusion():
+        raise ValueError(
+            "SGLANG_PP_FFN_HANDOFF_STAGES: the CuTe DSL and MegaMoE layer fusions "
+            "complete a sum or a MoE finalize inside the next norm, across the cut"
+        )
+    layers = tuple(
+        get_pp_indices(config.num_hidden_layers, stage, pp_size)[1] - 1
+        for stage in stages
+    )
+    dense = [
+        layer
+        for layer in layers
+        if not DeepseekV2DecoderLayer._is_layer_sparse(config, layer, is_nextn=False)
+    ]
+    if dense:
+        raise ValueError(
+            f"SGLANG_PP_FFN_HANDOFF_STAGES={value}: layers {dense} end their stage "
+            "with a dense FFN; only a MoE FFN moves"
+        )
+    return layers
+
+
 def pp_stage_needs_embedding(pp_group, speculative_algorithm) -> bool:
     """The first stage embeds inputs; the last supplies the EAGLE draft embedding."""
     return pp_group.is_first_rank or (
@@ -3244,16 +3353,20 @@ class DeepseekV2Model(nn.Module):
             else None
         )
 
-        self.layers, self.start_layer, self.end_layer = make_pp_layers(
-            config.num_hidden_layers,
-            lambda idx, prefix: DeepseekV2DecoderLayer(
+        def build_layer(cls, idx, prefix):
+            return cls(
                 config=config,
                 layer_id=idx,
                 quant_config=quant_config,
                 prefix=prefix,
                 alt_stream=self.alt_stream,
                 skip_rope=config.qk_rope_head_dim == 0,
-            ),
+            )
+
+        handoff = pp_ffn_handoff_layers(config)
+        self.layers, self.start_layer, self.end_layer = make_pp_layers(
+            config.num_hidden_layers,
+            lambda idx, prefix: build_layer(DeepseekV2DecoderLayer, idx, prefix),
             prefix=add_prefix("layers", prefix),
             offloader_kwargs=dict(
                 submodule_accessor=lambda layer: (
@@ -3280,6 +3393,31 @@ class DeepseekV2Model(nn.Module):
                 ),
             ),
             stage_facts=lambda idx: DeepseekV2DecoderLayer.stage_facts(config, idx),
+            split_layers=[
+                SplitLayer(
+                    idx,
+                    1,
+                    lambda idx, prefix, first: build_layer(
+                        DeepseekV2AttentionHalf if first else DeepseekV2FfnHalf,
+                        idx,
+                        prefix,
+                    ),
+                )
+                for idx in handoff
+            ],
+        )
+        # SGLANG_PP_FFN_HANDOFF_STAGES: the FFN this stage runs before its own
+        # layers (of the previous stage's last layer), and the one it sends on.
+        self.pp_ffn_from = tuple(i for i in handoff if i == self.start_layer - 1)
+        self.pp_ffn_to = tuple(i for i in handoff if i == self.end_layer - 1)
+        self.ffn_layers = range(
+            self.start_layer - len(self.pp_ffn_from),
+            self.end_layer - len(self.pp_ffn_to),
+        )
+        self.pp_entry = (
+            self.layers[self.start_layer - 1].ffn_boundary
+            if self.pp_ffn_from
+            else self.layers[self.start_layer].attn_boundary
         )
 
         local_layer_ids = list(range(self.start_layer, self.end_layer))
@@ -3395,9 +3533,7 @@ class DeepseekV2Model(nn.Module):
             initial_topk_indices = None
         else:
             assert pp_proxy_tensors is not None
-            hidden_states = self.layers[self.start_layer].attn_boundary.from_pp(
-                pp_proxy_tensors, forward_batch
-            )
+            hidden_states = self.pp_entry.from_pp(pp_proxy_tensors, forward_batch)
             initial_topk_indices = pp_proxy_tensors.tensors.get("topk_indices")
         index_topk_share = IndexTopKShareState(forward_batch, initial_topk_indices)
         if not self.pp_group.is_first_rank:
@@ -3456,6 +3592,16 @@ class DeepseekV2Model(nn.Module):
                 normal_end_layer = self.first_k_dense_replace
             elif self.first_k_dense_replace < normal_start_layer:
                 normal_end_layer = normal_start_layer = 0
+        for i in self.pp_ffn_from:
+            ctx = (
+                nullcontext()
+                if check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE)
+                else get_global_expert_distribution_recorder().with_current_layer(i)
+            )
+            with ctx:
+                hidden_states = self.layers[i](
+                    hidden_states, forward_batch, gemm_output_zero_allocator
+                )
         # Append-compatible, so the shared capture path below is unchanged.
         aux_hidden_states = AuxHiddenStatePacker(len(self.layers_to_capture))
         for i in range(normal_start_layer, normal_end_layer):
@@ -3588,7 +3734,7 @@ class DeepseekV2ForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
         self._routed_experts_weights_of_layer = LazyValue(
             lambda: {
                 layer_id: self.model.layers[layer_id].mlp.get_moe_weights()
-                for layer_id in range(self.model.start_layer, self.model.end_layer)
+                for layer_id in self.model.ffn_layers
                 if isinstance(self.model.layers[layer_id].mlp, DeepseekV2MoE)
             }
         )

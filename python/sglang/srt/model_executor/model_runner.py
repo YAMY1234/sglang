@@ -1339,6 +1339,15 @@ class ModelRunner:
         self.pp_group = get_parallel().pp_group
 
     def load_model(self):
+        if (
+            envs.SGLANG_PP_FFN_HANDOFF_STAGES.get()
+            and not self.is_draft_worker
+            and self.model_config.hf_config.architectures != ["GlmMoeDsaForCausalLM"]
+        ):
+            raise ValueError(
+                "SGLANG_PP_FFN_HANDOFF_STAGES is implemented for GlmMoeDsaForCausalLM "
+                f"only, not {self.model_config.hf_config.architectures}"
+            )
         tic_total = time.perf_counter()
         before_avail_memory = get_available_gpu_memory(self.device, self.gpu_id)
         logger.info(
