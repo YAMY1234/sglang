@@ -76,6 +76,8 @@ _P_RECORDS_FUSED_Q = envs.SGLANG_DSA_P_RECORDS.get() and envs.SGLANG_DSA_P_RECOR
 _MLA_Q_FP8_GEMM = envs.SGLANG_MLA_Q_FP8_GEMM.get()
 if _MLA_Q_FP8_GEMM:
     from sglang.kernels.ops.attention import mla_q_fp8_gemm
+if envs.SGLANG_GLM_P_FP8_DIRECT.get():
+    from sglang.kernels.ops.gemm import glm_v_fp8_gemm
 
 from sglang.srt.model_executor.runner_utils.forward_batch import get_forward_batch
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
@@ -188,6 +190,8 @@ class DeepseekMLAForwardMixin:
     needs_unfused_mla_qkv = False
     # Apply W_UV to the DCP decode partials before the reduce (DSA layers only)
     dcp_v_preproject = False
+    # Set per layer by the GLM FP8 prefill install (SGLANG_GLM_P_FP8_DIRECT=v): o_proj takes the value GEMM's operand.
+    glm_v_fp8 = False
     _dcp_v_weights: Optional[torch.Tensor] = None
 
     def _prepare_dcp_v_weights(self, group):
@@ -1091,6 +1095,21 @@ class DeepseekMLAForwardMixin:
                 self, attn_output.flatten(1, 2), attention_output_gate, topk_indices
             )
         attn_output = attn_output.view(-1, self.num_local_heads, self.kv_lora_rank)
+        if (
+            self.glm_v_fp8
+            and glm_v_fp8_gemm.RUNNER is not None
+            and attn_output.shape[0] >= glm_v_fp8_gemm.MIN_ROWS
+            and not is_in_prefill_graph_scope()
+            and not torch.cuda.is_current_stream_capturing()
+            and glm_v_fp8_gemm.accepts_attn_output(attn_output)
+        ):
+            # No LoRA, output gate or DCP on this layer (install); o_proj consumes the FP8 operand.
+            return _finish_absorb_output(
+                self,
+                glm_v_fp8_gemm.run(attn_output, self.w_vc),
+                attention_output_gate,
+                topk_indices,
+            )
 
         _kvb_v = None
         kv_b_lora = kv_b_lora_correction(self)

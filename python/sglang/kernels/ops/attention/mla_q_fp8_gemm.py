@@ -260,7 +260,7 @@ class MlaQFp8Gemm:
 
     @cute.jit
     def __call__(self, a: cute.Tensor, b: cute.Tensor, c: cute.Tensor, max_active_clusters: cutlass.Constexpr,
-                 stream: cuda.CUstream):
+                 stream: cuda.CUstream, scales: Optional[cute.Tensor] = None):
         self.a_dtype = a.element_type
         self.b_dtype = b.element_type
         self.c_dtype = c.element_type
@@ -311,6 +311,7 @@ class MlaQFp8Gemm:
             self.c_smem_layout_staged,
             self.epi_tile,
             self.tile_sched_params,
+            scales,
         ).launch(
             grid=grid,
             block=[self.threads_per_cta, 1, 1],
@@ -334,6 +335,7 @@ class MlaQFp8Gemm:
         c_smem_layout_staged: cute.ComposedLayout,
         epi_tile: cute.Tile,
         tile_sched_params: utils.PersistentTileSchedulerParams,
+        scales: Optional[cute.Tensor],
     ):
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         if warp_idx == self.tma_warp_id:
@@ -431,6 +433,12 @@ class MlaQFp8Gemm:
         tCgA = thr_mma.partition_A(gA_mkl)
         tCgB = thr_mma.partition_B(gB_nkl)
         tCgC = thr_mma.partition_C(gC_mnl)
+        if cutlass.const_expr(scales is not None):
+            # (m, n, l) of every accumulator element, partitioned like C: the MX epilogue's rows and scale columns
+            cC_mnl = cute.local_tile(
+                cute.make_identity_tensor(mC_mnl.shape), cute.slice_(self.mma_tiler, (None, None, 0)), (None, None, None)
+            )
+            tCcC = thr_mma.partition_C(cC_mnl)
 
         a_cta_layout = cute.make_layout(cute.slice_(cluster_layout_vmnk, (0, 0, None, 0)).shape)
         tAsA, tAgA = cpasync.tma_partition(
@@ -563,20 +571,40 @@ class MlaQFp8Gemm:
                 tile_sched.advance_to_next_work()
                 work_tile = tile_sched.get_current_work()
                 num_tiles_executed = tile_sched.num_tiles_executed
-                acc_consumer_state = self.epilogue_fp8(
-                    tidx,
-                    warp_idx,
-                    tma_atom_c,
-                    tCtAcc_base,
-                    sC,
-                    tCgC,
-                    epi_tile,
-                    num_tiles_executed,
-                    mma_tile_coord_mnl,
-                    acc_consumer_state,
-                    acc_pipeline,
-                    c_pipeline,
-                )
+                if cutlass.const_expr(scales is None):
+                    acc_consumer_state = self.epilogue_fp8(
+                        tidx,
+                        warp_idx,
+                        tma_atom_c,
+                        tCtAcc_base,
+                        sC,
+                        tCgC,
+                        epi_tile,
+                        num_tiles_executed,
+                        mma_tile_coord_mnl,
+                        acc_consumer_state,
+                        acc_pipeline,
+                        c_pipeline,
+                    )
+                else:
+                    # The per-row MX epilogue of a subclass (glm_v_fp8_gemm): codes by TMA, scales to `scales`.
+                    acc_consumer_state = self.epilogue_mx(
+                        tidx,
+                        warp_idx,
+                        tma_atom_c,
+                        tCtAcc_base,
+                        sC,
+                        tCgC,
+                        tCcC,
+                        scales,
+                        mC_mnl.shape[0],
+                        epi_tile,
+                        num_tiles_executed,
+                        mma_tile_coord_mnl,
+                        acc_consumer_state,
+                        acc_pipeline,
+                        c_pipeline,
+                    )
             c_pipeline.producer_tail()
             tmem.relinquish_alloc_permit()
             tmem.free(tmem_ptr)

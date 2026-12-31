@@ -453,6 +453,36 @@ def maybe_mla_q_fp8_gemm_autotune(model_runner: ModelRunner) -> None:
         logger.error(line)
 
 
+_glm_v_fp8_gemm_tuned = False
+
+
+def maybe_glm_v_fp8_gemm_autotune(model_runner: ModelRunner) -> None:
+    """SGLANG_GLM_P_FP8_DIRECT=v: once per process, before any real batch, pick the value GEMM's tactic at the prefill
+    token ceiling and byte-check it against bmm + quantize. Any failure leaves o_proj's input on today's path."""
+    global _glm_v_fp8_gemm_tuned
+    if _glm_v_fp8_gemm_tuned or not envs.SGLANG_GLM_P_FP8_DIRECT.get():
+        return
+    # install() flags the layers that may take it; a runner without them (the draft model) has nothing to tune.
+    if not any(getattr(m, "glm_v_fp8", False) for m in model_runner.model.modules()):
+        return
+    _glm_v_fp8_gemm_tuned = True
+    try:
+        from sglang.kernels.ops.gemm import glm_v_fp8_gemm
+
+        num_tokens = max_prefill_buffer_tokens() or get_schedule().max_prefill_tokens
+        line = glm_v_fp8_gemm.autotune(
+            num_tokens, torch.device("cuda", torch.cuda.current_device())
+        )
+    except Exception as e:
+        line = f"GLM_V_FP8_GEMM OFF autotune failed: {type(e).__name__}: {str(e)[:300]}"
+    finally:
+        torch.cuda.empty_cache()
+    if " ENGAGED " in line:
+        logger.info(line)
+    else:
+        logger.error(line)
+
+
 def maybe_flashinfer_autotune_extend(
     runner: BaseRunner, *, decode_num_tokens: int
 ) -> None:

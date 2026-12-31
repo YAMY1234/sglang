@@ -2319,6 +2319,10 @@ class Envs:
     # Autotuned and byte-checked against today's path at start-up; logs MLA_Q_FP8_GEMM ENGAGED / OFF.
     SGLANG_MLA_Q_FP8_GEMM = EnvBool(False)
     SGLANG_GLM_P_FP8_DENSE = EnvStr("")
+    # With SGLANG_GLM_P_FP8_DENSE: comma list of v, q_b, shared_down (or all). The kernel before that projection
+    # writes its MXFP8 operand itself: the value GEMM for o_proj (start-up autotune + byte check, logs
+    # GLM_V_FP8_GEMM ENGAGED / OFF), q_a_layernorm for q_b_proj, SiLU-and-multiply for the down projections.
+    SGLANG_GLM_P_FP8_DIRECT = EnvStr("")
     # PP prefill (GLM-5.2): comma-separated stage ranks whose last layer's FFN (post-attention norm, router,
     # experts) runs on the next stage, which receives the attention output and residual instead of the layer output.
     SGLANG_PP_FFN_HANDOFF_STAGES = EnvStr("")

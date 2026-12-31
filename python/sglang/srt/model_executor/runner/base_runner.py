@@ -47,6 +47,7 @@ from sglang.srt.model_executor.forward_context import ForwardContext, forward_co
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.runner.flashinfer_autotune import (
     maybe_flashinfer_autotune_extend,
+    maybe_glm_v_fp8_gemm_autotune,
     maybe_mla_q_fp8_gemm_autotune,
     run_flashinfer_autotune_forward,
     should_run_flashinfer_autotune,
@@ -276,6 +277,7 @@ class BaseRunner(ABC):
             prepare_model_resources(mr)
         prepare_megakernel(mr)
         maybe_mla_q_fp8_gemm_autotune(mr)
+        maybe_glm_v_fp8_gemm_autotune(mr)
 
         if should_run_flashinfer_autotune(self.model_runner):
             buffers, batch_size = self._autotune_buffers()

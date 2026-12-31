@@ -23,6 +23,13 @@ _SM107 = {
 }
 
 
+# Rows per block of the separate conversion and of the SiLU-and-multiply conversion; the unit rig times 1 / 4 / 8 / 16.
+QUANT_ROWS = 1
+SILU_ROWS = 4
+_ROW_VARIANTS = (1, 4, 8, 16)
+_FILES = ["elementwise/rmsnorm.cuh", "elementwise/activation.cuh", "gemm/glm_fp8_dense.cuh"]
+
+
 @cache
 def _quant_module():
     from sglang.kernels.jit.utils import is_arch_support_pdl, load_jit, make_cpp_args
@@ -30,38 +37,88 @@ def _quant_module():
 
     small, large, _ = _schedule_rmsnorm(6144, 2, True)
     plain = _schedule_rmsnorm(6144, 2, False)[0]
+    q_small, q_large, _ = _schedule_rmsnorm(2048, 2, False)
     pdl = is_arch_support_pdl()
-    wrappers = [("quant", "glm_fp8_quant")]
-    for name, mode, schedule in (
-        ("norm", "PLAIN", plain),
-        ("add_small", "FUSED_ADD", small),
-        ("add_large", "FUSED_ADD", large),
+    wrappers = [(f"quant_r{r}", f"glm_fp8_quant<{r}>") for r in _ROW_VARIANTS]
+    for name, dim, mode, schedule, rows in (
+        ("norm", 6144, "PLAIN", plain, 1),
+        ("add_small", 6144, "FUSED_ADD", small, 1),
+        ("add_large", 6144, "FUSED_ADD", large, 1),
+        # q_a_layernorm: the BF16 output feeds the indexer, so the schedule is rmsnorm()'s own for 2048.
+        ("norm2048_small", 2048, "PLAIN", q_small, q_small.rows_per_cta),
+        ("norm2048_large", 2048, "PLAIN", q_large, q_large.rows_per_cta),
     ):
-        args = make_cpp_args(mode, schedule.threads_per_row, pdl)
+        args = make_cpp_args(dim, mode, schedule.threads_per_row, rows, pdl)
         wrappers.append((name, f"glm_fp8_norm<{args}>"))
 
     return load_jit(
         "glm_fp8_dense",
         str(pdl),
-        cuda_files=["elementwise/rmsnorm.cuh", "gemm/glm_fp8_dense.cuh"],
+        cuda_files=_FILES,
         cuda_wrappers=wrappers,
     )
 
 
-def empty_input(x):
-    m, k = x.shape
+@cache
+def _silu_module():
+    from sglang.kernels.jit.utils import (
+        get_activation_cuda_cflags,
+        is_arch_support_pdl,
+        load_jit,
+        make_cpp_args,
+    )
+
+    pdl = is_arch_support_pdl()
+    # The flags of activation_module(): SiLU must round as silu_and_mul does.
+    return load_jit(
+        "glm_fp8_silu",
+        str(pdl),
+        cuda_files=_FILES,
+        extra_cuda_cflags=get_activation_cuda_cflags(),
+        cuda_wrappers=[
+            (f"silu_r{r}", f"glm_fp8_silu_mul_quant<{make_cpp_args(r, pdl)}>")
+            for r in _ROW_VARIANTS
+        ],
+    )
+
+
+@cache
+def _quant(rows):
+    return getattr(_quant_module(), f"quant_r{rows}")
+
+
+@cache
+def _silu(rows):
+    return getattr(_silu_module(), f"silu_r{rows}")
+
+
+def empty_input(x, k=None):
+    m, k = x.size(0), k or x.size(1)
     return (
         x.new_empty((m, k), dtype=torch.float8_e4m3fn),
         x.new_empty(((m + 127) // 128 * k,), dtype=torch.int32),
     )
 
 
-def quantize(x):
+def quantize(x, rows=QUANT_ROWS):
     if x.stride(1) != 1 or x.stride(0) % 16 or x.storage_offset() % 16:
         x = x.clone(memory_format=torch.contiguous_format)
     q, scale = empty_input(x)
-    _quant_module().quant(x, q, scale)
+    _quant(rows)(x, q, scale)
     return q, scale
+
+
+def as_operand(q, scale):
+    """The E4M3 codes as the projection's input: GlmFp8Linear takes (q, scale) instead of quantizing."""
+    q._glm_fp8_operand = (q, scale)
+    return q
+
+
+def silu_mul_quant(gate_up, rows=SILU_ROWS):
+    """SiLU(gate) * up of [T, 2W] as down_proj's operand, as silu_and_mul + quantize give it; no BF16 output."""
+    q, scale = empty_input(gate_up, gate_up.size(1) // 2)
+    _silu(rows)(gate_up, q, scale)
+    return as_operand(q, scale)
 
 
 def norm_quant(x, weight, eps, residual):
@@ -70,7 +127,11 @@ def norm_quant(x, weight, eps, residual):
     mod = _quant_module()
     if residual is None:
         out = torch.empty_like(x)
-        run = mod.norm
+        if x.size(1) == 6144:
+            run = mod.norm
+        else:
+            threshold = _schedule_rmsnorm(2048, 2, False)[2]
+            run = mod.norm2048_small if x.size(0) <= threshold else mod.norm2048_large
     else:
         out = x
         threshold = _schedule_rmsnorm(6144, 2, True)[2]

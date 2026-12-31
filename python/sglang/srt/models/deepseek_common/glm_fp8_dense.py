@@ -4,6 +4,9 @@
 
 import torch
 
+from sglang.kernels.ops.gemm.glm_fp8_dense import silu_mul_quant
+from sglang.srt.environ import envs
+
 
 def _pack_scales(scale: torch.Tensor) -> torch.Tensor:
     # A 128x128 block has one exponent across all 128 rows and four MX groups.
@@ -39,10 +42,50 @@ _SHARED = {
 }
 
 
+class _SiluMulQuant(torch.nn.Module):
+    """act_fn of an MLP whose down_proj is on the FP8 path: returns down_proj's operand, no BF16 output."""
+
+    def forward(self, gate_up):
+        return silu_mul_quant(gate_up)
+
+
+def _value_direct(attn):
+    """o_proj's input straight from the value GEMM: nothing may read the BF16 value projection in between."""
+    from sglang.kernels.ops.gemm import glm_v_fp8_gemm
+    from sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla import (
+        _SGLANG_EXPERIMENTAL_LORA_OPTI,
+        is_kv_b_lora_active,
+    )
+
+    return (
+        attn.dcp_size == 1
+        and not attn.use_deep_gemm_bmm
+        and not is_kv_b_lora_active(attn)
+        and not _SGLANG_EXPERIMENTAL_LORA_OPTI
+        and not hasattr(attn, "prepare_attention_output_gate")
+        and glm_v_fp8_gemm.accepts_w_vc(attn.w_vc)
+    )
+
+
+def _act_direct(mlp):
+    from sglang.srt.layers.activation import SiluAndMul
+
+    return (
+        mlp.swiglu_limit is None
+        and not mlp.use_fused_clamp_act_mul
+        and type(mlp.act_fn) is SiluAndMul
+        and mlp.act_fn._forward_method in (None, mlp.act_fn.forward_cuda)
+    )
+
+
 def install(model, selection, logger):
     from sglang.kernels.ops.gemm.glm_fp8_dense import GlmFp8Linear
 
     names = {name.strip() for name in selection.split(",")}
+    direct = {name.strip() for name in envs.SGLANG_GLM_P_FP8_DIRECT.get().split(",")}
+    if "all" in direct:
+        direct = {"v", "q_b", "shared_down"}
+    direct_count = dict.fromkeys(sorted(direct - {""}), 0)
     methods = {}
     before = after = count = 0
     # A stage may hold a layer's attention or FFN only (SGLANG_PP_FFN_HANDOFF_STAGES).
@@ -68,12 +111,24 @@ def install(model, selection, logger):
                 block.input_layernorm.fuse_input_quant(layer)
             elif name in ("dense_gate_up", "shared_gate_up"):
                 block.post_attention_layernorm.fuse_input_quant(layer)
+            elif name == "q_b_proj" and "q_b" in direct:
+                block.self_attn.q_a_layernorm.fuse_input_quant(layer)
+                direct_count["q_b"] += 1
+            elif name == "o_proj" and "v" in direct and _value_direct(block.self_attn):
+                block.self_attn.glm_v_fp8 = True
+                direct_count["v"] += 1
+            elif name in ("dense_down", "shared_down") and "shared_down" in direct:
+                mlp = block.get_submodule(path.rsplit(".", 1)[0])
+                if _act_direct(mlp):
+                    mlp.act_fn = _SiluMulQuant()
+                    direct_count["shared_down"] += 1
             count += 1
     logger.info(
-        "GLM FP8 prefill dense stage=%d modules=%d bytes=%d->%d layers=%s",
+        "GLM FP8 prefill dense stage=%d modules=%d bytes=%d->%d layers=%s direct=%s",
         model.pp_group.rank_in_group,
         count,
         before,
         after,
         ",".join(methods),
+        ",".join(f"{k}:{v}" for k, v in direct_count.items()) or "off",
     )
