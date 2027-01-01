@@ -36,9 +36,9 @@ Defaults reproduce the 74957 prefill config.
 
 PSWA3 (atrium-mspark-v5 12-19): the sliding-window layers' prefill runs the FMK window build PSWA2
 tuned on Muse Spark's P shape (chunk 8192 after a prefix, window 2047, 128 / 16 heads): newest key
-tile first, lazy rescale tau 4 (prescale 4.8), row sum from the E4M3 P, warp-uniform one-sided
-masks, dynamic fetch (``SWA_BUILD``; 1.24-1.27x trtllm-gen per call on real activations at
-0.55-0.96x its fp32 error). Same KV pool and SWA page table as trtllm-gen; one window plan per
+tile first, rescale on every tile (prescale 8), row sum from the E4M3 P, warp-uniform one-sided
+masks, dynamic fetch (``SWA_BUILD``; 1.19-1.27x trtllm-gen per call on real activations at
+0.50-0.76x its error; a lazy rescale saves 0.2-4.6 % but has 1.4-1.5x its error on random data). Same KV pool and SWA page table as trtllm-gen; one window plan per
 forward, built with the full-attention plan in plan_ahead and shared by every window layer.
 """
 
@@ -75,7 +75,7 @@ SWA = _env_bool("SGLANG_PREFILL_FMK_SWA", False)
 PCOL = _env_bool("SGLANG_PREFILL_FMK_PCOL", False)
 SWA_MIN_TOKENS = 4096
 SWA_BUILD = dict(
-    p_smem=False, exp_f16x2=True, lazy_tau=4.0, p_prescale=4.8, mask_or=True, mask_fast=True,
+    p_smem=False, exp_f16x2=True, lazy_tau=0.0, p_prescale=8.0, mask_or=True, mask_fast=True,
     one_sided=True, sum_quant=3, reverse=True,
 )
 
