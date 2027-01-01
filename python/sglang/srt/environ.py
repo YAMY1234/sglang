@@ -2361,6 +2361,8 @@ class Envs:
     SGLANG_PREFILL_MAX_BATCH_CONTEXT = EnvInt(0)
     # Memory the torch allocator never takes, for lazy kernel loads and other driver allocations.
     SGLANG_DRIVER_RESERVE_MB = EnvInt(0)
+    # Torch memory that a cache linker allocates after the KV pool, counted in the stage sizing's reserve.
+    SGLANG_PREFILL_LINKER_RESERVE_MB = EnvInt(0)
     # Activations allocated after boot come from expandable segments (no fragmentation); the KV pool does not.
     SGLANG_ACTIVATION_EXPANDABLE_SEGMENTS = EnvBool(False)
     SGLANG_ENABLE_PCG_DSV2_DUAL_STREAM = EnvBool(False)

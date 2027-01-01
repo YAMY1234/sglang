@@ -463,6 +463,7 @@ def prefill_runtime_reserve(
         "hidden": new_tokens * hf_config.hidden_size * 2 * tensors,
         "slack": ALLOCATOR_SLACK_BYTES,
         "driver": envs.SGLANG_DRIVER_RESERVE_MB.get() << 20,
+        "linker": envs.SGLANG_PREFILL_LINKER_RESERVE_MB.get() << 20,
     }
 
 
@@ -484,7 +485,8 @@ def prefill_stage_kv_bytes(*, gpu_id: int, hf_config) -> int:
     torch.cuda.empty_cache()
     free, total = torch.cuda.mem_get_info(gpu_id)
     computed = sum(terms.values())
-    measured = measured_prefill_need + terms["logits"] + terms["slack"] + terms["driver"]
+    outside_batch = ("logits", "slack", "driver", "linker")
+    measured = measured_prefill_need + sum(terms[k] for k in outside_batch)
     pool = free - max(computed, measured)
     logger.info(
         "Prefill stage KV sizing: free=%.2f GB of %.2f, reserve computed=%.2f (%s) measured=%.2f GB, pool=%.2f GB",
