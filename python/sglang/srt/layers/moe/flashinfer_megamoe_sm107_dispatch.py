@@ -41,6 +41,7 @@ the same choice.
 """
 
 import logging
+import os
 
 import cutlass
 import cutlass.cute as cute
@@ -81,6 +82,7 @@ _stock_router_push_metadata = _MetadataPushRouter._router_push_metadata
 _stock_router_helper_single_cta = _MetadataPushRouter._router_helper_single_cta
 _stock_register_router_workspace = _MetadataPushRouter._register_router_workspace
 
+_ll_sizes = False
 _tagged_dispatch = False
 _per_cta_push_layout = False
 _logged = set()
@@ -277,6 +279,8 @@ def _wait_for_own_pushes(token_comm) -> None:
 
 @cute.jit
 def _reset_tail_advancing_epoch(self) -> None:
+    if cutlass.const_expr(_ll_sizes):
+        cute.arch.griddepcontrol_wait()
     iket.range_push("tail.wait_own_pushes")
     _wait_for_own_pushes(self)
     iket.range_pop()
@@ -814,6 +818,99 @@ def _pull_rows(
     cute.arch.sync_warp()
 
 
+# Counts carry the dispatch epoch, including zero counts. No peer counter or row clear.
+_LL_SIZE_REGION = "nvlink.token_comm.size_words"
+
+
+def _register_ll_workspace(self, workspace):
+    _register_router_workspace(self, workspace)
+    if (
+        self.world_size not in (4, 16)
+        or self.experts_per_rank != 16
+        or self.router_data_cta_count != 1
+    ):
+        raise ValueError(
+            "size words require 4 or 16 ranks, 16 experts per rank, one histogram CTA"
+        )
+    workspace.register(
+        _LL_SIZE_REGION,
+        cutlass.Int64,
+        (self.world_size * self.expert_count_padded,),
+        buffer_space="shared",
+        byte_alignment=16,
+        reset="zero_on_first_allocate",
+    )
+    _log_once("ll_sizes", f"MEGA_LL_SIZES on world={self.world_size} experts={self.experts_per_rank}")
+
+
+@cute.jit
+def _broadcast_ll_sizes(self, histogram: cute.Tensor):
+    base = self._device_workspace.ptr(_LL_SIZE_REGION).toint()
+    tag = _dispatch_tag(self._device_workspace)
+    width = Int32(self.expert_count_padded)
+    words = self.world_size * self.expert_count_padded
+    threads = self.router_warps_per_cta * 32
+    cute.arch.sync_threads()
+    for i in cutlass.range_constexpr(ceil_div(words, threads)):
+        idx = Int32(i * threads) + self._router_thread_idx
+        if idx < Int32(words):
+            peer = idx // width
+            expert = idx % width
+            pos = Int32(self._router_local_rank) * width + expert
+            dst = self._peer_rank_ptr_mapper.map(
+                base + Int64(pos) * Int64(8), peer, Int64(0)
+            )
+            _st_relaxed_sys_b64(dst, _tagged_word(tag, histogram[expert]))
+
+    def finalize():
+        return None
+
+    return finalize
+
+
+@cute.jit
+def _ll_helper(self, smem_base: cute.Pointer):
+    matrix = self._router_smem_workspace.tensor(
+        self.router_helper_size_matrix_region, smem_base
+    )
+    base = self._device_workspace.ptr(_LL_SIZE_REGION).toint()
+    tag = _dispatch_tag(self._device_workspace)
+    counts = self._device_workspace.tensor(self.sizes_by_rank_region)
+    sizes = self._device_workspace.tensor(self.sizes_region)
+    width = Int32(self.expert_count_padded)
+    words = self.world_size * self.expert_count_padded
+    threads = self.router_warps_per_cta * 32
+    for i in cutlass.range_constexpr(ceil_div(words, threads)):
+        idx = Int32(i * threads) + self._router_thread_idx
+        if idx < Int32(words):
+            addr = base + Int64(idx) * Int64(8)
+            value = _ld_relaxed_sys_b64(addr)
+            while _word_tag(value) != tag:
+                nanosleep(20)
+                value = _ld_relaxed_sys_b64(addr)
+            rank = idx // width
+            expert = idx % width
+            count = Int32(value & Int64(0xFFFFFFFF))
+            matrix[rank, expert] = count
+            counts[rank, expert] = count
+    cute.arch.sync_threads()
+    expert = self._router_thread_idx
+    if expert < width:
+        total = Int32(0)
+        for r in cutlass.range_constexpr(self.world_size):
+            total = total + matrix[r, expert]
+        sizes[expert] = total
+    cute.arch.sync_threads()
+    # Publish the decoded matrix and totals only to this GPU.
+    if self._router_thread_idx == Int32(0):
+        cute.arch.atomic_add(
+            self._device_workspace.ptr(self.sizes_ready_region),
+            Int32(self.world_size),
+            sem="release",
+            scope="gpu",
+        )
+
+
 # ----- Install -----
 
 
@@ -825,6 +922,17 @@ def _apply() -> None:
     if _tagged_dispatch:
         TokenSrcMetadata.load = _load_tagged_metadata
         TokenCommNonDeterministic.reset_tail = _reset_tail_advancing_epoch
+
+    if (
+        _tagged_dispatch
+        and _per_cta_push_layout
+        and os.getenv("FLASHINFER_MEGA_LL_SIZES") == "1"
+    ):
+        _MetadataPushRouter._register_router_workspace = _register_ll_workspace
+        _MetadataPushRouter._broadcast_sizes_to_peers = _broadcast_ll_sizes
+        _MetadataPushRouter._router_helper_single_cta = _ll_helper
+        global _ll_sizes
+        _ll_sizes = True
 
 
 def install_sm107_megamoe_tagged_dispatch() -> None:

@@ -17,6 +17,14 @@ import torch.distributed as dist
 logger = logging.getLogger(__name__)
 
 
+def exchange_group(group):
+    """The same ranks with few NCCL channels. The first all-to-all of a 16-GPU
+    group keeps 5.9 GiB per GPU at NCCL's defaults and 0.7 GiB at 4 CTAs."""
+    options = dist.ProcessGroupNCCL.Options()
+    options.config.min_ctas, options.config.max_ctas = 1, 4
+    return dist.new_group(dist.get_process_group_ranks(group), pg_options=options)
+
+
 class PickStatistics:
     """Cumulative device counters. A window can span one placement change."""
 

@@ -741,6 +741,7 @@ class ModelRunner:
 
     def initialize(self):
         if _glm_online_eplb is not None and not self.is_draft_worker:
+            from sglang.srt.eplb.online_rebalance import exchange_group
             from sglang.srt.layers.moe.glm_expert_rebalance import (
                 check_config,
                 make_glm_online_rebalance,
@@ -778,13 +779,9 @@ class ModelRunner:
             )
 
             # TP = EP and PP = 1, so every decode rank joins before KV sizing.
-            ranks = get_parallel().moe_ep_group.ranks
-            opts = dist.ProcessGroupNCCL.Options()
-            opts.config.max_ctas = opts.config.min_ctas = 4
-            eplb_group = dist.new_group(ranks, pg_options=opts)
             self.glm_online_eplb = make_glm_online_rebalance(
                 self.model,
-                eplb_group,
+                exchange_group(get_parallel().moe_ep_group.device_group),
                 schedule,
                 _resolve_max_tokens_per_rank(),
             )
