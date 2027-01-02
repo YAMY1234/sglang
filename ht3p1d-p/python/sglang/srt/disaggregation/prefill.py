@@ -3320,7 +3320,6 @@ class SchedulerDisaggregationPrefillMixin:
         req.storage_prefetch_retry_attempts = 0
         req.storage_prefetch_last_match_len = None
         req.time_stats.set_wait_queue_entry_time()
-        req.arrival_processed_tokens = self.processed_tokens_counter
         self.waiting_queue.insert(0, req)
         stats = self._wd_stats
         stats["requeued"] += 1
@@ -4315,5 +4314,4 @@ class SchedulerDisaggregationPrefillMixin:
             if self.metrics_reporter.enable_metrics:
                 self.metrics_collector.increment_prefill_retries(1)
             req.time_stats.set_wait_queue_entry_time()
-            req.arrival_processed_tokens = self.processed_tokens_counter
             self.waiting_queue.insert(0, req)
